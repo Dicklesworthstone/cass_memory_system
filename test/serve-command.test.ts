@@ -289,6 +289,9 @@ describe("routeRequest JSON-RPC routing", () => {
         expect(response.result.tools.length).toBeGreaterThan(0);
         const toolNames = response.result.tools.map((t: any) => t.name);
         expect(toolNames).toContain("cm_context");
+        const contextFields = response.result.tools.find((t: any) => t.name === "cm_context").inputSchema.properties;
+        expect(contextFields.sessionId.type).toBe("string");
+        expect(contextFields.logContext.type).toBe("boolean");
         expect(toolNames).toContain("cm_feedback");
         expect(toolNames).toContain("cm_outcome");
         expect(toolNames).toContain("memory_search");
@@ -936,6 +939,31 @@ describe("tool call validation", () => {
         expect(response.error.message).toBeDefined();
       }
     }, "serve-context-limit-validation");
+  });
+
+  it("cm_context validates logging options and only records opted-in requests", async () => {
+    await withTempCassHome(async (env) => {
+      const logPath = path.join(env.cassMemoryDir, "context-log.jsonl");
+      const prior = process.env.CASS_CONTEXT_LOG;
+      const call = (options: Record<string, unknown>) => routeRequest({
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "cm_context", arguments: { task: "Review migration", workspace: env.home, history: 0, ...options } },
+      });
+      try {
+        delete process.env.CASS_CONTEXT_LOG;
+        expect("result" in await call({ sessionId: "private" })).toBe(true);
+        expect("error" in await call({ sessionId: " ", logContext: true })).toBe(true);
+        expect("error" in await call({ sessionId: "invalid", logContext: "false" })).toBe(true);
+        process.env.CASS_CONTEXT_LOG = "1";
+        expect("result" in await call({ sessionId: "private", logContext: false })).toBe(true);
+        expect(await Bun.file(logPath).exists()).toBe(false);
+        expect("result" in await call({ sessionId: "opted-in" })).toBe(true);
+        expect(JSON.parse(await readFile(logPath, "utf8")).session).toBe("opted-in");
+      } finally {
+        if (prior === undefined) delete process.env.CASS_CONTEXT_LOG;
+        else process.env.CASS_CONTEXT_LOG = prior;
+      }
+    });
   });
 
   it("cm_context honors explicit rule limits and relevance floors", async () => {

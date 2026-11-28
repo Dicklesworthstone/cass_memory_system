@@ -380,20 +380,40 @@ describe("E2E: outcome workspace ownership", () => {
     });
   });
 
-  it("missing rule IDs backfill from the requested context log when session IDs collide", async () => {
-    await withOutcomeWorkspaces(async ({ launch, requested, launchPlaybook, requestedPlaybook }) => {
-      await generateContextResult("Run alpha migration checks", {
-        workspace: launch, logContext: true, session: "shared-session", history: 0,
-      });
-      await generateContextResult("Run beta migration checks", {
-        workspace: requested, logContext: true, session: "shared-session", history: 0,
-      });
-      await callOutcomeTool({ sessionId: "shared-session", outcome: "success", workspace: requested });
+  it("links an opted-in MCP briefing to the requested workspace's outcome and replays it once", async () => {
+    await withOutcomeWorkspaces(async ({ launch, requested, launchPlaybook, requestedPlaybook, globalPlaybook }) => {
+      const sessionId = "shared-session";
+      await writeFile(path.join(requested, ".cass", "config.json"), JSON.stringify({
+        sanitization: { extraPatterns: ["WORKSPACE_B_SECRET"] },
+      }));
+      for (const [workspace, task, expectedRule] of [
+        [launch, "Run alpha migration checks", "Run alpha migration checks"],
+        [requested, "Run beta migration checks WORKSPACE_B_SECRET", "Run beta migration checks"],
+      ]) {
+        const response = await serveTest.routeRequest({
+          jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name: "cm_context", arguments: { task, workspace, logContext: true, sessionId, history: 0 } },
+        });
+        if ("error" in response) throw new Error(response.error.message);
+        const briefing = JSON.parse(response.result.content[0].text);
+        expect(briefing.relevantBullets.map((b: { content: string }) => b.content)).toEqual([expectedRule]);
+        const log = JSON.parse(await readFile(path.join(workspace, ".cass", "context-log.jsonl"), "utf8"));
+        expect(log.session).toBe(sessionId);
+        expect(log.workspace).toBe(workspace);
+        expect(log.ruleIds).toEqual([SHARED_OUTCOME_RULE]);
+        expect(log.task).not.toContain("WORKSPACE_B_SECRET");
+      }
+      const outcome = await callOutcomeTool({ sessionId, outcome: "success", workspace: requested });
+      expect(outcome.rulesUsed).toEqual([SHARED_OUTCOME_RULE]);
+      expect(outcome.autoGraded).toBe(true);
+      expect(await feedbackCount(requestedPlaybook)).toBe(0);
       const { result, payload } = runOutcomeCli(launch, "outcome-apply", "--workspace", requested);
       expect(result.exitCode).toBe(0);
       expect(payload.data.applied).toBe(1);
       expect(await feedbackCount(requestedPlaybook)).toBe(1);
       expect(await feedbackCount(launchPlaybook)).toBe(0);
+      expect(await feedbackCount(globalPlaybook)).toBe(0);
+      expect(runOutcomeCli(launch, "outcome-apply", "--workspace", requested).payload.data.applied).toBe(0);
     });
   });
 

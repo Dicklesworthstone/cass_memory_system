@@ -2098,7 +2098,7 @@ When `MCP_HTTP_TOKEN` is set, clients must send either `Authorization: Bearer <t
 
 | Tool | Purpose | Parameters |
 |------|---------|------------|
-| `cm_context` | Get relevant rules + history for a task | `task: string, limit?: number, top?: number (deprecated), minScore?: number (0–10 relevance), history?: number, days?: number, workspace?: string, language?: string, framework?: string, taskType?: string, maxTokens?: number` |
+| `cm_context` | Get relevant rules + history for a task | `task: string, limit?: number, top?: number (deprecated), minScore?: number (0–10 relevance), history?: number, days?: number, workspace?: string, language?: string, framework?: string, taskType?: string, maxTokens?: number, sessionId?: string, logContext?: boolean` |
 | `cm_feedback` | Record helpful/harmful feedback | `bulletId: string, helpful?: boolean, harmful?: boolean, reason?: string, session?: string, workspace?: string` |
 | `cm_outcome` | Record a session outcome with rules used | `sessionId: string, outcome: "success" \| "failure" \| "mixed" \| "partial", rulesUsed?: string[], workspace?: string` |
 | `memory_search` | Search playbook bullets and/or cass history | `query: string, scope?: "playbook" \| "cass" \| "both", limit?: number, days?: number, workspace?: string, language?: string, framework?: string, taskType?: string` |
@@ -2118,6 +2118,14 @@ have the same exact-match behavior as the CLI flags.
 Use `cm why <id> --workspace <project>` to inspect the same rule from another
 directory. Diary evidence comes from the rule's recorded sources. The optional
 history search looks for additional matches within the selected workspace.
+
+To link a briefing to an outcome, call `cm_context` with `logContext: true` and a
+`sessionId`. Then call `cm_outcome` with the same `workspace` and
+`sessionId`. If you omit `rulesUsed`, the outcome can credit rules from the
+logged briefing as implicit feedback. Pass the IDs in `rulesUsed` when you know
+which rules the agent used. Context logging is off by default. A server can
+enable it with `CASS_CONTEXT_LOG=1`, and a client can disable it for a single
+request with `logContext: false`.
 
 `cm_outcome` records the event without applying feedback immediately. Apply these
 records with `cm outcome-apply --workspace <project>`; each record uses its stored

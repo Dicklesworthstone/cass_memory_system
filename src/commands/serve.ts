@@ -325,6 +325,8 @@ const TOOL_DEFS = [
       properties: {
         task: { type: "string", description: "Task description" },
         workspace: { type: "string" },
+        sessionId: { type: "string", description: "Use the same identifier in cm_outcome to link a logged briefing. Supplying an ID alone does not enable logging." },
+        logContext: { type: "boolean", description: "Record the sanitized task and displayed rule IDs for implicit feedback; defaults to the server's CASS_CONTEXT_LOG setting" },
         language: { type: "string", description: "Exact scopeKey for language-scoped rules; omit to leave this scope open" },
         framework: { type: "string", description: "Exact scopeKey for framework-scoped rules; omit to leave this scope open" },
         taskType: { type: "string", description: "Exact scopeKey for task-scoped rules; omit to leave this scope open" },
@@ -662,6 +664,11 @@ async function handleToolCall(name: string, args: any): Promise<any> {
         allowUndefined: true,
       });
       if (!workspace.ok) throw new Error(workspace.message);
+      const sessionId = validateNonEmptyString(args?.sessionId, "sessionId", { allowUndefined: true, trim: false });
+      if (!sessionId.ok) throw new Error(sessionId.message);
+      if (args?.logContext !== undefined && typeof args.logContext !== "boolean") {
+        throw new Error("logContext must be a boolean");
+      }
 
       // cm_context fans out to cass history — gate it under the admission limiter.
       // history: 0 never reaches cass, so a rules-only call does not queue
@@ -675,6 +682,8 @@ async function handleToolCall(name: string, args: any): Promise<any> {
           days: days.value,
           maxTokens: maxTokens.value,
           workspace: workspace.value,
+          session: sessionId.value,
+          logContext: args?.logContext,
           json: true,
         });
       const context =

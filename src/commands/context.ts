@@ -806,10 +806,8 @@ export async function generateContextResult(
     result.semanticNotice = scoringMeta.semanticNotice;
   }
 
-  const shouldLog =
-    flags.logContext ||
-    process.env.CASS_CONTEXT_LOG === "1" ||
-    process.env.CASS_CONTEXT_LOG === "true";
+  const shouldLog = flags.logContext ??
+    (process.env.CASS_CONTEXT_LOG === "1" || process.env.CASS_CONTEXT_LOG === "true");
 
   if (shouldLog) {
     await appendContextLog({
