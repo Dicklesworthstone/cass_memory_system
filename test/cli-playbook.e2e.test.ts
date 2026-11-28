@@ -5,10 +5,12 @@
  * getting, exporting, and importing playbook bullets.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import yaml from "yaml";
 import { playbookCommand } from "../src/commands/playbook.js";
+import { onboardCommand } from "../src/commands/onboard.js";
+import { getOnboardProgress, getStatePath, markSessionProcessed } from "../src/onboard-state.js";
 import { PLAYBOOK_INPUT_LIMITS } from "../src/input-limits.js";
 import { createE2ELogger } from "./helpers/e2e-logger.js";
 import { TestEnv, withTempCassHome } from "./helpers/temp.js";
@@ -626,6 +628,84 @@ describe("E2E: CLI playbook command", () => {
   });
 
   describe("add action with --file (batch add)", () => {
+    it("does not double count a session-attributed rule from before individual IDs were tracked", async () => {
+      await withTempCassHome(async (env) => {
+        const session = path.join(env.home, "historical.jsonl");
+        const old = {
+          ...createTestBullet({ id: "b-legacy", kind: "workflow_rule" }),
+          type: "rule", sourceSessions: [session],
+        };
+        await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([old])));
+        await markSessionProcessed(session, 4);
+        const capture = captureConsole();
+        try {
+          await playbookCommand("add", [old.content], { session, category: old.category, json: true });
+          await playbookCommand("add", ["Use staging fixtures to verify a rolling deployment"], { session, json: true });
+          expect(await getOnboardProgress()).toMatchObject({ sessionsProcessed: 1, rulesExtracted: 5 });
+          expect(yaml.parse(await readFile(env.playbookPath, "utf8")).bullets).toHaveLength(2);
+        } finally {
+          capture.restore();
+        }
+      });
+    });
+
+    it("repairs interrupted progress on retry without writing another copy of the rule", async () => {
+      await withTempCassHome(async (env) => {
+        const statePath = getStatePath();
+        await mkdir(statePath); // The playbook is writable; the state file cannot be replaced.
+        const flags = { session: path.join(env.home, "session.jsonl"), json: true };
+        const rule = ["Take a backup before upgrading the storage format"];
+        const capture = captureConsole();
+        try {
+          await expect(playbookCommand("add", rule, flags)).rejects.toThrow();
+          const persisted = await readFile(env.playbookPath, "utf8");
+          expect(yaml.parse(persisted).bullets).toHaveLength(1);
+          await rename(statePath, path.join(env.home, "former-obstruction"));
+          await playbookCommand("add", rule, flags);
+          expect(await readFile(env.playbookPath, "utf8")).toBe(persisted);
+          expect(await getOnboardProgress()).toMatchObject({ sessionsProcessed: 1, rulesExtracted: 1 });
+        } finally {
+          capture.restore();
+        }
+      });
+    });
+
+    it("credits single and batch extractions to their session exactly once, including after mark-done", async () => {
+      await withTempCassHome(async (env) => {
+        const sessionPath = path.join(env.home, ".codex", "sessions", "example.jsonl");
+        const batchPath = path.join(env.cassMemoryDir, "batch.json");
+        const rules = [
+          { content: "Run smoke tests after switching database adapters", category: "testing" },
+          { content: "Save a rollback snapshot before migrating a live database", category: "database" },
+        ];
+        await writeFile(batchPath, JSON.stringify([...rules, { content: "" }]));
+        const capture = captureConsole();
+        try {
+          await playbookCommand("add", [rules[0].content], {
+            session: "~/.codex/sessions/example.jsonl", category: rules[0].category, json: true,
+          });
+          await playbookCommand("add", [], { session: sessionPath, file: batchPath, json: true });
+          const batch = JSON.parse(capture.logs.at(-1)!).data;
+          expect(batch.summary).toEqual({ total: 3, succeeded: 1, skipped: 1, failed: 1 });
+          await playbookCommand("add", [], { session: sessionPath, file: batchPath, json: true });
+          const retry = JSON.parse(capture.logs.at(-1)!).data;
+          expect(retry.summary).toEqual({ total: 3, succeeded: 0, skipped: 2, failed: 1 });
+          await playbookCommand("add", [rules[1].content], {
+            session: sessionPath, category: rules[1].category, json: true,
+          });
+          expect(JSON.parse(capture.logs.at(-1)!).data.bullet.id).toBe(batch.added[0].id);
+          await onboardCommand({ markDone: sessionPath, json: true });
+          expect(JSON.parse(capture.logs.at(-1)!).data).toMatchObject({ rulesExtracted: 2, skipped: false });
+          const saved = yaml.parse(await readFile(env.playbookPath, "utf8"));
+          expect(saved.bullets).toHaveLength(2);
+          for (const bullet of saved.bullets) expect(bullet.sourceSessions).toEqual([sessionPath]);
+          expect(await getOnboardProgress()).toMatchObject({ sessionsProcessed: 1, rulesExtracted: 2 });
+        } finally {
+          capture.restore();
+        }
+      });
+    });
+
     it("adds multiple rules from JSON file", async () => {
       await withTempCassHome(async (env) => {
         const playbook = createTestPlaybook([]);

@@ -23,6 +23,7 @@ const ProcessedSessionSchema = z.object({
   path: z.string(),
   processedAt: z.string(), // ISO8601
   rulesExtracted: z.number().int().min(0),
+  ruleIds: z.array(z.string()).optional(), // IDs already credited on top of any historical count
   skipped: z.boolean().optional(), // True if marked done without extracting rules
 });
 
@@ -149,7 +150,7 @@ export function isSessionProcessed(state: OnboardState, sessionPath: string): bo
  */
 export async function markSessionProcessed(
   sessionPath: string,
-  rulesExtracted: number,
+  extraction: number | readonly string[],
   options: { skipped?: boolean; increment?: boolean } = {},
 ): Promise<OnboardState> {
   const statePath = getStatePath();
@@ -162,10 +163,19 @@ export async function markSessionProcessed(
     // Completing a session again must preserve any rules already credited to it.
     if (existing && options.skipped && (existing.rulesExtracted > 0 || existing.skipped)) return state;
 
+    const ids = new Set(existing?.ruleIds);
+    const knownCount = ids.size;
+    if (typeof extraction !== "number") {
+      for (const id of extraction) ids.add(id);
+      if (existing && ids.size === knownCount) return state;
+    }
     const entry: ProcessedSession = {
       path: normalizedPath,
       processedAt: new Date().toISOString(),
-      rulesExtracted: rulesExtracted + (options.increment ? existing?.rulesExtracted ?? 0 : 0),
+      rulesExtracted: typeof extraction === "number"
+        ? extraction + (options.increment ? existing?.rulesExtracted ?? 0 : 0)
+        : (existing?.rulesExtracted ?? 0) + (ids.size - knownCount),
+      ...(ids.size > 0 ? { ruleIds: [...ids] } : {}),
       skipped: options.skipped,
     };
 

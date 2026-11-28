@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { copyFile, mkdir } from "node:fs/promises";
 import path from "node:path";
 import chalk from "chalk";
@@ -274,9 +275,29 @@ interface BatchAddResult {
   summary: { total: number; succeeded: number; skipped: number; failed: number };
 }
 
-/**
- * Handle batch add from file or stdin
- */
+// Distinguish receipts issued here from historical rules already included in
+// a session's pre-receipt count. Replaying those rules must not credit them again.
+const ONBOARD_ID_PREFIX = "b-onboard-";
+
+function extractionKey(category: string, content: string): string {
+  return JSON.stringify([category, content]);
+}
+
+function indexSessionExtractions(
+  playbook: Playbook, sourceSession: string, scope: "global" | "workspace",
+): Map<string, PlaybookBullet> {
+  const existing = new Map<string, PlaybookBullet>();
+  if (sourceSession === "manual-cli") return existing;
+  for (const bullet of playbook.bullets) {
+    if (bullet.scope === scope && !bullet.scopeKey && !bullet.workspace &&
+        bullet.kind === "workflow_rule" && bullet.type === "rule" && !bullet.isNegative &&
+        bullet.sourceSessions.includes(sourceSession)) {
+      existing.set(extractionKey(bullet.category, bullet.content), bullet);
+    }
+  }
+  return existing;
+}
+
 async function handleBatchAdd(
   config: Awaited<ReturnType<typeof loadConfig>>,
   flags: { file?: string; category?: string; check?: boolean; strict?: boolean; repo?: boolean },
@@ -346,6 +367,8 @@ async function handleBatchAdd(
   await withLock(targetPath, async () => {
     const { loadPlaybook } = await import("../playbook.js");
     const playbook = await loadPlaybook(targetPath);
+    const existing = indexSessionExtractions(playbook, sourceSession, scope);
+    const creditedIds = new Set<string>();
 
     for (let i = 0; i < rules.length; i++) {
       const raw = rules[i];
@@ -371,6 +394,16 @@ async function handleBatchAdd(
 
       // Use per-rule category or fall back to flag category or "general"
       const category = rule.category || flags.category || "general";
+      const key = extractionKey(category, rule.content);
+      const previous = existing.get(key);
+      if (previous) {
+        result.skipped.push({
+          content: rule.content.slice(0, 50), reason: "Already extracted from this session",
+        });
+        result.summary.skipped++;
+        if (previous.id.startsWith(ONBOARD_ID_PREFIX)) creditedIds.add(previous.id);
+        continue;
+      }
 
       // Validate if --check flag is set
       let validation: ValidationResult | undefined;
@@ -397,6 +430,7 @@ async function handleBatchAdd(
         const bullet = addBullet(
           playbook,
           {
+            id: sourceSession === "manual-cli" ? undefined : ONBOARD_ID_PREFIX + randomUUID(),
             content: rule.content,
             category,
             scope,
@@ -406,6 +440,10 @@ async function handleBatchAdd(
           config.scoring.decayHalfLifeDays,
         );
 
+        if (sourceSession !== "manual-cli") {
+          existing.set(key, bullet);
+          creditedIds.add(bullet.id);
+        }
         result.added.push({
           id: bullet.id,
           content: rule.content,
@@ -427,6 +465,7 @@ async function handleBatchAdd(
     if (result.added.length > 0) {
       await savePlaybook(playbook, targetPath);
     }
+    if (creditedIds.size) await markSessionProcessed(sourceSession, [...creditedIds]);
   });
 
   result.summary.failed = result.summary.total - result.summary.succeeded - result.summary.skipped;
@@ -1054,11 +1093,6 @@ export async function playbookCommand(
 
       const result = await handleBatchAdd(config, flags, batchTargetPath, batchScope, sourceSession);
 
-      // If --session was provided, update onboarding state
-      if (sessionPath && result.summary.succeeded > 0) {
-        await markSessionProcessed(sessionPath, result.summary.succeeded, { increment: true });
-      }
-
       if (flags.json) {
         // Include target info in JSON output
         const jsonResult = {
@@ -1082,7 +1116,7 @@ export async function playbookCommand(
         if (result.skipped.length > 0) {
           console.log("");
           console.log(
-            chalk.yellow(`${icon("skipped")} Skipped ${result.skipped.length} rules (--strict):`),
+            chalk.yellow(`${icon("skipped")} Skipped ${result.skipped.length} rules:`),
           );
           for (const r of result.skipped) {
             console.log(chalk.dim(`  "${truncate(r.content, 40)}": ${r.reason}`));
@@ -1145,6 +1179,21 @@ export async function playbookCommand(
       const { loadPlaybook } = await import("../playbook.js");
       const playbook = await loadPlaybook(targetPath);
       const category = flags.category || "general";
+      const previous = indexSessionExtractions(playbook, sourceSession, scope)
+        .get(extractionKey(category, content));
+      if (sessionPath && previous) {
+        if (previous.id.startsWith(ONBOARD_ID_PREFIX)) {
+          await markSessionProcessed(sessionPath, [previous.id]);
+        }
+        if (flags.json) {
+          printJsonResult(command, {
+            bullet: previous, alreadyAdded: true, target: flags.repo ? "repo" : "global", targetPath,
+          }, { startedAtMs });
+        } else {
+          console.log(chalk.dim(`Already extracted from this session: ${previous.id}`));
+        }
+        return;
+      }
 
       // Validate if --check flag is set
       let validation: ValidationResult | undefined;
@@ -1180,6 +1229,7 @@ export async function playbookCommand(
       const bullet = addBullet(
         playbook,
         {
+          id: sessionPath ? ONBOARD_ID_PREFIX + randomUUID() : undefined,
           content,
           category,
           scope,
@@ -1192,7 +1242,7 @@ export async function playbookCommand(
       await savePlaybook(playbook, targetPath);
 
       if (sessionPath) {
-        await markSessionProcessed(sessionPath, 1, { increment: true });
+        await markSessionProcessed(sessionPath, [bullet.id]);
       }
 
       if (flags.json) {

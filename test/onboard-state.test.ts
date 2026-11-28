@@ -236,6 +236,21 @@ describe("onboard-state - Unit Tests", () => {
   });
 
   describe("markSessionProcessed", () => {
+    test("preserves counts from older entries while crediting concurrent new extractions once", async () => {
+      await withTempCassHome(async () => {
+        const session = "/sessions/example.jsonl";
+        await markSessionProcessed(session, 4);
+        await Promise.all([
+          markSessionProcessed(session, ["b-first", "b-second"]),
+          markSessionProcessed(session, ["b-second", "b-third"]),
+        ]);
+        const state = await markSessionProcessed(session, 0, { skipped: true });
+        expect(state.processedSessions).toHaveLength(1);
+        expect(state.processedSessions[0].rulesExtracted).toBe(7);
+        expect(state.processedSessions[0].skipped).toBeFalsy();
+      });
+    });
+
     test("adds new session to state", async () => {
       await withTempCassHome(async () => {
         const state = await markSessionProcessed("/test/session.jsonl", 5);
