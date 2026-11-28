@@ -7,7 +7,8 @@ import { readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import yaml from "yaml";
 import { playbookCommand } from "../src/commands/playbook.js";
-import { scrubFeedbackFromSessions, sessionPathMatcher } from "../src/playbook.js";
+import { applyOutcomeFeedback, prepareOutcome } from "../src/outcome.js";
+import { loadPlaybook, savePlaybook, scrubFeedbackFromSessions, sessionPathMatcher } from "../src/playbook.js";
 import {
   cmSubprocessPathFragments,
   DEFAULT_CLI_SUBPROCESS_CWD,
@@ -180,6 +181,45 @@ describe("cm playbook scrub (command)", () => {
       }),
     ]);
   }
+
+  it("keeps scrubbed feedback retracted when an outcome is replayed or reclassified", async () => {
+    await withTempCassHome(async env => {
+      await inDir(env.home, async () => {
+        const config = createTestConfig({ playbookPath: env.playbookPath });
+        const key = (digit: string) => `te1:${digit.repeat(64)}`;
+        await savePlaybook(createTestPlaybook([createTestBullet({ id: "b-evidence1" })]), config.playbookPath);
+        const record = await prepareOutcome({
+          sessionId: POLLUTED, workspace: env.home, outcome: "success", rulesUsed: ["b-evidence1"],
+          autoGraded: true, transcriptEvidence: [{ ruleId: "b-evidence1", recordKeys: [key("1")] }],
+        }, config);
+        expect((await applyOutcomeFeedback(record, config)).applied).toBe(1);
+
+        const capture = captureConsole();
+        try {
+          await playbookCommand("scrub", [], { json: true, fromSessions: ["llm-subprocess-cwd"] });
+        } finally {
+          capture.restore();
+        }
+        const output = JSON.parse(capture.logs.join("\n"));
+        expect(output.success).toBe(true);
+        expect(output.data.eventsRemoved).toBe(1);
+        expect((await loadPlaybook(config.playbookPath)).bullets[0].retractedFeedbackKeys).toContain(key("1"));
+
+        expect((await applyOutcomeFeedback(record, config)).applied).toBe(0);
+        expect((await applyOutcomeFeedback({ ...record, id: "reclassified-after-scrub", outcome: "failure" }, config)).applied).toBe(0);
+        const scrubbed = (await loadPlaybook(config.playbookPath)).bullets[0];
+        expect(scrubbed.feedbackEvents).toEqual([]);
+        expect([scrubbed.helpfulCount, scrubbed.harmfulCount]).toEqual([0, 0]);
+        const fresh = await prepareOutcome({
+          sessionId: POLLUTED, workspace: env.home, outcome: "success", rulesUsed: ["b-evidence1"],
+          autoGraded: true, transcriptEvidence: [{ ruleId: "b-evidence1", recordKeys: [key("2")] }],
+        }, config);
+        expect((await applyOutcomeFeedback(fresh, config)).applied).toBe(1);
+        expect((await loadPlaybook(config.playbookPath)).bullets[0].feedbackEvents[0].transcriptEvidenceKeys)
+          .toEqual([key("2")]);
+      });
+    });
+  });
 
   it("errors when no pattern is given", async () => {
     await withTempCassHome(async (env) => {

@@ -3826,25 +3826,33 @@ describe("orchestrateReflection durable outcome recovery", () => {
 
   test("preparation failure stops before curation and before advancing the watermark", async () => {
     await withIsolatedHome(async (env) => {
-      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([createBullet({
-        id: "b-global1", content: "Validate exporter output with deterministic tests.",
-        helpfulCount: 0, feedbackEvents: [],
-      })])));
+      expect(Bun.spawnSync(["git", "init", "--quiet", env.home]).exitCode).toBe(0);
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createBullet({ id: "b-global1", content: "Validate exporter output with deterministic tests.", helpfulCount: 0, feedbackEvents: [] }),
+        createBullet({ id: "b-pending1", content: "Keep the fixture data small and explicit.", helpfulCount: 0, feedbackEvents: [] }),
+      ])));
       const sessionPath = path.join(env.home, "sessions", "prepare-fails.jsonl");
       writeJsonlSession(sessionPath, [
-        { role: "user", content: "Following b-global1, refactor the exporter and validate the output carefully." },
+        { role: "user", content: "Following b-global1 and b-pending1, refactor the exporter and validate the output carefully." },
         { role: "assistant", content: "The work is complete and all tests passed. Perfect!" },
       ]);
-      mkdirSync(path.join(env.home, ".cass-memory", "context-log.jsonl"));
+      const blockedPlaybook = path.join(env.home, ".cass", "playbook.yaml");
       const config = createTestConfig({
         playbookPath: env.playbookPath, diaryDir: env.diaryDir,
         cassPath: "/__missing__/cass", validationEnabled: false,
       });
       const before = readFileSync(env.playbookPath, "utf8");
       await withEnv({ CASS_MEMORY_LLM: "none" }, async () => {
-        await withLlmShim({ reflector: { deltas: [{ type: "helpful", bulletId: "b-global1", sourceSession: sessionPath }] } }, async (io) => {
+        await withLlmShim({ reflector: () => {
+          // Introduce a real attribution-read failure after the snapshot.
+          // The unjudged rule still requires an outcome, while the pending
+          // model feedback must remain unapplied if preparation fails.
+          mkdirSync(blockedPlaybook, { recursive: true });
+          return { deltas: [{ type: "helpful", bulletId: "b-pending1", sourceSession: sessionPath }] };
+        } }, async (io) => {
           const result = await orchestrateReflection(config, { session: sessionPath, io });
           expect(result.errors.some(message => message.includes("Auto-outcome preparation failed"))).toBe(true);
+          expect(result.errors.some(message => message.includes(blockedPlaybook) && message.includes("expected a regular file"))).toBe(true);
           expect(result.sessionsProcessed).toBe(0);
           expect(readFileSync(env.playbookPath, "utf8")).toBe(before);
           const processed = new ProcessedLog(expandPath(getProcessedLogPath()));

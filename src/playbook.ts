@@ -1463,7 +1463,9 @@ export function deprecateBullet(
 function feedbackIdentity(event: FeedbackEvent): string {
   return event.outcomeId
     ? JSON.stringify([event.outcomeId])
-    : JSON.stringify([event.type, event.timestamp, event.sessionPath ?? ""]);
+    : event.transcriptEvidenceKeys
+      ? JSON.stringify(["transcript", [...new Set(event.transcriptEvidenceKeys)].sort()])
+      : JSON.stringify([event.type, event.timestamp, event.sessionPath ?? ""]);
 }
 
 function retractionKey(identity: string): string {
@@ -1493,7 +1495,7 @@ export function createFeedbackAppender(events: FeedbackEvent[], retractedKeys: s
       event = { ...event, transcriptEvidenceKeys: novel };
     }
     events.push(event);
-    identities.add(key);
+    identities.add(feedbackIdentity(event));
     return true;
   };
 }
@@ -1634,9 +1636,14 @@ export function scrubFeedbackFromSessions(
   for (const bullet of playbook.bullets) {
     const events = bullet.feedbackEvents || [];
     const sources = bullet.sourceSessions || [];
-    const keptEvents = events.filter((e) => !(e.sessionPath && matches(e.sessionPath)));
+    const keptEvents: FeedbackEvent[] = [];
+    const removedFeedback: FeedbackEvent[] = [];
+    for (const event of events) {
+      if (event.sessionPath && matches(event.sessionPath)) removedFeedback.push(event);
+      else keptEvents.push(event);
+    }
     const keptSources = sources.filter((s) => !matches(s));
-    const removedEvents = events.length - keptEvents.length;
+    const removedEvents = removedFeedback.length;
     const removedSources = sources.length - keptSources.length;
     if (removedEvents === 0 && removedSources === 0) continue;
 
@@ -1647,6 +1654,10 @@ export function scrubFeedbackFromSessions(
       score: getEffectiveScore(bullet, config),
     };
 
+    // A scrub is an explicit correction, like undo. Keep opaque identities
+    // so outcome replay, another reflection ledger, or an import cannot
+    // restore the exact votes the user removed.
+    for (const event of removedFeedback) retractFeedbackEvent(bullet, event);
     bullet.feedbackEvents = keptEvents;
     bullet.sourceSessions = keptSources;
     if (removedEvents > 0) {

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "bun:test";
 import { curatePlaybook } from "../src/curate";
+import { retractFeedbackEvent } from "../src/playbook";
 import { hashContent } from "../src/utils";
 import type { Config, Playbook, PlaybookBullet, PlaybookDelta } from "../src/types";
 import {
@@ -1439,6 +1440,90 @@ describe("curatePlaybook duplicate learning is session-idempotent", () => {
     expect(result.skipped).toBe(1);
     expect(bullet.helpfulCount).toBe(3);
     expect(bullet.feedbackEvents).toHaveLength(3);
+  });
+});
+
+describe("curatePlaybook source-record feedback identity", () => {
+  const session = "/sessions/evidence.jsonl";
+  const content = "Verify exporter output using deterministic fixtures.";
+  const key = (digit: string) => `te1:${digit.repeat(64)}`;
+  const options = (...keys: string[]) => ({
+    feedbackAttribution: { bySession: new Map([[session, new Map([["b-evidence1", keys.map(key)]])]]) },
+  });
+  const delta = (type: "helpful" | "harmful" | "add"): PlaybookDelta => type === "add"
+    ? { type, bullet: { content, category: "testing" }, sourceSession: session, reason: "Observed again" }
+    : type === "harmful"
+      ? { type, bulletId: "b-evidence1", sourceSession: session, reason: "wrong_context" }
+      : { type, bulletId: "b-evidence1", sourceSession: session };
+
+  it.each(["helpful", "harmful", "add"] as const)("%s consumes only new records after an automatic outcome", type => {
+    const bullet = createTestBullet({
+      id: "b-evidence1", content, category: "testing", helpfulCount: 1,
+      feedbackEvents: [createFeedbackEvent("helpful", {
+        outcomeId: "prior-automatic-outcome", sessionPath: session, transcriptEvidenceKeys: [key("1")],
+      })],
+    });
+    const playbook = createTestPlaybook([bullet]);
+    const config = createTestConfig();
+    expect(curatePlaybook(playbook, [delta(type)], config, undefined, options("1")).applied).toBe(0);
+    expect(bullet.feedbackEvents).toHaveLength(1);
+    const overlap = options("1", "2");
+    expect(curatePlaybook(playbook, [delta(type)], config, undefined, overlap).applied).toBe(1);
+    expect(bullet.feedbackEvents).toHaveLength(2);
+    expect(bullet.feedbackEvents[1].transcriptEvidenceKeys).toEqual([key("2")]);
+    expect(bullet.feedbackEvents[1].type).toBe(type === "harmful" ? "harmful" : "helpful");
+    expect([bullet.helpfulCount, bullet.harmfulCount]).toEqual(type === "harmful" ? [1, 1] : [2, 0]);
+    expect(curatePlaybook(playbook, [delta(type)], config, undefined, overlap).applied).toBe(0);
+    expect(bullet.feedbackEvents).toHaveLength(2);
+    expect(overlap.feedbackAttribution.bySession.get(session)?.get(bullet.id)).toEqual([key("1"), key("2")]);
+  });
+
+  it.each(["helpful", "harmful", "add"] as const)("%s respects retracted evidence while accepting later records", type => {
+    const event = createFeedbackEvent("helpful", { sessionPath: session, transcriptEvidenceKeys: [key("1")] });
+    const bullet = createTestBullet({ id: "b-evidence1", content, category: "testing" });
+    retractFeedbackEvent(bullet, event);
+    const playbook = createTestPlaybook([bullet]);
+    const config = createTestConfig();
+    expect(curatePlaybook(playbook, [delta(type)], config, undefined, options("1")).applied).toBe(0);
+    expect(bullet.feedbackEvents).toEqual([]);
+    expect([bullet.helpfulCount, bullet.harmfulCount]).toEqual([0, 0]);
+    expect(curatePlaybook(playbook, [delta(type)], config, undefined, options("1", "2")).applied).toBe(1);
+    expect(bullet.feedbackEvents).toHaveLength(1);
+    expect(bullet.feedbackEvents[0].transcriptEvidenceKeys).toEqual([key("2")]);
+    expect(bullet.retractedFeedbackKeys).toContain(key("1"));
+  });
+
+  it("gives rule-specific feedback priority over an earlier duplicate addition", () => {
+    const bullet = createTestBullet({ id: "b-evidence1", content, category: "testing" });
+    const result = curatePlaybook(createTestPlaybook([bullet]), [delta("add"), delta("harmful")],
+      createTestConfig(), undefined, options("1"));
+    expect([result.applied, result.skipped]).toEqual([1, 1]);
+    expect([bullet.helpfulCount, bullet.harmfulCount]).toEqual([0, 1]);
+    expect(bullet.feedbackEvents.map(event => event.type)).toEqual(["harmful"]);
+  });
+
+  it.each(["exact", "semantic"])("reserves judged evidence across separate %s curation phases", match => {
+    const bullet = createTestBullet({ id: "b-evidence1", content, category: "testing" });
+    const playbook = createTestPlaybook([bullet]);
+    const config = createTestConfig();
+    const addition = delta("add") as Extract<PlaybookDelta, { type: "add" }>;
+    if (match === "semantic") addition.bullet.content = "Compare serialized results against stable golden examples.";
+    const attribution = {
+      ...options("1").feedbackAttribution,
+      judgedRules: new Map([[session, new Set([bullet.id])]]),
+    };
+    const curation = {
+      feedbackAttribution: attribution,
+      semanticIndex: { threshold: 0.9, embeddings: new Map([
+        [hashContent(content), [1, 0]], [hashContent(addition.bullet.content), [1, 0]],
+      ]) },
+    };
+    expect(curatePlaybook(playbook, [addition], config, undefined, curation).applied).toBe(0);
+    expect(bullet.feedbackEvents).toEqual([]);
+    expect(curatePlaybook(playbook, [delta("harmful")], config, undefined, curation).applied).toBe(1);
+    expect(playbook.bullets).toHaveLength(1);
+    expect([bullet.helpfulCount, bullet.harmfulCount]).toEqual([0, 1]);
+    expect(bullet.feedbackEvents[0].transcriptEvidenceKeys).toEqual([key("1")]);
   });
 });
 

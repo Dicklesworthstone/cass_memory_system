@@ -16,7 +16,9 @@ import {
   ensureDurableDirectory,
   expandPath,
   fileExists,
+  type InlineFeedback,
   now,
+  parseInlineFeedback,
   resolveGlobalDir,
   resolveRepoDir,
   syncDirectory,
@@ -770,18 +772,18 @@ export function extractRuleIdsFromTranscript(content: string): string[] {
  * These keys cannot reconstruct provenance for legacy feedback without them,
  * or equate different export representations of the same original record.
  */
-export function buildTranscriptEvidence(
+export function buildTranscriptRecordEvidence(
   sessionPath: string,
   records: readonly unknown[],
   config: Config,
   options: { startRecord: number; ruleIds: readonly string[] },
-): TranscriptRuleEvidence[] {
+): Array<{ recordKey: string; ruleIds: string[]; inlineFeedback: InlineFeedback[] }> {
   if (!Number.isSafeInteger(options.startRecord) || options.startRecord < 0 || options.startRecord > records.length) {
     throw new Error("Transcript evidence start must be within the full record stream");
   }
   const session = normalizeWorkspacePath(sessionPath);
   const requested = new Set(options.ruleIds);
-  const evidence = new Map<string, string[]>();
+  const evidence: Array<{ recordKey: string; ruleIds: string[]; inlineFeedback: InlineFeedback[] }> = [];
   const occurrences = new Map<string, number>();
   for (const [index, record] of records.entries()) {
     const serialized = JSON.stringify(record, (_key, value) => {
@@ -795,16 +797,37 @@ export function buildTranscriptEvidence(
     const content = formatSessionRecords([record], config);
     if (containsCmSubprocessPayload(content)) return [];
     if (index < options.startRecord) continue;
-    const ruleIds = extractRuleIdsFromTranscript(content).filter(id => requested.has(id));
-    if (ruleIds.length === 0) continue;
+    // Explicit feedback can cite legitimate short/custom IDs that the loose
+    // transcript scanner excludes to avoid words such as "b-tree". It is
+    // still restricted to the caller's known rule set.
+    const inlineFeedback = parseInlineFeedback(content);
+    const ruleIds = [...new Set([
+      ...extractRuleIdsFromTranscript(content),
+      ...inlineFeedback.map(feedback => feedback.bulletId),
+    ])].filter(id => requested.has(id));
+    if (ruleIds.length === 0 && inlineFeedback.length === 0) continue;
     const key = `te1:${createHash("sha256").update(JSON.stringify([session, fingerprint, occurrence])).digest("hex")}`;
+    evidence.push({ recordKey: key, ruleIds, inlineFeedback });
+  }
+  return evidence;
+}
+
+/** Aggregate original record identities for one inferred verdict per rule. */
+export function buildTranscriptEvidence(
+  sessionPath: string,
+  records: readonly unknown[],
+  config: Config,
+  options: { startRecord: number; ruleIds: readonly string[] },
+): TranscriptRuleEvidence[] {
+  const evidence = new Map<string, string[]>();
+  for (const { recordKey, ruleIds } of buildTranscriptRecordEvidence(sessionPath, records, config, options)) {
     for (const ruleId of ruleIds) {
       const keys = evidence.get(ruleId);
-      if (keys) keys.push(key);
-      else evidence.set(ruleId, [key]);
+      if (keys) keys.push(recordKey);
+      else evidence.set(ruleId, [recordKey]);
     }
   }
-  return [...requested].flatMap(ruleId => {
+  return [...new Set(options.ruleIds)].flatMap(ruleId => {
     const recordKeys = evidence.get(ruleId);
     return recordKeys ? [{ ruleId, recordKeys }] : [];
   });

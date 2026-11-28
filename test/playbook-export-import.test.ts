@@ -537,6 +537,51 @@ describe("playbook import command", () => {
     });
   });
 
+  it("imports distinct transcript observations in the same millisecond without reviving retractions", async () => {
+    await withTempCassHome(async env => {
+      const key = (digit: string) => `te1:${digit.repeat(64)}`;
+      const base = { type: "helpful" as const, sessionPath: "/sessions/task", timestamp: "2026-11-28T00:00:00.000Z" };
+      const first = { ...base, transcriptEvidenceKeys: [key("1")] };
+      const second = { ...base, transcriptEvidenceKeys: [key("2")] };
+      const overlap = { ...base, transcriptEvidenceKeys: [key("1"), key("3")] };
+      const removed = { ...base, transcriptEvidenceKeys: [key("4")] };
+      const local = createTestBullet({
+        id: "b-local-evidence", content: "Verify dependency updates", helpfulCount: 2,
+        feedbackEvents: [first, base], retractedFeedbackKeys: [key("4")],
+      });
+      await savePlaybookToPath(createTestPlaybook([local]), env.playbookPath);
+      const copy = createTestBullet({
+        id: "b-teammate-copy", content: local.content, helpfulCount: 4,
+        feedbackEvents: [first, second, overlap, removed], retractedFeedbackKeys: [key("4")],
+      });
+      const input = path.join(env.home, "incoming.json");
+      await writeFile(input, JSON.stringify({ bullets: [copy,
+        { ...copy, id: "b-new-rule", content: "Review pending database migrations" },
+      ] }));
+      for (const expectedMerged of [2, 0]) {
+        const capture = captureConsole();
+        try {
+          await playbookCommand("import", [input], { json: true });
+          const output = JSON.parse(capture.logs.join("\n"));
+          expect(output.success).toBe(true);
+          expect(output.data.feedbackEventsMerged).toBe(expectedMerged);
+        } finally {
+          capture.restore();
+        }
+      }
+      const [merged, added] = yaml.parse(await readFile(env.playbookPath, "utf8")).bullets;
+      expect(merged.helpfulCount).toBe(4);
+      expect(added.helpfulCount).toBe(3);
+      expect(merged.feedbackEvents).toHaveLength(4);
+      expect(merged.feedbackEvents[1]).toEqual(base);
+      for (const rule of [merged, added]) {
+        expect(rule.feedbackEvents.flatMap((event: typeof first) => event.transcriptEvidenceKeys ?? []))
+          .toEqual([key("1"), key("2"), key("3")]);
+        expect(rule.retractedFeedbackKeys).toContain(key("4"));
+      }
+    });
+  });
+
   it("does not combine same-id feedback when the imported scope has changed", async () => {
     await withTempDir("playbook-import-scope-collision", async (dir) => {
       const playbookPath = path.join(dir, "playbook.yaml");

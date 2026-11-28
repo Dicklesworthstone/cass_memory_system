@@ -14,6 +14,7 @@ import fs from "node:fs/promises";
 import { writeFileSync } from "node:fs";
 import path from "node:path";
 import yaml from "yaml";
+import { undoCommand } from "../src/commands/undo.js";
 import {
   buildTranscriptEvidence,
   classifySessionOutcome,
@@ -364,6 +365,175 @@ describe("persisted automatic evidence across reflection boundaries", () => {
       expect(bullet.feedbackEvents[0].context).toBe("direct assessment from the session");
       expect([bullet.helpfulCount, bullet.harmfulCount]).toEqual(type === "helpful" ? [1, 0] : [0, 1]);
       expect(await outcomes()).toEqual([]);
+    });
+  });
+
+  it.each([
+    ["helpful", "reflector first"], ["harmful", "reflector first"],
+    ["helpful", "outcome first"], ["harmful", "outcome first"],
+  ] as const)("shares %s feedback evidence across ledgers (%s)", async (type, order) => {
+    await withReflection(async ({ workspace, propose, reflect, read }) => {
+      const judgement: PlaybookDelta = type === "harmful"
+        ? { type, bulletId: "b-evidence1", reason: "wrong_context" }
+        : { type, bulletId: "b-evidence1" };
+      if (order === "reflector first") propose([judgement]);
+      expect((await reflect()).errors).toEqual([]);
+      const original = (await read()).bullets[0].feedbackEvents;
+      expect(original).toHaveLength(1);
+      expect(original[0].transcriptEvidenceKeys).toHaveLength(1);
+
+      propose(order === "outcome first" ? [judgement] : []);
+      const replay = await reflect({ workspace });
+      expect(replay.errors).toEqual([]);
+      expect(replay.autoOutcome?.feedbackApplied ?? 0).toBe(0);
+      const bullet = (await read()).bullets[0];
+      expect(bullet.feedbackEvents).toEqual(original);
+      expect([bullet.helpfulCount, bullet.harmfulCount]).toEqual(
+        order === "reflector first" && type === "harmful" ? [0, 1] : [1, 0],
+      );
+    });
+  });
+
+  it("credits truly repeated transcript occurrences once across direct and automatic grading", async () => {
+    await withReflection(async ({ workspace, propose, write, reflect, read }) => {
+      propose([{ type: "helpful", bulletId: "b-evidence1" }]);
+      expect((await reflect()).errors).toEqual([]);
+      await write([...prefix, ...prefix]);
+      expect((await reflect()).errors).toEqual([]);
+      const bullet = (await read()).bullets[0];
+      expect(bullet.helpfulCount).toBe(2);
+      expect(bullet.feedbackEvents).toHaveLength(2);
+      const keys = bullet.feedbackEvents.flatMap(event => event.transcriptEvidenceKeys ?? []);
+      expect(keys).toHaveLength(2);
+      expect(new Set(keys).size).toBe(2);
+
+      propose([]);
+      const replay = await reflect({ workspace });
+      expect(replay.errors).toEqual([]);
+      expect(replay.autoOutcome?.feedbackApplied).toBe(0);
+      expect((await read()).bullets[0].feedbackEvents).toEqual(bullet.feedbackEvents);
+    });
+  });
+
+  it("does not automatically re-credit a reinforced duplicate insight in either ledger", async () => {
+    await withReflection(async ({ workspace, propose, reflect, read }) => {
+      propose([{
+        type: "add", sourceSession: "model-supplied-path", reason: "Learned the same guidance",
+        bullet: { content: "Verify exporter output using deterministic fixtures.", category: "testing" },
+      }]);
+      const first = await reflect();
+      expect(first.errors).toEqual([]);
+      expect(first.autoOutcome?.feedbackApplied).toBe(0);
+      const original = (await read()).bullets[0];
+      expect(original.helpfulCount).toBe(1);
+      expect(original.feedbackEvents).toHaveLength(1);
+      expect(original.feedbackEvents[0].context).toContain("Reinforced by exact duplicate insight");
+      expect(original.feedbackEvents[0].transcriptEvidenceKeys).toHaveLength(1);
+
+      propose([]);
+      const replay = await reflect({ workspace });
+      expect(replay.errors).toEqual([]);
+      expect(replay.autoOutcome?.feedbackApplied).toBe(0);
+      expect((await read()).bullets[0].feedbackEvents).toEqual(original.feedbackEvents);
+    });
+  });
+
+  it.each(["inline", "reflector"] as const)("preserves %s harmful feedback ahead of a duplicate-add reinforcement", async source => {
+    await withReflection(async ({ workspace, propose, write, reflect, read }) => {
+      const addition: PlaybookDelta = {
+        type: "add", sourceSession: "model-supplied-path", reason: "Learned the same guidance",
+        bullet: { content: "Verify exporter output using deterministic fixtures.", category: "testing" },
+      };
+      if (source === "inline") await write([
+        prefix[0],
+        { ...prefix[1], content: `${prefix[1].content}\n// [cass: harmful b-evidence1] - this rule missed the real bug` },
+      ]);
+      propose(source === "inline" ? [addition] : [
+        addition, { type: "harmful", bulletId: "b-evidence1", reason: "wrong_context" },
+      ]);
+      expect((await reflect()).errors).toEqual([]);
+      const original = (await read()).bullets[0];
+      expect([original.helpfulCount, original.harmfulCount]).toEqual([0, 1]);
+      expect(original.feedbackEvents.map(event => event.type)).toEqual(["harmful"]);
+      expect(original.feedbackEvents[0].transcriptEvidenceKeys).toHaveLength(1);
+      if (source === "inline") propose([addition]);
+      else propose([]);
+      expect((await reflect({ workspace })).errors).toEqual([]);
+      expect((await read()).bullets[0].feedbackEvents).toEqual(original.feedbackEvents);
+    });
+  });
+
+  it("preserves different inline judgments from distinct source records across ledgers", async () => {
+    await withReflection(async ({ workspace, write, reflect, read }) => {
+      const records = [
+        { role: "assistant", content: "The exporter fixture found the encoding defect.\n// [cass: helpful b-evidence1] - caught the encoding bug" },
+        { role: "assistant", content: "The same approach missed the independent Unicode defect.\n// [cass: harmful b-evidence1] - missed the Unicode bug" },
+      ];
+      await write(records);
+      expect((await reflect()).errors).toEqual([]);
+      const original = (await read()).bullets[0];
+      expect([original.helpfulCount, original.harmfulCount]).toEqual([1, 1]);
+      expect(original.feedbackEvents.map(event => event.type)).toEqual(["helpful", "harmful"]);
+      expect(original.feedbackEvents.map(event => event.context)).toEqual(["caught the encoding bug", "missed the Unicode bug"]);
+      const keys = original.feedbackEvents.flatMap(event => event.transcriptEvidenceKeys ?? []);
+      expect(keys).toHaveLength(2);
+      expect(new Set(keys).size).toBe(2);
+      expect((await reflect({ workspace })).errors).toEqual([]);
+      expect((await read()).bullets[0].feedbackEvents).toEqual(original.feedbackEvents);
+      await write([...records, records[0]]);
+      expect((await reflect({ workspace })).errors).toEqual([]);
+      const latest = (await read()).bullets[0];
+      expect([latest.helpfulCount, latest.harmfulCount]).toEqual([2, 1]);
+      expect(latest.feedbackEvents).toHaveLength(3);
+      expect(new Set(latest.feedbackEvents.flatMap(event => event.transcriptEvidenceKeys ?? [])).size).toBe(3);
+    });
+  });
+
+  it("keeps undone reflector feedback retracted across ledgers without blocking new use", async () => {
+    await withReflection(async ({ workspace, propose, write, reflect, read }) => {
+      propose([{ type: "helpful", bulletId: "b-evidence1" }]);
+      expect((await reflect()).errors).toEqual([]);
+      const originalKeys = (await read()).bullets[0].feedbackEvents[0].transcriptEvidenceKeys!;
+      expect(originalKeys).toHaveLength(1);
+      await undoCommand("b-evidence1", { feedback: true, json: true });
+      expect((await read()).bullets[0].feedbackEvents).toEqual([]);
+      expect((await read()).bullets[0].retractedFeedbackKeys).toContain(originalKeys[0]);
+
+      propose([]);
+      const replay = await reflect({ workspace });
+      expect(replay.errors).toEqual([]);
+      expect(replay.autoOutcome?.feedbackApplied).toBe(0);
+      expect((await read()).bullets[0].helpfulCount).toBe(0);
+      await write([...prefix, ...prefix]);
+      propose([{ type: "helpful", bulletId: "b-evidence1" }]);
+      expect((await reflect({ workspace })).errors).toEqual([]);
+      const bullet = (await read()).bullets[0];
+      expect(bullet.helpfulCount).toBe(1);
+      expect(bullet.feedbackEvents).toHaveLength(1);
+      expect(bullet.feedbackEvents[0].transcriptEvidenceKeys).toHaveLength(1);
+      expect(bullet.feedbackEvents[0].transcriptEvidenceKeys).not.toEqual(originalKeys);
+      propose([]);
+      expect((await reflect()).autoOutcome?.feedbackApplied).toBe(0);
+      expect((await read()).bullets[0].helpfulCount).toBe(1);
+    });
+  });
+
+  it("attributes and retracts inline feedback for a known custom rule ID", async () => {
+    await withReflection(async ({ workspace, playbookPath, write, reflect, read }) => {
+      const playbook = await read();
+      playbook.bullets[0].id = "b-custom";
+      await savePlaybook(playbook, playbookPath);
+      const records = [{ role: "assistant", content: "The exporter now matches the expected output.\n// [cass: helpful b-custom] - the fixture exposed the bug" }];
+      await write(records);
+      expect((await reflect()).errors).toEqual([]);
+      expect((await read()).bullets[0].feedbackEvents[0].transcriptEvidenceKeys).toHaveLength(1);
+      await undoCommand("b-custom", { feedback: true, json: true });
+      expect((await reflect({ workspace })).errors).toEqual([]);
+      expect((await read()).bullets[0].feedbackEvents).toEqual([]);
+      await write([...records, ...records]);
+      expect((await reflect({ workspace })).errors).toEqual([]);
+      expect((await read()).bullets[0].helpfulCount).toBe(1);
+      expect((await read()).bullets[0].feedbackEvents).toHaveLength(1);
     });
   });
 

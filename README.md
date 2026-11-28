@@ -406,15 +406,22 @@ errors remain visible while work is pending. This recovery covers outcome
 delivery after curation; it is not a transaction spanning all playbook and
 processed-log writes.
 
-New transcript-backed automatic outcomes also retain the source records that
-mentioned each rule. Reprocessing those records through a different workspace's
-processed log does not add confidence again, even if the inferred verdict
-changes. Appended records can provide new evidence. Each applied grading batch
-with new evidence contributes one event; the keys track record consumption,
-not a universal event count independent of how sessions were batched. This
-protection is prospective: older events lack the provenance needed to identify
-overlaps. Automatic confidence changes abstain when structured source records
-are unavailable; explicit inline feedback and manual outcomes still work.
+When original transcript records identify a rule, automatic outcomes, reflector
+feedback, inline annotations, and duplicate-rule reinforcement share the same
+evidence accounting. Reprocessing those records through another workspace's log
+or another grading method does not add confidence again, even if the inferred
+verdict changes. Inline annotations on separate records retain their distinct
+judgments, and direct rule feedback takes precedence over duplicate-rule
+reinforcement. Appended records can provide new evidence, including a later
+occurrence of identical text. Each applied judgment with new evidence contributes
+one event; event counts can still depend on how observations were grouped.
+
+`cm undo` and `cm playbook scrub` retain opaque retraction markers so replay and
+playbook import cannot restore the withdrawn events or reuse their recorded
+evidence. This protection is prospective: older events lack the provenance
+needed to identify overlaps. Automatic confidence changes abstain when
+structured source records are unavailable; explicit inline feedback and manual
+outcomes still work.
 
 ### What NOT to Do
 
@@ -636,7 +643,7 @@ Reading a session uses its recorded project directory, including local transcrip
 metadata when cass is unavailable or the session is outside the timeline window.
 The template shows that project's applicable global and repository rules and
 category gaps. To choose a different project for extraction, pass
-`--workspace /path/to/project`. Redaction patterns from both the calling project
+`--workspace /path/to/project`. Redaction patterns from both the selected project
 and the session's source project remain active. Session metadata stays separate
 from the chosen project context: unknown source workspaces are reported as
 `null`, and estimated message counts carry `messageCountApproximate: true`.

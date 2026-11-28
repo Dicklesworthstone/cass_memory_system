@@ -18,7 +18,7 @@ import type { LLMIO } from "./llm.js";
 import { withLock } from "./lock.js";
 import {
   applyOutcomeFeedback,
-  buildTranscriptEvidence,
+  buildTranscriptRecordEvidence,
   classifySessionOutcome,
   extractRuleIdsFromTranscript,
   type OutcomeInput,
@@ -625,6 +625,12 @@ export async function orchestrateReflection(
     const deltaProvenance = new Map<PlaybookDelta, { sessionPath: string; context: ReflectionContext }>();
     const completedProposals = new Map<string, PlaybookDelta[]>();
     const sessionInlineFeedbackCounts = new Map<string, number>();
+    const feedbackEvidence = new Map<string, Map<string, string[]>>();
+    const feedbackByDelta = new Map<PlaybookDelta, string[]>();
+    const judgedRulesBySession = new Map<string, Set<string>>();
+    const feedbackAttribution = {
+      bySession: feedbackEvidence, byDelta: feedbackByDelta, judgedRules: judgedRulesBySession,
+    };
     const pendingOutcomes = new Map<string, Array<{ input: OutcomeInput; context: ReflectionContext }>>();
     let sessionsProcessed = 0;
     let inlineFeedbackDeltaCount = 0;
@@ -905,6 +911,8 @@ export async function orchestrateReflection(
         // reflection; those failures must not leak proposals into curation.
         let sessionDeltas = [...validatedDeltas];
         let sessionInlineFeedbackCount = 0;
+        let sessionEvidence: Map<string, string[]> | undefined;
+        const sessionDeltaEvidence = new Map<PlaybookDelta, string[]>();
         const sessionOutcomes: Array<{ input: OutcomeInput; context: ReflectionContext }> = [];
 
         // 4b. Auto-outcome: extract rule IDs, inline feedback, and classify session
@@ -921,19 +929,40 @@ export async function orchestrateReflection(
         // prompts must still be unable to award themselves helpful counts.
         const gradableContent = stripCmSubprocessPayloads(gradingSource);
         if (gradableContent) {
+          // All grading paths share original-record identities. A different
+          // processed ledger or a changed model verdict must not turn the
+          // same transcript into independent confidence evidence. The full
+          // stream preserves occurrence numbers for genuinely appended use.
           // Parse inline feedback comments (// [cass: helpful b-xyz] - reason)
-          const inlineFeedback = parseInlineFeedback(gradableContent);
-          const inlineFeedbackIds = new Set(inlineFeedback.map((fb) => fb.bulletId.toLowerCase()));
-          if (inlineFeedback.length > 0) {
+          const inlineDeltas: Array<Extract<PlaybookDelta, { type: "helpful" | "harmful" }>> = [];
+          if (records) {
+            sessionEvidence = new Map();
+            for (const entry of buildTranscriptRecordEvidence(sessionPath, records, sessionConfig, {
+              startRecord: gradingStartRecord, ruleIds: [...context.ruleOwners.keys()],
+            })) {
+              for (const ruleId of entry.ruleIds) {
+                const keys = sessionEvidence.get(ruleId) ?? [];
+                keys.push(entry.recordKey);
+                sessionEvidence.set(ruleId, keys);
+              }
+              for (const delta of inlineFeedbackToDeltas(entry.inlineFeedback, sessionPath)) {
+                // Distinct annotated records can carry different verdicts.
+                // Each annotation owns only its actual source record.
+                sessionDeltaEvidence.set(delta, [entry.recordKey]);
+                inlineDeltas.push(delta);
+              }
+            }
+          } else inlineDeltas.push(...inlineFeedbackToDeltas(parseInlineFeedback(gradableContent), sessionPath));
+          const inlineFeedbackIds = new Set(inlineDeltas.map(delta => delta.bulletId.toLowerCase()));
+          if (inlineDeltas.length > 0) {
             // Direct judgements from the session outrank the reflector's
             // interpretation. Keeping both can turn one observation into
             // contradictory helpful and harmful events for the same rule.
             sessionDeltas = sessionDeltas.filter(delta =>
               (delta.type !== "helpful" && delta.type !== "harmful") ||
               !inlineFeedbackIds.has(delta.bulletId.toLowerCase()));
-            const inlineDeltas = inlineFeedbackToDeltas(inlineFeedback, sessionPath);
             sessionDeltas.push(...inlineDeltas);
-            sessionInlineFeedbackCount = inlineFeedback.length;
+            sessionInlineFeedbackCount = inlineDeltas.length;
           }
 
           // Extract rule IDs and classify session outcome for auto-recording.
@@ -957,9 +986,10 @@ export async function orchestrateReflection(
                   // identity in global, workspace, and incremental passes.
                   // Without structured records, retain the outcome but
                   // abstain from inferring independent confidence evidence.
-                  transcriptEvidence: records ? buildTranscriptEvidence(
-                    sessionPath, records, sessionConfig, { startRecord: gradingStartRecord, ruleIds },
-                  ) : [],
+                  transcriptEvidence: ruleIds.flatMap(ruleId => {
+                    const recordKeys = sessionEvidence?.get(ruleId);
+                    return recordKeys ? [{ ruleId, recordKeys }] : [];
+                  }),
                 },
               });
             }
@@ -990,6 +1020,10 @@ export async function orchestrateReflection(
         for (const delta of sessionDeltas) deltaProvenance.set(delta, { sessionPath, context });
         completedProposals.set(sessionPath, proposedDeltas);
         sessionInlineFeedbackCounts.set(sessionPath, sessionInlineFeedbackCount);
+        if (sessionEvidence) feedbackEvidence.set(sessionPath, sessionEvidence);
+        for (const [delta, keys] of sessionDeltaEvidence) feedbackByDelta.set(delta, keys);
+        judgedRulesBySession.set(sessionPath, new Set(sessionDeltas.flatMap(delta =>
+          delta.type === "helpful" || delta.type === "harmful" ? [delta.bulletId] : [])));
         allDeltas.push(...sessionDeltas);
         inlineFeedbackDeltaCount += sessionInlineFeedbackCount;
         if (sessionOutcomes.length > 0) pendingOutcomes.set(sessionPath, sessionOutcomes);
@@ -1196,6 +1230,7 @@ export async function orchestrateReflection(
       if (globalDeltas.length > 0) {
         recordResult(globalPlaybook, curatePlaybook(globalPlaybook, globalDeltas, config, freshMerged, {
           semanticIndex,
+          feedbackAttribution,
           useValidatedState: true,
         }));
       }
@@ -1203,6 +1238,7 @@ export async function orchestrateReflection(
       if (repoDeltas.length > 0 && repoPlaybook && repoPath) {
         recordResult(repoPlaybook, curatePlaybook(repoPlaybook, repoDeltas, config, freshMerged, {
           semanticIndex,
+          feedbackAttribution,
           useValidatedState: true,
           allowImplicitWorkspace: true,
         }));
@@ -1212,7 +1248,7 @@ export async function orchestrateReflection(
         if (deltas.length === 0) return;
         recordResult(target, curatePlaybook(
           target, deltas, config, mergeContext(),
-          { semanticIndex, allowImplicitWorkspace: target === repoPlaybook },
+          { semanticIndex, feedbackAttribution, allowImplicitWorkspace: target === repoPlaybook },
         ));
       };
 
@@ -1221,11 +1257,11 @@ export async function orchestrateReflection(
         // replacement. Otherwise a rule can look active during selection and
         // be retired by curation immediately after every source points to it.
         recordResult(globalPlaybook, curatePlaybook(
-          globalPlaybook, [], config, mergeContext(), { semanticIndex },
+          globalPlaybook, [], config, mergeContext(), { semanticIndex, feedbackAttribution },
         ));
         if (repoPlaybook) recordResult(repoPlaybook, curatePlaybook(
           repoPlaybook, [], config, mergeContext(),
-          { semanticIndex, allowImplicitWorkspace: true },
+          { semanticIndex, feedbackAttribution, allowImplicitWorkspace: true },
         ));
       }
 

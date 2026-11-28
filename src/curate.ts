@@ -1,11 +1,12 @@
 import path from "node:path";
-import { addBullet, deprecateBullet, findBullet, type MergedPlaybookWithSources, ruleWorkspace } from "./playbook.js";
+import { addBullet, createFeedbackAppender, deprecateBullet, findBullet, type MergedPlaybookWithSources, ruleWorkspace } from "./playbook.js";
 import { checkForDemotion, checkForPromotion, getDecayedCounts } from "./scoring.js";
 import { cosineSimilarity, type SemanticDedupIndex } from "./semantic.js";
 import type {
   Config,
   CurationResult,
   DecisionLogEntry,
+  FeedbackEvent,
   InversionReport,
   Playbook,
   PlaybookBullet,
@@ -800,6 +801,14 @@ function findSemanticDuplicateFromMeta(
   return best;
 }
 
+/** Source attribution is created by reflection orchestration, never accepted from model deltas. */
+export interface FeedbackAttribution {
+  bySession: ReadonlyMap<string, ReadonlyMap<string, readonly string[]>>;
+  byDelta?: ReadonlyMap<PlaybookDelta, readonly string[]>;
+  /** Includes all curation phases and target playbooks for each completed session. */
+  judgedRules?: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
 export function curatePlaybook(
   targetPlaybook: Playbook,
   deltas: PlaybookDelta[],
@@ -812,6 +821,7 @@ export function curatePlaybook(
     allowImplicitWorkspace?: boolean;
     /** Only reflection batches whose additions passed the system validator set this. */
     useValidatedState?: boolean;
+    feedbackAttribution?: FeedbackAttribution;
   } = {},
 ): CurationResult {
   // Use context playbook (merged) for dedup checks if available, otherwise target
@@ -879,6 +889,31 @@ export function curatePlaybook(
     decisionLog,
   };
 
+  const judgedRules = new Map<string, Set<string>>();
+  for (const delta of deltas) {
+    if (delta.type !== "helpful" && delta.type !== "harmful") continue;
+    const session = delta.sourceSession ?? "";
+    const rules = judgedRules.get(session) ?? new Set<string>();
+    rules.add(delta.bulletId);
+    judgedRules.set(session, rules);
+  }
+  const evidenceFor = (bulletId: string, delta: PlaybookDelta): readonly string[] | undefined =>
+    options.feedbackAttribution?.byDelta?.get(delta) ??
+    ("sourceSession" in delta && delta.sourceSession
+      ? options.feedbackAttribution?.bySession.get(delta.sourceSession)?.get(bulletId) : undefined);
+  const appendFeedback = (bullet: PlaybookBullet, event: FeedbackEvent, delta: PlaybookDelta): boolean => {
+    const keys = evidenceFor(bullet.id, delta);
+    if (keys === undefined) {
+      // Historical or inferred feedback without original record attribution
+      // keeps its session-level deduplication; never invent source evidence.
+      bullet.feedbackEvents.push(event);
+      return true;
+    }
+    return createFeedbackAppender(bullet.feedbackEvents, bullet.retractedFeedbackKeys)({
+      ...event, transcriptEvidenceKeys: [...keys],
+    });
+  };
+
   const reinforceDuplicate = (
     bullet: PlaybookBullet,
     delta: Extract<PlaybookDelta, { type: "add" }>,
@@ -886,14 +921,32 @@ export function curatePlaybook(
     details?: Record<string, unknown>,
   ): boolean => {
     const sourceSession = delta.sourceSession || undefined;
-    // Learning a rule already consumes its source session. Re-reflecting that
-    // session (including after a failed processed-log write) is not independent
-    // evidence, even when the wording changes. Legacy rules may retain only
-    // their feedback history, so check that as well as source provenance.
+    if (judgedRules.get(sourceSession ?? "")?.has(bullet.id) ||
+        options.feedbackAttribution?.judgedRules?.get(sourceSession ?? "")?.has(bullet.id)) {
+      logDecision(decisionLog, "dedup", "skipped", "Rule-specific feedback takes precedence over duplicate reinforcement", {
+        bulletId: bullet.id, content: delta.bullet.content.slice(0, 100), details,
+      });
+      return false;
+    }
+    // Original record keys distinguish new occurrences from a replay. Without
+    // them, retain the conservative session-level check against both the
+    // stored feedback and source provenance.
     const sourceAlreadyKnown = sourceSession !== undefined && bullet.sourceSessions.includes(sourceSession);
-    const alreadyObserved = sourceAlreadyKnown || (sourceSession !== undefined && bullet.feedbackEvents.some(
+    const keyed = evidenceFor(bullet.id, delta) !== undefined;
+    const alreadyObserved = !keyed && (sourceAlreadyKnown || (sourceSession !== undefined && bullet.feedbackEvents.some(
       event => event.type === "helpful" && event.sessionPath === sourceSession,
-    ));
+    )));
+    if (!alreadyObserved && !appendFeedback(bullet, {
+      type: "helpful",
+      timestamp: now(),
+      sessionPath: sourceSession,
+      context: match === "exact" ? "Reinforced by exact duplicate insight" : "Reinforced by similar insight",
+    }, delta)) {
+      logDecision(decisionLog, "dedup", "skipped", "Duplicate insight's transcript evidence was already consumed or retracted", {
+        bulletId: bullet.id, content: delta.bullet.content.slice(0, 100), details,
+      });
+      return false;
+    }
     const addedProvenance = sourceSession !== undefined && !sourceAlreadyKnown;
     if (addedProvenance) {
       bullet.sourceSessions.push(sourceSession);
@@ -913,12 +966,6 @@ export function curatePlaybook(
       return addedProvenance;
     }
 
-    bullet.feedbackEvents.push({
-      type: "helpful",
-      timestamp: now(),
-      sessionPath: sourceSession,
-      context: match === "exact" ? "Reinforced by exact duplicate insight" : "Reinforced by similar insight",
-    });
     bullet.helpfulCount++;
     bullet.updatedAt = now();
     logDecision(decisionLog, "dedup", "modified", `Reinforced existing ${match} duplicate`, {
@@ -1162,7 +1209,7 @@ export function curatePlaybook(
         }
 
         // Idempotency check
-        const alreadyRecorded = bullet.feedbackEvents.some(
+        const alreadyRecorded = evidenceFor(bullet.id, delta) === undefined && bullet.feedbackEvents.some(
           (e) =>
             e.type === "helpful" &&
             e.sessionPath &&
@@ -1183,12 +1230,17 @@ export function curatePlaybook(
           break;
         }
 
-        bullet.feedbackEvents.push({
+        if (!appendFeedback(bullet, {
           type: "helpful",
           timestamp: now(),
           sessionPath: delta.sourceSession,
           context: delta.context,
-        });
+        }, delta)) {
+          logDecision(decisionLog, "feedback", "skipped", "Transcript evidence was already consumed or retracted", {
+            bulletId: bullet.id,
+          });
+          break;
+        }
         bullet.helpfulCount++;
         bullet.lastValidatedAt = now();
         bullet.updatedAt = now();
@@ -1217,7 +1269,7 @@ export function curatePlaybook(
         }
 
         // Idempotency check
-        const alreadyRecorded = bullet.feedbackEvents.some(
+        const alreadyRecorded = evidenceFor(bullet.id, delta) === undefined && bullet.feedbackEvents.some(
           (e) =>
             e.type === "harmful" &&
             e.sessionPath &&
@@ -1238,13 +1290,18 @@ export function curatePlaybook(
           break;
         }
 
-        bullet.feedbackEvents.push({
+        if (!appendFeedback(bullet, {
           type: "harmful",
           timestamp: now(),
           sessionPath: delta.sourceSession,
           reason: delta.reason,
           context: delta.context,
-        });
+        }, delta)) {
+          logDecision(decisionLog, "feedback", "skipped", "Transcript evidence was already consumed or retracted", {
+            bulletId: bullet.id,
+          });
+          break;
+        }
         bullet.harmfulCount++;
         bullet.updatedAt = now();
         applied = true;
