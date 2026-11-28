@@ -3140,6 +3140,33 @@ describe("orchestrateReflection session workspace ownership", () => {
       expect(readPlaybook(f.betaPath).bullets[0].helpfulCount).toBe(1);
     });
   });
+
+  test("a normalized export cannot move another project's original JSON transcript into the requested workspace", async () => {
+    await withWorkspaceReflection(async f => {
+      const session = path.join(f.env.home, "wrapped.json");
+      const messages = [{ role: "user", content: "Investigate the deployment workflow and preserve the lessons from this session." }];
+      writeFileSync(session, JSON.stringify({ workspace: f.beta, messages }, null, 2));
+      const exported = messages.map(message => ({ ...message, cwd: f.alpha }));
+      writeFileSync(f.config.cassPath, `#!${process.execPath}\nconst args = process.argv.slice(2);
+if (args[0] === "export") console.log(args.includes("json") ? ${JSON.stringify(JSON.stringify(exported))} : "Recording a session with the model's normal export.");
+else process.exit(1);\n`);
+      const prompts: string[] = [];
+      const reflect = (prompt: string) => { prompts.push(prompt); return { deltas: [] }; };
+      for (const workspace of [f.alpha, f.beta]) {
+        const scoped = await f.run(reflect, { session, workspace });
+        expect(scoped.sessionsProcessed).toBe(0);
+        expect(scoped.errors.join(" ")).toContain("outside the requested workspace");
+        const ledger = new ProcessedLog(getProcessedLogPath(workspace));
+        await ledger.load();
+        expect(ledger.get(session)).toBeUndefined();
+      }
+      const unfiltered = await f.run(reflect, { session });
+      expect(unfiltered.sessionsProcessed).toBe(0);
+      expect(unfiltered.errors.join(" ")).toContain("disagrees with exported workspace");
+      expect(prompts).toEqual([]);
+      expect(readdirSync(f.env.diaryDir)).toEqual([]);
+    });
+  });
 });
 
 function prepareDurableReflection(f: WorkspaceReflectionFixture) {

@@ -690,17 +690,24 @@ export async function orchestrateReflection(
           content = exported;
         }
         const records = await cassExportRecords(sessionPath, config.cassPath);
-        const recordedWorkspace = (records && extractSessionWorkspace(records)) || readSessionWorkspace(sessionPath);
-        const sessionWorkspace = recordedWorkspace ?? discovered?.workspace;
+        const fileWorkspace = readSessionWorkspace(sessionPath);
+        const exportedWorkspace = records ? extractSessionWorkspace(records) : undefined;
+        const sessionWorkspace = fileWorkspace ?? exportedWorkspace ?? discovered?.workspace;
         // Discovery can be stale. Check again before refreshing an old
         // watermark, sending a diary to a provider, or attributing feedback.
-        if (options.workspace && (sessionWorkspace ? !workspaceMatches(configWorkspace, sessionWorkspace) : !options.session)) {
-          const reason = sessionWorkspace
-            ? `Session workspace ${sessionWorkspace} is outside the requested workspace ${configWorkspace}`
+        const outside = options.workspace && [fileWorkspace, exportedWorkspace, discovered?.workspace]
+          .find(workspace => workspace && !workspaceMatches(configWorkspace, workspace));
+        if (outside || (options.workspace && !sessionWorkspace && !options.session)) {
+          const reason = outside
+            ? `Session workspace ${outside} is outside the requested workspace ${configWorkspace}`
             : `Session no longer has workspace metadata for the requested workspace ${configWorkspace}`;
           if (options.session) errors.push(`${sessionPath}: ${reason}`);
           options.onProgress?.({ phase: "session_skip", index: i + 1, totalSessions: unprocessed.length, sessionPath, reason });
           continue;
+        }
+        if (fileWorkspace && exportedWorkspace && !workspaceMatches(fileWorkspace, exportedWorkspace)
+            && !workspaceMatches(exportedWorkspace, fileWorkspace)) {
+          throw new Error(`Original transcript workspace ${fileWorkspace} disagrees with exported workspace ${exportedWorkspace}`);
         }
         if (incremental) {
           if (records === null) {

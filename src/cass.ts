@@ -1298,6 +1298,15 @@ export function readSessionWorkspace(sessionPath: string): string | undefined {
     } finally {
       fsSync.closeSync(fd);
     }
+    if (path.extname(sessionPath).toLowerCase() === ".json") {
+      // A JSON export can keep the cwd on its envelope while normalizing
+      // the messages separately. Read small whole JSON files, including
+      // indented ones, within the same budget as line-delimited transcripts.
+      const parsed: unknown = JSON.parse(head);
+      if (Array.isArray(parsed)) return extractSessionWorkspace(parsed);
+      const messages = (parsed as { messages?: unknown } | null)?.messages;
+      return extractSessionWorkspace([parsed]) ?? (Array.isArray(messages) ? extractSessionWorkspace(messages) : undefined);
+    }
     const records = head
       .split("\n")
       .map((line) => {
