@@ -118,11 +118,13 @@ export function createProgram(argv: string[] = process.argv): Command {
     .option("--task-type <name>", "Match this exact scopeKey for task-scoped rules")
     .option("--limit <n>", "Number of rules to show", toInt)
     .option("--top <n>", "DEPRECATED: use --limit", toInt)
+    .option("--min-score <n>", "Minimum rule relevance from 0 to 10 (overrides minRelevanceScore)", toFloat)
     .option(
       "--history <n>",
       "Number of history snippets (0 = rules only; skips the cass search)",
       toInt,
     )
+    .addOption(new Option("--no-history", "Skip the cass history search (same as --history 0)").preset(0))
     .option("--days <n>", "Lookback days for history", toInt)
     .option(
       "--max-tokens <n>",

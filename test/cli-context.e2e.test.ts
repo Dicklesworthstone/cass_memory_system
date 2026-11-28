@@ -522,6 +522,33 @@ describe("E2E: CLI context command", () => {
   });
 
   describe("Limits and Constraints", () => {
+    it("filters by task relevance and accepts --no-history through the CLI", async () => {
+      await withTempCassHome(async (env) => {
+        const cass = await makeCassStub(env.home, { exitCode: 0 });
+        await writeFile(env.configPath, JSON.stringify(createTestConfig({
+          playbookPath: env.playbookPath, minRelevanceScore: 0, minRelativeRelevance: 0,
+        })));
+        await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+          createTestBullet({ id: "full", content: "Network socket", tags: ["socket"] }),
+          createTestBullet({ id: "partial", content: "Network" }),
+          createTestBullet({ id: "unrelated", content: "Schema migration" }),
+        ])));
+        const run = Bun.spawnSync([
+          process.execPath, fileURLToPath(new URL("../src/cm.ts", import.meta.url)),
+          "context", "network socket", "--min-score", "7.25", "--no-history", "--json",
+        ], {
+          cwd: env.home, env: { ...process.env, HOME: env.home, CASS_PATH: cass },
+          stdout: "pipe", stderr: "pipe",
+        });
+        expect(run.exitCode).toBe(0);
+        const { data } = JSON.parse(run.stdout.toString());
+        expect(data.relevantBullets.map((b: { id: string }) => b.id)).toEqual(["full"]);
+        expect(data.retrieval.droppedByRelevance).toBe(2);
+        expect(data.historySnippets).toEqual([]);
+        expect(data.degraded).toBeUndefined();
+      });
+    });
+
     it("respects limit for bullet limit", async () => {
       await withTempCassHome(async (env) => {
         const bullets = Array.from({ length: 20 }, (_, i) =>

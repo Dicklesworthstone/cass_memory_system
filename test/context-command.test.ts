@@ -180,6 +180,32 @@ describe("contextCommand input validation", () => {
     });
   });
 
+  test("rejects non-finite and out-of-range relevance floors", async () => {
+    for (const minScore of [Number.NaN, Number.POSITIVE_INFINITY, -0.01, 10.01]) {
+      await expect(generateContextResult("check migrations", { minScore })).rejects.toThrow("--min-score");
+    }
+  });
+
+  test("a zero relevance override applies to normal and playbook-only retrieval", async () => {
+    await withTempCassHome(async (env) => {
+      const config = createTestConfig({
+        playbookPath: env.playbookPath, minRelevanceScore: 1, minRelativeRelevance: 0,
+      });
+      writeFileSync(env.configPath, JSON.stringify(config));
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createTestBullet({ id: "db", content: "Database migration" }),
+      ])));
+      const task = "network socket";
+      const normal = await generateContextResult(task, { workspace: env.home, history: 0 });
+      expect(normal.result.relevantBullets).toHaveLength(0);
+      const override = await generateContextResult(task, { workspace: env.home, history: 0, minScore: 0 });
+      const offline = await contextWithoutCass(task, config, { workspace: env.home, minScore: 0 });
+      for (const result of [override.result, offline]) {
+        expect(result.relevantBullets.map((b) => b.id)).toEqual(["db"]);
+      }
+    });
+  });
+
   test("config maxHistoryInContext 0 skips history and says so (#97)", async () => {
     await withTempCassHome(async (env) => {
       writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));

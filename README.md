@@ -324,7 +324,7 @@ AI agents have context limits. `cass-memory` provides controls to manage output 
 | Flag | Effect |
 |------|--------|
 | `--limit N` | Cap number of rules returned |
-| `--min-score N` | Only return rules above score threshold |
+| `--min-score N` | Sets the minimum task relevance on the 0–10 scale (inclusive). Overrides `minRelevanceScore` and preserves the configured relative relevance floor. |
 | `--no-history` | Skip historical snippets (faster, smaller) |
 | `--json` | Structured output for parsing |
 

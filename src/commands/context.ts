@@ -342,7 +342,7 @@ export function buildContextResult(
   const maxBullets =
     Number.isFinite(limits.maxBullets) && limits.maxBullets > 0 ? limits.maxBullets : 10;
   const maxHistory =
-    Number.isFinite(limits.maxHistory) && limits.maxHistory > 0 ? limits.maxHistory : 10;
+    Number.isFinite(limits.maxHistory) && limits.maxHistory >= 0 ? limits.maxHistory : 10;
 
   const relevantBullets = rules.slice(0, maxBullets).map(toContextBullet);
   const transformedAntiPatterns = antiPatterns.slice(0, maxBullets).map(toContextBullet);
@@ -403,6 +403,7 @@ export interface ContextFlags extends NamedScopeFilters {
   json?: boolean;
   limit?: number;
   top?: number;
+  minScore?: number;
   history?: number;
   days?: number;
   workspace?: string;
@@ -639,13 +640,21 @@ function sortScoredBullets(scored: ScoredBullet[]): ScoredBullet[] {
   });
 }
 
+function parseContextFilters(flags: ContextFlags): NamedScopeFilters & Pick<ContextFlags, "minScore"> {
+  if (flags.minScore !== undefined &&
+      (!Number.isFinite(flags.minScore) || flags.minScore < 0 || flags.minScore > 10)) {
+    throw new Error("--min-score must be a finite number between 0 and 10.");
+  }
+  return { ...parseNamedScopeFilters(flags), minScore: flags.minScore };
+}
+
 function contextSelectionOptions(
   config: Config,
-  flags: { limit?: number; top?: number; maxTokens?: number },
+  flags: Pick<ContextFlags, "limit" | "top" | "maxTokens" | "minScore">,
 ): ContextSelectionOptions {
   return {
     maxBullets: flags.limit ?? flags.top ?? config.maxBulletsInContext,
-    minRelevance: config.minRelevanceScore,
+    minRelevance: flags.minScore ?? config.minRelevanceScore,
     minRelativeRelevance: config.minRelativeRelevance,
     tokenBudget: flags.maxTokens ?? config.contextTokenBudget,
   };
@@ -659,7 +668,7 @@ export async function generateContextResult(
   flags: ContextFlags,
   options: { onProgress?: (event: ContextProgressEvent) => void } = {},
 ): Promise<ContextComputation> {
-  const namedScopes = parseNamedScopeFilters(flags);
+  const filters = parseContextFilters(flags);
 
   // Default workspace to cwd and canonicalize so repo-local (workspace-scoped)
   // rules surface automatically, and `--workspace .`/relative paths match the
@@ -679,7 +688,7 @@ export async function generateContextResult(
   const cassQuery = buildCassHistoryQuery(task);
 
   const activeBullets = getActiveBullets(playbook).filter((b) =>
-    bulletAppliesToWorkspace(b, effectiveWorkspace, sources) && bulletAppliesToNamedScopes(b, namedScopes),
+    bulletAppliesToWorkspace(b, effectiveWorkspace, sources) && bulletAppliesToNamedScopes(b, filters),
   );
 
   const scoringMeta: ScoreBulletsMeta = { semanticMode: "keyword" };
@@ -859,10 +868,10 @@ async function appendContextLog(entry: {
 export async function contextWithoutCass(
   task: string,
   config: Config,
-  options: NamedScopeFilters & { workspace?: string; maxBullets?: number; reason?: string } = {},
+  options: NamedScopeFilters & { workspace?: string; maxBullets?: number; minScore?: number; reason?: string } = {},
 ): Promise<ContextResult> {
   const { workspace, maxBullets, reason } = options;
-  const namedScopes = parseNamedScopeFilters(options);
+  const filters = parseContextFilters(options);
 
   warn(`cass unavailable - showing playbook only${reason ? ` (${reason})` : ""}`);
 
@@ -879,13 +888,13 @@ export async function contextWithoutCass(
     const keywords = extractKeywords(task);
 
     const activeBullets = getActiveBullets(playbook).filter((b) =>
-      bulletAppliesToWorkspace(b, effectiveWorkspace, sources) && bulletAppliesToNamedScopes(b, namedScopes),
+      bulletAppliesToWorkspace(b, effectiveWorkspace, sources) && bulletAppliesToNamedScopes(b, filters),
     );
 
     const scoredBullets = scoreBulletsKeyword(activeBullets, keywords, config);
     const { selected: topBullets, stats: selectionStats } = selectContextBullets(
       scoredBullets,
-      contextSelectionOptions(config, { limit: maxBullets }),
+      contextSelectionOptions(config, { limit: maxBullets, minScore: filters.minScore }),
     );
 
     const rules = topBullets.filter((b) => !b.isNegative && b.kind !== "anti_pattern");
@@ -1135,9 +1144,9 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
     return;
   }
 
-  let namedScopes: NamedScopeFilters;
+  let filters: ReturnType<typeof parseContextFilters>;
   try {
-    namedScopes = parseNamedScopeFilters(flags);
+    filters = parseContextFilters(flags);
   } catch (err) {
     reportError(err instanceof Error ? err : String(err), {
       code: ErrorCode.INVALID_INPUT,
@@ -1151,7 +1160,7 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
 
   const normalizedFlags: ContextFlags = {
     ...flags,
-    ...namedScopes,
+    ...filters,
     ...((limitCheck.value ?? topCheck.value) !== undefined
       ? { limit: limitCheck.value ?? topCheck.value }
       : {}),
