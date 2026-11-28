@@ -7,7 +7,7 @@
  * - recordOutcome: Persistence with sanitization
  * - loadOutcomes: Loading with sanitization
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
@@ -646,6 +646,32 @@ describe("outcome recovery ownership", () => {
       await persistOutcomeRecord(record, config);
       expect(await fs.readFile(record.path, "utf8")).toBe(bytes);
     }, "outcome-recovery-owner");
+  });
+
+  it("preserves an interrupted tail and retries an old event without buffering the archive", async () => {
+    await withTempCassHome(async (env) => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      const input = { sessionId: "task", workspace: env.home, outcome: "success" } as const;
+      const prior = await prepareOutcome(input, config);
+      const next = await prepareOutcome(input, config);
+      const filler = Array.from({ length: 1800 }, (_, i) => JSON.stringify({ id: "other-" + i, text: "✓".repeat(40) })).join("\n");
+      const prefix = JSON.stringify(prior) + "\n" + filler + "\n" + '{"incomplete":';
+      await fs.writeFile(prior.path, prefix);
+      const reads = spyOn(fs, "readFile");
+      try {
+        await persistOutcomeRecord(prior, config);
+        await persistOutcomeRecord(next, config);
+        await persistOutcomeRecord(next, config);
+        expect(reads.mock.calls.some(([file]) => String(file) === prior.path)).toBe(false);
+      } finally {
+        reads.mockRestore();
+      }
+      const bytes = await fs.readFile(prior.path, "utf8");
+      expect(bytes.startsWith(prefix + "\n")).toBe(true);
+      const appended = bytes.slice(prefix.length + 1).trimEnd().split("\n");
+      expect(appended).toHaveLength(1);
+      expect(JSON.parse(appended[0])).toMatchObject({ id: next.id, sessionId: next.sessionId });
+    });
   });
 
   it("replays a legacy same-ID event without duplicating it or relaxing its verdict and rule targets", async () => {

@@ -376,14 +376,8 @@ export async function persistOutcomeRecord(record: OutcomeRecord, config: Config
   }
   await ensureDurableDirectory(path.dirname(parsed.path));
   await withLock(parsed.path, async () => {
-    let content = "";
     let alreadyRecorded = false;
-    try {
-      content = await fs.readFile(parsed.path, "utf8");
-    } catch (error: any) {
-      if (error?.code !== "ENOENT") throw error;
-    }
-    for (const line of content.split("\n")) {
+    for await (const line of recentLogLines(parsed.path)) {
       let existing: unknown;
       try { existing = JSON.parse(line); } catch { continue; }
       if (existing && typeof existing === "object" && "id" in existing && existing.id === parsed.id) {
@@ -401,12 +395,19 @@ export async function persistOutcomeRecord(record: OutcomeRecord, config: Config
     }
     // A complete line may be visible after an earlier fsync failed. Reflush
     // that exact record before the caller can acknowledge its durable queue.
-    const handle = await fs.open(parsed.path, alreadyRecorded ? "r+" : "a");
+    const handle = await fs.open(parsed.path, alreadyRecorded ? "r+" : "a+");
     try {
       if (!alreadyRecorded) {
         // Preserve an interrupted tail, but keep it from consuming the next
         // valid JSONL record. Never truncate or silently rewrite the log.
-        const separator = content.length > 0 && !content.endsWith("\n") ? "\n" : "";
+        const { size } = await handle.stat();
+        let separator = "";
+        if (size > 0) {
+          const lastByte = Buffer.alloc(1);
+          const { bytesRead } = await handle.read(lastByte, 0, 1, size - 1);
+          if (bytesRead !== 1) throw new Error("Outcome log was truncated during append");
+          if (lastByte[0] !== 10) separator = "\n";
+        }
         await handle.writeFile(separator + JSON.stringify(cleaned) + "\n", "utf8");
       }
       await handle.sync();
