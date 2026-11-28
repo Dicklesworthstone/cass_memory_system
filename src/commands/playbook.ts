@@ -39,6 +39,7 @@ import {
   loadMergedPlaybookWithSources,
   loadPlaybook,
   mergeImportedBullet,
+  normalizeImportedFeedback,
   recoverTrustedPlaybookLimits,
   repairPlaybookEmbeddings,
   type ScrubResult,
@@ -700,6 +701,7 @@ export async function playbookCommand(
           pinned: bulletsArray[i].pinned ?? false,
         };
         const validated = PlaybookBulletSchema.parse(bullet);
+        normalizeImportedFeedback(validated, config);
         importedBullets.push(validated);
       } catch (err: any) {
         validationFailureCount++;

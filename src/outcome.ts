@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { formatSessionRecords } from "./cass.js";
 import { getSanitizeConfig, resolvePlaybookStoragePath } from "./config.js";
 import { withLock } from "./lock.js";
-import { loadPlaybook, resolveRepoPlaybookPath, savePlaybook } from "./playbook.js";
+import { createFeedbackAppender, loadPlaybook, resolveRepoPlaybookPath, savePlaybook } from "./playbook.js";
 import { sanitize } from "./sanitize.js";
 import { calculateMaturityState } from "./scoring.js";
 import { containsCmSubprocessPayload } from "./subprocess-tag.js";
@@ -660,7 +660,7 @@ export async function applyOutcomeFeedback(
 
     for (const [targetPath, items] of updates.entries()) {
       const { playbook, bullets } = snapshots.get(targetPath)!;
-      const consumedEvidence = new Map<string, Set<string>>();
+      const appenders = new Map<string, ReturnType<typeof createFeedbackAppender>>();
       let modified = false;
       let reusedFeedback = false;
 
@@ -672,39 +672,15 @@ export async function applyOutcomeFeedback(
           continue;
         }
 
-        bullet.feedbackEvents = bullet.feedbackEvents || [];
-        const alreadyRecorded = bullet.feedbackEvents.some(
-          (e) =>
-            item.feedback.outcomeId
-              ? e.outcomeId === item.feedback.outcomeId
-              : !e.outcomeId && e.type === item.feedback.type
-                && e.sessionPath === item.feedback.sessionPath
-                && e.timestamp === item.feedback.timestamp,
-        );
-        if (alreadyRecorded) {
+        let append = appenders.get(bullet.id);
+        if (!append) {
+          append = createFeedbackAppender(bullet.feedbackEvents);
+          appenders.set(bullet.id, append);
+        }
+        if (!append(item.feedback)) {
           reusedFeedback = true;
           continue;
         }
-
-        let feedback = item.feedback;
-        if (feedback.transcriptEvidenceKeys) {
-          let consumed = consumedEvidence.get(bullet.id);
-          if (!consumed) {
-            consumed = new Set(bullet.feedbackEvents.flatMap(event => event.transcriptEvidenceKeys ?? []));
-            consumedEvidence.set(bullet.id, consumed);
-          }
-          const novel = feedback.transcriptEvidenceKeys.filter(key => !consumed.has(key));
-          if (novel.length === 0) {
-            reusedFeedback = true;
-            continue;
-          }
-          // One event per graded batch with genuinely new evidence. Partial
-          // overlaps consume only new keys, regardless of processing order or
-          // verdict. UUID replay and evidence consumption share this lock/save.
-          feedback = { ...feedback, transcriptEvidenceKeys: novel };
-          for (const key of novel) consumed.add(key);
-        }
-        bullet.feedbackEvents.push(feedback);
 
         // Update counters
         if (item.feedback.type === "helpful") {

@@ -490,6 +490,53 @@ describe("playbook import command", () => {
     });
   });
 
+  it("imports independent outcomes at the same time and counts shared transcript evidence once", async () => {
+    await withTempCassHome(async (env) => {
+      const timestamp = new Date().toISOString();
+      const base = { type: "helpful" as const, sessionPath: "/sessions/task", timestamp };
+      const keyA = "te1:" + "a".repeat(64);
+      const keyB = "te1:" + "b".repeat(64);
+      const first = { ...base, outcomeId: "origin", transcriptEvidenceKeys: [keyA] };
+      const distinct = { ...base, outcomeId: "other-observation" };
+      const partial = { ...base, outcomeId: "overlap", transcriptEvidenceKeys: [keyA, keyB, keyB] };
+      const duplicateEvidence = { ...base, outcomeId: "regraded", transcriptEvidenceKeys: [keyA] };
+      const local = createTestBullet({
+        id: "b-local-evidence", content: "Verify dependency updates", helpfulCount: 5, feedbackEvents: [first],
+      });
+      await savePlaybookToPath(createTestPlaybook([local]), env.playbookPath);
+      const copy = createTestBullet({
+        id: "b-teammate-copy", content: local.content,
+        helpfulCount: 5, feedbackEvents: [first, distinct, distinct, partial, duplicateEvidence],
+      });
+      const newRule = { ...copy, id: "b-another-rule", content: "Review pending database migrations" };
+      const input = path.join(env.home, "incoming.json");
+      await writeFile(input, JSON.stringify({ bullets: [copy, newRule] }));
+
+      const run = async () => {
+        const capture = captureConsole();
+        try {
+          await playbookCommand("import", [input], { json: true });
+          const response = JSON.parse(capture.logs.join("\n"));
+          expect(response.success).toBe(true);
+          return response.data;
+        } finally {
+          capture.restore();
+        }
+      };
+      expect((await run()).feedbackEventsMerged).toBe(2);
+      expect((await run()).feedbackEventsMerged).toBe(0);
+      const [merged, added] = (yaml.parse(await readFile(env.playbookPath, "utf8"))).bullets;
+      for (const rule of [merged, added]) {
+        expect(rule.feedbackEvents.map((e: typeof first) => e.outcomeId)).toEqual([
+          "origin", "other-observation", "overlap",
+        ]);
+        expect(rule.feedbackEvents[2].transcriptEvidenceKeys).toEqual([keyB]);
+      }
+      expect(merged.helpfulCount).toBe(7); // Four legacy marks plus three independently sourced events.
+      expect(added.helpfulCount).toBe(3);
+    });
+  });
+
   it("does not combine same-id feedback when the imported scope has changed", async () => {
     await withTempDir("playbook-import-scope-collision", async (dir) => {
       const playbookPath = path.join(dir, "playbook.yaml");

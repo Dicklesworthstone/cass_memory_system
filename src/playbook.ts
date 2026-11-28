@@ -24,6 +24,7 @@ import {
   BulletMaturity,
   type Config,
   DeprecatedPatternSchema,
+  type FeedbackEvent,
   FeedbackEventSchema,
   NewBulletData,
   type Playbook,
@@ -1414,37 +1415,84 @@ export function deprecateBullet(
 
 // --- Playbook Import Merge ---
 
-/**
- * Fold an incoming copy of a rule (a teammate's export, another machine's
- * playbook) into the existing one: feedback events are unioned (an event
- * already present, by type + timestamp + session, is not counted twice),
- * sources, agents and tags are combined, counts are recounted from the
- * events, and maturity is re-derived. The existing rule keeps its id and text.
- * Returns how many feedback events were new.
- */
+/** Append one independent feedback event, consuming each transcript record once per rule. */
+export function createFeedbackAppender(events: FeedbackEvent[]): (event: FeedbackEvent) => boolean {
+  const identity = (event: FeedbackEvent) => event.outcomeId
+    ? JSON.stringify([event.outcomeId])
+    : JSON.stringify([event.type, event.timestamp, event.sessionPath ?? ""]);
+  const identities = new Set(events.map(identity));
+  const consumed = new Set(events.flatMap(event => event.transcriptEvidenceKeys ?? []));
+  return (event) => {
+    const key = identity(event);
+    if (identities.has(key)) return false;
+    if (event.transcriptEvidenceKeys) {
+      const novel = [...new Set(event.transcriptEvidenceKeys)].filter(record => !consumed.has(record));
+      if (novel.length === 0) return false;
+      for (const record of novel) consumed.add(record);
+      event = { ...event, transcriptEvidenceKeys: novel };
+    }
+    events.push(event);
+    identities.add(key);
+    return true;
+  };
+}
+
+/** Older playbooks can carry counts for marks whose individual events were never stored. */
+function unrecordedCounts(bullet: PlaybookBullet): { helpful: number; harmful: number } {
+  let helpful = bullet.helpfulCount;
+  let harmful = bullet.harmfulCount;
+  for (const event of bullet.feedbackEvents) {
+    if (event.type === "helpful") helpful--;
+    else harmful--;
+  }
+  return { helpful: Math.max(0, helpful), harmful: Math.max(0, harmful) };
+}
+
+function updateImportedCounts(bullet: PlaybookBullet, helpful: number, harmful: number): void {
+  for (const event of bullet.feedbackEvents) {
+    if (event.type === "helpful") helpful++;
+    else harmful++;
+  }
+  bullet.helpfulCount = helpful;
+  bullet.harmfulCount = harmful;
+}
+
+/** New and replacement imports use the same source-evidence rules as merges and outcome replay. */
+export function normalizeImportedFeedback(bullet: PlaybookBullet, config: Config): void {
+  const previous = bullet.feedbackEvents;
+  if (previous.length === 0) return;
+  const legacy = unrecordedCounts(bullet);
+  bullet.feedbackEvents = [];
+  const append = createFeedbackAppender(bullet.feedbackEvents);
+  for (const event of previous) append(event);
+  updateImportedCounts(bullet, legacy.helpful, legacy.harmful);
+  if (bullet.feedbackEvents.length !== previous.length) bullet.maturity = calculateMaturityState(bullet, config);
+}
+
+/** Combine provenance and distinct feedback while keeping the destination rule's identity and text. */
 export function mergeImportedBullet(
   existing: PlaybookBullet,
   incoming: PlaybookBullet,
   config: Config,
 ): number {
-  const key = (e: { type: string; timestamp: string; sessionPath?: string }) =>
-    `${e.type}|${e.timestamp}|${e.sessionPath ?? ""}`;
-  const seen = new Set((existing.feedbackEvents || []).map(key));
-  const fresh = (incoming.feedbackEvents || []).filter((e) => !seen.has(key(e)));
-  existing.feedbackEvents = [...(existing.feedbackEvents || []), ...fresh];
+  const previousLength = existing.feedbackEvents.length;
+  const localLegacy = unrecordedCounts(existing);
+  const incomingLegacy = unrecordedCounts(incoming);
+  const append = createFeedbackAppender(existing.feedbackEvents);
+  for (const event of incoming.feedbackEvents) append(event);
+  const fresh = existing.feedbackEvents.length - previousLength;
+  // Counts with no source identity could be copies of the same marks.
+  updateImportedCounts(existing, Math.max(localLegacy.helpful, incomingLegacy.helpful),
+    Math.max(localLegacy.harmful, incomingLegacy.harmful));
+  if (fresh > 0) existing.maturity = calculateMaturityState(existing, config);
   const union = (a: string[] = [], b: string[] = []) => Array.from(new Set([...a, ...b]));
   existing.sourceSessions = union(existing.sourceSessions, incoming.sourceSessions);
   existing.sourceAgents = union(existing.sourceAgents, incoming.sourceAgents);
   existing.tags = union(existing.tags, incoming.tags);
   if (!existing.reasoning && incoming.reasoning) existing.reasoning = incoming.reasoning;
   if (!existing.searchPointer && incoming.searchPointer) existing.searchPointer = incoming.searchPointer;
-  if (fresh.length > 0) {
-    existing.helpfulCount = existing.feedbackEvents.filter((e) => e.type === "helpful").length;
-    existing.harmfulCount = existing.feedbackEvents.filter((e) => e.type === "harmful").length;
-    existing.maturity = calculateMaturityState(existing, config);
-  }
   existing.updatedAt = now();
-  return fresh.length;
+  return fresh;
 }
 
 // --- Feedback Scrubbing (#77) ---
