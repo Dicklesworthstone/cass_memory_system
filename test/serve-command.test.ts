@@ -11,6 +11,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import yaml from "yaml";
 import { CONFIG_INPUT_LIMITS, PLAYBOOK_INPUT_LIMITS } from "../src/input-limits.js";
+import { withFreshWorkspaceCache, workspaceMatches } from "../src/workspace.js";
 
 import {
   __test,
@@ -1283,6 +1284,46 @@ describe("successful tool calls", () => {
             process.chdir(cwd);
           }
         });
+      });
+    });
+  });
+
+  it("refreshes git ownership between MCP requests while concurrent callers retain their own lookup cache", async () => {
+    await withTempCassHome(async env => {
+      await withTempGitRepo(async parent => {
+        const nested = path.join(parent, "component");
+        await mkdir(nested);
+        await writeFile(env.configPath, JSON.stringify(createTestConfig({ playbookPath: env.playbookPath })));
+        await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+          createTestBullet({ id: "parent-only", content: "Review migration safety", scope: "workspace", workspace: parent }),
+          createTestBullet({ id: "portable", content: "Review migration safety" }),
+        ])));
+        const search = async () => {
+          const response = await routeRequest({
+            jsonrpc: "2.0", id: 1, method: "tools/call",
+            params: { name: "memory_search", arguments: { query: "migration", scope: "playbook", workspace: nested } },
+          });
+          if (!("result" in response)) throw new Error(JSON.stringify(response));
+          return unwrapToolResult(response.result).playbook.map((b: { id: string }) => b.id).sort();
+        };
+        expect(await search()).toEqual(["parent-only", "portable"]);
+
+        // Hold a lookup across an await to catch an implementation that
+        // clears/reuses one shared map whenever a newer request starts.
+        let release!: () => void;
+        const wait = new Promise<void>(resolve => { release = resolve; });
+        const previous = withFreshWorkspaceCache(async () => {
+          const first = workspaceMatches(parent, nested);
+          await wait;
+          return [first, workspaceMatches(parent, nested)];
+        });
+        try {
+          expect(Bun.spawnSync(["git", "init", "--quiet", nested]).exitCode).toBe(0);
+          expect(await search()).toEqual(["portable"]);
+        } finally {
+          release();
+        }
+        expect(await previous).toEqual([true, true]);
       });
     });
   });

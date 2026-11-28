@@ -16,6 +16,7 @@
  * `commondir`) instead of spawning `git`, so matching stays synchronous and
  * cheap even when a playbook holds many workspace-scoped rules.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import path from "node:path";
 import type { PlaybookBullet } from "./types.js";
@@ -114,10 +115,18 @@ function mainRootForGitFile(root: string, dotGitFile: string): string {
   return path.dirname(commonDir);
 }
 
-const gitCheckoutCache = new Map<string, GitCheckout | null>();
+type CheckoutCache = Map<string, GitCheckout | null>;
+const processCheckoutCache: CheckoutCache = new Map();
+const requestCheckoutCache = new AsyncLocalStorage<CheckoutCache>();
+
+/** A long-lived server must resolve the current git layout anew for each request. */
+export function withFreshWorkspaceCache<T>(fn: () => T): T {
+  return requestCheckoutCache.run(new Map(), fn);
+}
 
 /** Find the git checkout containing `absPath` (which must be normalized). */
 function findGitCheckout(absPath: string): GitCheckout | null {
+  const gitCheckoutCache = requestCheckoutCache.getStore() ?? processCheckoutCache;
   if (gitCheckoutCache.has(absPath)) return gitCheckoutCache.get(absPath) ?? null;
 
   let result: GitCheckout | null = null;
@@ -143,8 +152,7 @@ function findGitCheckout(absPath: string): GitCheckout | null {
     dir = parent;
   }
 
-  // Bounded: a process only ever sees a handful of distinct workspaces, but a
-  // long-lived `cm serve` should not grow this without limit.
+  // Bound both ordinary CLI scans and a single large MCP request.
   if (gitCheckoutCache.size > 512) gitCheckoutCache.clear();
   gitCheckoutCache.set(absPath, result);
   return result;
@@ -152,7 +160,7 @@ function findGitCheckout(absPath: string): GitCheckout | null {
 
 /** Test hook: git layouts created by tests change between cases. */
 export function __clearWorkspaceCacheForTest(): void {
-  gitCheckoutCache.clear();
+  (requestCheckoutCache.getStore() ?? processCheckoutCache).clear();
 }
 
 function isWithin(child: string, parent: string): boolean {

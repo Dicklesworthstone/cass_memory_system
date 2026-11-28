@@ -36,6 +36,7 @@ import {
 } from "./context.js";
 import { recordFeedback } from "./mark.js";
 import { buildWhyResult, lookupWhyBullet } from "./why.js";
+import { withFreshWorkspaceCache } from "../workspace.js";
 
 // --- CASS-backed admission control (bounded concurrency) --------------------
 //
@@ -1100,7 +1101,11 @@ function isNotification(body: JsonRpcRequest): boolean {
   return body.method === "notifications/initialized" || body.method === "initialized";
 }
 
-async function routeRequest(body: JsonRpcRequest): Promise<JsonRpcResponse> {
+function routeRequest(body: JsonRpcRequest): Promise<JsonRpcResponse> {
+  return withFreshWorkspaceCache(() => dispatchRequest(body));
+}
+
+async function dispatchRequest(body: JsonRpcRequest): Promise<JsonRpcResponse> {
   // MCP lifecycle: every client MUST complete an `initialize` handshake
   // before any other request. Echo the client's protocolVersion when it is a
   // string (spec version negotiation), advertise the tools/resources we serve.
