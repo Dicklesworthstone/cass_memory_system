@@ -6,7 +6,7 @@ import { getSanitizeConfig, resolvePlaybookStoragePath } from "./config.js";
 import { withLock } from "./lock.js";
 import { createFeedbackAppender, loadPlaybook, resolveRepoPlaybookPath, savePlaybook } from "./playbook.js";
 import { sanitize } from "./sanitize.js";
-import { calculateMaturityState } from "./scoring.js";
+import { updateFeedbackMaturity } from "./scoring.js";
 import { containsCmSubprocessPayload } from "./subprocess-tag.js";
 import { OutcomeInputSchema, OutcomeRecordSchema, type Config, type DiaryEntry, type FeedbackEvent, type Playbook, type PlaybookBullet, type TranscriptRuleEvidence } from "./types.js";
 import { normalizeWorkspacePath, resolveProjectRoot } from "./workspace.js";
@@ -675,7 +675,7 @@ export async function applyOutcomeFeedback(
 
         let append = appenders.get(bullet.id);
         if (!append) {
-          append = createFeedbackAppender(bullet.feedbackEvents);
+          append = createFeedbackAppender(bullet.feedbackEvents, bullet.retractedFeedbackKeys);
           appenders.set(bullet.id, append);
         }
         if (!append(item.feedback)) {
@@ -691,7 +691,7 @@ export async function applyOutcomeFeedback(
         }
 
         bullet.updatedAt = now();
-        bullet.maturity = calculateMaturityState(bullet, config);
+        updateFeedbackMaturity(bullet, config);
         modified = true;
         applied++;
       }

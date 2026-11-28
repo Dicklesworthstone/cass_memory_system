@@ -96,6 +96,9 @@ export const PlaybookBulletSchema = z.object({
   helpfulCount: z.number().default(0),
   harmfulCount: z.number().default(0),
   feedbackEvents: z.array(FeedbackEventSchema).max(PLAYBOOK_INPUT_LIMITS.maxArrayLength).default([]),
+  // Opaque identities of deliberately undone feedback and its supporting records.
+  retractedFeedbackKeys: z.array(z.string().regex(/^(?:fe1|te1):[0-9a-f]{64}$/))
+    .max(PLAYBOOK_INPUT_LIMITS.maxArrayLength).optional(),
   lastValidatedAt: z.string().optional(),
   confidenceDecayHalfLifeDays: z.number().default(90),
   createdAt: z.string(),

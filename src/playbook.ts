@@ -19,7 +19,7 @@ import {
 import { withLock } from "./lock.js";
 import { normalizeWorkspacePath, resolveProjectRoot } from "./workspace.js";
 import { formatMaturityIcon, iconPrefix } from "./output.js";
-import { calculateMaturityState, getEffectiveScore, isStale } from "./scoring.js";
+import { calculateMaturityState, getEffectiveScore, isStale, updateFeedbackMaturity } from "./scoring.js";
 import {
   BulletMaturity,
   type Config,
@@ -85,6 +85,8 @@ function storedPlaybookSchema(limits: InputLimits) {
   }).passthrough();
   const bullet = PlaybookBulletSchema.extend({
     feedbackEvents: z.array(feedback).max(limits.maxArrayLength).default([]),
+    retractedFeedbackKeys: z.array(PlaybookBulletSchema.shape.retractedFeedbackKeys.unwrap().element)
+      .max(limits.maxArrayLength).optional(),
     sourceSessions: z.array(z.string()).max(limits.maxArrayLength).default([]),
     sourceAgents: z.array(z.string()).max(limits.maxArrayLength).default([]),
     tags: z.array(z.string()).max(limits.maxArrayLength).default([]),
@@ -1471,16 +1473,32 @@ export function deprecateBullet(
 
 // --- Playbook Import Merge ---
 
-/** Append one independent feedback event, consuming each transcript record once per rule. */
-export function createFeedbackAppender(events: FeedbackEvent[]): (event: FeedbackEvent) => boolean {
-  const identity = (event: FeedbackEvent) => event.outcomeId
+function feedbackIdentity(event: FeedbackEvent): string {
+  return event.outcomeId
     ? JSON.stringify([event.outcomeId])
     : JSON.stringify([event.type, event.timestamp, event.sessionPath ?? ""]);
-  const identities = new Set(events.map(identity));
-  const consumed = new Set(events.flatMap(event => event.transcriptEvidenceKeys ?? []));
+}
+
+function retractionKey(identity: string): string {
+  return "fe1:" + crypto.createHash("sha256").update(identity).digest("hex");
+}
+
+/** Preserve a correction through replay and import without retaining the removed event's text. */
+export function retractFeedbackEvent(bullet: PlaybookBullet, event: FeedbackEvent): void {
+  const keys = new Set(bullet.retractedFeedbackKeys);
+  keys.add(retractionKey(feedbackIdentity(event)));
+  for (const key of event.transcriptEvidenceKeys ?? []) keys.add(key);
+  bullet.retractedFeedbackKeys = [...keys];
+}
+
+/** Append one independent feedback event, consuming each transcript record once per rule. */
+export function createFeedbackAppender(events: FeedbackEvent[], retractedKeys: string[] = []): (event: FeedbackEvent) => boolean {
+  const identities = new Set(events.map(feedbackIdentity));
+  const retracted = new Set(retractedKeys);
+  const consumed = new Set([...retractedKeys, ...events.flatMap(event => event.transcriptEvidenceKeys ?? [])]);
   return (event) => {
-    const key = identity(event);
-    if (identities.has(key)) return false;
+    const key = feedbackIdentity(event);
+    if (identities.has(key) || (retracted.size > 0 && retracted.has(retractionKey(key)))) return false;
     if (event.transcriptEvidenceKeys) {
       const novel = [...new Set(event.transcriptEvidenceKeys)].filter(record => !consumed.has(record));
       if (novel.length === 0) return false;
@@ -1519,10 +1537,10 @@ export function normalizeImportedFeedback(bullet: PlaybookBullet, config: Config
   if (previous.length === 0) return;
   const legacy = unrecordedCounts(bullet);
   bullet.feedbackEvents = [];
-  const append = createFeedbackAppender(bullet.feedbackEvents);
+  const append = createFeedbackAppender(bullet.feedbackEvents, bullet.retractedFeedbackKeys);
   for (const event of previous) append(event);
   updateImportedCounts(bullet, legacy.helpful, legacy.harmful);
-  if (bullet.feedbackEvents.length !== previous.length) bullet.maturity = calculateMaturityState(bullet, config);
+  if (bullet.feedbackEvents.length !== previous.length) updateFeedbackMaturity(bullet, config, true);
 }
 
 /** Combine provenance and distinct feedback while keeping the destination rule's identity and text. */
@@ -1531,16 +1549,22 @@ export function mergeImportedBullet(
   incoming: PlaybookBullet,
   config: Config,
 ): number {
-  const previousLength = existing.feedbackEvents.length;
   const localLegacy = unrecordedCounts(existing);
   const incomingLegacy = unrecordedCounts(incoming);
-  const append = createFeedbackAppender(existing.feedbackEvents);
+  if (incoming.retractedFeedbackKeys?.length) {
+    existing.retractedFeedbackKeys = [...new Set([
+      ...(existing.retractedFeedbackKeys ?? []), ...incoming.retractedFeedbackKeys,
+    ])];
+    normalizeImportedFeedback(existing, config);
+  }
+  const previousLength = existing.feedbackEvents.length;
+  const append = createFeedbackAppender(existing.feedbackEvents, existing.retractedFeedbackKeys);
   for (const event of incoming.feedbackEvents) append(event);
   const fresh = existing.feedbackEvents.length - previousLength;
   // Counts with no source identity could be copies of the same marks.
   updateImportedCounts(existing, Math.max(localLegacy.helpful, incomingLegacy.helpful),
     Math.max(localLegacy.harmful, incomingLegacy.harmful));
-  if (fresh > 0) existing.maturity = calculateMaturityState(existing, config);
+  if (fresh > 0) updateFeedbackMaturity(existing, config);
   const union = (a: string[] = [], b: string[] = []) => Array.from(new Set([...a, ...b]));
   existing.sourceSessions = union(existing.sourceSessions, incoming.sourceSessions);
   existing.sourceAgents = union(existing.sourceAgents, incoming.sourceAgents);

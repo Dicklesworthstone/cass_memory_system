@@ -1190,6 +1190,9 @@ cm forget b-xyz789 --reason "Superseded by better pattern"
 # Revert a curation decision
 cm undo b-xyz789
 
+# Retract the latest feedback, including on later outcome replay and playbook import
+cm undo b-xyz789 --feedback
+
 # Check sessions for rule violations
 cm audit --days 30
 ```

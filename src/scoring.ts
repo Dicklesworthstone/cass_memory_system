@@ -173,6 +173,30 @@ export function calculateMaturityState(bullet: PlaybookBullet, config: Config): 
   return "established";
 }
 
+/** Apply the same retirement and recovery semantics to marks, outcomes and their retractions. */
+export function updateFeedbackMaturity(bullet: PlaybookBullet, config: Config, reconsiderRetirement = false): void {
+  // Older outcome writers changed only maturity when the feedback threshold was crossed.
+  const legacyRetirement = bullet.maturity === "deprecated" && !bullet.deprecated &&
+    bullet.state !== "retired" && !bullet.deprecationReason;
+  const reconsider = reconsiderRetirement && !bullet.replacedBy &&
+    (legacyRetirement || bullet.deprecationReason === FEEDBACK_DEPRECATION_REASON);
+  const maturity = calculateMaturityState(
+    reconsider ? { ...bullet, deprecated: false, maturity: "candidate" } : bullet, config,
+  );
+  bullet.maturity = maturity;
+  if (maturity === "deprecated" && !bullet.deprecated) {
+    bullet.deprecated = true;
+    bullet.deprecatedAt = new Date().toISOString();
+    bullet.state = "retired";
+    bullet.deprecationReason ||= FEEDBACK_DEPRECATION_REASON;
+  } else if (reconsider && maturity !== "deprecated") {
+    bullet.deprecated = false;
+    bullet.deprecatedAt = undefined;
+    bullet.deprecationReason = undefined;
+    if (bullet.state === "retired") bullet.state = "active";
+  }
+}
+
 export function checkForPromotion(bullet: PlaybookBullet, config: Config): BulletMaturity {
   const current = bullet.maturity;
   if (current === "proven" || current === "deprecated") return current;

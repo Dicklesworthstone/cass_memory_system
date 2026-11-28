@@ -12,9 +12,9 @@ import chalk from "chalk";
 import { loadConfig } from "../config.js";
 import { withLock } from "../lock.js";
 import { icon } from "../output.js";
-import { loadPlaybook, removeFromBlockedLog, resolveRepoPlaybookPath, savePlaybook } from "../playbook.js";
+import { loadPlaybook, removeFromBlockedLog, resolveRepoPlaybookPath, retractFeedbackEvent, savePlaybook } from "../playbook.js";
 import { assertPlaybookWriteAllowed } from "../reflection-commit.js";
-import { calculateMaturityState, FEEDBACK_DEPRECATION_REASON } from "../scoring.js";
+import { updateFeedbackMaturity } from "../scoring.js";
 import { type Config, ErrorCode, type FeedbackEvent, type PlaybookBullet } from "../types.js";
 import {
   confirmDangerousAction,
@@ -366,15 +366,8 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
           return;
         }
 
-        // Score the remaining evidence without the sticky retirement caused by feedback.
-        const feedbackRetirement = bullet.deprecated && !bullet.replacedBy &&
-          bullet.deprecationReason === FEEDBACK_DEPRECATION_REASON;
-        const maturity = calculateMaturityState(
-          feedbackRetirement ? { ...bullet, deprecated: false, maturity: "candidate" } : bullet,
-          config,
-        );
-        if (feedbackRetirement && maturity !== "deprecated") undeprecateBullet(bullet);
-        bullet.maturity = maturity;
+        retractFeedbackEvent(bullet, removedEvent);
+        updateFeedbackMaturity(bullet, config, true);
 
         await savePlaybook(currentPlaybook, playbookPath);
 

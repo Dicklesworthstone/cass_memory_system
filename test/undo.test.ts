@@ -15,9 +15,12 @@ import { join } from "node:path";
 import yaml from "yaml";
 import { recordFeedback } from "../src/commands/mark.js";
 import { undoCommand } from "../src/commands/undo.js";
+import { applyOutcomeFeedback, recordOutcome } from "../src/outcome.js";
+import { mergeImportedBullet } from "../src/playbook.js";
 import type { Playbook, PlaybookBullet } from "../src/types.js";
 import {
   createTestBullet as factoryCreateBullet,
+  createTestConfig,
   createTestPlaybook as factoryCreatePlaybook,
 } from "./helpers/factories.js";
 import { withTempGitRepo } from "./helpers/git.js";
@@ -543,6 +546,53 @@ describe("undoCommand integration", () => {
           deprecated: true, state: "retired", maturity: "deprecated", harmfulCount: 0,
           deprecationReason: manual.deprecationReason,
         });
+      } finally {
+        process.chdir(original);
+        capture.restore();
+      }
+    });
+  });
+
+  test("a feedback undo survives outcome replay, transcript regrading and exchanged playbooks", async () => {
+    await withTempCassHome(async (env) => {
+      const rule = factoryCreateBullet({ id: "b-undo-implicit", state: "active" });
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      await writePlaybook(env.playbookPath, factoryCreatePlaybook([rule]));
+      const readRule = (): PlaybookBullet => yaml.parse(readFileSync(env.playbookPath, "utf8")).bullets[0];
+      const original = process.cwd();
+      const capture = captureConsole();
+      try {
+        process.chdir(env.home);
+        const records = [];
+        const keys = ["a", "b", "c", "d"].map(c => "te1:" + c.repeat(64));
+        for (const key of keys.slice(0, 3)) {
+          records.push(await recordOutcome({
+            sessionId: "archive-task", workspace: env.home, outcome: "failure",
+            autoGraded: true, rulesUsed: [rule.id],
+            transcriptEvidence: [{ ruleId: rule.id, recordKeys: [key] }],
+          }, config));
+        }
+        expect((await applyOutcomeFeedback(records, config)).applied).toBe(3);
+        const beforeUndo = readRule();
+        expect(beforeUndo).toMatchObject({ state: "retired", maturity: "deprecated", harmfulCount: 3 });
+
+        await undoCommand(rule.id, { feedback: true, json: true });
+        const corrected = readRule();
+        expect(corrected).toMatchObject({ state: "active", maturity: "candidate", harmfulCount: 2 });
+        expect(corrected.retractedFeedbackKeys).toContain(keys[2]);
+
+        const regraded = { ...records[2], id: "another-grading-of-the-same-source" };
+        expect((await applyOutcomeFeedback([...records, regraded], config)).applied).toBe(0);
+        expect(mergeImportedBullet(corrected, beforeUndo, config)).toBe(0);
+        // Importing a corrected copy into an older one conveys the same retraction.
+        expect(mergeImportedBullet(beforeUndo, corrected, config)).toBe(0);
+        expect(beforeUndo).toMatchObject({ deprecated: false, harmfulCount: 2 });
+        expect(beforeUndo.feedbackEvents).toHaveLength(2);
+
+        const overlapping = { ...regraded, id: "grading-with-new-evidence",
+          transcriptEvidence: [{ ruleId: rule.id, recordKeys: [keys[2], keys[3]] }] };
+        expect((await applyOutcomeFeedback(overlapping, config)).applied).toBe(1);
+        expect(readRule().feedbackEvents.at(-1)?.transcriptEvidenceKeys).toEqual([keys[3]]);
       } finally {
         process.chdir(original);
         capture.restore();

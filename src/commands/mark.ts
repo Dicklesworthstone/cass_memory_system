@@ -3,7 +3,7 @@ import { loadConfig } from "../config.js";
 import { withLock } from "../lock.js";
 import { icon } from "../output.js";
 import { loadPlaybook, resolveRepoPlaybookPath, savePlaybook } from "../playbook.js";
-import { calculateMaturityState, FEEDBACK_DEPRECATION_REASON, getEffectiveScore } from "../scoring.js";
+import { getEffectiveScore, updateFeedbackMaturity } from "../scoring.js";
 import { ErrorCode, type FeedbackEvent, type HarmfulReason, HarmfulReasonEnum } from "../types.js";
 import {
   expandPath,
@@ -105,16 +105,7 @@ export async function recordFeedback(
       }
 
       targetBullet.updatedAt = now();
-      const newMaturity = calculateMaturityState(targetBullet, config);
-      targetBullet.maturity = newMaturity;
-
-      if (newMaturity === "deprecated" && !targetBullet.deprecated) {
-        targetBullet.deprecated = true;
-        targetBullet.deprecatedAt = now();
-        targetBullet.state = "retired";
-        targetBullet.deprecationReason =
-          targetBullet.deprecationReason || FEEDBACK_DEPRECATION_REASON;
-      }
+      updateFeedbackMaturity(targetBullet, config);
 
       await savePlaybook(targetPlaybook, saveTarget);
 
