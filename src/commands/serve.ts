@@ -8,6 +8,7 @@ import { loadOutcomes, recordOutcome } from "../outcome.js";
 import { findBulletConflicts } from "../curate.js";
 import {
   getActiveBullets,
+  isAntiPattern,
   loadMergedPlaybook,
   loadMergedPlaybookWithSources,
 } from "../playbook.js";
@@ -15,10 +16,12 @@ import { analyzeScoreDistribution, getEffectiveScore, isStale } from "../scoring
 import { type Config, type CurationResult, ErrorCode, type PlaybookBullet } from "../types.js";
 import {
   expandPath,
+  extractKeywords,
   getVersion,
   log,
   error as logError,
   reportError,
+  scoreLexicalRelevance,
   validateNonEmptyString,
   validateOneOf,
   validatePositiveInt,
@@ -598,6 +601,42 @@ function computePlaybookStats(playbook: any, config: any) {
 
 export { computePlaybookStats };
 
+/** Search only the eligible corpus so another project's vocabulary cannot affect ranking. */
+function searchPlaybookRules(bullets: PlaybookBullet[], query: string, limit: number) {
+  const q = query.toLowerCase();
+  const documents = bullets.map((b) => ({
+    id: b.id,
+    content: b.content,
+    tags: [...b.tags, b.category, b.scope, ...(b.scopeKey ? [b.scopeKey] : [])],
+  }));
+  const scores = scoreLexicalRelevance(documents, extractKeywords(query));
+  return bullets.map((bullet, index) => {
+    const { content, tags } = documents[index];
+    const fields = [content, ...tags].map((field) => field.toLowerCase());
+    // Direct lookups win. Keep their original order for equal names;
+    // otherwise prefer literal phrases, then rank by lexical relevance.
+    const exactId = bullet.id.toLowerCase() === q;
+    const exactField = fields.includes(q);
+    const phrase = fields.some((field) => field.includes(q)) ||
+      `${content} ${bullet.category} ${bullet.scope}`.toLowerCase().includes(q);
+    const match = exactId ? 3 : exactField ? 2 : phrase ? 1 : 0;
+    return { bullet, match, relevance: scores.get(bullet.id) ?? 0 };
+  }).filter((hit) => hit.match > 0 || hit.relevance > 0)
+    .sort((a, b) => b.match - a.match || (a.match >= 2 ? 0 : b.relevance - a.relevance))
+    .slice(0, limit)
+    .map(({ bullet }) => ({
+      id: bullet.id,
+      content: bullet.content,
+      category: bullet.category,
+      scope: bullet.scope,
+      ...(bullet.scopeKey ? { scopeKey: bullet.scopeKey } : {}),
+      ...(bullet.workspace ? { workspace: bullet.workspace } : {}),
+      maturity: bullet.maturity,
+      type: isAntiPattern(bullet) ? "anti-pattern" : "rule",
+      kind: bullet.kind,
+    }));
+}
+
 async function handleToolCall(name: string, args: any): Promise<any> {
   switch (name) {
     case "cm_context": {
@@ -771,30 +810,14 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       const config = await loadConfig({}, { cwd: effectiveWorkspace });
 
       const result: { playbook?: any[]; cass?: any[] } = {};
-      const q = queryCheck.value.toLowerCase();
 
       if (scope === "playbook" || scope === "both") {
         const t0 = performance.now();
         const sources = await loadMergedPlaybookWithSources(config, { cwd: effectiveWorkspace });
-        const bullets = getActiveBullets(sources.playbook);
-        result.playbook = bullets
-          .filter((b) => {
-            if (!bulletAppliesToWorkspace(b, effectiveWorkspace, sources) || !bulletAppliesToNamedScopes(b, namedScopes)) {
-              return false;
-            }
-            const haystack = `${b.content} ${b.category ?? ""} ${b.scope ?? ""}`.toLowerCase();
-            return haystack.includes(q);
-          })
-          .slice(0, limit)
-          .map((b) => ({
-            id: b.id,
-            content: b.content,
-            category: b.category,
-            scope: b.scope,
-            ...(b.scopeKey ? { scopeKey: b.scopeKey } : {}),
-            ...(b.workspace ? { workspace: b.workspace } : {}),
-            maturity: b.maturity,
-          }));
+        const bullets = getActiveBullets(sources.playbook).filter((b) =>
+          bulletAppliesToWorkspace(b, effectiveWorkspace, sources) && bulletAppliesToNamedScopes(b, namedScopes),
+        );
+        result.playbook = searchPlaybookRules(bullets, queryCheck.value, limit);
         maybeProfile("memory_search playbook scan", t0);
       }
 

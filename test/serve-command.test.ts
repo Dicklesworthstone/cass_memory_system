@@ -1194,6 +1194,33 @@ describe("successful tool calls", () => {
     });
   });
 
+  it("memory_search ranks multiword and tag matches, retains literal lookups, and identifies pitfalls", async () => {
+    await withTempCassHome(async (env) => {
+      const bullets = [
+        createTestBullet({ id: "weak", category: "database", content: "Migration checklist and release preparation" }),
+        createTestBullet({ id: "strong", category: "database", content: "Review migration ordering", tags: ["rollback"], isNegative: true }),
+        createTestBullet({ id: "foreign", category: "database", content: "migration rollback", scope: "workspace", workspace: path.join(env.home, "other") }),
+        createTestBullet({ id: "literal", category: "docs", content: "strong" }),
+      ];
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook(bullets)));
+      const search = async (query: string, limit = 10) => {
+        const response = await routeRequest({
+          jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name: "memory_search", arguments: { query, scope: "playbook", workspace: env.home, limit } },
+        });
+        if (!("result" in response)) throw new Error(JSON.stringify(response));
+        return unwrapToolResult(response.result).playbook;
+      };
+      const ranked = await search("migration rollback", 1);
+      expect(ranked.map((b: any) => b.id)).toEqual(["strong"]);
+      expect(ranked[0].type).toBe("anti-pattern");
+      expect((await search("database")).map((b: any) => b.id)).toEqual(["weak", "strong"]);
+      expect((await search("strong", 1))[0].id).toBe("strong");
+      expect((await search("LEASE PREP"))[0].id).toBe("weak");
+      expect(await search("unrelated-topic")).toEqual([]);
+    });
+  });
+
   it("memory_search reads and filters the requested workspace instead of the server launch directory", async () => {
     await withTempCassHome(async (env) => {
       await withTempGitRepo(async (launchRepo) => {
