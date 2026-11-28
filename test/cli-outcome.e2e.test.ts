@@ -279,11 +279,12 @@ describe("E2E: CLI outcome commands", () => {
             recordedAt: "2026-01-01T00:00:00.000Z",
             path: logPath,
           };
-          await writeFile(logPath, JSON.stringify(record) + "\n", "utf-8");
+          const unrelated = { ...record, sessionId: "other-session", outcome: "failure" };
+          await writeFile(logPath, [record, unrelated].map(value => JSON.stringify(value)).join("\n") + "\n", "utf-8");
 
           const capture = captureConsole();
           try {
-            await applyOutcomeLogCommand({ session: "session-apply-1", json: true });
+            await applyOutcomeLogCommand({ session: "session-apply-1", limit: 1, json: true });
           } finally {
             capture.restore();
           }

@@ -813,6 +813,28 @@ describe("loadOutcomes", () => {
     }, "load-malformed-outcome");
   });
 
+  it("returns the newest valid matching events in log order across UTF-8 block boundaries", async () => {
+    await withTempCassHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      const log = path.join(env.cassMemoryDir, "outcomes.jsonl");
+      const record = { sessionId: "s", outcome: "success", recordedAt: "2026-01-01T10:00:00Z", path: log };
+      const notes = "月🍎".repeat(22_000);
+      const entries = [
+        { ...record, task: "older" },
+        { ...record, notes, task: "first" },
+        { ...record, task: "second" },
+        { ...record, sessionId: "other" },
+        { sessionId: "s" },
+      ];
+      await fs.writeFile(log, entries.map(entry => JSON.stringify(entry)).join("\r\n") + "\n{");
+      const selected = await loadOutcomes(config, 2, env.home, "s");
+      expect(selected.map(entry => entry.task)).toEqual(["first", "second"]);
+      expect(selected[0].notes).toBe(notes);
+      expect((await loadOutcomes(config, 1, env.home))[0].sessionId).toBe("other");
+      expect(await loadOutcomes(config, 1, env.home, "absent")).toEqual([]);
+    });
+  });
+
   it("sanitizes notes and task on load", async () => {
     await withTempCassHome(async (env) => {
       const originalCwd = process.cwd();

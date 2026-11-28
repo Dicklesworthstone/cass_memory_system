@@ -360,10 +360,7 @@ export async function applyOutcomeLogCommand(flags: {
     { cwd: workspace },
   );
   config.playbookPath = canonicalStoragePath(config.playbookPath);
-  const outcomes = await loadOutcomes(config, limitCheck.value ?? 50, workspace);
-  const candidates = sessionCheck.value === undefined
-    ? outcomes
-    : outcomes.filter(outcome => outcome.sessionId === sessionCheck.value);
+  const candidates = await loadOutcomes(config, limitCheck.value ?? 50, workspace, sessionCheck.value);
 
   if (sessionCheck.value !== undefined && candidates.length === 0) {
     if (flags.json) {

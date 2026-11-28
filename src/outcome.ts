@@ -421,26 +421,66 @@ export async function recordOutcome(input: OutcomeInput, config: Config): Promis
   return persistOutcomeRecord(await prepareOutcome(input, config), config);
 }
 
-export async function loadOutcomes(config: Config, limit = 100, workspace?: string): Promise<OutcomeRecord[]> {
-  const targetPath = await resolveOutcomeLogPath(workspace);
-  if (!(await fileExists(targetPath))) return [];
-
-  const content = await fs.readFile(targetPath, "utf-8");
-  const lines = content.split("\n").filter(Boolean);
-  const parsed = lines
-    .slice(-limit)
-    .map((line) => {
-      try {
-        const parsed = OutcomeRecordSchema.safeParse(JSON.parse(line));
-        return parsed.success ? parsed.data : null;
-      } catch {
-        return null;
+// Scan from the append end, retaining at most one unfinished record plus a
+// block. Split bytes at LF before decoding so UTF-8 may span block boundaries.
+async function* recentLogLines(filePath: string): AsyncGenerator<string> {
+  let handle;
+  try {
+    handle = await fs.open(filePath, "r");
+  } catch (error: any) {
+    if (error?.code === "ENOENT") return;
+    throw error;
+  }
+  try {
+    let end = (await handle.stat()).size;
+    let fragments: Buffer[] = [];
+    while (end > 0) {
+      const start = Math.max(0, end - 64 * 1024);
+      const block = Buffer.allocUnsafe(end - start);
+      let filled = 0;
+      while (filled < block.length) {
+        const { bytesRead } = await handle.read(block, filled, block.length - filled, start + filled);
+        if (bytesRead === 0) throw new Error("Outcome log was truncated during replay");
+        filled += bytesRead;
       }
-    })
-    .filter((x): x is OutcomeRecord => Boolean(x));
+      let right = block.length;
+      while (right > 0) {
+        const lf = block.lastIndexOf(10, right - 1);
+        const prefix = block.subarray(lf + 1, right);
+        if (lf < 0) {
+          fragments.push(prefix);
+          break;
+        }
+        if (fragments.length) {
+          fragments.push(prefix);
+          yield Buffer.concat(fragments.reverse()).toString("utf8");
+          fragments = [];
+        } else if (prefix.length) {
+          yield prefix.toString("utf8");
+        }
+        right = lf;
+      }
+      end = start;
+    }
+    if (fragments.length) yield Buffer.concat(fragments.reverse()).toString("utf8");
+  } finally {
+    await handle.close();
+  }
+}
 
-  // Sanitize again on read for defense in depth
-  return parsed.map(o => sanitizeOutcome(o, config));
+export async function loadOutcomes(config: Config, limit = 100, workspace?: string, sessionId?: string): Promise<OutcomeRecord[]> {
+  const targetPath = await resolveOutcomeLogPath(workspace);
+  const matches: OutcomeRecord[] = [];
+  for await (const line of recentLogLines(targetPath)) {
+    let value;
+    try { value = JSON.parse(line); } catch { continue; }
+    if (sessionId !== undefined && value?.sessionId !== sessionId) continue;
+    const parsed = OutcomeRecordSchema.safeParse(value);
+    if (!parsed.success) continue;
+    matches.push(sanitizeOutcome(parsed.data, config));
+    if (limit > 0 && matches.length >= limit) break;
+  }
+  return matches.reverse();
 }
 
 // --- Feedback Application (Safe) ---
