@@ -30,7 +30,7 @@ import {
 import { withLock } from "../lock.js";
 import { formatCheckStatusBadge, formatSafetyBadge, icon, iconPrefix } from "../output.js";
 import { findBulletConflicts } from "../curate.js";
-import { createEmptyPlaybook, getRetiredPlaybookArchiveCounts, loadMergedPlaybook, loadPlaybook, savePlaybook } from "../playbook.js";
+import { createEmptyPlaybook, getRetiredPlaybookArchiveCounts, loadMergedPlaybookWithSources, loadPlaybook, savePlaybook } from "../playbook.js";
 import { isCmSubprocessTranscriptPath } from "../subprocess-tag.js";
 import { GUARD_SCRIPT_NAME, type GuardScope, inspectGuardHooks, resolveUserClaudeDir } from "./guard.js";
 import { getAutoReflectStatus, HOOK_AGENTS, type HookAgent } from "./hook.js";
@@ -42,7 +42,7 @@ import {
   warmupEmbeddings,
 } from "../semantic.js";
 import { loadTraumas } from "../trauma.js";
-import { type Config, ErrorCode, type Playbook, type PlaybookBullet } from "../types.js";
+import { type Config, ErrorCode, type Playbook } from "../types.js";
 import {
   atomicWrite,
   checkAbort,
@@ -1131,18 +1131,19 @@ export async function computeGuardChecks(projectDir: string): Promise<HealthChec
 export async function computeMemoryQualityChecks(config: Config): Promise<HealthCheck[]> {
   const checks: HealthCheck[] = [];
   const cli = getCliName();
-  let bullets: PlaybookBullet[] = [];
+  let sources: Awaited<ReturnType<typeof loadMergedPlaybookWithSources>>;
   try {
-    bullets = (await loadMergedPlaybook(config)).bullets;
+    sources = await loadMergedPlaybookWithSources(config);
   } catch {
     // Playbook problems are reported by the Playbook checks above.
     return checks;
   }
+  const bullets = sources.playbook.bullets;
   const active = bullets.filter(
     (b) => !b.deprecated && b.maturity !== "deprecated" && b.state !== "retired",
   );
 
-  const conflicts = findBulletConflicts(active);
+  const conflicts = findBulletConflicts(active, sources);
   checks.push({
     category: "Memory Quality",
     item: "Conflicting rules",

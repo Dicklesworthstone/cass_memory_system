@@ -15,7 +15,6 @@ import {
 import { analyzeScoreDistribution, getEffectiveScore, isStale } from "../scoring.js";
 import { type Config, type CurationResult, ErrorCode, type PlaybookBullet } from "../types.js";
 import {
-  expandPath,
   extractKeywords,
   getVersion,
   log,
@@ -705,15 +704,14 @@ async function handleToolCall(name: string, args: any): Promise<any> {
         allowUndefined: true,
       });
       if (!workspace.ok) throw new Error(workspace.message);
-      const config = await loadConfig();
-      const { playbook } = await loadMergedPlaybookWithSources(
-        config,
-        workspace.value ? { cwd: expandPath(workspace.value) } : {},
+      const effectiveWorkspace = resolveWorkspaceFilter(workspace.value);
+      const config = await loadConfig({}, { cwd: effectiveWorkspace });
+      const sources = await loadMergedPlaybookWithSources(config, { cwd: effectiveWorkspace });
+      const bullets = getActiveBullets(sources.playbook).filter(
+        (b) => (!category.value || b.category === category.value) &&
+          (!workspace.value || bulletAppliesToWorkspace(b, effectiveWorkspace, sources)),
       );
-      const bullets = getActiveBullets(playbook).filter(
-        (b) => !category.value || b.category === category.value,
-      );
-      const conflicts = findBulletConflicts(bullets);
+      const conflicts = findBulletConflicts(bullets, sources);
       return { bulletsChecked: bullets.length, count: conflicts.length, conflicts };
     }
     case "cm_feedback": {

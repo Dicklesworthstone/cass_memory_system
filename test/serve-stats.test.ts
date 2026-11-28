@@ -1102,6 +1102,30 @@ describe("serve: cm_why and cm_conflicts tools", () => {
     });
   });
 
+  test("cm_conflicts checks portable rules in the requested project and excludes a sibling's rules", async () => {
+    await withTempCassHome(async (env) => {
+      await withTempGitRepo(async (workspace) => {
+        const global = createTestBullet({ id: "b-global", content: "Always commit generated lockfiles" });
+        const foreign = createTestBullet({
+          id: "b-sibling", scope: "workspace", workspace: workspace + "-sibling", content: global.content,
+        });
+        const portable = createTestBullet({
+          id: "b-portable", scope: "workspace", content: "Never commit generated lockfiles",
+        });
+        writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([global, foreign])));
+        mkdirSync(path.join(workspace, ".cass"), { recursive: true });
+        writeFileSync(path.join(workspace, ".cass", "playbook.yaml"), yaml.stringify(createTestPlaybook([portable])));
+
+        const response = await call("cm_conflicts", { workspace });
+        const result = parseToolResult<any>((response as any).result);
+        expect(result.bulletsChecked).toBe(2);
+        expect(result.count).toBe(1);
+        const [pair] = result.conflicts;
+        expect([pair.a.id, pair.b.id].sort()).toEqual(["b-global", "b-portable"]);
+      });
+    });
+  });
+
   test("cm_conflicts excludes compatible conditional requirements", async () => {
     await withTempCassHome(async (env) => {
       writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([

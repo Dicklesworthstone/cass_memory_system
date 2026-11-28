@@ -36,6 +36,7 @@ import {
   findBullet,
   getActiveBullets,
   loadMergedPlaybook,
+  loadMergedPlaybookWithSources,
   loadPlaybook,
   mergeImportedBullet,
   recoverTrustedPlaybookLimits,
@@ -1811,9 +1812,11 @@ async function handleConflicts(
   startedAtMs: number,
 ): Promise<void> {
   const cli = getCliName();
+  let sources: Awaited<ReturnType<typeof loadMergedPlaybookWithSources>>;
   let bullets: PlaybookBullet[];
   try {
-    bullets = getActiveBullets(await loadMergedPlaybook(config));
+    sources = await loadMergedPlaybookWithSources(config);
+    bullets = getActiveBullets(sources.playbook);
   } catch (err: any) {
     reportError(err instanceof Error ? err : String(err), {
       code: ErrorCode.PLAYBOOK_CORRUPT,
@@ -1839,7 +1842,7 @@ async function handleConflicts(
     };
   };
 
-  const conflicts = findBulletConflicts(bullets).map((p) => {
+  const conflicts = findBulletConflicts(bullets, sources).map((p) => {
     const a = describe(p.a.id);
     const b = describe(p.b.id);
     // Suggest keeping the better-supported rule; pinned always wins. No suggestion on a tie.

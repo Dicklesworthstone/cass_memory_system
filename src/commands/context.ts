@@ -14,7 +14,7 @@ import {
   iconPrefix,
   wrapText,
 } from "../output.js";
-import { getActiveBullets, groupRulesAndPitfalls, isAntiPattern, loadMergedPlaybookWithSources } from "../playbook.js";
+import { getActiveBullets, groupRulesAndPitfalls, isAntiPattern, loadMergedPlaybookWithSources, type MergedPlaybookWithSources, ruleWorkspace } from "../playbook.js";
 import { createProgress, type ProgressReporter } from "../progress.js";
 import { sanitize } from "../sanitize.js";
 import { getEffectiveScore, getFeedbackMultiplier } from "../scoring.js";
@@ -115,19 +115,11 @@ export function resolveWorkspaceFilter(workspace?: string): string | undefined {
 export function bulletAppliesToWorkspace(
   bullet: PlaybookBullet,
   effectiveWorkspace: string | undefined,
-  repo: { repoRoot: string | null; repoBulletIds: Set<string> } = {
-    repoRoot: null,
-    repoBulletIds: new Set(),
-  },
+  repo?: Pick<MergedPlaybookWithSources, "repoRoot" | "repoBulletIds">,
 ): boolean {
   if (bullet.scope !== "workspace") return true;
   if (!effectiveWorkspace) return false;
-  const scopeDir =
-    bullet.workspace && bullet.workspace.trim() !== ""
-      ? bullet.workspace
-      : repo.repoRoot && repo.repoBulletIds.has(bullet.id)
-        ? repo.repoRoot
-        : undefined;
+  const scopeDir = ruleWorkspace(bullet, repo);
   if (!scopeDir) return false;
   return workspaceMatches(scopeDir, effectiveWorkspace);
 }
@@ -318,8 +310,11 @@ export function selectContextBullets(
  * Contradicting pairs among the bullets being returned together, so an agent
  * is told when it is handed opposing advice instead of silently picking one.
  */
-export function conflictsAmong(bullets: ScoredBullet[]): NonNullable<ContextResult["conflicts"]> {
-  return findBulletConflicts(bullets).map((p) => ({ ids: [p.a.id, p.b.id], reason: p.reason }));
+export function conflictsAmong(
+  bullets: ScoredBullet[],
+  sources?: MergedPlaybookWithSources,
+): NonNullable<ContextResult["conflicts"]> {
+  return findBulletConflicts(bullets, sources).map((p) => ({ ids: [p.a.id, p.b.id], reason: p.reason }));
 }
 
 function conflictWarning(c: { ids: string[]; reason: string }): string {
@@ -757,7 +752,7 @@ export async function generateContextResult(
   const warnings: string[] = [];
   const historyWarnings = checkDeprecatedPatterns(cassHits, playbook.deprecatedPatterns);
   warnings.push(...historyWarnings);
-  const conflicts = conflictsAmong(topBullets);
+  const conflicts = conflictsAmong(topBullets, sources);
   warnings.push(...conflicts.map(conflictWarning));
 
   for (const pattern of playbook.deprecatedPatterns) {
@@ -904,7 +899,7 @@ export async function contextWithoutCass(
     const { rules, antiPatterns } = groupRulesAndPitfalls(topBullets);
 
     const warnings: string[] = ["Context generated without historical data (cass unavailable)"];
-    const conflicts = conflictsAmong(topBullets);
+    const conflicts = conflictsAmong(topBullets, sources);
     warnings.push(...conflicts.map(conflictWarning));
     for (const pattern of playbook.deprecatedPatterns) {
       // Use safeDeprecatedPatternMatcher for ReDoS-safe regex matching

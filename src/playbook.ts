@@ -1198,6 +1198,16 @@ export interface MergedPlaybookWithSources {
   repoBulletIds: Set<string>;
 }
 
+/** Resolve a portable workspace rule using the playbook it came from. */
+export function ruleWorkspace(
+  bullet: PlaybookBullet,
+  sources?: Pick<MergedPlaybookWithSources, "repoRoot" | "repoBulletIds">,
+): string | undefined {
+  if (bullet.scope !== "workspace") return undefined;
+  if (bullet.workspace?.trim()) return bullet.workspace;
+  return sources?.repoBulletIds.has(bullet.id) ? sources.repoRoot ?? undefined : undefined;
+}
+
 export async function loadMergedPlaybook(
   config: Config,
   options: { cwd?: string } = {},

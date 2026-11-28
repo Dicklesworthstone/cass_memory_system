@@ -1,5 +1,5 @@
 import path from "node:path";
-import { addBullet, deprecateBullet, findBullet } from "./playbook.js";
+import { addBullet, deprecateBullet, findBullet, type MergedPlaybookWithSources, ruleWorkspace } from "./playbook.js";
 import { checkForDemotion, checkForPromotion, getDecayedCounts } from "./scoring.js";
 import { cosineSimilarity, type SemanticDedupIndex } from "./semantic.js";
 import type {
@@ -652,10 +652,16 @@ export interface BulletConflictPair {
  * avoids all-pairs topic scans on large, mostly compatible playbooks. Dense
  * genuinely conflicting groups still require work proportional to the output.
  */
-export function findBulletConflicts(bullets: PlaybookBullet[]): BulletConflictPair[] {
+export function findBulletConflicts(
+  bullets: PlaybookBullet[],
+  sources?: Pick<MergedPlaybookWithSources, "repoRoot" | "repoBulletIds">,
+): BulletConflictPair[] {
   const active = bullets
     .filter((b) => !(b.deprecated || b.maturity === "deprecated" || b.state === "retired"))
-    .map(computeConflictMeta);
+    .map((bullet) => {
+      const workspace = ruleWorkspace(bullet, sources);
+      return computeConflictMeta(workspace && workspace !== bullet.workspace ? { ...bullet, workspace } : bullet);
+    });
   const pairs: BulletConflictPair[] = [];
   const scopesOverlap = createScopeMatcher();
   const index = new Map<string, { positive: Set<number>; negative: Set<number> }>();
