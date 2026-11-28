@@ -1641,6 +1641,8 @@ export async function extractDiary<T>(
   );
 }
 
+export const REFLECTOR_PLAYBOOK_CHARS = 20_000;
+
 /**
  * One reflection pass over a session diary. `earlierProposals` holds the rule
  * texts that earlier passes over the same session already proposed. Later
@@ -1704,7 +1706,7 @@ ${truncateForContext(earlier.map((text) => `- ${text}`).join("\n"), { maxChars: 
 </earlier_passes>
 `;
 
-  const safeExistingBullets = truncateForContext(existingBullets, { maxChars: 20000 });
+  const safeExistingBullets = truncateForContext(existingBullets, { maxChars: REFLECTOR_PLAYBOOK_CHARS });
   const safeCassHistory = truncateForContext(cassHistory, { maxChars: 20000 });
 
   const prompt = fillPrompt(PROMPTS.reflector, {

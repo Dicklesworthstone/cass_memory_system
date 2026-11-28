@@ -51,6 +51,37 @@ function captureConsole() {
 describe("reflectOnSession", () => {
   const config = createTestConfig();
 
+  test("a large playbook exposes cited and relevant rules from its middle as complete entries", async () => {
+    const bullets = Array.from({ length: 300 }, (_, i) => createTestBullet({
+      id: `b-archive${i}`, category: "publishing",
+      content: `Archive approved press releases in the document store before final publication for team ${i}.`,
+    }));
+    const cited = createTestBullet({ id: "b-legacy123", category: "publishing", content: "Keep an opaque token for each batch." });
+    const relevant = createTestBullet({
+      id: "b-migrate456", category: "publishing", content: "Verify the SQLite WAL checkpoint before migration.",
+      scope: "workspace", workspace: "/repo/db",
+    });
+    const tooLong = createTestBullet({ id: "b-long123", category: "publishing", content: "SQLite ".repeat(3500) });
+    bullets.splice(150, 0, tooLong, relevant, cited);
+    const diary = createTestDiary({ challenges: ["b-legacy123"], keyLearnings: ["SQLite WAL checkpoint migration"] });
+    const prompts: string[] = [];
+    await reflectOnSession(diary, createTestPlaybook(bullets), config, {
+      generateObject: async <T>(options: any) => {
+        prompts.push(options.prompt);
+        return { object: { deltas: [] } as T };
+      },
+    });
+    expect(prompts).toHaveLength(1);
+    const rules = prompts[0]!.split("<existing_playbook>\n")[1]!.split("\n</existing_playbook>")[0]!;
+    expect(rules.length).toBeLessThanOrEqual(20_000);
+    expect(rules).toContain(`[${cited.id}] ○ ${cited.content}`);
+    expect(rules).toContain(`[${relevant.id}] ○ ${relevant.content} (0+ / 0-; scope=workspace:/repo/db)`);
+    expect(rules).not.toContain(tooLong.id);
+    const entries = rules.split("\n").filter(line => line.startsWith("- ["));
+    expect(entries.length).toBeLessThan(bullets.length);
+    expect(entries.every(line => line.endsWith(")"))).toBe(true);
+  });
+
   test("feedback always records the actual session instead of model-supplied provenance", async () => {
     const diary = createTestDiary({ sessionPath: "/sessions/actual-beta.jsonl" });
     await withLlmShim({ reflector: { deltas: [

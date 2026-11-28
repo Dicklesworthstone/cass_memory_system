@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { type LLMIO, resolveEffectiveLLMConfig, runReflector, usesJsonModeFallback } from "./llm.js";
+import { type LLMIO, REFLECTOR_PLAYBOOK_CHARS, resolveEffectiveLLMConfig, runReflector, usesJsonModeFallback } from "./llm.js";
+import { extractRuleIdsFromTranscript } from "./outcome.js";
 import {
   BulletKindEnum,
   BulletScopeEnum,
@@ -13,41 +14,60 @@ import {
   type PlaybookBullet,
   type PlaybookDelta,
 } from "./types.js";
-import { hashContent, log, now } from "./utils.js";
+import { extractKeywords, hashContent, log, now, scoreLexicalRelevance } from "./utils.js";
 import { ruleScopeKey } from "./workspace.js";
 
 // --- Helper: Summarize Playbook for Prompt ---
 
-export function formatBulletsForPrompt(bullets: PlaybookBullet[]): string {
+export function formatBulletsForPrompt(bullets: PlaybookBullet[], diary?: DiaryEntry): string {
   if (bullets.length === 0) return "(Playbook is empty)";
 
-  // Group by category
-  const byCategory: Record<string, PlaybookBullet[]> = {};
-  for (const b of bullets) {
-    const cat = b.category || "uncategorized";
-    if (!byCategory[cat]) byCategory[cat] = [];
-    byCategory[cat].push(b);
-  }
+  const rows = bullets.map((bullet, index) => {
+    const icon = bullet.maturity === "proven" ? "★" : bullet.maturity === "established" ? "●" : "○";
+    const selector = bullet.scope === "workspace" ? bullet.workspace : bullet.scopeKey;
+    const scope = `${bullet.scope}${selector ? `:${selector}` : ""}`;
+    const header = `### ${bullet.category || "uncategorized"}\n`;
+    const line = `- [${bullet.id}] ${icon} ${bullet.content} (${bullet.helpfulCount}+ / ${bullet.harmfulCount}-; scope=${scope})\n`;
+    return { bullet, index, header, line };
+  });
+  const headers = new Set(rows.map(row => row.header));
+  const fullLength = rows.reduce((n, row) => n + row.line.length, 0)
+    + [...headers].reduce((n, header) => n + header.length + 1, 0);
+  const partial = fullLength > REFLECTOR_PLAYBOOK_CHARS;
+  const note = partial ? "(Selected rules from a larger playbook.)\n\n" : "";
+  let remaining = REFLECTOR_PLAYBOOK_CHARS - note.length;
+  let candidates = rows;
 
-  const iconFor = (maturity?: PlaybookBullet["maturity"]) => {
-    if (maturity === "proven") return "★";
-    if (maturity === "established") return "●";
-    return "○";
-  };
-
-  let output = "";
-  for (const [cat, group] of Object.entries(byCategory)) {
-    output += `### ${cat}\n`;
-    for (const b of group) {
-      const maturity = iconFor(b.maturity);
-      const selector = b.scope === "workspace" ? b.workspace : b.scopeKey;
-      const scope = `${b.scope}${selector ? `:${selector}` : ""}`;
-      // Format: [id] Content (stats)
-      output += `- [${b.id}] ${maturity} ${b.content} (${b.helpfulCount}+ / ${b.harmfulCount}-; scope=${scope})\n`;
+  if (partial) {
+    // Keep complete rules, including scope and ID. A head/tail slice can
+    // hide every relevant rule in the middle or split a directive in half.
+    candidates = rows.filter(row => row.header.length + 1 + row.line.length <= remaining);
+    if (diary) {
+      const query = [...diary.keyLearnings, ...diary.decisions, ...diary.challenges,
+        ...diary.preferences, ...diary.accomplishments, ...diary.tags, ...diary.searchAnchors].join(" ");
+      const mentioned = new Set(extractRuleIdsFromTranscript(query));
+      // Rank occurrences independently, including legacy entries that share an ID.
+      const scores = scoreLexicalRelevance(candidates.map(({ bullet, index }) => ({
+        id: String(index), content: bullet.content, tags: [bullet.category, ...bullet.tags],
+      })), extractKeywords(query));
+      candidates.sort((a, b) =>
+        Number(mentioned.has(b.bullet.id.toLowerCase())) - Number(mentioned.has(a.bullet.id.toLowerCase()))
+        || (scores.get(String(b.index)) ?? 0) - (scores.get(String(a.index)) ?? 0)
+        || a.index - b.index);
     }
-    output += "\n";
   }
-  return output;
+
+  const groups = new Map<string, string[]>();
+  for (const { header, line } of candidates) {
+    const group = groups.get(header);
+    const cost = line.length + (group ? 0 : header.length + 1);
+    if (cost > remaining) continue;
+    remaining -= cost;
+    if (group) group.push(line);
+    else groups.set(header, [line]);
+  }
+  if (groups.size === 0) return "(Playbook contains rules, but none fit in the reflection prompt.)";
+  return note + [...groups].map(([header, lines]) => header + lines.join("") + "\n").join("");
 }
 
 // --- Helper: Summarize Diary for Prompt ---
@@ -471,7 +491,7 @@ export async function reflectOnSession(
       : ReflectorOutputSchema;
 
   let failure: string | undefined;
-  const existingBullets = formatBulletsForPrompt(playbook.bullets);
+  const existingBullets = formatBulletsForPrompt(playbook.bullets, diary);
   const cassHistory = await getCassHistoryForDiary(diary, config);
 
   const maxIterations = config.maxReflectorIterations ?? 3;
