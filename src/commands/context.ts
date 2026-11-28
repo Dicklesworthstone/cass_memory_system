@@ -271,7 +271,7 @@ export function selectContextBullets(
   options: ContextSelectionOptions,
 ): { selected: ScoredBullet[]; stats: ContextSelectionStats } {
   const maxBullets =
-    Number.isFinite(options.maxBullets) && options.maxBullets > 0 ? options.maxBullets : 10;
+    Number.isFinite(options.maxBullets) && options.maxBullets >= 0 ? options.maxBullets : 10;
   const tokenBudget =
     Number.isFinite(options.tokenBudget) && options.tokenBudget > 0 ? options.tokenBudget : 0;
   const minRelevance = Number.isFinite(options.minRelevance) ? options.minRelevance : 0;
@@ -340,7 +340,7 @@ export function buildContextResult(
 ): ContextResult {
   // Apply size limits
   const maxBullets =
-    Number.isFinite(limits.maxBullets) && limits.maxBullets > 0 ? limits.maxBullets : 10;
+    Number.isFinite(limits.maxBullets) && limits.maxBullets >= 0 ? limits.maxBullets : 10;
   const maxHistory =
     Number.isFinite(limits.maxHistory) && limits.maxHistory >= 0 ? limits.maxHistory : 10;
 
@@ -640,7 +640,7 @@ function sortScoredBullets(scored: ScoredBullet[]): ScoredBullet[] {
   });
 }
 
-function parseContextFilters(flags: ContextFlags): NamedScopeFilters & Pick<ContextFlags, "minScore"> {
+export function parseContextFilters(flags: ContextFlags): NamedScopeFilters & Pick<ContextFlags, "minScore"> {
   if (flags.minScore !== undefined &&
       (!Number.isFinite(flags.minScore) || flags.minScore < 0 || flags.minScore > 10)) {
     throw new Error("--min-score must be a finite number between 0 and 10.");
@@ -691,8 +691,9 @@ export async function generateContextResult(
     bulletAppliesToWorkspace(b, effectiveWorkspace, sources) && bulletAppliesToNamedScopes(b, filters),
   );
 
+  const selectionOptions = contextSelectionOptions(config, flags);
   const scoringMeta: ScoreBulletsMeta = { semanticMode: "keyword" };
-  const scoredBullets = await scoreBulletsEnhanced(activeBullets, task, keywords, config, {
+  const scoredBullets = selectionOptions.maxBullets === 0 ? [] : await scoreBulletsEnhanced(activeBullets, task, keywords, config, {
     json: flags.json,
     meta: scoringMeta,
     onSemanticProgress: options.onProgress
@@ -710,11 +711,14 @@ export async function generateContextResult(
       : undefined,
   });
 
-  const selectionOptions = contextSelectionOptions(config, flags);
   const { selected: topBullets, stats: selectionStats } = selectContextBullets(
     scoredBullets,
     selectionOptions,
   );
+  if (selectionOptions.maxBullets === 0) {
+    selectionStats.candidates = activeBullets.length;
+    selectionStats.droppedByLimit = activeBullets.length;
+  }
 
   const rules = topBullets.filter((b) => !b.isNegative && b.kind !== "anti_pattern");
   const antiPatterns = topBullets.filter((b) => b.isNegative || b.kind === "anti_pattern");
@@ -1013,7 +1017,7 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
     // Non-blocking
   }
 
-  const limitCheck = validatePositiveInt(flags.limit, "limit", { min: 1, allowUndefined: true });
+  const limitCheck = validatePositiveInt(flags.limit, "limit", { min: 0, allowUndefined: true });
   if (!limitCheck.ok) {
     reportError(limitCheck.message, {
       code: ErrorCode.INVALID_INPUT,
@@ -1027,7 +1031,7 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
     return;
   }
 
-  const topCheck = validatePositiveInt(flags.top, "top", { min: 1, allowUndefined: true });
+  const topCheck = validatePositiveInt(flags.top, "top", { min: 0, allowUndefined: true });
   if (!topCheck.ok) {
     reportError(topCheck.message, {
       code: ErrorCode.INVALID_INPUT,

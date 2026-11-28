@@ -116,7 +116,7 @@ export function createProgram(argv: string[] = process.argv): Command {
     .option("--language <name>", "Match this exact scopeKey for language-scoped rules")
     .option("--framework <name>", "Match this exact scopeKey for framework-scoped rules")
     .option("--task-type <name>", "Match this exact scopeKey for task-scoped rules")
-    .option("--limit <n>", "Number of rules to show", toInt)
+    .option("--limit <n>", "Number of rules to show (0 skips rule scoring)", toInt)
     .option("--top <n>", "DEPRECATED: use --limit", toInt)
     .option("--min-score <n>", "Minimum rule relevance from 0 to 10 (overrides minRelevanceScore)", toFloat)
     .option(

@@ -116,19 +116,17 @@ describe("contextCommand input validation", () => {
     });
   });
 
-  test("rejects invalid limit (zero)", async () => {
+  test("zero rule limit skips ranking even when semantic search is enabled", async () => {
     await withTempCassHome(async (env) => {
-      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
-
-      const capture = captureConsole();
-      try {
-        await contextCommand("fix bug", { limit: 0, json: true });
-        const output = capture.getOutput();
-        expect(output).toContain("error");
-        expect(output).toContain("limit");
-      } finally {
-        capture.restore();
-      }
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createTestBullet({ id: "b-migration", content: "Review the migration" }),
+      ])));
+      writeFileSync(env.configPath, JSON.stringify({ semanticSearchEnabled: true }));
+      const { result } = await generateContextResult("Review the migration", { limit: 0, history: 0 });
+      expect(result.relevantBullets).toEqual([]);
+      expect(result.antiPatterns).toEqual([]);
+      expect(result.retrieval).toMatchObject({ candidates: 1, droppedByLimit: 1, returned: 0 });
+      expect(result.semanticError).toBeUndefined();
     });
   });
 

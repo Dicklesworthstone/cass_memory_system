@@ -28,6 +28,7 @@ import {
   bulletAppliesToNamedScopes,
   bulletAppliesToWorkspace,
   generateContextResult,
+  parseContextFilters,
   parseNamedScopeFilters,
   resolveWorkspaceFilter,
 } from "./context.js";
@@ -325,8 +326,9 @@ const TOOL_DEFS = [
         language: { type: "string", description: "Exact scopeKey for language-scoped rules; omit to leave this scope open" },
         framework: { type: "string", description: "Exact scopeKey for framework-scoped rules; omit to leave this scope open" },
         taskType: { type: "string", description: "Exact scopeKey for task-scoped rules; omit to leave this scope open" },
-        limit: { type: "integer", minimum: 1, description: "Max rules to return" },
-        top: { type: "integer", minimum: 1, description: "DEPRECATED: use limit" },
+        limit: { type: "integer", minimum: 0, description: "Max rules to return; 0 skips rule scoring" },
+        top: { type: "integer", minimum: 0, description: "DEPRECATED: use limit" },
+        minScore: { type: "number", minimum: 0, maximum: 10, description: "Minimum task relevance for a rule" },
         history: {
           type: "integer",
           minimum: 0,
@@ -601,9 +603,9 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       assertArgs(args, { task: "string" });
       const taskCheck = validateNonEmptyString(args?.task, "task", { trim: true });
       if (!taskCheck.ok) throw new Error(taskCheck.message);
-      const limit = validatePositiveInt(args?.limit, "limit", { min: 1, allowUndefined: true });
+      const limit = validatePositiveInt(args?.limit, "limit", { min: 0, allowUndefined: true });
       if (!limit.ok) throw new Error(limit.message);
-      const top = validatePositiveInt(args?.top, "top", { min: 1, allowUndefined: true });
+      const top = validatePositiveInt(args?.top, "top", { min: 0, allowUndefined: true });
       if (!top.ok) throw new Error(top.message);
       const history = validatePositiveInt(args?.history, "history", {
         min: 0,
@@ -625,10 +627,10 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       // cm_context fans out to cass history — gate it under the admission limiter.
       // history: 0 never reaches cass, so a rules-only call does not queue
       // behind history searches.
-      const namedScopes = parseNamedScopeFilters(args);
+      const filters = parseContextFilters(args);
       const computeContext = () =>
         generateContextResult(taskCheck.value, {
-          ...namedScopes,
+          ...filters,
           limit: limit.value ?? top.value,
           history: history.value,
           days: days.value,

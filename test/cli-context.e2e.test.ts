@@ -96,6 +96,27 @@ function createTestBullet(
 }
 
 describe("E2E: CLI context command", () => {
+  it("returns session history without rule scoring with a zero limit or its top alias", async () => {
+    await withTempCassHome(async (env) => {
+      const cassPath = await makeCassStub(env.home, { exitCode: 0 });
+      await writeFile(env.configPath, JSON.stringify({ cassPath, semanticSearchEnabled: true }));
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createTestBullet({ id: "matching", content: "Migration" }),
+      ])));
+      for (const limit of ["--limit", "--top"]) {
+        const result = Bun.spawnSync([
+          process.execPath, fileURLToPath(new URL("../src/cm.ts", import.meta.url)),
+          "context", "Migration", "--json", limit, "0",
+        ], { cwd: env.home, env: { ...process.env, HOME: env.home, CASS_PATH: cassPath } });
+        expect(result.exitCode).toBe(0);
+        const context = JSON.parse(result.stdout.toString()).data;
+        expect(context.relevantBullets).toEqual([]);
+        expect(context.retrieval.droppedByLimit).toBe(1);
+        expect(context.historySnippets[0].snippet).toBe("hello");
+      }
+    });
+  });
+
   it("retrieves an unspaced Chinese rule and requests matching history in keyword mode", async () => {
     await withTempCassHome(async (env) => {
       await writeFile(env.configPath, JSON.stringify(createTestConfig({

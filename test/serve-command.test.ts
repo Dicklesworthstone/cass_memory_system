@@ -938,6 +938,27 @@ describe("tool call validation", () => {
     }, "serve-context-limit-validation");
   });
 
+  it("cm_context honors explicit rule limits and relevance floors", async () => {
+    await withTempCassHome(async (env) => {
+      await writeFile(env.configPath, JSON.stringify({
+        semanticSearchEnabled: false, minRelativeRelevance: 0, minRelevanceScore: 0,
+      }));
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createTestBullet({ id: "matching", content: "Migration" }),
+        createTestBullet({ id: "unrelated", content: "Containers" }),
+      ])));
+      const call = (limits: Record<string, unknown>) => routeRequest({
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "cm_context", arguments: { task: "Migration", history: 0, ...limits } },
+      });
+      const filtered = await call({ minScore: 0.5 });
+      expect("result" in filtered && unwrapToolResult(filtered.result).relevantBullets.map((b: any) => b.id)).toEqual(["matching"]);
+      const empty = await call({ limit: 0 });
+      expect("result" in empty && unwrapToolResult(empty.result).relevantBullets).toEqual([]);
+      expect("error" in await call({ minScore: "3" })).toBe(true);
+    });
+  });
+
   it("cm_context validates top parameter (deprecated)", async () => {
     await withTempCassHome(async () => {
       const response = await routeRequest({
