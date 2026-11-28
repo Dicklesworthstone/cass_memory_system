@@ -15,6 +15,7 @@ import path from "node:path";
 import yaml from "yaml";
 
 import { statsCommand } from "../src/commands/stats.js";
+import { resetSemanticResolutionCache, semanticReadinessProbes } from "../src/semantic.js";
 import { createTestLogger, type TestLogger } from "./helpers/logger.js";
 
 // --- Test Infrastructure ---
@@ -488,6 +489,95 @@ describe("E2E: CLI stats command", () => {
   });
 
   describe("Merge Candidates", () => {
+    it.each([
+      ["empty", 0, false],
+      ["single-rule", 1, false],
+      ["inactive-only", 0, true],
+      ["single active rule with inactive extras", 1, true],
+    ] as const)("does not probe or load local embeddings for a %s playbook", async (_name, activeCount, includeInactive) => {
+      const bullets: Array<ReturnType<typeof createTestBullet> & { deprecated?: boolean }> =
+        activeCount === 1 ? [createTestBullet({ id: "active-only" })] : [];
+      if (includeInactive) bullets.push(
+        createTestBullet({ id: "retired", state: "retired" }),
+        createTestBullet({ id: "deprecated-maturity", maturity: "deprecated" }),
+        { ...createTestBullet({ id: "deprecated-flag" }), deprecated: true },
+      );
+      const { home } = await setupTestEnvironment(bullets);
+      const originalHome = process.env.HOME;
+      const originalProbe = semanticReadinessProbes.xenova;
+      let probes = 0;
+      semanticReadinessProbes.xenova = async () => { probes++; return false; };
+      resetSemanticResolutionCache();
+      const capture = captureConsole();
+      try {
+        process.env.HOME = home;
+        await statsCommand({ json: true });
+        const stats = JSON.parse(capture.logs.join("\n")).data;
+        expect(probes).toBe(0);
+        expect(stats.total).toBe(bullets.length);
+        expect(stats.topPerformers).toHaveLength(activeCount);
+        expect(stats.mergeCandidates).toEqual([]);
+        expect(stats.semanticMergeCandidates).toEqual([]);
+      } finally {
+        capture.restore();
+        process.env.HOME = originalHome;
+        semanticReadinessProbes.xenova = originalProbe;
+        resetSemanticResolutionCache();
+      }
+    });
+
+    it("still probes and finds semantic pairs when multiple active rules exist", async () => {
+      const first = "Validate tokens before accepting requests.";
+      const second = "Check credentials before allowing access.";
+      const unrelated = "Compress release archives with zstd.";
+      let probes = 0;
+      const embedded: string[] = [];
+      const server = Bun.serve({
+        hostname: "127.0.0.1", port: 0,
+        fetch: async (request) => {
+          if (new URL(request.url).pathname === "/api/tags") {
+            probes++;
+            return Response.json({ models: [{ name: "stats-fixture:latest" }] });
+          }
+          if (new URL(request.url).pathname === "/api/embed") {
+            const { input } = await request.json() as { input: string | string[] };
+            const texts = Array.isArray(input) ? input : [input];
+            embedded.push(...texts);
+            return Response.json({ embeddings: texts.map(text => text === unrelated ? [0, 1] : [1, 0]) });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const originalHome = process.env.HOME;
+      const capture = captureConsole();
+      resetSemanticResolutionCache();
+      try {
+        const { home, cassMemoryDir } = await setupTestEnvironment([
+          createTestBullet({ id: "near-a", content: first }),
+          createTestBullet({ id: "near-b", content: second }),
+          createTestBullet({ id: "unrelated", content: unrelated }),
+          createTestBullet({ id: "retired", content: first, state: "retired" }),
+        ]);
+        await writeFile(path.join(cassMemoryDir, "config.json"), JSON.stringify({
+          schema_version: 1, embeddingBackend: "ollama", embeddingModel: "stats-fixture",
+          ollamaBaseUrl: `http://127.0.0.1:${server.port}`,
+        }));
+        process.env.HOME = home;
+        await statsCommand({ json: true });
+        const stats = JSON.parse(capture.logs.join("\n")).data;
+        expect(probes).toBe(1);
+        expect(embedded.sort()).toEqual([first, second, unrelated].sort());
+        expect(stats.total).toBe(4);
+        expect(stats.topPerformers).toHaveLength(3);
+        expect(stats.semanticMergeCandidates).toEqual([{ a: "near-a", b: "near-b", similarity: 1 }]);
+      } finally {
+        capture.restore();
+        process.env.HOME = originalHome;
+        resetSemanticResolutionCache();
+        server.stop(true);
+      }
+    });
+
     it("identifies similar bullets as merge candidates", async () => {
       const { home } = await setupTestEnvironment([
         createTestBullet({

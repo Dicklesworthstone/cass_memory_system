@@ -85,9 +85,11 @@ export async function statsCommand(options: {
   const mergeCandidates = findMergeCandidates([...activeBullets].reverse(), 0.8, 10);
 
   let semanticMergeCandidates: Array<{ a: string; b: string; similarity: number }> = [];
+  // A pair needs two active rules. Readiness itself can import the local
+  // model runtime, so skip that work when no semantic pair is possible.
   // Unset `semanticSearchEnabled` means "automatic" (#75); the resolver also
   // folds in the embeddingModel: "none" opt-out.
-  if ((await resolveSemanticEnabled(config)).enabled) {
+  if (activeBullets.length > 1 && (await resolveSemanticEnabled(config)).enabled) {
     try {
       const dupes = await findSemanticDuplicates(activeBullets, 0.85, {
         model: config.embeddingModel,
