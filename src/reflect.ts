@@ -537,12 +537,18 @@ export async function reflectOnSession(
 
       allDeltas.push(...uniqueDeltas);
 
-      if (shouldExitEarly(i, uniqueDeltas.length, allDeltas.length, config)) {
+      // Repeating an earlier proposal does not mean the model has exhausted
+      // the session. A later pass can still find an independent lesson; only
+      // an empty response (or a configured safety limit) ends the loop.
+      if (shouldExitEarly(i, validDeltas.length, allDeltas.length, config)) {
+        const reason = validDeltas.length === 0 ? "no deltas"
+          : allDeltas.length >= 50 ? `reached ${allDeltas.length} total deltas`
+            : `reached ${maxIterations} iterations`;
         decisionLog.push({
           timestamp: now(),
           phase: "add",
           action: "skipped",
-          reason: `Early exit at iteration ${i + 1}: ${uniqueDeltas.length === 0 ? "no new deltas" : `reached ${allDeltas.length} total deltas`}`,
+          reason: `Early exit at iteration ${i + 1}: ${reason}`,
           details: { iteration: i + 1, totalDeltas: allDeltas.length },
         });
         log("Ending reflection early.");

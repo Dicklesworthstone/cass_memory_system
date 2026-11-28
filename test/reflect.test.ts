@@ -155,6 +155,45 @@ describe("reflectOnSession", () => {
     expect(prompts[2]).toContain(`<earlier_passes>\n- ${proposals[0]}\n- ${proposals[1]}\n</earlier_passes>`);
   });
 
+  test("continues after a duplicate-only pass to discover later lessons", async () => {
+    const diary = createTestDiary();
+    const first: PlaybookDelta = {
+      type: "add", bullet: { content: "Check transaction boundaries before retrying writes", category: "database" },
+      sourceSession: diary.sessionPath, reason: "The first lesson",
+    };
+    const later: PlaybookDelta = {
+      type: "add", bullet: { content: "Keep the original idempotency key when retrying writes", category: "database" },
+      sourceSession: diary.sessionPath, reason: "A later independent lesson",
+    };
+    const passes = [[first], [first], [later], []];
+    let calls = 0;
+    await withLlmShim({ reflector: () => ({ deltas: passes[calls++] ?? [] }) }, async io => {
+      const result = await reflectOnSession(diary, createTestPlaybook(), { ...config, maxReflectorIterations: 5 }, io);
+      expect(result.failure).toBeUndefined();
+      expect(calls).toBe(4);
+      expect(result.deltas).toHaveLength(2);
+      expect(result.deltas.map(delta => delta.type === "add" ? delta.bullet.content : ""))
+        .toEqual([first.bullet.content, later.bullet.content]);
+      expect(result.decisionLog.some(entry => entry.reason.includes("Iteration 2: 0 unique deltas (1 duplicates removed)")))
+        .toBe(true);
+      expect(result.decisionLog.at(-1)?.reason).toBe("Early exit at iteration 4: no deltas");
+    });
+  });
+
+  test("bounds duplicate-only reflection by the configured iteration count", async () => {
+    let calls = 0;
+    await withLlmShim({ reflector: () => {
+      calls++;
+      return { deltas: [{ type: "helpful", bulletId: "b-evidence1" }] };
+    } }, async io => {
+      const result = await reflectOnSession(createTestDiary(), createTestPlaybook(), { ...config, maxReflectorIterations: 3 }, io);
+      expect(result.failure).toBeUndefined();
+      expect(calls).toBe(3);
+      expect(result.deltas).toHaveLength(1);
+      expect(result.decisionLog.at(-1)?.reason).toBe("Early exit at iteration 3: reached 3 iterations");
+    });
+  });
+
   test("should terminate when no new insights found", async () => {
     const diary = createTestDiary();
     const playbook = createTestPlaybook();

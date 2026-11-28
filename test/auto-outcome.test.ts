@@ -25,7 +25,7 @@ import {
 import { orchestrateReflection, type ReflectionOutcome } from "../src/orchestrator.js";
 import { loadPlaybook, savePlaybook } from "../src/playbook.js";
 import { CM_SUBPROCESS_PAYLOAD_BEGIN, CM_SUBPROCESS_PAYLOAD_END, tagCmSubprocessPrompt } from "../src/subprocess-tag.js";
-import type { DiaryEntry } from "../src/types.js";
+import type { DiaryEntry, PlaybookDelta } from "../src/types.js";
 import { createTestBullet, createTestConfig, createTestPlaybook } from "./helpers/factories.js";
 import { withLlmShim } from "./helpers/llm-shim.js";
 import { withTempCassHome } from "./helpers/temp.js";
@@ -262,6 +262,7 @@ describe("persisted automatic evidence across reflection boundaries", () => {
     workspace: string;
     playbookPath: string;
     beforeReflector: (callback: () => void) => void;
+    propose: (deltas: PlaybookDelta[]) => void;
     write: (records: RecordLine[]) => Promise<void>;
     reflect: (options?: { workspace?: string; force?: boolean }) => Promise<ReflectionOutcome>;
     read: () => ReturnType<typeof loadPlaybook>;
@@ -291,10 +292,12 @@ describe("persisted automatic evidence across reflection boundaries", () => {
         ).join("\n") + "\n");
         await write(prefix);
         let beforeReflector: (() => void) | undefined;
-        await withLlmShim({ reflector: () => { beforeReflector?.(); return { deltas: [] }; } }, async io => {
+        let proposedDeltas: PlaybookDelta[] = [];
+        await withLlmShim({ reflector: () => { beforeReflector?.(); return { deltas: proposedDeltas }; } }, async io => {
           await run({
             workspace, playbookPath: config.playbookPath, write,
             beforeReflector: callback => { beforeReflector = callback; },
+            propose: deltas => { proposedDeltas = deltas; },
             reflect: options => orchestrateReflection(config, { session: sessionPath, io, ...options }),
             read: () => loadPlaybook(config.playbookPath),
             outcomes: () => loadOutcomes(config, 100, workspace),
@@ -309,6 +312,60 @@ describe("persisted automatic evidence across reflection boundaries", () => {
       }
     }, "automatic-evidence-reflection");
   }
+
+  it.each(["helpful", "harmful"] as const)("does not auto-grade rules already judged %s by the reflector", async type => {
+    await withReflection(async ({ propose, write, reflect, read, outcomes }) => {
+      await write([
+        { ...prefix[0], content: `${prefix[0].content} Also follow b-evidence2 for the independent tokenizer check.` },
+        prefix[1],
+      ]);
+      propose([type === "helpful"
+        ? { type, bulletId: "b-evidence1", context: "This rule helped the exporter." }
+        : { type, bulletId: "b-evidence1", reason: "wrong_context", context: "This rule was wrong for this exporter." }]);
+
+      const result = await reflect();
+      expect(result.errors).toEqual([]);
+      expect(result.sessionsProcessed).toBe(1);
+      expect(result.autoOutcome?.feedbackApplied).toBe(1);
+      const rules = (await read()).bullets;
+      expect(rules[0].feedbackEvents).toHaveLength(1);
+      expect(rules[0].feedbackEvents[0].type).toBe(type);
+      expect([rules[0].helpfulCount, rules[0].harmfulCount]).toEqual(type === "helpful" ? [1, 0] : [0, 1]);
+      expect(rules[1].helpfulCount).toBe(1);
+      expect(rules[1].harmfulCount).toBe(0);
+      const recorded = await outcomes();
+      expect(recorded).toHaveLength(1);
+      expect(recorded[0].rulesUsed).toEqual(["b-evidence2"]);
+      expect(recorded[0].transcriptEvidence?.map(entry => entry.ruleId)).toEqual(["b-evidence2"]);
+
+      expect((await reflect({ force: true })).errors).toEqual([]);
+      expect((await read()).bullets.map(bullet => bullet.feedbackEvents.length)).toEqual([1, 1]);
+      expect(await outcomes()).toHaveLength(1);
+    });
+  });
+
+  it.each(["helpful", "harmful"] as const)("preserves explicit inline %s feedback over an opposing reflector judgement", async type => {
+    await withReflection(async ({ propose, write, reflect, read, outcomes }) => {
+      await write([
+        prefix[0],
+        { ...prefix[1], content: `${prefix[1].content}\n// [cass: ${type} b-evidence1] - direct assessment from the session` },
+      ]);
+      propose([type === "helpful"
+        ? { type: "harmful", bulletId: "b-evidence1", reason: "wrong_context" }
+        : { type: "helpful", bulletId: "b-evidence1" }]);
+
+      const result = await reflect();
+      expect(result.errors).toEqual([]);
+      expect(result.autoOutcome?.inlineFeedbackDeltas).toBe(1);
+      expect(result.autoOutcome?.feedbackApplied ?? 0).toBe(0);
+      const bullet = (await read()).bullets[0];
+      expect(bullet.feedbackEvents).toHaveLength(1);
+      expect(bullet.feedbackEvents[0].type).toBe(type);
+      expect(bullet.feedbackEvents[0].context).toBe("direct assessment from the session");
+      expect([bullet.helpfulCount, bullet.harmfulCount]).toEqual(type === "helpful" ? [1, 0] : [0, 1]);
+      expect(await outcomes()).toEqual([]);
+    });
+  });
 
   it.each(["global first", "workspace first"])("does not count unchanged history twice (%s)", async order => {
     await withReflection(async ({ workspace, reflect, read, outcomes }) => {

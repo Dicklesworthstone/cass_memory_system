@@ -903,7 +903,7 @@ export async function orchestrateReflection(
         // Keep this session's entire change set local until every processing
         // step succeeds. Grading or progress reporting can still fail after
         // reflection; those failures must not leak proposals into curation.
-        const sessionDeltas = [...validatedDeltas];
+        let sessionDeltas = [...validatedDeltas];
         let sessionInlineFeedbackCount = 0;
         const sessionOutcomes: Array<{ input: OutcomeInput; context: ReflectionContext }> = [];
 
@@ -923,18 +923,27 @@ export async function orchestrateReflection(
         if (gradableContent) {
           // Parse inline feedback comments (// [cass: helpful b-xyz] - reason)
           const inlineFeedback = parseInlineFeedback(gradableContent);
+          const inlineFeedbackIds = new Set(inlineFeedback.map((fb) => fb.bulletId.toLowerCase()));
           if (inlineFeedback.length > 0) {
+            // Direct judgements from the session outrank the reflector's
+            // interpretation. Keeping both can turn one observation into
+            // contradictory helpful and harmful events for the same rule.
+            sessionDeltas = sessionDeltas.filter(delta =>
+              (delta.type !== "helpful" && delta.type !== "harmful") ||
+              !inlineFeedbackIds.has(delta.bulletId.toLowerCase()));
             const inlineDeltas = inlineFeedbackToDeltas(inlineFeedback, sessionPath);
             sessionDeltas.push(...inlineDeltas);
             sessionInlineFeedbackCount = inlineFeedback.length;
           }
 
           // Extract rule IDs and classify session outcome for auto-recording.
-          // Exclude IDs that already have explicit inline feedback to avoid
-          // double-counting (they get direct signal from the delta above).
-          const inlineFeedbackIds = new Set(inlineFeedback.map((fb) => fb.bulletId.toLowerCase()));
+          // Either inline or reflector feedback is already a rule-specific
+          // judgement. The generic session verdict must not credit it again
+          // or countermand it merely because the whole session succeeded.
+          const judgedRuleIds = new Set(sessionDeltas.flatMap(delta =>
+            delta.type === "helpful" || delta.type === "harmful" ? [delta.bulletId.toLowerCase()] : []));
           const ruleIds = extractRuleIdsFromTranscript(gradableContent).filter(
-            (id) => !inlineFeedbackIds.has(id) && context.ruleOwners.has(id),
+            (id) => !judgedRuleIds.has(id) && context.ruleOwners.has(id),
           );
           if (ruleIds.length > 0) {
             const outcomeInput = classifySessionOutcome(gradableContent, diary, ruleIds);
