@@ -1,7 +1,8 @@
 import chalk from "chalk";
 import { loadConfig } from "../config.js";
 import { icon } from "../output.js";
-import { exportToAgentsMd, exportToClaudeMd, loadMergedPlaybook } from "../playbook.js";
+import { exportToAgentsMd, exportToClaudeMd, loadMergedPlaybookWithSources } from "../playbook.js";
+import { bulletAppliesToWorkspace, resolveWorkspaceFilter } from "./context.js";
 import { ErrorCode } from "../types.js";
 import {
   atomicWrite,
@@ -105,14 +106,23 @@ export async function projectCommand(flags: {
 
   try {
     const config = await loadConfig();
-    const playbook = await loadMergedPlaybook(config);
+    const sources = await loadMergedPlaybookWithSources(config);
+    const format = formatCheck.value;
+    const workspace = resolveWorkspaceFilter();
+    // Raw formats remain complete playbook dumps. Agent instructions describe
+    // the working project and must not carry over another project's rules.
+    const playbook = format === "raw" || format === "json" || format === "yaml"
+      ? sources.playbook
+      : {
+          ...sources.playbook,
+          bullets: sources.playbook.bullets.filter((b) => bulletAppliesToWorkspace(b, workspace, sources)),
+        };
     const showCounts = flags.showCounts !== false; // default true
 
     const topN = perCategoryCheck.value ?? topCheck.value;
 
     let output = "";
 
-    const format = formatCheck.value;
     switch (format) {
       case "raw":
       case "json":

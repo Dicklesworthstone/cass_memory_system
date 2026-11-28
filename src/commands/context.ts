@@ -14,7 +14,7 @@ import {
   iconPrefix,
   wrapText,
 } from "../output.js";
-import { getActiveBullets, loadMergedPlaybookWithSources } from "../playbook.js";
+import { getActiveBullets, groupRulesAndPitfalls, isAntiPattern, loadMergedPlaybookWithSources } from "../playbook.js";
 import { createProgress, type ProgressReporter } from "../progress.js";
 import { sanitize } from "../sanitize.js";
 import { getEffectiveScore, getFeedbackMultiplier } from "../scoring.js";
@@ -201,6 +201,7 @@ function safeDeprecatedPatternMatcher(pattern: string): (text: string) => boolea
  * no feedback-event log, source-session list or embedding.
  */
 export function toContextBullet(b: ScoredBullet): ContextBullet {
+  const negative = isAntiPattern(b);
   return {
     id: b.id,
     scope: b.scope,
@@ -208,8 +209,8 @@ export function toContextBullet(b: ScoredBullet): ContextBullet {
     ...(b.workspace ? { workspace: b.workspace } : {}),
     category: b.category,
     content: b.content,
-    type: b.type,
-    isNegative: b.isNegative,
+    type: negative ? "anti-pattern" : "rule",
+    isNegative: negative,
     kind: b.kind,
     state: b.state,
     maturity: b.maturity,
@@ -720,8 +721,7 @@ export async function generateContextResult(
     selectionStats.droppedByLimit = activeBullets.length;
   }
 
-  const rules = topBullets.filter((b) => !b.isNegative && b.kind !== "anti_pattern");
-  const antiPatterns = topBullets.filter((b) => b.isNegative || b.kind === "anti_pattern");
+  const { rules, antiPatterns } = groupRulesAndPitfalls(topBullets);
 
   let cassHits: CassSearchHit[] = [];
   let degraded: ContextResult["degraded"] | undefined;
@@ -901,8 +901,7 @@ export async function contextWithoutCass(
       contextSelectionOptions(config, { limit: maxBullets, minScore: filters.minScore }),
     );
 
-    const rules = topBullets.filter((b) => !b.isNegative && b.kind !== "anti_pattern");
-    const antiPatterns = topBullets.filter((b) => b.isNegative || b.kind === "anti_pattern");
+    const { rules, antiPatterns } = groupRulesAndPitfalls(topBullets);
 
     const warnings: string[] = ["Context generated without historical data (cass unavailable)"];
     const conflicts = conflictsAmong(topBullets);

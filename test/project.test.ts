@@ -7,7 +7,7 @@
  * - Safe overwrite guard for --output
  */
 import { describe, expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import yaml from "yaml";
 
@@ -18,6 +18,7 @@ import {
   createTestPlaybook,
 } from "./helpers/factories.js";
 import { withTempCassHome } from "./helpers/temp.js";
+import { withTempGitRepo } from "./helpers/git.js";
 
 async function withEnvAsync<T>(
   overrides: Record<string, string | undefined>,
@@ -79,6 +80,34 @@ type JsonEnvelope<T> = {
 };
 
 describe("project command - Unit Tests", () => {
+  test("projects only applicable rules and preserves pitfalls in both agent instruction formats", async () => {
+    await withTempCassHome(async (env) => {
+      await withTempGitRepo(async (repo) => {
+        const current = createTestBullet({ id: "current", content: "Local guidance", scope: "workspace", workspace: repo });
+        const foreign = createTestBullet({ id: "foreign", content: "Other project guidance", scope: "workspace", workspace: env.home });
+        const negative = createTestBullet({ id: "negative", content: "Disable verification", isNegative: true });
+        const portable = createTestBullet({ id: "portable", content: "Portable local guidance", scope: "workspace" });
+        writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([current, foreign, negative])));
+        mkdirSync(path.join(repo, ".cass"), { recursive: true });
+        writeFileSync(path.join(repo, ".cass", "playbook.yaml"), yaml.stringify(createTestPlaybook([portable])));
+        await withCwd(repo, async () => {
+          for (const [format, heading] of [["agents.md", "## Anti-Patterns"], ["claude.md", "## IMPORTANT: Avoid"]]) {
+            const { output } = await captureConsoleLog(() => projectCommand({ format, json: true }));
+            const content = JSON.parse(output).data.content;
+            expect(content).not.toContain(foreign.content);
+            const [rules, warnings] = content.split(heading);
+            expect(rules).toContain(current.content);
+            expect(rules).toContain(portable.content);
+            expect(rules).not.toContain(negative.content);
+            expect(warnings).toContain(negative.content);
+          }
+          const { output } = await captureConsoleLog(() => projectCommand({ format: "raw", json: true }));
+          expect(JSON.parse(JSON.parse(output).data.content).bullets.map((b: any) => b.id)).toContain("foreign");
+        });
+      });
+    });
+  });
+
   test("exports agents.md with --per-category and --showCounts=false", async () => {
     await withEnvAsync({ CASS_MEMORY_CLI_NAME: "cm" }, async () => {
       await withTempCassHome(async (env) => {

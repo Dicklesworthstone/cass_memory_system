@@ -1567,13 +1567,27 @@ export function getBulletsByCategory(playbook: Playbook, category: string): Play
   return active.filter((b) => b.category.toLowerCase() === category.toLowerCase());
 }
 
+/** All three markers occur independently in saved and imported playbooks. */
+export function isAntiPattern(bullet: PlaybookBullet): boolean {
+  return bullet.type === "anti-pattern" || bullet.kind === "anti_pattern" || bullet.isNegative;
+}
+
+export function groupRulesAndPitfalls<T extends PlaybookBullet>(bullets: T[]): { rules: T[]; antiPatterns: T[] } {
+  const rules: T[] = [];
+  const antiPatterns: T[] = [];
+  for (const bullet of bullets) {
+    if (isAntiPattern(bullet)) antiPatterns.push(bullet);
+    else rules.push(bullet);
+  }
+  return { rules, antiPatterns };
+}
+
 export function exportToMarkdown(
   playbook: Playbook,
   options: { topN?: number; showCounts?: boolean; includeAntiPatterns?: boolean } = {},
 ): string {
   const active = getActiveBullets(playbook);
-  const rules = active.filter((b) => b.type !== "anti-pattern" && b.kind !== "anti_pattern");
-  const antiPatterns = active.filter((b) => b.type === "anti-pattern" || b.kind === "anti_pattern");
+  const { rules, antiPatterns } = groupRulesAndPitfalls(active);
 
   const categories: Record<string, PlaybookBullet[]> = {};
   for (const b of rules) {
@@ -1620,8 +1634,7 @@ export function exportToAgentsMd(
   options: { topN?: number; showCounts?: boolean } = {},
 ): string {
   const active = getActiveBullets(playbook);
-  const rules = active.filter((b) => b.type !== "anti-pattern" && b.kind !== "anti_pattern");
-  const antiPatterns = active.filter((b) => b.type === "anti-pattern" || b.kind === "anti_pattern");
+  const { rules, antiPatterns } = groupRulesAndPitfalls(active);
 
   // Sort by effective score (highest first)
   const sortedRules = [...rules].sort(
@@ -1688,8 +1701,7 @@ export function exportToClaudeMd(
   options: { topN?: number; showCounts?: boolean } = {},
 ): string {
   const active = getActiveBullets(playbook);
-  const rules = active.filter((b) => b.type !== "anti-pattern" && b.kind !== "anti_pattern");
-  const antiPatterns = active.filter((b) => b.type === "anti-pattern" || b.kind === "anti_pattern");
+  const { rules, antiPatterns } = groupRulesAndPitfalls(active);
 
   // Sort by effective score (highest first)
   const sortedRules = [...rules].sort(
@@ -1745,7 +1757,7 @@ export function computeFullStats(playbook: Playbook, config: Config): PlaybookSt
     else stats.byScope.global++;
 
     stats.byMaturity[b.maturity]++;
-    if (b.type === "anti-pattern") stats.byType.antiPattern++;
+    if (isAntiPattern(b)) stats.byType.antiPattern++;
     else stats.byType.rule++;
 
     const score = getEffectiveScore(b, config);

@@ -544,6 +544,28 @@ describe("buildCassHistoryQuery", () => {
 });
 
 describe("contextWithoutCass", () => {
+  test("routes every stored anti-pattern representation to pitfalls in normal and offline context", async () => {
+    await withTempCassHome(async (env) => {
+      const content = "Migration validation";
+      const bullets = [
+        createTestBullet({ id: "regular", content }),
+        createTestBullet({ id: "type-only", content, type: "anti-pattern" }),
+        createTestBullet({ id: "kind-only", content, kind: "anti_pattern" }),
+        createTestBullet({ id: "negative-only", content, isNegative: true }),
+      ];
+      const config = createTestConfig({ playbookPath: env.playbookPath, semanticSearchEnabled: false });
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook(bullets)));
+      writeFileSync(env.configPath, JSON.stringify(config));
+      const normal = await generateContextResult(content, { history: 0 });
+      const offline = await contextWithoutCass(content, config);
+      for (const result of [normal.result, offline]) {
+        expect(result.relevantBullets.map((b) => b.id)).toEqual(["regular"]);
+        expect(result.antiPatterns.map((b) => b.id).sort()).toEqual(["kind-only", "negative-only", "type-only"]);
+        expect(result.antiPatterns.every((b) => b.isNegative && b.type === "anti-pattern")).toBe(true);
+      }
+    });
+  });
+
   test("returns context with playbook-only rules", async () => {
     await withTempCassHome(async (env) => {
       const bullets = [
