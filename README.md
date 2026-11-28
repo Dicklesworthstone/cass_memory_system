@@ -1080,6 +1080,7 @@ cm quickstart --json
 
 # Find rules similar to a query
 cm similar "error handling best practices"
+cm similar "database migrations" --workspace ~/code/api --language python --json
 
 # Machine-readable CLI docs (JSON): all topics, or one of
 # guide | commands | examples | exit-codes | schemas
@@ -1101,6 +1102,16 @@ rules missing that selector; global and applicable workspace rules remain
 eligible. Omitting a selector keeps all values for that scope eligible, and does
 not infer the language or framework from the task text. JSON output retains
 `scope` and `scopeKey` so callers can inspect applicability.
+
+`cm similar` uses the same workspace and named scope filters, including portable
+repository rules and linked worktrees. Its keyword fallback ranks query terms,
+inflections, tags, and categories using the same lexical scorer as context, so
+short queries can find longer rules when embeddings are disabled or unavailable.
+`similarity` is cosine similarity in semantic mode and normalized lexical relevance
+in keyword mode; `--threshold` applies to the active mode's 0–1 score. A threshold
+of zero still excludes rules with no lexical match. Results identify anti-patterns
+with `type: "anti-pattern"` and `isNegative: true`; human output labels these as
+pitfalls to avoid.
 
 ### Playbook Commands (Inspect & Manage Rules)
 

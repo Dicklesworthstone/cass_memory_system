@@ -4,9 +4,12 @@
  * Keyword cases and local Ollama stubs keep these deterministic without model downloads.
  */
 import { describe, expect, it } from "bun:test";
-import { writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
 import yaml from "yaml";
 import { generateSimilarResults, similarCommand } from "../src/commands/similar.js";
+import { withTempGitRepo } from "./helpers/git.js";
 import { withTempCassHome } from "./helpers/temp.js";
 
 function captureConsole() {
@@ -115,9 +118,190 @@ describe("generateSimilarResults input validation", () => {
       'Invalid --scope "invalid"',
     );
   });
+
+  it("rejects invalid workspace and named applicability selectors", async () => {
+    for (const key of ["workspace", "language", "framework", "taskType"] as const) {
+      await expect(generateSimilarResults("authentication", { [key]: "   " })).rejects.toThrow(key);
+      await expect(generateSimilarResults("authentication", { [key]: 42 } as any)).rejects.toThrow(key);
+    }
+  });
 });
 
 describe("E2E: CLI similar command", () => {
+  it("retrieves concise reordered queries offline and honors lexical thresholds", async () => {
+    await withTempCassHome(async (env) => {
+      await writeFile(env.configPath, JSON.stringify({ semanticSearchEnabled: false }));
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createBullet({
+          id: "b-token",
+          content: "Refresh authentication credentials before their expiry to keep the current session alive",
+          category: "security",
+        }),
+        createBullet({
+          id: "b-audit",
+          content: "Record authentication events in an audit trail for each new login",
+          category: "security",
+        }),
+        createBullet({
+          id: "b-db",
+          content: "Use connection pooling and close idle database clients after each transaction",
+          category: "database",
+        }),
+      ])));
+
+      const query = "authentication refresh";
+      const result = await generateSimilarResults(query);
+      expect(result.mode).toBe("keyword");
+      expect(result.results.map((r) => r.id)).toEqual(["b-token"]);
+      expect(result.results[0].similarity).toBeGreaterThanOrEqual(0.7);
+      expect(result.results[0].similarity).toBeLessThanOrEqual(1);
+
+      const broader = await generateSimilarResults(query, { threshold: 0.1 });
+      expect(broader.results.map((r) => r.id)).toEqual(["b-token", "b-audit"]);
+      expect(broader.results[0].similarity).toBeGreaterThan(broader.results[1].similarity);
+      expect((await generateSimilarResults(query, { threshold: 0 })).results.map((r) => r.id))
+        .toEqual(["b-token", "b-audit"]);
+      expect((await generateSimilarResults("kubernetes probes", { threshold: 0 })).results).toEqual([]);
+    });
+  });
+
+  it("matches inflected words and tags while keeping exact content discoverable", async () => {
+    await withTempCassHome(async (env) => {
+      await writeFile(env.configPath, JSON.stringify({ semanticSearchEnabled: false }));
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createBullet({ id: "b-index", content: "Create database indexes concurrently to avoid locking live tables" }),
+        { ...createBullet({ id: "b-tag", content: "Bound concurrency to avoid saturating the scheduler" }), tags: ["rate-limits"] },
+        createBullet({ id: "b-exact", content: "Always use" }),
+      ])));
+
+      expect((await generateSimilarResults("database index")).results[0]?.id).toBe("b-index");
+      expect((await generateSimilarResults("rate-limits")).results[0]?.id).toBe("b-tag");
+      const exact = await generateSimilarResults("  ALWAYS USE  ", { threshold: 1 });
+      expect(exact.results.map((r) => r.id)).toEqual(["b-exact"]);
+      expect(exact.results[0].similarity).toBe(1);
+    });
+  });
+
+  it("uses the requested project's rules and config, and excludes foreign and unowned workspace rules", async () => {
+    await withTempCassHome(async (env) => {
+      await withTempGitRepo(async (launchRepo) => {
+        await withTempGitRepo(async (requestedRepo) => {
+          const query = "Refresh authentication credentials before expiry";
+          await writeFile(env.configPath, JSON.stringify({ semanticSearchEnabled: false }));
+          await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+            createBullet({ id: "b-global", content: query }),
+            {
+              ...createBullet({ id: "b-current", content: query, scope: "workspace" }),
+              workspace: requestedRepo,
+              harmfulCount: 1,
+              feedbackEvents: [{ type: "harmful", timestamp: new Date().toISOString() }],
+            },
+            { ...createBullet({ id: "b-foreign", content: query, scope: "workspace" }), workspace: launchRepo },
+            createBullet({ id: "b-unowned", content: query, scope: "workspace" }),
+          ])));
+          for (const repo of [launchRepo, requestedRepo]) await mkdir(path.join(repo, ".cass"));
+          await writeFile(path.join(launchRepo, ".cass/playbook.yaml"), yaml.stringify(createTestPlaybook([
+            createBullet({ id: "b-launch", content: query, scope: "workspace" }),
+          ])));
+          await writeFile(path.join(requestedRepo, ".cass/config.json"), JSON.stringify({
+            scoring: { minFeedbackForActive: 3, minHelpfulForProven: 10, harmfulMultiplier: 9 },
+          }));
+          await writeFile(path.join(requestedRepo, ".cass/playbook.yaml"), yaml.stringify(createTestPlaybook([
+            createBullet({ id: "b-portable", content: query, scope: "workspace" }),
+          ])));
+          const nested = path.join(requestedRepo, "src");
+          await mkdir(nested);
+          const originalCwd = process.cwd();
+          try {
+            process.chdir(launchRepo);
+            const requested = await generateSimilarResults(query, { workspace: nested, limit: 10 });
+            expect(requested.results.map((r) => r.id).sort()).toEqual(["b-current", "b-global", "b-portable"]);
+            expect(requested.results.find((r) => r.id === "b-current")?.effectiveScore).toBeCloseTo(-4.5, 2);
+            expect((await generateSimilarResults(query, { workspace: nested, scope: "workspace" })).results
+              .map((r) => r.id).sort()).toEqual(["b-current", "b-portable"]);
+
+            process.chdir(nested);
+            const implicit = await generateSimilarResults(query, { limit: 10 });
+            const relative = await generateSimilarResults(query, { workspace: ".", limit: 10 });
+            expect(implicit.results.map((r) => r.id)).toEqual(requested.results.map((r) => r.id));
+            expect(relative.results.map((r) => r.id)).toEqual(requested.results.map((r) => r.id));
+          } finally {
+            process.chdir(originalCwd);
+          }
+        });
+      });
+    });
+  });
+
+  it("shares main-worktree rules and honors local overrides without leaking into nested projects", async () => {
+    await withTempCassHome(async (env) => {
+      await withTempGitRepo(async (repo) => {
+        const query = "Validate database migrations before deployment";
+        await writeFile(env.configPath, JSON.stringify({ semanticSearchEnabled: false }));
+        await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+          createBullet({ id: "b-global", content: query }),
+          { ...createBullet({ id: "b-main", content: query, scope: "workspace" }), workspace: repo },
+        ])));
+        await mkdir(path.join(repo, ".cass"));
+        await writeFile(path.join(repo, ".cass/playbook.yaml"), yaml.stringify(createTestPlaybook([
+          createBullet({ id: "b-repo", content: query, scope: "workspace" }),
+        ])));
+        const worktree = path.join(env.home, "linked");
+        execFileSync("git", ["worktree", "add", "--detach", worktree, "HEAD"], { cwd: repo, stdio: "pipe" });
+        const shared = await generateSimilarResults(query, { workspace: worktree });
+        expect(shared.results.map((r) => r.id).sort()).toEqual(["b-global", "b-main", "b-repo"]);
+
+        await mkdir(path.join(worktree, ".cass"));
+        await writeFile(path.join(worktree, ".cass/playbook.yaml"), yaml.stringify(createTestPlaybook([
+          createBullet({ id: "b-local", content: query, scope: "workspace" }),
+        ])));
+        const local = await generateSimilarResults(query, { workspace: worktree });
+        expect(local.results.map((r) => r.id).sort()).toEqual(["b-global", "b-local", "b-main"]);
+
+        const nested = path.join(repo, "vendor");
+        await mkdir(nested);
+        execFileSync("git", ["init"], { cwd: nested, stdio: "pipe" });
+        const foreign = await generateSimilarResults(query, { workspace: nested });
+        expect(foreign.results.map((r) => r.id)).toEqual(["b-global"]);
+      });
+    });
+  });
+
+  it("filters named scopes before retrieval and labels pitfalls in JSON and human output", async () => {
+    await withTempCassHome(async (env) => {
+      const content = "Validate database migrations before deployment";
+      await writeFile(env.configPath, JSON.stringify({ semanticSearchEnabled: false }));
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createBullet({ id: "b-global", content }),
+        { ...createBullet({ id: "b-python", content, scope: "language" }), scopeKey: "python" },
+        { ...createBullet({ id: "b-typescript", content, scope: "language" }), scopeKey: "typescript" },
+        { ...createBullet({ id: "b-review", content, scope: "task" }), scopeKey: "review" },
+        { ...createBullet({ id: "b-deploy", content, scope: "task" }), scopeKey: "deploy" },
+        { ...createBullet({ id: "b-django", content, scope: "framework" }), scopeKey: "django" },
+        { ...createBullet({ id: "b-rails", content, scope: "framework" }), scopeKey: "rails" },
+        { ...createBullet({ id: "b-pitfall", content }), isNegative: true },
+        { ...createBullet({ id: "b-retired", content }), state: "retired", deprecated: true },
+      ])));
+
+      const result = await generateSimilarResults(content, {
+        language: "python", framework: "django", taskType: "review", limit: 20,
+      });
+      expect(result.results.map((r) => r.id).sort())
+        .toEqual(["b-django", "b-global", "b-pitfall", "b-python", "b-review"]);
+      expect(result.results.find((r) => r.id === "b-python")?.scopeKey).toBe("python");
+      expect(result.results.find((r) => r.id === "b-pitfall")?.type).toBe("anti-pattern");
+      expect(result.results.find((r) => r.id === "b-pitfall")?.isNegative).toBe(true);
+
+      const capture = captureConsole();
+      try {
+        await similarCommand(content, { language: "python", framework: "django", taskType: "review", limit: 20 });
+      } finally {
+        capture.restore();
+      }
+      expect(capture.logs.join("\n")).toContain("pitfall");
+    });
+  });
+
   it("returns relevant bullets in keyword mode (semanticSearchEnabled default false)", async () => {
     await withTempCassHome(async (env) => {
       const query = "handle jwt authentication errors";
@@ -172,7 +356,7 @@ describe("E2E: CLI similar command", () => {
 
   it("falls back when corpus embeddings fail and resumes semantic search after recovery", async () => {
     await withTempCassHome(async (env) => {
-      const query = "handle jwt authentication errors";
+      const query = "authentication refresh";
       let repaired = false;
       let corpusRequests = 0;
       const server = Bun.serve({
@@ -192,7 +376,7 @@ describe("E2E: CLI similar command", () => {
             return new Response("corpus unavailable", { status: 503 });
           }
           return Response.json({
-            embeddings: texts.map((text) => text.includes("jwt") ? [1, 0] : [0, 1]),
+            embeddings: texts.map((text) => text.includes("authentication") ? [1, 0] : [0, 1]),
           });
         },
       });
@@ -204,7 +388,7 @@ describe("E2E: CLI similar command", () => {
         }));
         await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
           {
-            ...createBullet({ id: "b-jwt", content: "Handle jwt authentication errors gracefully" }),
+            ...createBullet({ id: "b-jwt", content: "Refresh authentication credentials before their expiry to keep the current session alive" }),
             embedding: [0, 1],
           },
           {
@@ -430,5 +614,18 @@ describe("E2E: CLI similar command", () => {
     const parsed = JSON.parse(output) as any;
     expect(parsed.success).toBe(false);
     expect(parsed.error.message).toContain("Query is required");
+  });
+
+  it("reports invalid applicability filters as user input errors", async () => {
+    const capture = captureConsole();
+    try {
+      await similarCommand("authentication", { workspace: " ", json: true });
+    } finally {
+      capture.restore();
+    }
+    const parsed = JSON.parse(capture.logs.join("\n"));
+    expect(parsed.success).toBe(false);
+    expect(parsed.error.code).toBe("INVALID_INPUT");
+    expect(parsed.error.message).toContain("workspace");
   });
 });

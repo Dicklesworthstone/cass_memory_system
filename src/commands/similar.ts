@@ -1,7 +1,7 @@
 import chalk from "chalk";
 import { loadConfig } from "../config.js";
 import { formatRule, formatTipPrefix, getOutputStyle, wrapText } from "../output.js";
-import { getActiveBullets, loadMergedPlaybook } from "../playbook.js";
+import { getActiveBullets, isAntiPattern, loadMergedPlaybookWithSources } from "../playbook.js";
 import { getEffectiveScore } from "../scoring.js";
 import {
   findSimilarBulletsSemantic,
@@ -10,23 +10,33 @@ import {
 } from "../semantic.js";
 import { ErrorCode, type PlaybookBullet } from "../types.js";
 import {
+  bulletAppliesToNamedScopes,
+  bulletAppliesToWorkspace,
+  parseNamedScopeFilters,
+  resolveWorkspaceFilter,
+  type NamedScopeFilters,
+} from "./context.js";
+import {
+  extractKeywords,
   getCliName,
   isJsonOutput,
   isToonOutput,
-  jaccardSimilarity,
   printStructuredResult,
   reportError,
+  scoreLexicalRelevance,
   truncate,
+  validateNonEmptyString,
   validateOneOf,
   warn,
 } from "../utils.js";
 
 export type SimilarScope = "global" | "workspace" | "all";
 
-export interface SimilarFlags {
+export interface SimilarFlags extends NamedScopeFilters {
   limit?: number;
   threshold?: number;
   scope?: SimilarScope;
+  workspace?: string;
   json?: boolean;
   format?: "json" | "toon";
   stats?: boolean;
@@ -38,6 +48,10 @@ export interface SimilarResultItem {
   content: string;
   category: string;
   scope: string;
+  scopeKey?: string;
+  workspace?: string;
+  type: "rule" | "anti-pattern";
+  isNegative: boolean;
   effectiveScore: number;
   preview: string;
 }
@@ -57,14 +71,17 @@ function isValidScope(value: string): value is SimilarScope {
   return value === "global" || value === "workspace" || value === "all";
 }
 
+class SimilarInputError extends Error {}
+
 export async function generateSimilarResults(
   query: string,
   flags: SimilarFlags = {},
 ): Promise<SimilarResult> {
-  const cleaned = query?.trim();
-  if (!cleaned) {
-    throw new Error("Query is required");
+  const queryCheck = validateNonEmptyString(query, "query");
+  if (!queryCheck.ok) {
+    throw new SimilarInputError("Query is required");
   }
+  const cleaned = queryCheck.value;
 
   const providedLimit = flags.limit;
   if (providedLimit !== undefined) {
@@ -73,10 +90,10 @@ export async function generateSimilarResults(
       !Number.isFinite(providedLimit) ||
       !Number.isInteger(providedLimit)
     ) {
-      throw new Error("--limit must be an integer >= 1");
+      throw new SimilarInputError("--limit must be an integer >= 1");
     }
     if (providedLimit < 1) {
-      throw new Error("--limit must be an integer >= 1");
+      throw new SimilarInputError("--limit must be an integer >= 1");
     }
   }
   const limit = providedLimit ?? 5;
@@ -84,25 +101,39 @@ export async function generateSimilarResults(
   const providedThreshold = flags.threshold;
   if (providedThreshold !== undefined) {
     if (typeof providedThreshold !== "number" || !Number.isFinite(providedThreshold)) {
-      throw new Error("--threshold must be between 0 and 1");
+      throw new SimilarInputError("--threshold must be between 0 and 1");
     }
   }
   const threshold = providedThreshold ?? 0.7;
 
   if (threshold < 0 || threshold > 1) {
-    throw new Error("--threshold must be between 0 and 1");
+    throw new SimilarInputError("--threshold must be between 0 and 1");
   }
 
   const scopeRaw = typeof flags.scope === "string" ? flags.scope.trim() : "";
   const scope = (scopeRaw ? scopeRaw.toLowerCase() : "all") as string;
-  if (!isValidScope(scope)) {
-    throw new Error(`Invalid --scope "${String(flags.scope)}" (expected: global|workspace|all)`);
+  if (!isValidScope(scope) || (flags.scope !== undefined && !scopeRaw)) {
+    throw new SimilarInputError(`Invalid --scope "${String(flags.scope)}" (expected: global|workspace|all)`);
   }
 
-  const config = await loadConfig();
+  const workspaceCheck = validateNonEmptyString(flags.workspace, "workspace", { allowUndefined: true });
+  if (!workspaceCheck.ok) throw new SimilarInputError(workspaceCheck.message);
+  let namedScopes: NamedScopeFilters;
+  try {
+    namedScopes = parseNamedScopeFilters(flags);
+  } catch (err) {
+    throw new SimilarInputError(err instanceof Error ? err.message : String(err));
+  }
+  const workspace = resolveWorkspaceFilter(workspaceCheck.value);
+  const config = await loadConfig({}, { cwd: workspace });
 
-  const playbook = await loadMergedPlaybook(config);
-  const bullets = filterBulletsByScope(getActiveBullets(playbook), scope);
+  // Match the context command's project ownership rules before scoring. In
+  // particular, a repo's portable rules belong to that repo, while a global
+  // playbook can also contain workspace rules learned in unrelated projects.
+  const sources = await loadMergedPlaybookWithSources(config, { cwd: workspace });
+  const bullets = filterBulletsByScope(getActiveBullets(sources.playbook), scope).filter((b) =>
+    bulletAppliesToWorkspace(b, workspace, sources) && bulletAppliesToNamedScopes(b, namedScopes),
+  );
 
   let mode: SimilarResult["mode"] = "keyword";
   let matches: Array<{ bullet: PlaybookBullet; similarity: number }> = [];
@@ -135,13 +166,24 @@ export async function generateSimilarResults(
   }
 
   if (mode === "keyword") {
+    // Set overlap (Jaccard) measures duplicate wording, so a useful two-word
+    // query could never clear 0.7 against a twelve-word rule. Use the same
+    // query-normalized lexical relevance as context, on a 0..1 scale here.
+    // Only the applicable corpus participates in document-frequency scoring.
+    const scores = scoreLexicalRelevance(bullets.map((bullet) => ({
+      id: bullet.id,
+      content: bullet.content,
+      tags: [...bullet.tags, bullet.category, ...(bullet.scopeKey ? [bullet.scopeKey] : [])],
+    })), extractKeywords(cleaned));
     matches = bullets
       .map((bullet) => ({
         bullet,
-        similarity: jaccardSimilarity(cleaned, bullet.content),
+        similarity: bullet.content.trim().toLowerCase() === cleaned.toLowerCase()
+          ? 1
+          : (scores.get(bullet.id) ?? 0) / 10,
       }))
-      .filter((m) => m.similarity >= threshold)
-      .sort((a, b) => b.similarity - a.similarity)
+      .filter((m) => m.similarity > 0 && m.similarity >= threshold)
+      .sort((a, b) => b.similarity - a.similarity || a.bullet.id.localeCompare(b.bullet.id))
       .slice(0, limit);
   }
 
@@ -153,6 +195,10 @@ export async function generateSimilarResults(
       content: bullet.content,
       category: bullet.category,
       scope: bullet.scope,
+      ...(bullet.scopeKey ? { scopeKey: bullet.scopeKey } : {}),
+      ...(bullet.workspace ? { workspace: bullet.workspace } : {}),
+      type: isAntiPattern(bullet) ? "anti-pattern" : "rule",
+      isNegative: isAntiPattern(bullet),
       effectiveScore,
       preview: truncate(bullet.content.trim().replace(/\s+/g, " "), 120),
     };
@@ -196,7 +242,7 @@ export async function similarCommand(query: string, flags: SimilarFlags): Promis
       return;
     }
 
-    const config = await loadConfig();
+    const config = await loadConfig({}, { cwd: resolveWorkspaceFilter(normalizedFlags.workspace) });
     // Memoized inside the resolver, so this re-uses the probe from
     // generateSimilarResults rather than repeating it.
     const semanticStatus = await resolveSemanticEnabled(config);
@@ -232,7 +278,8 @@ export async function similarCommand(query: string, flags: SimilarFlags): Promis
       const score = r.effectiveScore.toFixed(1);
       console.log(
         chalk.bold(`${i + 1}. [${r.id}]`) +
-          chalk.dim(` • sim ${sim} • score ${score} • ${r.category}/${r.scope}`),
+          chalk.dim(` • sim ${sim} • score ${score} • ${r.category}/${r.scope}`) +
+          (r.isNegative ? chalk.yellow(" • pitfall to avoid") : ""),
       );
 
       const contentWidth = Math.max(24, maxWidth - 4);
@@ -248,13 +295,7 @@ export async function similarCommand(query: string, flags: SimilarFlags): Promis
     );
   } catch (err: any) {
     const message = err?.message || String(err);
-    const code =
-      message.includes("Query is required") ||
-      message.includes("--threshold must be between") ||
-      message.includes("--limit must be") ||
-      message.includes("Invalid --scope")
-        ? ErrorCode.INVALID_INPUT
-        : ErrorCode.INTERNAL_ERROR;
+    const code = err instanceof SimilarInputError ? ErrorCode.INVALID_INPUT : ErrorCode.INTERNAL_ERROR;
     reportError(err instanceof Error ? err : message, {
       code,
       details: { query },

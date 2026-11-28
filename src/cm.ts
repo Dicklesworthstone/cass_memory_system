@@ -158,6 +158,10 @@ export function createProgram(argv: string[] = process.argv): Command {
     .option("--limit <n>", "Number of results (default: 5)", toInt)
     .option("--threshold <t>", "Minimum similarity score 0-1 (default: 0.7)", toFloat)
     .option("--scope <scope>", "Filter by scope: global, workspace, all", "all")
+    .option("--workspace <path>", "Project whose rules and configuration to search (default: cwd)")
+    .option("--language <name>", "Exact scopeKey for language-scoped rules")
+    .option("--framework <name>", "Exact scopeKey for framework-scoped rules")
+    .option("--task-type <name>", "Exact scopeKey for task-scoped rules")
     .option("-j, --json", "Output JSON")
     .option("--format <json|toon>", "Output format: json or toon (overrides --json)")
     .option("--stats", "Show token statistics on stderr (JSON vs TOON)")
@@ -165,7 +169,7 @@ export function createProgram(argv: string[] = process.argv): Command {
       formatCommandExamples([
         'similar "jwt authentication errors" --json',
         'similar "rate limit handling" --limit 10 --threshold 0.8 --json',
-        'similar "repo build pipeline" --scope workspace --json',
+        'similar "repo build pipeline" --workspace ~/code/app --scope workspace --json',
         'similar "rate limit handling" --format toon --stats',
       ]),
     )
