@@ -1218,6 +1218,7 @@ export async function cassTimeline(
               sessions: sessions.map((s: any) => ({
                 path: s.path || s.source_path || "",
                 agent: s.agent || "unknown",
+                ...(typeof s.workspace === "string" && s.workspace.trim() ? { workspace: s.workspace.trim() } : {}),
                 messageCount: s.messageCount || s.message_count || 0,
                 // cass >= 0.8 emits `started_at` / `ended_at` as epoch ms (#85).
                 startTime: timelineTimeToIso(

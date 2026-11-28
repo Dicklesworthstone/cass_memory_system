@@ -448,9 +448,9 @@ cm onboard sample --fill-gaps
 cm onboard read /path/to/session.jsonl --template
 
 # 4. Add extracted rules (one at a time or batch)
-cm playbook add "Your rule content" --category "debugging"
+cm playbook add "Your rule content" --category "debugging" --session /path/to/session.jsonl
 # Or batch add:
-cm playbook add --file rules.json
+cm playbook add --file rules.json --session /path/to/session.jsonl
 
 # 5. Mark session as processed
 cm onboard mark-done /path/to/session.jsonl
@@ -521,9 +521,9 @@ cm onboard sample --fill-gaps
 cm onboard read /path/to/session.jsonl --template
 
 # 4. Add extracted rules (one at a time or batch)
-cm playbook add "Your rule content" --category "debugging"
+cm playbook add "Your rule content" --category "debugging" --session /path/to/session.jsonl
 # Or batch add:
-cm playbook add --file rules.json
+cm playbook add --file rules.json --session /path/to/session.jsonl
 
 # 5. Mark session as processed
 cm onboard mark-done /path/to/session.jsonl
@@ -622,7 +622,7 @@ echo '[{"content": "Rule from stdin", "category": "workflow"}]' | cm playbook ad
 cm playbook add --file rules.json --session /path/to/session.jsonl
 ```
 
-The `--session` flag automatically updates onboarding progress, crediting the session with the number of rules extracted.
+The `--session` flag stores the session path on each added rule so `cm why` can trace its source. Successful single and batch adds accumulate in the session's progress count. Marking the session done preserves that count.
 
 ### Template Output for Rich Context
 

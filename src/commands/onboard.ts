@@ -17,6 +17,7 @@ import {
   cassTimeline,
   handleCassUnavailable,
   safeCassSearchWithDegraded,
+  sessionInWorkspace,
 } from "../cass.js";
 import { loadConfig } from "../config.js";
 import {
@@ -37,6 +38,7 @@ import {
   type OnboardProgress,
   resetOnboardState,
 } from "../onboard-state.js";
+import { withLock } from "../lock.js";
 import {
   agentIconPrefix,
   formatKv,
@@ -48,9 +50,11 @@ import {
 import { getActiveBullets, loadMergedPlaybook } from "../playbook.js";
 import { createProgress, type ProgressReporter } from "../progress.js";
 import { findSimilarBulletsSemantic, resolveSemanticEnabled } from "../semantic.js";
-import { getProcessedLogPath, ProcessedLog } from "../tracking.js";
-import { DegradedCassSchema, ErrorCode } from "../types.js";
+import { isCmSubprocessTranscriptPath } from "../subprocess-tag.js";
+import { getProcessedLogPath, ProcessedLog, PROCESSED_LOG_RECOVERY_MAX_BYTES } from "../tracking.js";
+import { type CassTimelineGroup, DegradedCassSchema, ErrorCode } from "../types.js";
 import {
+  canonicalAgentName,
   expandPath,
   formatRelativeTime,
   getCliName,
@@ -142,7 +146,12 @@ const EXAMPLE_RULES = [
   },
 ];
 
-async function getOnboardStatus(): Promise<OnboardStatus> {
+interface SessionInventory {
+  groups: CassTimelineGroup[];
+  cassPath: string;
+}
+
+async function getOnboardStatus(): Promise<{ status: OnboardStatus; inventory?: SessionInventory }> {
   const config = await loadConfig();
   const playbook = await loadMergedPlaybook(config);
   const availability = await handleCassUnavailable({ cassPath: config.cassPath });
@@ -152,6 +161,7 @@ async function getOnboardStatus(): Promise<OnboardStatus> {
   // short enough that a slow inventory never stalls the status check (#94).
   let totalConversations = 0;
   let totalMessages = 0;
+  let inventory: SessionInventory | undefined;
   let degraded: OnboardStatus["degraded"];
   if (cassReady) {
     const timeoutSeconds = Math.min(
@@ -174,6 +184,9 @@ async function getOnboardStatus(): Promise<OnboardStatus> {
         for (const session of group.sessions) {
           totalMessages += session.messageCount || 0;
         }
+      }
+      if (timelineError === undefined) {
+        inventory = { groups: timeline.groups, cassPath: availability.resolvedCassPath ?? config.cassPath };
       }
     } catch (err) {
       timelineError = err instanceof Error ? err.message : String(err);
@@ -212,7 +225,7 @@ async function getOnboardStatus(): Promise<OnboardStatus> {
     recommendation = "Your playbook looks healthy. Use `cm context` for task-specific rules";
   }
 
-  return {
+  const status = {
     cassAvailable: cassReady,
     totalConversations,
     totalMessages,
@@ -222,9 +235,11 @@ async function getOnboardStatus(): Promise<OnboardStatus> {
     recommendation,
     ...(degraded ? { degraded } : {}),
   };
+  return { status, inventory };
 }
 
 interface SampleOptions {
+  inventory?: SessionInventory;
   limit?: number;
   includeProcessed?: boolean;
   workspace?: string;
@@ -306,7 +321,7 @@ async function sampleDiverseSessions(options: SampleOptions = {}): Promise<{
       const cursor = batch[index];
       for (const hit of hits) {
         const key = normalizeSessionPath(hit.source_path);
-        if (!key) continue;
+        if (!key || isCmSubprocessTranscriptPath(key, config.cliSubprocessCwd)) continue;
         if (processed.has(key)) {
           excluded.add(key);
           continue;
@@ -353,6 +368,42 @@ async function sampleDiverseSessions(options: SampleOptions = {}): Promise<{
     }
   }
 
+  // Keyword searches can miss entire sessions. Complete a short sample with
+  // recent eligible sessions from the local inventory already read for status.
+  if (sessions.size < limit && options.inventory) {
+    let groups = options.inventory.groups;
+    if (days > 365) {
+      const wider = await cassTimeline(days, options.inventory.cassPath, undefined, {
+        timeoutSeconds: Math.min(config.cassTimelineTimeoutSeconds, ONBOARD_STATUS_TIMELINE_TIMEOUT_SECONDS),
+      });
+      if (!wider.error) groups = wider.groups;
+    }
+    const cutoff = Date.now() - days * 86_400_000;
+    const agent = canonicalAgentName(options.agent);
+    for (const group of [...groups].sort((a, b) => b.date.localeCompare(a.date))) {
+      if (sessions.size >= limit) break;
+      for (const row of group.sessions) {
+        if (sessions.size >= limit) break;
+        if (agent && canonicalAgentName(row.agent) !== agent) continue;
+        const activity = Date.parse(row.endTime || row.startTime || group.date);
+        if (!Number.isFinite(activity) || activity < cutoff) continue;
+        const key = normalizeSessionPath(row.path);
+        if (!key || sessions.has(key) || isCmSubprocessTranscriptPath(key, config.cliSubprocessCwd)) continue;
+        if (options.workspace && !sessionInWorkspace(row, options.workspace)) continue;
+        if (processed.has(key)) {
+          excluded.add(key);
+          continue;
+        }
+        sessions.set(key, {
+          path: row.path,
+          agent: row.agent,
+          workspace: row.workspace || options.workspace || path.dirname(row.path),
+          snippet: "",
+          score: 0,
+        });
+      }
+    }
+  }
   const allSessions = Array.from(sessions.values());
 
   // Sort by gap score if available (higher scores first)
@@ -654,12 +705,13 @@ export async function onboardCommand(
 
     // Also mark as processed in the reflection log to prevent future auto-reflection
     const logPath = expandPath(getProcessedLogPath(options.workspace));
-    const processedLog = new ProcessedLog(logPath);
-    await processedLog.load();
-    await processedLog.append({
-      sessionPath,
-      processedAt: now(),
-      deltasGenerated: 0,
+    await withLock(logPath, async () => {
+      const processedLog = new ProcessedLog(logPath);
+      await processedLog.load({ budget: { remainingBytes: PROCESSED_LOG_RECOVERY_MAX_BYTES } });
+      // A reflected session already has its own marker and growth watermark.
+      if (!processedLog.has(sessionPath)) {
+        await processedLog.append({ sessionPath, processedAt: now(), deltasGenerated: 0 }, { skipLock: true });
+      }
     });
 
     if (options.json) {
@@ -682,7 +734,7 @@ export async function onboardCommand(
     return;
   }
 
-  const status = await getOnboardStatus();
+  const { status, inventory } = await getOnboardStatus();
   const progress = await getOnboardProgress();
 
   // Load gap analysis if needed
@@ -883,6 +935,7 @@ export async function onboardCommand(
     const progressFormat = options.json ? "json" : "text";
     const sampleProgressRef: { current: ProgressReporter | null } = { current: null };
     const { sessions, totalFound, filtered, searchTruncated } = await sampleDiverseSessions({
+      inventory,
       limit: limitCheck.value,
       includeProcessed: options.includeProcessed,
       workspace: workspaceCheck.value,
@@ -963,7 +1016,7 @@ export async function onboardCommand(
             const cats = s.matchedCategories?.join(", ") || "";
             console.log(chalk.magenta(`  Gap score: ${s.gapScore} (${cats})`));
           }
-          console.log(chalk.gray(`  "${s.snippet.slice(0, 80)}..."`));
+          if (s.snippet) console.log(chalk.gray(`  "${s.snippet.slice(0, 80)}..."`));
           console.log("");
         }
         console.log(chalk.dim(`\nTo read a session: ${cli} onboard read <path>`));

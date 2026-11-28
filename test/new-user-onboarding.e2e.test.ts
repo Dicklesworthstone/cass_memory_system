@@ -359,6 +359,42 @@ esac
       });
     });
 
+    test("fills a short sample from recent workspace-matched sessions absent from keyword hits", async () => {
+      const workspace = join(testDir, "project");
+      const nested = join(workspace, "package");
+      const day = (daysAgo: number) => new Date(Date.now() - daysAgo * 86_400_000).toISOString();
+      const row = (name: string, daysAgo: number, agent = "claude_code", cwd = nested) => ({
+        source_path: join(testDir, name), started_at: Date.parse(day(daysAgo)), agent, workspace: cwd,
+      });
+      const chosen = row("newest.jsonl", 0);
+      const keyword = row("keyword.jsonl", 2);
+      const timeline = JSON.stringify({ groups: {
+        [day(10).slice(0, 10)]: [row("old.jsonl", 10)],
+        [day(2).slice(0, 10)]: [row("older.jsonl", 2)],
+        [day(0).slice(0, 10)]: [
+          row("wrong-agent.jsonl", 0, "codex"),
+          row("elsewhere.jsonl", 0, "claude_code", join(testDir, "other")),
+          chosen,
+        ],
+      } });
+      const search = JSON.stringify([{
+        source_path: keyword.source_path, agent: keyword.agent, workspace: nested, line_number: 1, snippet: "keyword hit",
+      }]);
+      const cass = await makeCassStub(testDir, { search, timeline });
+      const sampleArgs = ["onboard", "sample", "--days", "3", "--workspace", workspace, "--agent", "claude", "--json"];
+      const result = runCm([...sampleArgs, "--limit", "2"], testDir, { CASS_PATH: cass });
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(result.stdout).data.sessions).toMatchObject([
+        { path: keyword.source_path, snippet: "keyword hit" },
+        { path: chosen.source_path, workspace: nested, snippet: "" },
+      ]);
+      const all = runCm([...sampleArgs, "--limit", "10"], testDir, { CASS_PATH: cass });
+      expect(all.exitCode).toBe(0);
+      expect(JSON.parse(all.stdout).data.sessions.map((item: { path: string }) => item.path)).toEqual([
+        keyword.source_path, chosen.source_path, join(testDir, "older.jsonl"),
+      ]);
+    }, 30_000);
+
     test("onboard reset --json requires --yes", () => {
       const result = runCm(["onboard", "reset", "--json"], testDir);
       // Exit code 2 = user_input error (missing --yes flag)

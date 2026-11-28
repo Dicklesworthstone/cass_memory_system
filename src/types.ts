@@ -657,6 +657,7 @@ export interface CassTimelineGroup {
   sessions: Array<{
     path: string;
     agent: string;
+    workspace?: string;
     messageCount: number;
     startTime: string;
     endTime: string;

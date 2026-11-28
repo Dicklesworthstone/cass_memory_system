@@ -9,12 +9,13 @@
  * - reset confirmation error (JSON)
  */
 import { describe, expect, it } from "bun:test";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { onboardCommand } from "../src/commands/onboard.js";
 import { playbookCommand } from "../src/commands/playbook.js";
 import { loadOnboardState } from "../src/onboard-state.js";
 import { loadPlaybook } from "../src/playbook.js";
+import { getProcessedLogPath, ProcessedLog } from "../src/tracking.js";
 import { createE2ELogger } from "./helpers/e2e-logger.js";
 import { withTempCassHome } from "./helpers/temp.js";
 
@@ -184,6 +185,27 @@ describe("E2E: CLI onboard command", () => {
           expect(JSON.parse(capture.logs.at(-1)!).data).toMatchObject({ skipped: false, rulesExtracted: 3 });
           expect(await loadOnboardState()).toEqual(saved);
         }
+      } finally {
+        capture.restore();
+      }
+    });
+  });
+
+  it("preserves a successful automatic reflection when an agent marks its session done", async () => {
+    await withTempCassHome(async (env) => {
+      const sessionPath = path.join(env.home, "reflected.jsonl");
+      const logPath = getProcessedLogPath();
+      const processed = new ProcessedLog(logPath);
+      await processed.append({
+        sessionPath, processedAt: "2026-01-01T00:00:00.000Z", diaryId: "first-diary",
+        deltasGenerated: 2, messageCount: 12, recordCount: 12, lastRecordHash: "reflected-through-here",
+      });
+      const original = await readFile(logPath);
+      const capture = captureConsole();
+      try {
+        await onboardCommand({ markDone: sessionPath, json: true });
+        expect(JSON.parse(capture.logs.at(-1)!).success).toBe(true);
+        expect(await readFile(logPath)).toEqual(original);
       } finally {
         capture.restore();
       }
