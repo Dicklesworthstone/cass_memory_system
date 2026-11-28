@@ -464,15 +464,21 @@ const TOOL_DEFS = [
 const RESOURCE_DEFS = [
   {
     uri: "cm://playbook",
+    name: "Playbook",
     description: "Merged playbook (global + repo)",
+    mimeType: "application/json",
   },
   {
     uri: "cm://diary",
+    name: "Diary",
     description: "Recent diary entries",
+    mimeType: "application/json",
   },
   {
     uri: "cm://outcomes",
+    name: "Outcomes",
     description: "Recent recorded outcomes",
+    mimeType: "application/json",
   },
   {
     uri: "cm://stats",
@@ -982,7 +988,7 @@ function buildError(
   return { jsonrpc: "2.0", id, error: { code, message, data } };
 }
 
-async function handleResourceRead(uri: string): Promise<any> {
+async function handleResourceRead(uri: string): Promise<{ uri: string; mimeType: string; data: unknown }> {
   const config = await loadConfig();
   switch (uri) {
     case "cm://playbook": {
@@ -1140,14 +1146,25 @@ async function routeRequest(body: JsonRpcRequest): Promise<JsonRpcResponse> {
     return { jsonrpc: "2.0", id: body.id ?? null, result: { resources: RESOURCE_DEFS } };
   }
 
+  if (body.method === "resources/templates/list") {
+    return { jsonrpc: "2.0", id: body.id ?? null, result: { resourceTemplates: [] } };
+  }
+
   if (body.method === "resources/read") {
     const uri = body.params?.uri;
-    if (!uri) return buildError(body.id ?? null, "Missing resource uri", -32602);
+    if (typeof uri !== "string" || !uri.trim()) {
+      return buildError(body.id ?? null, "Missing resource uri (expected a nonempty string)", -32602);
+    }
+    if (!RESOURCE_DEFS.some((resource) => resource.uri === uri)) {
+      return buildError(body.id ?? null, "Unknown resource", -32002, { uri });
+    }
     try {
-      const result = await handleResourceRead(uri);
-      return { jsonrpc: "2.0", id: body.id ?? null, result };
+      const resource = await handleResourceRead(uri);
+      // Raw HTTP clients also consume the original top-level data field.
+      const contents = [{ uri, mimeType: resource.mimeType, text: JSON.stringify(resource.data) }];
+      return { jsonrpc: "2.0", id: body.id ?? null, result: { ...resource, contents } };
     } catch (err: any) {
-      return buildError(body.id ?? null, err?.message || "Resource read failed");
+      return buildError(body.id ?? null, err?.message || "Resource read failed", -32603);
     }
   }
 

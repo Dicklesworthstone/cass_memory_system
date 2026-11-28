@@ -188,6 +188,43 @@ describe("E2E: CLI serve command", () => {
       }, "serve-auth-token");
     });
   });
+
+  it("discovers and reads each advertised JSON resource over HTTP", async () => {
+    await withTempCassHome(async (env) => {
+      const bullet = createTestBullet({ content: "Retain provenance when sharing rules." });
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([bullet])));
+      const { proc, baseUrl } = await startServeProcess(env.home);
+      try {
+        await waitForServer(baseUrl);
+        const request = (method: string, params?: object) =>
+          postJson(baseUrl, { jsonrpc: "2.0", id: 1, method, params });
+        const list = await request("resources/list");
+        const resources = list.payload.result.resources;
+        expect(resources.map((r: any) => r.uri)).toContain("cm://playbook");
+        for (const resource of resources) {
+          expect(typeof resource.name).toBe("string");
+          expect(resource.name.length).toBeGreaterThan(0);
+          expect(resource.mimeType).toBe("application/json");
+          const read = await request("resources/read", { uri: resource.uri });
+          expect(read.payload.result.contents).toHaveLength(1);
+          const [entry] = read.payload.result.contents;
+          expect(entry.uri).toBe(resource.uri);
+          expect(entry.mimeType).toBe(resource.mimeType);
+          const data = JSON.parse(entry.text);
+          expect(data).toEqual(read.payload.result.data);
+          if (resource.uri === "cm://playbook") {
+            expect(data.bullets.some((b: any) => b.id === bullet.id)).toBe(true);
+          }
+        }
+        const templates = await request("resources/templates/list");
+        expect(templates.payload.result.resourceTemplates).toEqual([]);
+        const missing = await request("resources/read", { uri: "cm://absent" });
+        expect(missing.payload.error.code).toBe(-32002);
+      } finally {
+        await stopServeProcess(proc);
+      }
+    }, "serve-resource-contract");
+  });
 });
 
 describe("E2E: MCP reflection failure results (#99)", () => {
