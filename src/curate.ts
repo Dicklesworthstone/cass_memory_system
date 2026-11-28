@@ -804,6 +804,8 @@ export function curatePlaybook(
     semanticIndex?: SemanticDedupIndex;
     /** Only a known repo target can give pathless workspace rules one owner. */
     allowImplicitWorkspace?: boolean;
+    /** Only reflection batches whose additions passed the system validator set this. */
+    useValidatedState?: boolean;
   } = {},
 ): CurationResult {
   // Use context playbook (merged) for dedup checks if available, otherwise target
@@ -1116,6 +1118,10 @@ export function curatePlaybook(
           delta.sourceSession,
           config.scoring.decayHalfLifeDays,
         );
+        if (options.useValidatedState && delta.bullet.state === "active") {
+          newBullet.state = "active";
+          newBullet.lastValidatedAt = newBullet.createdAt;
+        }
 
         if (typeof delta.reason === "string" && delta.reason.trim()) {
           newBullet.reasoning = delta.reason.trim();

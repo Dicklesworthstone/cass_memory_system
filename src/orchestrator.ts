@@ -876,9 +876,15 @@ export async function orchestrateReflection(
           }
           const validation = await validateDelta(delta, sessionConfig, undefined, options.io);
           if (validation.valid) {
-            // Apply LLM refinement if suggested
-            if (validation.result?.refinedRule && delta.type === "add") {
-              delta.bullet.content = validation.result.refinedRule;
+            if (delta.type === "add") {
+              // The reflector schema excludes state. Only the independent
+              // evidence gate can approve an active initial state.
+              if (validation.gate?.suggestedState === "active") {
+                delta.bullet.state = "active";
+              } else {
+                delete delta.bullet.state;
+              }
+              if (validation.result?.refinedRule) delta.bullet.content = validation.result.refinedRule;
             }
             validatedDeltas.push(delta);
           }
@@ -1171,12 +1177,14 @@ export async function orchestrateReflection(
       if (globalDeltas.length > 0) {
         recordResult(globalPlaybook, curatePlaybook(globalPlaybook, globalDeltas, config, freshMerged, {
           semanticIndex,
+          useValidatedState: true,
         }));
       }
 
       if (repoDeltas.length > 0 && repoPlaybook && repoPath) {
         recordResult(repoPlaybook, curatePlaybook(repoPlaybook, repoDeltas, config, freshMerged, {
           semanticIndex,
+          useValidatedState: true,
           allowImplicitWorkspace: true,
         }));
       }

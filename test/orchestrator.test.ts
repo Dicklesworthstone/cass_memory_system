@@ -2243,8 +2243,53 @@ describe("orchestrateReflection project-scoped rules (#81)", () => {
         });
       });
       expect(readPlaybook(env.playbookPath).bullets).toMatchObject([
-        { content: "Refresh invoice fixtures before running a local migration.", workspace: repo },
+        { content: "Refresh invoice fixtures before running a local migration.", workspace: repo, state: "draft" },
       ]);
+    });
+  });
+
+  test("strong evidence activates only new rules without awarding feedback or reviving retired rules", async () => {
+    await withIsolatedHome(async (env) => {
+      const project = makeGitRepo(path.join(env.home, "project"));
+      const repoPath = path.join(project, ".cass", "playbook.yaml");
+      mkdirSync(path.dirname(repoPath), { recursive: true });
+      writeFileSync(repoPath, yaml.stringify(createTestPlaybook([])));
+      const retiredText = "Use the legacy archival command for stale database rows.";
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createBullet({ id: "b-retired111", content: retiredText, deprecated: true, state: "retired", maturity: "deprecated" }),
+      ])));
+      const session = path.join(env.home, "sessions", "corroborated.jsonl");
+      writeJsonlSession(session, [
+        { role: "user", cwd: project, content: "Test the local invoice migration and verify the database transaction boundaries." },
+      ]);
+      const hits = Array.from({ length: 5 }, (_, index) => ({
+        source_path: path.join(env.home, `prior-${index}.jsonl`), workspace: project,
+        line_number: 1, agent: "stub", snippet: "The proposed change fixed the problem.",
+      }));
+      const cassPath = await makeCassStub(env.home, { search: JSON.stringify(hits) });
+      const config = createTestConfig({
+        playbookPath: env.playbookPath, diaryDir: env.diaryDir, cassPath, projectRuleRouting: "repo",
+        validationEnabled: true, maxReflectorIterations: 1,
+      });
+      writeFileSync(env.configPath, JSON.stringify(config));
+      const globalText = "Verify transaction boundaries before retrying database writes.";
+      const projectText = "Run the invoice fixture checker before the migration command.";
+      await withEnv({ CASS_MEMORY_LLM: "none", CM_FORCE_CASS_SEARCH: "1" }, async () => {
+        await withLlmShim({ reflector: { deltas: [
+          { type: "add", bullet: { content: globalText, category: "testing" } },
+          { type: "add", bullet: { content: projectText, category: "testing", scope: "workspace" } },
+          { type: "add", bullet: { content: retiredText, category: "testing" } },
+        ] } }, async (io) => {
+          const outcome = await orchestrateReflection(config, { session, io });
+          expect(outcome.errors).toEqual([]);
+        });
+      });
+      const global: PlaybookBullet[] = readPlaybook(env.playbookPath).bullets;
+      const local: PlaybookBullet[] = readPlaybook(repoPath).bullets;
+      const active = { state: "active", maturity: "candidate", lastValidatedAt: expect.any(String), helpfulCount: 0, feedbackEvents: [] };
+      expect(global.find(b => b.content === globalText)).toMatchObject(active);
+      expect(local.find(b => b.content === projectText)).toMatchObject(active);
+      expect(global.filter(b => b.content === retiredText)).toMatchObject([{ id: "b-retired111", state: "retired" }]);
     });
   });
 
