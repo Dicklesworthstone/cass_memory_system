@@ -31,6 +31,7 @@ import {
 import {
   filterUnprocessedSessions,
   getOnboardProgress,
+  getProcessedSession,
   loadOnboardState,
   markSessionProcessed,
   type OnboardProgress,
@@ -477,13 +478,13 @@ ${EXAMPLE_RULES.map((e) => `- [${e.category}] "${e.rule}"`).join("\n")}
 # Create rules.json with extracted rules:
 # [{"content": "Rule 1...", "category": "debugging"}, {"content": "Rule 2...", "category": "testing"}]
 
-cm playbook add --file rules.json --check
+cm playbook add --file rules.json --session /path/to/session.jsonl --check
 \`\`\`
 
 **Alternative (single add):** Add rules one at a time:
 
 \`\`\`bash
-cm playbook add "Your rule content" --category "category" --check
+cm playbook add "Your rule content" --category "category" --session /path/to/session.jsonl --check
 \`\`\`
 
 The \`--check\` flag validates rules before adding (similarity, quality, category match).
@@ -527,11 +528,13 @@ Use the extraction prompt (\`${cli} onboard prompt\`) for guidance.
 
 ### Step 4: Add Rules
 \`\`\`bash
-${cli} playbook add "Your rule content" --category "category"
+${cli} playbook add "Your rule content" --category "category" --session /path/to/session.jsonl
 \`\`\`
 
 ### Step 5: Repeat
-Process 10-20 diverse sessions for a good initial playbook.
+Use the path from Step 2 for each rule. When a session yields no rules, use
+\`${cli} onboard mark-done /path/to/session.jsonl\` to record it. Process 10-20
+diverse sessions for a good initial playbook.
 
 ---
 
@@ -649,7 +652,8 @@ export async function onboardCommand(
       return;
     }
     const sessionPath = sessionPathCheck.value;
-    await markSessionProcessed(sessionPath, 0, { skipped: true });
+    const state = await markSessionProcessed(sessionPath, 0, { skipped: true });
+    const entry = getProcessedSession(state, sessionPath)!;
 
     // Also mark as processed in the reflection log to prevent future auto-reflection
     const logPath = expandPath(getProcessedLogPath(options.workspace));
@@ -667,14 +671,16 @@ export async function onboardCommand(
         {
           message: "Session marked as processed",
           sessionPath,
-          rulesExtracted: 0,
-          skipped: true,
+          rulesExtracted: entry.rulesExtracted,
+          skipped: Boolean(entry.skipped),
         },
         { startedAtMs },
       );
     } else {
       console.log(chalk.green(`${icon("success")} Marked as processed: ${sessionPath}`));
-      console.log(chalk.dim("  (0 rules extracted - session skipped)"));
+      console.log(chalk.dim(entry.skipped
+        ? "  (0 rules extracted - session skipped)"
+        : `  (${entry.rulesExtracted} rules extracted)`));
     }
     return;
   }
@@ -1132,8 +1138,8 @@ export async function onboardCommand(
         // Instructions
         console.log(chalk.bold("EXTRACTION INSTRUCTIONS"));
         console.log(chalk.dim("After analyzing, add rules using:"));
-        console.log(chalk.cyan(`  ${cli} playbook add "Your rule" --category "category"`));
-        console.log(chalk.dim(`Or batch add via: ${cli} playbook add --file rules.json`));
+        console.log(chalk.cyan(`  ${cli} playbook add "Your rule" --category "category" --session /path/to/session.jsonl`));
+        console.log(chalk.dim(`Or batch add via: ${cli} playbook add --file rules.json --session /path/to/session.jsonl`));
       }
       return;
     }
@@ -1159,7 +1165,7 @@ export async function onboardCommand(
         console.log(chalk.dim("─".repeat(60)));
         console.log("");
         console.log(chalk.yellow("Now analyze this session and extract rules using:"));
-        console.log(chalk.cyan(`  ${cli} playbook add "Your rule" --category "category"`));
+        console.log(chalk.cyan(`  ${cli} playbook add "Your rule" --category "category" --session /path/to/session.jsonl`));
         console.log("");
         console.log(chalk.dim(`For extraction guidance: ${cli} onboard prompt`));
         console.log(chalk.dim(`For rich context: ${cli} onboard read <path> --template`));

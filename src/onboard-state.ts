@@ -44,7 +44,7 @@ const OnboardStateSchema = z.object({
 
 export type OnboardState = z.infer<typeof OnboardStateSchema>;
 
-function normalizeSessionPath(sessionPath: string): string {
+export function normalizeSessionPath(sessionPath: string): string {
   const trimmed = (sessionPath || "").trim();
   if (!trimmed) return "";
   return path.resolve(expandPath(trimmed));
@@ -134,11 +134,14 @@ export async function saveOnboardState(state: OnboardState): Promise<void> {
 /**
  * Check if a session has already been processed
  */
-export function isSessionProcessed(state: OnboardState, sessionPath: string): boolean {
-  // Normalize path for comparison (expand ~ + resolve to stable absolute)
+export function getProcessedSession(state: OnboardState, sessionPath: string): ProcessedSession | undefined {
   const normalizedPath = normalizeSessionPath(sessionPath);
-  if (!normalizedPath) return false;
-  return state.processedSessions.some((s) => normalizeSessionPath(s.path) === normalizedPath);
+  if (!normalizedPath) return undefined;
+  return state.processedSessions.find((s) => normalizeSessionPath(s.path) === normalizedPath);
+}
+
+export function isSessionProcessed(state: OnboardState, sessionPath: string): boolean {
+  return getProcessedSession(state, sessionPath) !== undefined;
 }
 
 /**
@@ -147,7 +150,7 @@ export function isSessionProcessed(state: OnboardState, sessionPath: string): bo
 export async function markSessionProcessed(
   sessionPath: string,
   rulesExtracted: number,
-  options: { skipped?: boolean } = {},
+  options: { skipped?: boolean; increment?: boolean } = {},
 ): Promise<OnboardState> {
   const statePath = getStatePath();
   return await withLock(statePath, async () => {
@@ -155,21 +158,19 @@ export async function markSessionProcessed(
     const normalizedPath = normalizeSessionPath(sessionPath);
     if (!normalizedPath) return state;
 
-    // Check if already processed (idempotent)
-    const existingIndex = state.processedSessions.findIndex(
-      (s) => normalizeSessionPath(s.path) === normalizedPath,
-    );
+    const existing = getProcessedSession(state, normalizedPath);
+    // Completing a session again must preserve any rules already credited to it.
+    if (existing && options.skipped && (existing.rulesExtracted > 0 || existing.skipped)) return state;
 
     const entry: ProcessedSession = {
       path: normalizedPath,
       processedAt: new Date().toISOString(),
-      rulesExtracted,
+      rulesExtracted: rulesExtracted + (options.increment ? existing?.rulesExtracted ?? 0 : 0),
       skipped: options.skipped,
     };
 
-    if (existingIndex >= 0) {
-      // Update existing entry
-      state.processedSessions[existingIndex] = entry;
+    if (existing) {
+      Object.assign(existing, entry);
     } else {
       // Add new entry
       state.processedSessions.push(entry);

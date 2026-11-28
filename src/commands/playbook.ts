@@ -18,6 +18,7 @@ import {
   splitDirectiveClauses,
 } from "../curate.js";
 import { withLock } from "../lock.js";
+import { markSessionProcessed, normalizeSessionPath } from "../onboard-state.js";
 import {
   formatKv,
   formatRule,
@@ -281,6 +282,7 @@ async function handleBatchAdd(
   flags: { file?: string; category?: string; check?: boolean; strict?: boolean; repo?: boolean },
   targetPath: string,
   scope: "global" | "workspace",
+  sourceSession: string,
 ): Promise<BatchAddResult> {
   const result: BatchAddResult = {
     success: false,
@@ -400,7 +402,7 @@ async function handleBatchAdd(
             scope,
             kind: "workflow_rule",
           },
-          "manual-cli",
+          sourceSession,
           config.scoring.decayHalfLifeDays,
         );
 
@@ -1015,6 +1017,17 @@ export async function playbookCommand(
   }
 
   if (action === "add") {
+    const sessionPath = normalizeSessionPath(flags.session ?? "");
+    if (flags.session !== undefined && !sessionPath) {
+      reportError("Session path must be non-empty", {
+        code: ErrorCode.INVALID_INPUT,
+        json: flags.json,
+        command,
+        startedAtMs,
+      });
+      return;
+    }
+    const sourceSession = sessionPath || "manual-cli";
     // Handle batch add via --file
     if (flags.file) {
       // Determine target path and scope based on --repo flag
@@ -1039,12 +1052,11 @@ export async function playbookCommand(
         }
       }
 
-      const result = await handleBatchAdd(config, flags, batchTargetPath, batchScope);
+      const result = await handleBatchAdd(config, flags, batchTargetPath, batchScope, sourceSession);
 
       // If --session was provided, update onboarding state
-      if (flags.session && result.summary.succeeded > 0) {
-        const { markSessionProcessed } = await import("../onboard-state.js");
-        await markSessionProcessed(flags.session, result.summary.succeeded);
+      if (sessionPath && result.summary.succeeded > 0) {
+        await markSessionProcessed(sessionPath, result.summary.succeeded, { increment: true });
       }
 
       if (flags.json) {
@@ -1173,16 +1185,14 @@ export async function playbookCommand(
           scope,
           kind: "workflow_rule",
         },
-        "manual-cli",
+        sourceSession,
         config.scoring.decayHalfLifeDays,
       );
 
       await savePlaybook(playbook, targetPath);
 
-      // Track session for provenance if --session was provided
-      if (flags.session) {
-        const { markSessionProcessed } = await import("../onboard-state.js");
-        await markSessionProcessed(flags.session, 1);
+      if (sessionPath) {
+        await markSessionProcessed(sessionPath, 1, { increment: true });
       }
 
       if (flags.json) {

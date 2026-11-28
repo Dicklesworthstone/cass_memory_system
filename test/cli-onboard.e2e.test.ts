@@ -12,6 +12,9 @@ import { describe, expect, it } from "bun:test";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { onboardCommand } from "../src/commands/onboard.js";
+import { playbookCommand } from "../src/commands/playbook.js";
+import { loadOnboardState } from "../src/onboard-state.js";
+import { loadPlaybook } from "../src/playbook.js";
 import { createE2ELogger } from "./helpers/e2e-logger.js";
 import { withTempCassHome } from "./helpers/temp.js";
 
@@ -146,6 +149,44 @@ describe("E2E: CLI onboard command", () => {
         expect(payload.data.sessionPath).toBe(sessionPath);
         expect(payload.data.skipped).toBe(true);
       }, "onboard-mark-done-json");
+    });
+  });
+
+  it("retains evidence and earned progress across single adds, partial batches, and repeated completion", async () => {
+    await withTempCassHome(async (env) => {
+      const session = path.join(env.home, ".codex", "sessions", "session.jsonl");
+      const batch = path.join(env.home, "rules.json");
+      await writeFile(batch, JSON.stringify([
+        { content: "Measure latency before introducing a new cache." },
+        { content: "Preserve failed job details when retrying a build." },
+        { category: "testing" },
+      ]));
+      const capture = captureConsole();
+      try {
+        await onboardCommand({ markDone: session, json: true });
+        await playbookCommand("add", ["Capture a failing test before changing a parser."], {
+          session: path.relative(process.cwd(), session), json: true,
+        });
+        await playbookCommand("add", [], { file: batch, session, json: true });
+        const batchResult = JSON.parse(capture.logs.at(-1)!);
+        expect(batchResult.data.summary).toMatchObject({ succeeded: 2, failed: 1 });
+
+        const playbook = await loadPlaybook(env.playbookPath);
+        expect(playbook.bullets).toHaveLength(3);
+        for (const rule of playbook.bullets) {
+          expect(rule.sourceSessions).toEqual([session]);
+          expect(rule.sourceAgents).toEqual(["codex"]);
+        }
+        const saved = await loadOnboardState();
+        expect(saved.stats).toEqual({ totalSessionsProcessed: 1, totalRulesExtracted: 3 });
+        for (let i = 0; i < 2; i++) {
+          await onboardCommand({ markDone: session, json: true });
+          expect(JSON.parse(capture.logs.at(-1)!).data).toMatchObject({ skipped: false, rulesExtracted: 3 });
+          expect(await loadOnboardState()).toEqual(saved);
+        }
+      } finally {
+        capture.restore();
+      }
     });
   });
 
