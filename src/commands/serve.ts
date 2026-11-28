@@ -33,7 +33,7 @@ import {
   resolveWorkspaceFilter,
 } from "./context.js";
 import { recordFeedback } from "./mark.js";
-import { buildWhyResult, resolveWhyBullet } from "./why.js";
+import { buildWhyResult, lookupWhyBullet } from "./why.js";
 
 // --- CASS-backed admission control (bounded concurrency) --------------------
 //
@@ -440,6 +440,7 @@ const TOOL_DEFS = [
       type: "object",
       properties: {
         bulletId: { type: "string", description: "Rule id (or a unique prefix)" },
+        workspace: { type: "string", description: "Workspace used to retrieve the rule and search its history" },
         history: {
           type: "boolean",
           description: "Search cass history for evidence (default true)",
@@ -646,18 +647,17 @@ async function handleToolCall(name: string, args: any): Promise<any> {
     }
     case "cm_why": {
       assertArgs(args, { bulletId: "string" });
-      const config = await loadConfig();
-      const playbook = await loadMergedPlaybook(config);
-      const resolved = resolveWhyBullet(playbook.bullets, String(args.bulletId).trim());
+      const id = validateNonEmptyString(args.bulletId, "bulletId", { trim: true });
+      if (!id.ok) throw new Error(id.message);
+      const selected = validateNonEmptyString(args.workspace, "workspace", { allowUndefined: true });
+      if (!selected.ok) throw new Error(selected.message);
+      const { config, workspace, resolved } = await lookupWhyBullet(id.value, selected.value);
       if ("error" in resolved) {
         throw new Error(resolved.hint ? `${resolved.error}. ${resolved.hint}` : resolved.error);
       }
-      return await buildWhyResult(
-        resolved.bullet,
-        config,
-        Boolean(args?.verbose),
-        args?.history !== false,
-      );
+      const history = args.history !== false;
+      const explain = () => buildWhyResult(resolved.bullet, config, Boolean(args.verbose), history, workspace);
+      return history ? withCassAdmission("cm_why", explain) : explain();
     }
     case "cm_conflicts": {
       const category = validateNonEmptyString(args?.category, "category", { allowUndefined: true });

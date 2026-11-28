@@ -685,6 +685,27 @@ describe("cass.ts core functions (runner stubbed)", () => {
     expect(hits[0].source_path).toBe("a.ts");
     expect(hits[1].source_path).toBe("b.ts");
   });
+
+  it("keeps the original workspace, agent and lookback when recovering wrapped search hits", async () => {
+    const calls: string[][] = [];
+    const recordSearch = (_file: string, args: string[]) => {
+      if (args[0] === "search") calls.push(args);
+    };
+    const runner = createCassRunnerStub({
+      onExecFile: recordSearch, onSpawnSync: recordSearch,
+      execError: { search: { code: 1 } },
+      searchFallbackStdout: JSON.stringify({ hits: [
+        { source_path: "/sessions/work", line_number: 2, agent: "codex", snippet: "saved" },
+      ] }),
+    });
+    const hits = await safeCassSearch("restore", {
+      workspace: "/project", agent: "codex", days: 15, limit: 2, force: true,
+    }, "cass", createTestConfig(), runner);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toContain("--workspace");
+    expect(calls[1]).toEqual(calls[0]);
+    expect(hits.map(hit => hit.source_path)).toEqual(["/sessions/work"]);
+  });
 });
 
 describe("findUnprocessedSessions fallback admission", () => {

@@ -195,6 +195,12 @@ Result: 5 sessions found, 4 successful outcomes → ACCEPT
 
 Rules without historical evidence are flagged as candidates until proven.
 
+Reflection checks other sessions for corroboration and excludes recognizable
+CM-generated transcripts. Workspace rules use evidence from the source project.
+Global rules can also use configured remote histories. The evidence gate and model
+judge the same search results within `validationLookbackDays`. Automatic verdicts
+from `cm validate --json` include the snippets that led to the decision.
+
 ### Graceful Degradation
 
 The system works even when components are missing:
@@ -2085,22 +2091,26 @@ When `MCP_HTTP_TOKEN` is set, clients must send either `Authorization: Bearer <t
 
 | Tool | Purpose | Parameters |
 |------|---------|------------|
-| `cm_context` | Get relevant rules + history for a task | `task: string, limit?: number, top?: number (deprecated), history?: number, days?: number, workspace?: string, language?: string, framework?: string, taskType?: string, maxTokens?: number` |
+| `cm_context` | Get relevant rules + history for a task | `task: string, limit?: number, top?: number (deprecated), minScore?: number (0–10 relevance), history?: number, days?: number, workspace?: string, language?: string, framework?: string, taskType?: string, maxTokens?: number` |
 | `cm_feedback` | Record helpful/harmful feedback | `bulletId: string, helpful?: boolean, harmful?: boolean, reason?: string, session?: string, workspace?: string` |
 | `cm_outcome` | Record a session outcome with rules used | `sessionId: string, outcome: "success" \| "failure" \| "mixed" \| "partial", rulesUsed?: string[], workspace?: string` |
 | `memory_search` | Search playbook bullets and/or cass history | `query: string, scope?: "playbook" \| "cass" \| "both", limit?: number, days?: number, workspace?: string, language?: string, framework?: string, taskType?: string` |
 | `memory_reflect` | Trigger reflection on recent sessions | `days?: number, maxSessions?: number, dryRun?: boolean, workspace?: string, agent?: string, session?: string` |
-| `cm_why` | Explain a rule: reasoning, sources, feedback, and cass history found by its search pointer | `bulletId: string, history?: boolean, verbose?: boolean` |
+| `cm_why` | Explain a rule using its recorded sources, feedback and matching cass history | `bulletId: string, workspace?: string, history?: boolean, verbose?: boolean` |
 | `cm_conflicts` | List directly opposing instructions with clause evidence for scope review | `category?: string, workspace?: string` |
 
 For a server serving several projects, pass the same `workspace` to `cm_context`,
-`memory_search`, `cm_feedback`, and `cm_outcome`. These tools resolve that project's playbook
+`memory_search`, `cm_why`, `cm_feedback`, and `cm_outcome`. These tools resolve that project's playbook
 and configuration without changing the server's working directory. Feedback
 prefers the selected repository rule, then a global rule with the requested ID;
 it does not fall back to another project's rule. An unreadable repository
 playbook is an error, since silently updating a global rule could credit the
 wrong instruction. Named scope filters on `cm_context` and `memory_search`
 have the same exact-match behavior as the CLI flags.
+
+Use `cm why <id> --workspace <project>` to inspect the same rule from another
+directory. Diary evidence comes from the rule's recorded sources. The optional
+history search looks for additional matches within the selected workspace.
 
 `cm_outcome` records the event without applying feedback immediately. Apply these
 records with `cm outcome-apply --workspace <project>`; each record uses its stored

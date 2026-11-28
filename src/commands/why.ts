@@ -8,7 +8,7 @@
 import path from "node:path";
 import chalk from "chalk";
 import { loadConfig } from "../config.js";
-import { findDiaryBySession, loadAllDiaries, loadDiary } from "../diary.js";
+import { findDiaryBySession, loadDiary } from "../diary.js";
 import {
   formatKv,
   formatRule,
@@ -17,7 +17,7 @@ import {
   icon,
   wrapText,
 } from "../output.js";
-import { loadMergedPlaybook } from "../playbook.js";
+import { loadMergedPlaybookWithSources } from "../playbook.js";
 import { getEffectiveScore } from "../scoring.js";
 import {
   type Config,
@@ -36,11 +36,12 @@ import {
   reportError,
   truncate,
 } from "../utils.js";
-import { buildCassHistoryQuery } from "./context.js";
+import { buildCassHistoryQuery, bulletAppliesToWorkspace, resolveWorkspaceFilter } from "./context.js";
 
 export interface WhyFlags {
   verbose?: boolean;
   json?: boolean;
+  workspace?: string;
   /** Search cass history for evidence (default true; `--no-history` skips it). */
   history?: boolean;
 }
@@ -106,6 +107,7 @@ async function searchHistoryEvidence(
   bullet: PlaybookBullet,
   config: Config,
   limit: number,
+  workspace?: string,
 ): Promise<WhyHistory | undefined> {
   const pointer = normalizeSearchPointer(bullet.searchPointer);
   const source: WhyHistory["source"] = pointer ? "searchPointer" : "content";
@@ -115,14 +117,14 @@ async function searchHistoryEvidence(
   const days = config.validationLookbackDays;
   const result = await safeCassSearchWithDegraded(
     cassQuery,
-    { limit, days, timeout: config.cassHistoryTimeoutSeconds },
+    { limit, days, workspace, timeout: config.cassHistoryTimeoutSeconds },
     config.cassPath,
     config,
   );
   return {
     query,
     source,
-    command: cassSearchCommand(query, days),
+    command: cassSearchCommand(cassQuery, days, workspace),
     hits: result.hits.slice(0, limit).map((h) => ({
       sessionPath: h.source_path,
       line: h.line_number,
@@ -153,8 +155,6 @@ function getEffectiveness(score: number, helpfulCount: number): string {
 export async function whyCommand(bulletId: string, flags: WhyFlags = {}): Promise<void> {
   const startedAtMs = Date.now();
   const command = "why";
-  const config = await loadConfig();
-  const playbook = await loadMergedPlaybook(config);
 
   const needle = (bulletId || "").trim();
   if (!needle) {
@@ -168,7 +168,7 @@ export async function whyCommand(bulletId: string, flags: WhyFlags = {}): Promis
     return;
   }
 
-  const resolved = resolveWhyBullet(playbook.bullets, needle);
+  const { resolved, config, workspace } = await lookupWhyBullet(needle, flags.workspace);
   if ("error" in resolved) {
     reportError(resolved.error, {
       code: resolved.code,
@@ -182,13 +182,24 @@ export async function whyCommand(bulletId: string, flags: WhyFlags = {}): Promis
   }
   const bullet = resolved.bullet;
 
-  const result = await buildWhyResult(bullet, config, flags.verbose, flags.history !== false);
+  const result = await buildWhyResult(bullet, config, flags.verbose, flags.history !== false, workspace);
 
   if (flags.json) {
     printJsonResult(command, result, { startedAtMs });
   } else {
     printWhyResult(result, flags.verbose);
   }
+}
+
+/** Resolve a rule in the same repository that supplied it to the client. */
+export async function lookupWhyBullet(needle: string, selectedWorkspace?: string) {
+  const workspace = selectedWorkspace ? resolveWorkspaceFilter(selectedWorkspace) : undefined;
+  const config = await loadConfig({}, { cwd: workspace });
+  const sources = await loadMergedPlaybookWithSources(config, { cwd: workspace });
+  const bullets = workspace
+    ? sources.playbook.bullets.filter((b) => bulletAppliesToWorkspace(b, workspace, sources))
+    : sources.playbook.bullets;
+  return { config, workspace, resolved: resolveWhyBullet(bullets, needle) };
 }
 
 /**
@@ -201,8 +212,8 @@ export function resolveWhyBullet(
 ):
   | { bullet: PlaybookBullet }
   | { error: string; code: ErrorCodeType; hint?: string; details: Record<string, unknown> } {
-  const exact = bullets.find((b) => b.id === needle);
-  if (exact) return { bullet: exact };
+  const exact = bullets.filter((b) => b.id === needle);
+  if (exact.length === 1) return { bullet: exact[0] };
   const lower = needle.toLowerCase();
   const scored = bullets
     .map((b) => {
@@ -236,12 +247,14 @@ export async function buildWhyResult(
   config: Config,
   verbose?: boolean,
   includeHistory = true,
+  workspace?: string,
 ): Promise<WhyResult> {
   const score = getEffectiveScore(bullet, config);
   const sourceSessions = bullet.sourceSessions || [];
 
   // Collect evidence from source sessions
   const sessionDetails: WhyResult["sourceSessions"] = [];
+  const linkedDiaries = new Map<string, DiaryEntry>();
   const diaryDir = path.resolve(expandPath(config.diaryDir));
   for (const sessionPath of sourceSessions.slice(0, verbose ? 10 : 5)) {
     // Look up diaries by session path. If the value is a diary id or direct
@@ -251,7 +264,8 @@ export async function buildWhyResult(
     if (ref) {
       const looksLikeId = !ref.includes("/") && !ref.includes("\\");
       if (looksLikeId) {
-        diary = await loadDiary(ref, config);
+        const filename = ref.endsWith(".json") ? ref : `${ref}.json`;
+        diary = await loadDiary(path.join(diaryDir, filename), config);
       } else {
         const resolved = path.resolve(expandPath(ref));
         const rel = path.relative(diaryDir, resolved);
@@ -269,6 +283,7 @@ export async function buildWhyResult(
       }
     }
 
+    if (diary) linkedDiaries.set(diary.id, diary);
     sessionDetails.push({
       path: sessionPath,
       date: diary?.timestamp?.slice(0, 10) || null,
@@ -276,23 +291,14 @@ export async function buildWhyResult(
     });
   }
 
-  // Find related diary entries around bullet creation
-  const createdAt = new Date(bullet.createdAt);
-  const allDiaries = await loadAllDiaries(config.diaryDir, 50);
-  const relatedDiaries = allDiaries.filter((d) => {
-    const diaryDate = new Date(d.timestamp);
-    const daysDiff = Math.abs((diaryDate.getTime() - createdAt.getTime()) / (1000 * 60 * 60 * 24));
-    return daysDiff <= 7;
-  });
-
-  // Extract diary entries that might be related
-  const diaryEntries = relatedDiaries.slice(0, 5).map((d) => ({
+  // A nearby timestamp alone does not tie a diary to the rule.
+  const diaryEntries = [...linkedDiaries.values()].slice(0, 5).map((d) => ({
     date: d.timestamp.slice(0, 10),
     content: d.keyLearnings?.[0] || d.accomplishments?.[0] || "Session recorded",
   }));
 
   // Feedback history
-  const feedbackHistory = (bullet.feedbackEvents || [])
+  const feedbackHistory = [...(bullet.feedbackEvents || [])]
     .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
     .slice(0, verbose ? 20 : 8)
     .map((e) => ({
@@ -312,7 +318,7 @@ export async function buildWhyResult(
   }
 
   const history = includeHistory
-    ? await searchHistoryEvidence(bullet, config, verbose ? 10 : 5)
+    ? await searchHistoryEvidence(bullet, config, verbose ? 10 : 5, workspace)
     : undefined;
 
   return {

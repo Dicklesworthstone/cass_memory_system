@@ -2608,8 +2608,9 @@ export function normalizeSearchPointer(pointer: string | undefined | null): stri
 }
 
 /** A ready-to-run `cass search` command for a query (shell-escaped). */
-export function cassSearchCommand(query: string, days: number): string {
-  return `cass search ${shellEscapeForUserCommand(query)} --days ${days}`;
+export function cassSearchCommand(query: string, days: number, workspace?: string): string {
+  const filter = workspace ? ` --workspace ${shellEscapeForUserCommand(workspace)}` : "";
+  return `cass search ${shellEscapeForUserCommand(query)} --days ${days}${filter}`;
 }
 
 export function generateSuggestedQueries(

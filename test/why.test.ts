@@ -583,6 +583,28 @@ describe("why command - Unit Tests", () => {
   });
 
   describe("diary integration", () => {
+    test("links dated evidence to the source session even when another diary is closer in time", async () => {
+      await withTempCassHome(async (env) => {
+        const linked = createTestDiary({
+          id: "diary-linked", timestamp: "2024-03-04T12:00:00Z", keyLearnings: ["Evidence from the original session"],
+        });
+        const unrelated = createTestDiary({
+          id: "diary-other", sessionPath: "/tmp/other-session", keyLearnings: ["Unrelated project notes"],
+        });
+        const bullet = createTestBullet({ sourceSessions: [linked.sessionPath, linked.id + ".json"] });
+        await setupTestEnv(env, [bullet], [linked, unrelated]);
+        const capture = captureConsole();
+        try {
+          await whyCommand(bullet.id, { json: true, history: false });
+          const data = parseJsonSuccessData(capture.logs.join(""));
+          expect(data.diaryEntries).toEqual([{ date: "2024-03-04", content: linked.keyLearnings[0] }]);
+          expect(data.sourceSessions.map((s: any) => s.snippet)).toEqual(Array(2).fill(linked.keyLearnings[0]));
+        } finally {
+          capture.restore();
+        }
+      });
+    });
+
     test("handles empty diary directory gracefully", async () => {
       await withTempCassHome(async (env) => {
         const bullet = createTestBullet({

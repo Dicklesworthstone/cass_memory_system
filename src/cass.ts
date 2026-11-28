@@ -412,6 +412,15 @@ export interface CassSearchOptions {
   force?: boolean;
 }
 
+function parseCassSearchHits(stdout: string): CassHit[] {
+  const parsed = parseCassJsonOutput(stdout);
+  if (Array.isArray(parsed)) return parsed.map(hit => CassHitSchema.parse(hit));
+  if (parsed && typeof parsed === "object" && "hits" in parsed && Array.isArray(parsed.hits)) {
+    return parsed.hits.map(hit => CassHitSchema.parse(hit));
+  }
+  return [CassHitSchema.parse(parsed)];
+}
+
 export async function cassSearch(
   query: string,
   options: CassSearchOptions = {},
@@ -427,20 +436,7 @@ export async function cassSearch(
       timeout: (options.timeout || 30) * 1000,
     });
 
-    const rawHits = parseCassJsonOutput(stdout);
-
-    // Handle wrapper object from cass search --robot (returns { count, hits, ... })
-    let hitsArray: unknown[];
-    if (Array.isArray(rawHits)) {
-      hitsArray = rawHits;
-    } else if (rawHits && typeof rawHits === "object" && Array.isArray((rawHits as any).hits)) {
-      hitsArray = (rawHits as any).hits;
-    } else {
-      hitsArray = [rawHits];
-    }
-
-    // Validate and parse with Zod
-    return hitsArray.map((h: any) => CassHitSchema.parse(h));
+    return parseCassSearchHits(stdout);
   } catch (err: any) {
     if (err.code === CASS_EXIT_CODES.NOT_FOUND) return [];
     if (err instanceof SyntaxError) {
@@ -865,7 +861,7 @@ export async function safeCassSearchWithDegraded(
     // Best-effort fallback: if force flag set, attempt to parse whatever stdout we get.
     if (force) {
       try {
-        const alt = runner.spawnSync(resolvedCassPath, ["search", query, "--robot"], {
+        const alt = runner.spawnSync(resolvedCassPath, buildCassSearchArgs(query, options), {
           encoding: "utf-8",
           maxBuffer: 50 * 1024 * 1024,
           timeout: (options.timeout || 30) * 1000,
@@ -874,13 +870,7 @@ export async function safeCassSearchWithDegraded(
         const rawStdout = alt.stdout ?? "";
         const text = typeof rawStdout === "string" ? rawStdout : rawStdout.toString("utf-8");
         if (text.trim()) {
-          const parsed = parseCassJsonOutput(text);
-          const hitsArr = Array.isArray(parsed) ? parsed : [parsed];
-          const fallbackHits = hitsArr.map((hit: any) => ({
-            ...CassHitSchema.parse(hit),
-            snippet: sanitize(hit.snippet, compiledConfig),
-            origin: { kind: "local" as const },
-          }));
+          const fallbackHits = processLocalHits(parseCassSearchHits(text));
           return {
             hits: [...fallbackHits, ...remoteHits],
             degraded,

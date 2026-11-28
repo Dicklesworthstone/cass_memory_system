@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import yaml from "yaml";
 import { computePlaybookStats, __test as serveTest } from "../src/commands/serve.js";
 import {
@@ -1044,6 +1045,32 @@ describe("serve: cm_why and cm_conflicts tools", () => {
 
       const missing = await call("cm_why", { bulletId: "b-nope" });
       expect("error" in missing).toBe(true);
+    });
+  });
+
+  test("cm_why explains the retrieved repository rule and scopes its history lookup", async () => {
+    await withTempCassHome(async (env) => {
+      await withTempGitRepo(async (workspace) => {
+        const global = createTestBullet({ id: "b-same-id", content: "A different global instruction" });
+        const local = createTestBullet({ id: global.id, scope: "workspace", content: "Archive reviewed migrations" });
+        writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([global])));
+        mkdirSync(path.join(workspace, ".cass"), { recursive: true });
+        writeFileSync(path.join(workspace, ".cass", "playbook.yaml"), yaml.stringify(createTestPlaybook([local])));
+        const hit = { source_path: "/sessions/archive", line_number: 1, agent: "codex", snippet: "archived", score: 1 };
+        const stub = await makeCassStub(env.home, { [workspace]: JSON.stringify([hit]) });
+        const oldCass = process.env.CASS_PATH;
+        process.env.CASS_PATH = stub;
+        try {
+          const response = await call("cm_why", { bulletId: local.id, workspace });
+          const result = parseToolResult<any>((response as any).result);
+          expect(result.bullet.content).toBe(local.content);
+          expect(result.history.hits.map((h: any) => h.sessionPath)).toEqual([hit.source_path]);
+          expect(result.history.command).toContain("--workspace");
+        } finally {
+          if (oldCass === undefined) delete process.env.CASS_PATH;
+          else process.env.CASS_PATH = oldCass;
+        }
+      });
     });
   });
 
