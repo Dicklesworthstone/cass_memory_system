@@ -7,14 +7,15 @@
  * - Error handling paths
  */
 import { describe, expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import yaml from "yaml";
 import { onboardCommand } from "../src/commands/onboard.js";
 import { loadOnboardState, markSessionProcessed } from "../src/onboard-state.js";
+import { getProcessedLogPath, ProcessedLog } from "../src/tracking.js";
 import { createTestBullet, createTestPlaybook } from "./helpers/factories.js";
 import { withTempGitRepo } from "./helpers/git.js";
-import { makeCassStub, withTempCassHome } from "./helpers/temp.js";
+import { makeCassStub, withTempCassHome, type TestEnv } from "./helpers/temp.js";
 
 /**
  * Capture console output during async function execution.
@@ -53,6 +54,276 @@ async function withCassAvailable<T>(env: { home: string }, fn: () => Promise<T>)
     process.env.CASS_PATH = originalCassPath;
   }
 }
+
+async function withProjectOnboarding(
+  run: (fixture: { env: TestEnv; projectA: string; projectB: string; sessionPath: string }) => Promise<void>,
+) {
+  await withTempCassHome(async (env) => {
+    await withTempGitRepo(async (projectA) => {
+      await withTempGitRepo(async (projectB) => {
+        for (const project of [projectA, projectB]) mkdirSync(path.join(project, ".cass"));
+        writeFileSync(env.configPath, JSON.stringify({ semanticSearchEnabled: false }));
+        writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+          createTestBullet({ id: "b-global", content: "Document public APIs before publishing a release.", category: "documentation" }),
+          createTestBullet({ id: "b-project-a", content: "Collect stack traces before investigating project A failures.", category: "debugging", scope: "workspace", workspace: projectA }),
+          createTestBullet({ id: "b-project-b", content: "Measure request latency before tuning project B caches.", category: "performance", scope: "workspace", workspace: projectB }),
+          createTestBullet({ id: "b-orphan", content: "Require proof before accepting security updates.", category: "security", scope: "workspace" }),
+        ])));
+        writeFileSync(path.join(projectA, ".cass", "playbook.yaml"), yaml.stringify(createTestPlaybook([
+          createTestBullet({ id: "b-a-local", content: "Run regression tests before changing the payment parser.", category: "testing", scope: "workspace" }),
+        ])));
+        writeFileSync(path.join(projectB, ".cass", "playbook.yaml"), yaml.stringify(createTestPlaybook([
+          createTestBullet({ id: "b-b-local", content: "Validate access tokens before accepting authenticated requests.", category: "security", scope: "workspace" }),
+        ])));
+        writeFileSync(path.join(projectA, ".cass", "config.json"), JSON.stringify({
+          sanitization: { extraPatterns: ["PROJECT_A_SECRET"] },
+        }));
+        writeFileSync(path.join(projectB, ".cass", "config.json"), JSON.stringify({
+          sanitization: { extraPatterns: ["PROJECT_B_SECRET"] },
+        }));
+        const sessionPath = path.join(env.home, ".codex", "sessions", "archived.jsonl");
+        const stub = await makeCassStub(env.home, {
+          timeline: JSON.stringify({ groups: { [new Date().toISOString().slice(0, 10)]: [
+            { path: sessionPath, agent: "claude_code", workspace: projectB, message_count: 7, started_at: Date.now() },
+            { path: "/other/b.jsonl", agent: "codex", workspace: projectB, message_count: 5, started_at: Date.now() },
+            { path: "/other/a.jsonl", agent: "codex", workspace: projectA, message_count: 3, started_at: Date.now() },
+          ] } }),
+          search: JSON.stringify([{ source_path: sessionPath, line_number: 1, agent: "claude_code",
+            workspace: projectB, snippet: "Run testing checks for PROJECT_B_SECRET.", score: 9 }]),
+          export: "User: Inspect PROJECT_A_SECRET and PROJECT_B_SECRET.\nAssistant: Authentication checks completed.",
+        });
+        const previousCassPath = process.env.CASS_PATH;
+        const previousCwd = process.cwd();
+        process.env.CASS_PATH = stub;
+        process.chdir(projectA);
+        try {
+          await run({ env, projectA, projectB, sessionPath });
+        } finally {
+          process.chdir(previousCwd);
+          if (previousCassPath === undefined) delete process.env.CASS_PATH;
+          else process.env.CASS_PATH = previousCassPath;
+        }
+      });
+    });
+  });
+}
+
+async function onboardJson(options: Parameters<typeof onboardCommand>[0]) {
+  const capture = captureConsole();
+  try {
+    await onboardCommand({ ...options, json: true });
+    return JSON.parse(capture.getOutput());
+  } finally {
+    capture.restore();
+  }
+}
+
+describe("project-aware onboarding", () => {
+  test("invalid read inputs produce structured errors before loading context", async () => {
+    for (const read of [42, null, {}, []]) {
+      const result = await onboardJson({ read: read as unknown as string, template: true });
+      expect(result.success).toBe(false);
+      expect(result.command).toBe("onboard:read-template");
+      expect(result.error.code).toBe("INVALID_INPUT");
+    }
+  });
+
+  test("status and gaps use the selected project's rules and session membership", async () => {
+    await withProjectOnboarding(async ({ projectA, projectB }) => {
+      const selected = await onboardJson({ status: true, workspace: path.relative(projectA, projectB) });
+      expect(selected.success).toBe(true);
+      expect(selected.data.status).toMatchObject({ playbookRules: 3, totalConversations: 2, totalMessages: 12 });
+      expect(selected.data.gapAnalysis.byCategory.security.count).toBe(1);
+      expect(selected.data.gapAnalysis.byCategory.performance.count).toBe(1);
+      expect(selected.data.gapAnalysis.byCategory.testing.count).toBe(0);
+      expect(selected.data.gapAnalysis.byCategory.debugging.count).toBe(0);
+
+      const current = await onboardJson({ gaps: true });
+      expect(current.data.gapAnalysis.totalRules).toBe(3);
+      expect(current.data.gapAnalysis.byCategory.testing.count).toBe(1);
+      expect(current.data.gapAnalysis.byCategory.debugging.count).toBe(1);
+      expect(current.data.gapAnalysis.byCategory.security.count).toBe(0);
+      expect(process.cwd()).toBe(projectA);
+    });
+  });
+
+  test("gap-aware sampling uses the selected project's redaction policy", async () => {
+    await withProjectOnboarding(async ({ projectB, sessionPath }) => {
+      const result = await onboardJson({ sample: true, workspace: projectB, fillGaps: true, limit: 1 });
+      expect(result.success).toBe(true);
+      expect(result.data.sessions).toHaveLength(1);
+      expect(result.data.sessions[0].path).toBe(sessionPath);
+      expect(result.data.sessions[0].snippet).not.toContain("PROJECT_B_SECRET");
+      expect(result.data.sessions[0].snippet).toContain("[REDACTED]");
+      expect(result.data.gapAnalysis.gaps.critical).toContain("testing");
+      expect(result.data.gapAnalysis.gaps.critical).not.toContain("security");
+    });
+  });
+
+  test("reading an indexed session resolves its actual project and metadata", async () => {
+    await withProjectOnboarding(async ({ projectB, sessionPath }) => {
+      const result = await onboardJson({ read: sessionPath, template: true });
+      expect(result.success).toBe(true);
+      expect(result.data.metadata).toMatchObject({
+        agent: "claude", workspace: projectB, messageCount: 7, messageCountApproximate: false,
+      });
+      expect(result.data.context.workspace).toBe(projectB);
+      expect(result.data.context.playbookGaps.critical).toContain("testing");
+      expect(result.data.context.playbookGaps.critical).not.toContain("security");
+      expect(result.data.sessionContent).not.toContain("PROJECT_A_SECRET");
+      expect(result.data.sessionContent).not.toContain("PROJECT_B_SECRET");
+      expect(result.data.sessionContent).toContain("[REDACTED]");
+    });
+  });
+
+  test("an unindexed local session supplies its project even when cass is unavailable", async () => {
+    await withProjectOnboarding(async ({ env, projectB, sessionPath }) => {
+      mkdirSync(path.dirname(sessionPath), { recursive: true });
+      writeFileSync(sessionPath, [
+        JSON.stringify({ type: "session_meta", payload: { cwd: projectB } }),
+        JSON.stringify({ role: "user", content: "Inspect PROJECT_A_SECRET and PROJECT_B_SECRET." }),
+        JSON.stringify({ role: "assistant", content: "Authentication checks completed." }),
+      ].join("\n"));
+      process.env.CASS_PATH = await makeCassStub(env.home, { exitCode: 1 }, "", "cass-unavailable");
+      const result = await onboardJson({ read: sessionPath, template: true });
+      expect(result.success).toBe(true);
+      expect(result.data.metadata).toMatchObject({ agent: "codex", workspace: projectB, messageCountApproximate: true });
+      expect(result.data.context.workspace).toBe(projectB);
+      expect(result.data.context.playbookGaps.critical).toContain("testing");
+      expect(result.data.context.playbookGaps.critical).not.toContain("security");
+      expect(result.data.sessionContent).not.toContain("PROJECT_A_SECRET");
+      expect(result.data.sessionContent).not.toContain("PROJECT_B_SECRET");
+      expect(result.data.sessionContent).toContain("Authentication checks completed.");
+    });
+  });
+
+  test("an explicit destination retains the source project's redactions", async () => {
+    await withProjectOnboarding(async ({ projectA, projectB, sessionPath }) => {
+      const result = await onboardJson({ read: sessionPath, workspace: projectA, template: true });
+      expect(result.success).toBe(true);
+      expect(result.data.metadata.workspace).toBe(projectB);
+      expect(result.data.context.workspace).toBe(projectA);
+      expect(result.data.context.playbookGaps.critical).toContain("security");
+      expect(result.data.context.playbookGaps.critical).not.toContain("testing");
+      expect(result.data.sessionContent).not.toContain("PROJECT_A_SECRET");
+      expect(result.data.sessionContent).not.toContain("PROJECT_B_SECRET");
+    });
+  });
+
+  test("an explicit context does not invent source metadata for an unknown session", async () => {
+    await withProjectOnboarding(async ({ env, projectB }) => {
+      const result = await onboardJson({
+        read: path.join(env.home, "unknown-archive.jsonl"), workspace: projectB, template: true,
+      });
+      expect(result.success).toBe(true);
+      expect(result.data.metadata.workspace).toBeNull();
+      expect(result.data.metadata.agent).toBe("unknown");
+      expect(result.data.metadata.messageCountApproximate).toBe(true);
+      expect(result.data.context.workspace).toBe(projectB);
+      expect(result.data.sessionContent).not.toContain("PROJECT_B_SECRET");
+    });
+  });
+
+  test("templates find applicable related rules without an embedding model", async () => {
+    await withProjectOnboarding(async ({ env, projectA, projectB, sessionPath }) => {
+      const content = "Validate access tokens before accepting authenticated requests.";
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createTestBullet({ id: "b-caller-only", content, scope: "workspace", workspace: projectA }),
+        createTestBullet({ id: "b-unrelated", content: "Compress release archives with zstd." }),
+      ])));
+      process.env.CASS_PATH = await makeCassStub(env.home, {
+        timeline: '{"groups":[]}', export: `User: ${content}`,
+      }, "", "cass-related");
+      const result = await onboardJson({ read: sessionPath, workspace: projectB, template: true });
+      expect(result.success).toBe(true);
+      expect(result.data.context.relatedRulesMode).toBe("keyword");
+      expect(result.data.context.relatedRules.map((rule: { id: string }) => rule.id)).toEqual(["b-b-local"]);
+      expect(result.data.context.relatedRules[0].similarity).toBeGreaterThan(0);
+      expect(result.data.context.relatedRules[0].similarity).toBeLessThanOrEqual(1);
+    });
+  });
+
+  test("templates recover from embedding failures but preserve valid semantic no-match results", async () => {
+    await withProjectOnboarding(async ({ env, projectB, sessionPath }) => {
+      const query = "User: Validate access tokens before accepting authenticated requests.";
+      let failing = true;
+      let corpusRequests = 0;
+      const server = Bun.serve({
+        hostname: "127.0.0.1", port: 0,
+        fetch: async (request) => {
+          if (new URL(request.url).pathname !== "/api/embed") return new Response("not found", { status: 404 });
+          const { input } = await request.json() as { input: string | string[] };
+          const texts = Array.isArray(input) ? input : [input];
+          if (texts.every((text) => text === query)) {
+            return Response.json({ embeddings: texts.map(() => [1, 0]) });
+          }
+          corpusRequests++;
+          if (failing) return new Response("corpus unavailable", { status: 503 });
+          return Response.json({ embeddings: texts.map(() => [0, 1]) });
+        },
+      });
+      try {
+        writeFileSync(env.configPath, JSON.stringify({
+          semanticSearchEnabled: true, embeddingBackend: "ollama",
+          embeddingModel: "onboard-related-fixture", ollamaBaseUrl: `http://127.0.0.1:${server.port}`,
+        }));
+        process.env.CASS_PATH = await makeCassStub(env.home, {
+          timeline: '{"groups":[]}', export: query,
+        }, "", "cass-related-semantic");
+        const failed = await onboardJson({ read: sessionPath, workspace: projectB, template: true });
+        expect(failed.success).toBe(true);
+        expect(failed.data.context.relatedRulesMode).toBe("keyword");
+        expect(failed.data.context.relatedRules.map((rule: { id: string }) => rule.id)).toContain("b-b-local");
+        expect(corpusRequests).toBeGreaterThan(0);
+        const failedRequests = corpusRequests;
+
+        failing = false;
+        const noMatch = await onboardJson({ read: sessionPath, workspace: projectB, template: true });
+        expect(noMatch.success).toBe(true);
+        expect(noMatch.data.context.relatedRulesMode).toBe("semantic");
+        expect(noMatch.data.context.relatedRules).toEqual([]);
+        expect(corpusRequests).toBeGreaterThan(failedRequests);
+      } finally {
+        server.stop(true);
+      }
+    });
+  });
+
+  test("completion goes to the selected workspace's reflection log", async () => {
+    await withProjectOnboarding(async ({ projectA, projectB, sessionPath }) => {
+      const result = await onboardJson({ markDone: sessionPath, workspace: path.relative(projectA, projectB) });
+      expect(result.success).toBe(true);
+      const selected = new ProcessedLog(getProcessedLogPath(projectB));
+      await selected.load();
+      expect(selected.has(sessionPath)).toBe(true);
+      const global = new ProcessedLog(getProcessedLogPath());
+      await global.load();
+      expect(global.has(sessionPath)).toBe(false);
+      expect(process.cwd()).toBe(projectA);
+    });
+  });
+
+  test("the CLI accepts workspace selection for gaps and session reading", async () => {
+    await withProjectOnboarding(async ({ projectA, projectB, sessionPath }) => {
+      const cli = path.resolve(import.meta.dir, "../src/cm.ts");
+      for (const args of [
+        ["onboard", "gaps", "--workspace", projectB, "--json"],
+        ["onboard", "read", sessionPath, "--workspace", projectB, "--template", "--json"],
+      ]) {
+        const proc = Bun.spawn([process.execPath, cli, ...args], { cwd: projectA, stdout: "pipe", stderr: "pipe" });
+        const [stdout, stderr, code] = await Promise.all([
+          new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
+        ]);
+        expect({ code, stderr }).toMatchObject({ code: 0 });
+        const result = JSON.parse(stdout);
+        expect(result.success).toBe(true);
+        const gaps = result.data.gapAnalysis?.gaps ?? result.data.context.playbookGaps;
+        expect(gaps.critical).toContain("testing");
+        expect(gaps.critical).not.toContain("security");
+      }
+    });
+  });
+});
 
 describe("onboardCommand input validation", () => {
   test("rejects invalid limit (negative)", async () => {

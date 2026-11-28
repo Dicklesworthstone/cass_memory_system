@@ -17,6 +17,7 @@ import {
 } from "../src/commands/robot-docs.js";
 import { ContextResultSchema } from "../src/types.js";
 import { getVersion } from "../src/utils.js";
+import { normalizeWorkspacePath } from "../src/workspace.js";
 import { createTestBullet, createTestPlaybook } from "./helpers/factories.js";
 import { withTempCassHome } from "./helpers/temp.js";
 
@@ -123,6 +124,8 @@ describe("cm robot-docs", () => {
     expect(doc.envelope.success.type).toBe("object");
     expect(doc.envelope.error.properties.error.properties.exitCode.type).toBe("integer");
     expect(doc.commands.context.properties.relevantBullets.type).toBe("array");
+    expect(doc.commands["onboard status"].properties.workspace.type).toBe("string");
+    expect(doc.commands["onboard status"].required).toContain("workspace");
     const text = JSON.stringify(doc);
     expect(text).not.toContain('"additionalProperties":false');
   });
@@ -148,6 +151,12 @@ describe("robot-docs schemas match real command output", () => {
       const out = await captureStdout(() => onboardCommand({ json: true, status: true }));
       const payload = successEnvelopeSchema(OnboardStatusResultSchema).parse(JSON.parse(out));
       expect(payload.data.gapAnalysis.totalRules).toBe(2);
+      expect(payload.data.workspace).toBe(normalizeWorkspacePath(process.cwd()));
+
+      const selected = await captureStdout(() => onboardCommand({ json: true, status: true, workspace: env.home }));
+      const scopedPayload = successEnvelopeSchema(OnboardStatusResultSchema).parse(JSON.parse(selected));
+      expect(scopedPayload.data.workspace).toBe(normalizeWorkspacePath(env.home));
+      expect(scopedPayload.data.gapAnalysis.totalRules).toBe(2);
     });
   });
 

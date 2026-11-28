@@ -632,6 +632,15 @@ The `--template` flag provides agents with rich contextual information to guide 
 cm onboard read /path/to/session.jsonl --template --json
 ```
 
+Reading a session uses its recorded project directory, including local transcript
+metadata when cass is unavailable or the session is outside the timeline window.
+The template shows that project's applicable global and repository rules and
+category gaps. To choose a different project for extraction, pass
+`--workspace /path/to/project`. Redaction patterns from both the calling project
+and the session's source project remain active. Session metadata stays separate
+from the chosen project context: unknown source workspaces are reported as
+`null`, and estimated message counts carry `messageCountApproximate: true`.
+
 **Template output includes:**
 
 ```json
@@ -663,7 +672,7 @@ cm onboard read /path/to/session.jsonl --template --json
 
 **Template features:**
 - **Topic hints**: Categories detected from session content using keyword matching
-- **Related rules**: Existing playbook rules similar to the session content (via semantic search if enabled)
+- **Related rules**: Applicable playbook rules similar to the session content, using semantic search when available and keyword relevance when embeddings are disabled or fail. `context.relatedRulesMode` identifies the method; a successful semantic search with no matches remains empty.
 - **Playbook gaps**: Categories with missing or few rules
 - **Suggested focus**: AI-generated guidance on what to prioritize based on gaps and detected topics
 - **Examples**: Sample rules showing proper format for each category
@@ -706,6 +715,10 @@ const CATEGORY_KEYWORDS = {
 Filter sessions by various criteria to focus on specific areas:
 
 ```bash
+# Inspect another project's rules and gaps from any directory
+cm onboard status --workspace /Users/x/my-project --json
+cm onboard gaps --workspace /Users/x/my-project --json
+
 # Filter by workspace/project
 cm onboard sample --workspace /Users/x/my-project
 
@@ -725,6 +738,14 @@ cm onboard sample --include-processed
 # Adjust sample size
 cm onboard sample --limit 20
 ```
+
+`--workspace` selects the project's configuration, applicable playbook rules,
+gap analysis, and sanitization policy, as well as filtering sampled sessions.
+Workspace-specific status counts include that project's sessions. Without this
+filter, sampling continues to consider all projects. Progress totals remain
+global so the same historical session is not analyzed twice. `onboard guided`,
+`onboard read`, and `onboard mark-done` also accept `--workspace`; completion
+markers use that workspace's reflection log when it is supplied.
 
 ### Onboarding Workflow for Agents
 

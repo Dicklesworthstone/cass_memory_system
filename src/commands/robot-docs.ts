@@ -81,6 +81,7 @@ export const ErrorEnvelopeSchema = z
 
 export const OnboardStatusResultSchema = z
   .object({
+    workspace: z.string().min(1),
     status: OnboardStatusSchema,
     progress: OnboardProgressSchema,
     gapAnalysis: PlaybookGapAnalysisSchema,

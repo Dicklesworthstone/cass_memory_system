@@ -16,6 +16,7 @@ import {
   cassExport,
   cassTimeline,
   handleCassUnavailable,
+  readSessionWorkspace,
   safeCassSearchWithDegraded,
   sessionInWorkspace,
 } from "../cass.js";
@@ -47,15 +48,17 @@ import {
   icon,
   iconPrefix,
 } from "../output.js";
-import { getActiveBullets, loadMergedPlaybook } from "../playbook.js";
+import { getActiveBullets, loadMergedPlaybookWithSources } from "../playbook.js";
 import { createProgress, type ProgressReporter } from "../progress.js";
 import { findSimilarBulletsSemantic, resolveSemanticEnabled } from "../semantic.js";
 import { isCmSubprocessTranscriptPath } from "../subprocess-tag.js";
 import { getProcessedLogPath, ProcessedLog, PROCESSED_LOG_RECOVERY_MAX_BYTES } from "../tracking.js";
-import { type CassTimelineGroup, DegradedCassSchema, ErrorCode } from "../types.js";
+import { type CassTimelineGroup, type Config, DegradedCassSchema, ErrorCode, type Playbook } from "../types.js";
 import {
   canonicalAgentName,
   expandPath,
+  extractAgentFromPath,
+  extractKeywords,
   formatRelativeTime,
   getCliName,
   now,
@@ -65,6 +68,8 @@ import {
   validateNonEmptyString,
   validatePositiveInt,
 } from "../utils.js";
+import { normalizeWorkspacePath } from "../workspace.js";
+import { bulletAppliesToWorkspace, scoreBulletsKeyword } from "./context.js";
 
 // Also published by `cm robot-docs schemas` as part of `onboard status` output.
 export const OnboardStatusSchema = z
@@ -109,6 +114,7 @@ interface SessionSample {
 
 interface OnboardJsonOutput {
   status: OnboardStatus;
+  workspace?: string;
   progress?: OnboardProgress;
   step?: string;
   sessions?: SessionSample[];
@@ -151,9 +157,17 @@ interface SessionInventory {
   cassPath: string;
 }
 
-async function getOnboardStatus(): Promise<{ status: OnboardStatus; inventory?: SessionInventory }> {
-  const config = await loadConfig();
-  const playbook = await loadMergedPlaybook(config);
+async function loadOnboardContext(options: { workspace?: string; read?: string }): Promise<{
+  status: OnboardStatus;
+  inventory?: SessionInventory;
+  config: Config;
+  playbook: Playbook;
+  workspace: string;
+  sourceWorkspace?: string;
+  readSession?: CassTimelineGroup["sessions"][number];
+}> {
+  const configuredWorkspace = options.workspace ?? normalizeWorkspacePath(process.cwd());
+  let config = await loadConfig({}, { cwd: configuredWorkspace });
   const availability = await handleCassUnavailable({ cassPath: config.cassPath });
   const cassReady = availability.canContinue && availability.fallbackMode === "none";
 
@@ -179,12 +193,6 @@ async function getOnboardStatus(): Promise<{ status: OnboardStatus; inventory?: 
       );
       timelineError = timeline.error;
       timedOut = timeline.timedOut === true;
-      for (const group of timeline.groups) {
-        totalConversations += group.sessions.length;
-        for (const session of group.sessions) {
-          totalMessages += session.messageCount || 0;
-        }
-      }
       if (timelineError === undefined) {
         inventory = { groups: timeline.groups, cassPath: availability.resolvedCassPath ?? config.cassPath };
       }
@@ -204,6 +212,55 @@ async function getOnboardStatus(): Promise<{ status: OnboardStatus; inventory?: 
           suggestedFix: ["cass health --json", "cass timeline --since 7d --json"],
         },
       };
+    }
+  }
+
+  // Session archives usually live outside their project (e.g. ~/.codex).
+  // Prefer bounded local provenance, then cass's recorded workspace; never
+  // infer project identity from the transcript's parent directory. Local
+  // provenance also works when cass is unavailable or the session is old.
+  // An explicit workspace selects the destination whose gaps/rules to show.
+  const readPath = options.read ? normalizeSessionPath(options.read) : undefined;
+  const readSession = readPath
+    ? inventory?.groups.flatMap((group) => group.sessions)
+      .find((session) => normalizeSessionPath(session.path) === readPath)
+    : undefined;
+  const recordedWorkspace = (readPath ? readSessionWorkspace(readPath) : undefined)
+    ?? readSession?.workspace?.trim();
+  const sourceWorkspace = recordedWorkspace
+    ? normalizeWorkspacePath(recordedWorkspace)
+    : undefined;
+  const workspace = options.workspace ?? sourceWorkspace ?? configuredWorkspace;
+  const requestConfig = config;
+  const sourceConfig = sourceWorkspace && sourceWorkspace !== configuredWorkspace
+    ? await loadConfig({}, { cwd: sourceWorkspace })
+    : config;
+  if (!options.workspace && sourceWorkspace) {
+    config = sourceConfig;
+  }
+  // Selecting another project's context never drops caller redactions. A
+  // deliberate external read keeps both caller and source protections.
+  config = {
+    ...config,
+    sanitization: {
+      ...config.sanitization,
+      extraPatterns: [...new Set([
+        ...requestConfig.sanitization.extraPatterns,
+        ...sourceConfig.sanitization.extraPatterns,
+      ])],
+    },
+  };
+  const sources = await loadMergedPlaybookWithSources(config, { cwd: workspace });
+  const playbook = {
+    ...sources.playbook,
+    bullets: sources.playbook.bullets.filter((bullet) => bulletAppliesToWorkspace(bullet, workspace, sources)),
+  };
+  const inventoryWorkspace = options.workspace ?? sourceWorkspace;
+  for (const group of inventory?.groups ?? []) {
+    for (const session of group.sessions) {
+      if (inventoryWorkspace && !sessionInWorkspace(session, inventoryWorkspace)) continue;
+      totalConversations++;
+      totalMessages += session.messageCount || 0;
     }
   }
 
@@ -235,7 +292,7 @@ async function getOnboardStatus(): Promise<{ status: OnboardStatus; inventory?: 
     recommendation,
     ...(degraded ? { degraded } : {}),
   };
-  return { status, inventory };
+  return { status, inventory, config, playbook, workspace, sourceWorkspace, readSession };
 }
 
 interface SampleOptions {
@@ -250,13 +307,12 @@ interface SampleOptions {
   onProgress?: (event: { current: number; total: number; message: string }) => void;
 }
 
-async function sampleDiverseSessions(options: SampleOptions = {}): Promise<{
+async function sampleDiverseSessions(config: Config, options: SampleOptions = {}): Promise<{
   sessions: SessionSample[];
   totalFound: number;
   filtered: number;
   searchTruncated: boolean;
 }> {
-  const config = await loadConfig();
   const limit = options.limit ?? 10;
   const days = options.days ?? 90;
 
@@ -420,8 +476,7 @@ async function sampleDiverseSessions(options: SampleOptions = {}): Promise<{
   };
 }
 
-async function exportSessionForAgent(sessionPath: string): Promise<string | null> {
-  const config = await loadConfig();
+async function exportSessionForAgent(sessionPath: string, config: Config): Promise<string | null> {
   try {
     return await cassExport(sessionPath, "text", config.cassPath, config);
   } catch {
@@ -539,13 +594,16 @@ The \`--check\` flag validates rules before adding (similarity, quality, categor
 `.trim();
 }
 
-function getGuidedOnboardingText(cli: string, status: OnboardStatus): string {
+function getGuidedOnboardingText(cli: string, status: OnboardStatus, workspace: string): string {
   return `
 # Agent-Native Onboarding Guide
 
 ${chalk.bold("Current Status:")}
 ${status.cassAvailable ? chalk.green(`${icon("success")} cass available`) : chalk.red(`${icon("failure")} cass not available`)}
 ${chalk.cyan(`Playbook rules: ${status.playbookRules}`)}
+${chalk.cyan(`Project context: ${workspace}`)}
+
+Run the commands below from this project directory to keep using its configuration and rules.
 
 ${chalk.bold.yellow(status.recommendation)}
 
@@ -607,13 +665,14 @@ ${EXAMPLE_RULES.map((e) => `- **${e.category}**: "${e.rule}"`).join("\n")}
 `.trim();
 }
 
-function getGuidedOnboardingJson(cli: string, status: OnboardStatus): OnboardJsonOutput {
+function getGuidedOnboardingJson(cli: string, status: OnboardStatus, workspace: string): OnboardJsonOutput {
   return {
     status,
+    workspace,
     step: "guided",
     categories: [...RULE_CATEGORIES],
     examples: EXAMPLE_RULES,
-    extractionPrompt: getExtractionPrompt(),
+    extractionPrompt: `Project context: ${workspace}. Run the commands below from this project directory.\n\n${getExtractionPrompt()}`,
   };
 }
 
@@ -685,6 +744,27 @@ export async function onboardCommand(
     return;
   }
 
+  const workspaceCheck = validateNonEmptyString(options.workspace, "workspace", {
+    allowUndefined: true,
+  });
+  if (!workspaceCheck.ok) {
+    const action = options.markDone !== undefined ? "mark-done"
+      : options.read !== undefined ? (options.template ? "read-template" : "read")
+      : options.sample ? "sample" : options.gaps ? "gaps" : options.status ? "status"
+      : options.prompt ? "prompt" : "guided";
+    reportError(workspaceCheck.message, {
+      code: ErrorCode.INVALID_INPUT,
+      details: workspaceCheck.details,
+      json: options.json,
+      command: `onboard:${action}`,
+      startedAtMs,
+    });
+    return;
+  }
+  const selectedWorkspace = workspaceCheck.value === undefined
+    ? undefined
+    : normalizeWorkspacePath(workspaceCheck.value);
+
   // Handle --mark-done
   if (options.markDone !== undefined) {
     const sessionPathCheck = validateNonEmptyString(options.markDone, "mark-done", { trim: true });
@@ -704,7 +784,7 @@ export async function onboardCommand(
     const entry = getProcessedSession(state, sessionPath)!;
 
     // Also mark as processed in the reflection log to prevent future auto-reflection
-    const logPath = expandPath(getProcessedLogPath(options.workspace));
+    const logPath = expandPath(getProcessedLogPath(selectedWorkspace));
     await withLock(logPath, async () => {
       const processedLog = new ProcessedLog(logPath);
       await processedLog.load({ budget: { remainingBytes: PROCESSED_LOG_RECOVERY_MAX_BYTES } });
@@ -734,18 +814,36 @@ export async function onboardCommand(
     return;
   }
 
-  const { status, inventory } = await getOnboardStatus();
+  let readPath: string | undefined;
+  if (options.read !== undefined) {
+    const readCheck = validateNonEmptyString(options.read, "read", { trim: true });
+    if (!readCheck.ok) {
+      reportError(readCheck.message, {
+        code: ErrorCode.INVALID_INPUT,
+        details: readCheck.details,
+        hint: `Example: ${cli} onboard read <path> --json`,
+        json: options.json,
+        command: options.template ? "onboard:read-template" : "onboard:read",
+        startedAtMs,
+      });
+      return;
+    }
+    readPath = readCheck.value;
+  }
+
+  const { status, inventory, config, playbook, workspace, sourceWorkspace, readSession } = await loadOnboardContext({
+    workspace: selectedWorkspace,
+    read: readPath,
+  });
   const progress = await getOnboardProgress();
 
   // Load gap analysis if needed
-  const config = await loadConfig();
-  const playbook = await loadMergedPlaybook(config);
   const gapAnalysis = analyzePlaybookGaps(playbook);
 
   // Gap analysis standalone view
   if (options.gaps) {
     if (options.json) {
-      printJsonResult("onboard:gaps", { status, progress, gapAnalysis }, { startedAtMs });
+      printJsonResult("onboard:gaps", { workspace, status, progress, gapAnalysis }, { startedAtMs });
     } else {
       const maxWidth = Math.min(getOutputStyle().width, 84);
       console.log(chalk.bold("PLAYBOOK GAP ANALYSIS"));
@@ -811,7 +909,7 @@ export async function onboardCommand(
   // Status check
   if (options.status) {
     if (options.json) {
-      printJsonResult("onboard:status", { status, progress, gapAnalysis }, { startedAtMs });
+      printJsonResult("onboard:status", { workspace, status, progress, gapAnalysis }, { startedAtMs });
     } else {
       const maxWidth = Math.min(getOutputStyle().width, 84);
       console.log(chalk.bold("ONBOARDING STATUS"));
@@ -904,21 +1002,6 @@ export async function onboardCommand(
       return;
     }
 
-    const workspaceCheck = validateNonEmptyString(options.workspace, "workspace", {
-      allowUndefined: true,
-    });
-    if (!workspaceCheck.ok) {
-      reportError(workspaceCheck.message, {
-        code: ErrorCode.INVALID_INPUT,
-        details: workspaceCheck.details,
-        hint: `Example: ${cli} onboard sample --workspace . --json`,
-        json: options.json,
-        command: "onboard:sample",
-        startedAtMs,
-      });
-      return;
-    }
-
     const agentCheck = validateNonEmptyString(options.agent, "agent", { allowUndefined: true });
     if (!agentCheck.ok) {
       reportError(agentCheck.message, {
@@ -934,11 +1017,11 @@ export async function onboardCommand(
 
     const progressFormat = options.json ? "json" : "text";
     const sampleProgressRef: { current: ProgressReporter | null } = { current: null };
-    const { sessions, totalFound, filtered, searchTruncated } = await sampleDiverseSessions({
+    const { sessions, totalFound, filtered, searchTruncated } = await sampleDiverseSessions(config, {
       inventory,
       limit: limitCheck.value,
       includeProcessed: options.includeProcessed,
-      workspace: workspaceCheck.value,
+      workspace: selectedWorkspace,
       agent: agentCheck.value,
       days: daysCheck.value,
       fillGaps: options.fillGaps,
@@ -964,6 +1047,7 @@ export async function onboardCommand(
       printJsonResult(
         "onboard:sample",
         {
+          workspace,
           status,
           progress,
           step: "sample",
@@ -1026,19 +1110,7 @@ export async function onboardCommand(
   }
 
   // Read session
-  if (options.read !== undefined) {
-    const readCheck = validateNonEmptyString(options.read, "read", { trim: true });
-    if (!readCheck.ok) {
-      reportError(readCheck.message, {
-        code: ErrorCode.INVALID_INPUT,
-        details: readCheck.details,
-        hint: `Example: ${cli} onboard read <path> --json`,
-        json: options.json,
-        command: options.template ? "onboard:read-template" : "onboard:read",
-        startedAtMs,
-      });
-      return;
-    }
+  if (readPath !== undefined) {
     const progressFormat = options.json ? "json" : "text";
     const exportProgress = createProgress({
       message: "Exporting session...",
@@ -1046,7 +1118,7 @@ export async function onboardCommand(
       stream: process.stderr,
     });
     exportProgress.update(0, "Exporting session...");
-    const content = await exportSessionForAgent(readCheck.value);
+    const content = await exportSessionForAgent(readPath, config);
     if (!content) {
       exportProgress.fail("Failed to export session");
     } else {
@@ -1058,7 +1130,7 @@ export async function onboardCommand(
       if (!content) {
         reportError("Failed to read session", {
           code: ErrorCode.SESSION_NOT_FOUND,
-          details: { sessionPath: readCheck.value },
+          details: { sessionPath: readPath },
           json: options.json,
           command: options.template ? "onboard:read-template" : "onboard:read",
           startedAtMs,
@@ -1066,9 +1138,13 @@ export async function onboardCommand(
         return;
       }
 
-      // Extract metadata from session content
+      // Prefer the inventory's actual message count; a text export's line
+      // count is only a fallback estimate, since messages may span lines.
       const lines = content.split("\n");
-      const messageCount = lines.filter((l) => l.trim().length > 0).length;
+      const knownMessageCount = readSession?.messageCount;
+      const messageCount = typeof knownMessageCount === "number" && knownMessageCount > 0
+        ? knownMessageCount
+        : lines.filter((l) => l.trim().length > 0).length;
 
       // Detect topics from session content (first ~5000 chars)
       const contentSnippet = content.slice(0, 5000);
@@ -1076,6 +1152,7 @@ export async function onboardCommand(
 
       // Find related rules using semantic search (if enabled)
       let relatedRules: Array<{ id: string; content: string; similarity: number }> = [];
+      let relatedRulesMode: "semantic" | "keyword" = "keyword";
       const activeBullets = getActiveBullets(playbook);
       // Unset `semanticSearchEnabled` means "automatic" (#75) — resolve it,
       // and only pay for the probe when there is something to compare against.
@@ -1098,30 +1175,48 @@ export async function onboardCommand(
               content: m.bullet.content,
               similarity: Math.round(m.similarity * 100) / 100,
             }));
+          // A successful semantic search with no matches is authoritative.
+          relatedRulesMode = "semantic";
           relatedProgress.complete(`Found ${relatedRules.length} related rule(s)`);
         } catch {
-          relatedProgress.complete("Related rules unavailable");
-          // Ignore semantic search errors
+          relatedProgress.complete("Using keyword search for related rules");
         }
+      }
+      if (relatedRulesMode === "keyword") {
+        // The zero-setup workflow still needs to show existing rules so an
+        // agent does not relearn them merely because embeddings are absent.
+        // The playbook was already filtered for the selected workspace.
+        relatedRules = scoreBulletsKeyword(activeBullets, extractKeywords(contentSnippet), config)
+          .filter((bullet) => bullet.relevanceScore > 0 && bullet.relevanceScore >= config.minRelevanceScore)
+          .slice(0, 5)
+          .map((bullet) => ({
+            id: bullet.id,
+            content: bullet.content,
+            similarity: Math.round(bullet.relevanceScore * 10) / 100,
+          }));
       }
 
       // Generate suggested focus based on gaps and topics
       const suggestedFocus = generateSuggestedFocus(gapAnalysis, topicHints);
 
-      // Parse workspace from session path
-      const sessionDir = path.dirname(readCheck.value);
-      const workspaceName = path.basename(sessionDir);
+      const sessionWorkspace = sourceWorkspace ?? null;
+      const workspaceName = sessionWorkspace ? path.basename(sessionWorkspace) : "unknown";
+      const hintedAgent = canonicalAgentName(readSession?.agent);
+      const agent = hintedAgent && hintedAgent !== "unknown" ? hintedAgent : extractAgentFromPath(readPath);
 
       const templateOutput = {
         metadata: {
-          path: readCheck.value,
-          agent: "unknown", // Would need to parse from content
-          workspace: sessionDir,
+          path: readPath,
+          agent,
+          workspace: sessionWorkspace,
           workspaceName,
           messageCount,
+          messageCountApproximate: !(typeof knownMessageCount === "number" && knownMessageCount > 0),
           topicHints,
         },
         context: {
+          workspace,
+          relatedRulesMode,
           relatedRules,
           playbookGaps: {
             critical: gapAnalysis.gaps.critical,
@@ -1148,6 +1243,7 @@ export async function onboardCommand(
         console.log(chalk.bold("METADATA"));
         console.log(`  Path: ${options.read}`);
         console.log(`  Workspace: ${workspaceName}`);
+        console.log(`  Project context: ${workspace}`);
         console.log(`  Messages: ~${messageCount}`);
         if (topicHints.length > 0) {
           console.log(`  Topics: ${topicHints.join(", ")}`);
@@ -1202,9 +1298,10 @@ export async function onboardCommand(
       printJsonResult(
         "onboard:read",
         {
+          workspace,
           status,
           step: "read",
-          sessionPath: options.read,
+          sessionPath: readPath,
           sessionContent: content,
           extractionPrompt: getExtractionPrompt(),
         },
@@ -1251,9 +1348,9 @@ export async function onboardCommand(
 
   // Guided mode (default)
   if (options.json) {
-    printJsonResult("onboard:guided", getGuidedOnboardingJson(cli, status), { startedAtMs });
+    printJsonResult("onboard:guided", getGuidedOnboardingJson(cli, status, workspace), { startedAtMs });
   } else {
-    const colored = getGuidedOnboardingText(cli, status)
+    const colored = getGuidedOnboardingText(cli, status, workspace)
       .replace(/^# (.+)$/gm, chalk.bold.blue("# $1"))
       .replace(/^## (.+)$/gm, chalk.bold.cyan("## $1"))
       .replace(/^### (.+)$/gm, chalk.bold("### $1"))

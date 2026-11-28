@@ -981,6 +981,7 @@ export function createProgram(argv: string[] = process.argv): Command {
   onboard
     .command("status")
     .description("Check onboarding status and progress")
+    .option("--workspace <path>", "Use this project's configuration, rules, and session counts")
     .option("-j, --json", "Output JSON")
     .addHelpText("after", () =>
       formatCommandExamples([
@@ -994,6 +995,7 @@ export function createProgram(argv: string[] = process.argv): Command {
   onboard
     .command("gaps")
     .description("Show playbook category gap analysis")
+    .option("--workspace <path>", "Analyze this project's applicable rules")
     .option("-j, --json", "Output JSON")
     .addHelpText("after", () =>
       formatCommandExamples([
@@ -1010,7 +1012,7 @@ export function createProgram(argv: string[] = process.argv): Command {
     .option("--limit <n>", "Number of sessions to sample", toInt)
     .option("--fill-gaps", "Prioritize sessions for underrepresented categories")
     .option("--include-processed", "Include already-processed sessions")
-    .option("--workspace <path>", "Filter by workspace")
+    .option("--workspace <path>", "Use this project's configuration and gaps; filter its sessions")
     .option("--agent <name>", "Filter by agent (claude, cursor, etc)")
     .option("--days <n>", "Filter to last N days", toInt)
     .option("-j, --json", "Output JSON")
@@ -1027,6 +1029,7 @@ export function createProgram(argv: string[] = process.argv): Command {
     .command("read")
     .description("Read/export a session for analysis")
     .argument("<path>", "Session path to read")
+    .option("--workspace <path>", "Use this project's configuration and rules (default: session workspace when known)")
     .option("--template", "Rich contextual output for extraction")
     .option("-j, --json", "Output JSON")
     .addHelpText("after", () =>
@@ -1057,6 +1060,7 @@ export function createProgram(argv: string[] = process.argv): Command {
   onboard
     .command("guided")
     .description("Show full guided onboarding workflow")
+    .option("--workspace <path>", "Use this project's configuration and rules")
     .option("-j, --json", "Output JSON")
     .addHelpText("after", () =>
       formatCommandExamples([
@@ -1071,6 +1075,7 @@ export function createProgram(argv: string[] = process.argv): Command {
     .command("mark-done")
     .description("Mark a session as processed without extracting rules")
     .argument("<path>", "Session path to mark as done")
+    .option("--workspace <path>", "Record completion in this workspace's reflection log")
     .option("-j, --json", "Output JSON")
     .addHelpText("after", () =>
       formatCommandExamples([
