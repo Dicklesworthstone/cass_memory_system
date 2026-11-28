@@ -400,6 +400,7 @@ export async function cassIndex(
 
 export interface CassSearchOptions {
   limit?: number;
+  offset?: number;
   days?: number;
   agent?: string | string[];
   workspace?: string;
@@ -465,6 +466,7 @@ function buildCassSearchArgs(query: string, options: CassSearchOptions = {}): st
   const args = ["search"];
 
   if (options.limit) args.push("--limit", options.limit.toString());
+  if (options.offset) args.push("--offset", options.offset.toString());
   if (options.days) args.push("--days", options.days.toString());
 
   if (options.agent) {

@@ -29,11 +29,11 @@ import {
   scoreSessionForGaps,
 } from "../gap-analysis.js";
 import {
-  filterUnprocessedSessions,
   getOnboardProgress,
   getProcessedSession,
   loadOnboardState,
   markSessionProcessed,
+  normalizeSessionPath,
   type OnboardProgress,
   resetOnboardState,
 } from "../onboard-state.js";
@@ -239,6 +239,7 @@ async function sampleDiverseSessions(options: SampleOptions = {}): Promise<{
   sessions: SessionSample[];
   totalFound: number;
   filtered: number;
+  searchTruncated: boolean;
 }> {
   const config = await loadConfig();
   const limit = options.limit ?? 10;
@@ -268,6 +269,10 @@ async function sampleDiverseSessions(options: SampleOptions = {}): Promise<{
   }
 
   const sessions: Map<string, SessionSample> = new Map();
+  const processed = new Set(options.includeProcessed ? [] : (await loadOnboardState())
+    .processedSessions.map((session) => normalizeSessionPath(session.path)));
+  const excluded = new Set<string>();
+  let searchTruncated = false;
 
   const totalQueries = queries.length;
   let queriesCompleted = 0;
@@ -282,57 +287,57 @@ async function sampleDiverseSessions(options: SampleOptions = {}): Promise<{
 
   // Run in batches to avoid spawning too many processes/SSH connections at once
   const BATCH_SIZE = 3;
-  for (let i = 0; i < queries.length; i += BATCH_SIZE) {
-    if (sessions.size >= limit * 2) break;
-
-    const batch = queries.slice(i, i + BATCH_SIZE);
-    await Promise.all(
-      batch.map(async (query) => {
-        // Check limit inside the parallel execution too (optimization)
-        if (sessions.size >= limit * 2) return;
-
-        try {
-          const searchOpts: CassSearchOptions = {
-            limit: 5,
-            days,
-            workspace: options.workspace,
-            agent: options.agent,
-          };
-          const { hits } = await safeCassSearchWithDegraded(
-            query,
-            searchOpts,
-            config.cassPath,
-            config,
-          );
-
-          for (const hit of hits) {
-            if (sessions.size >= limit * 2) break; // strict limit check
-
-            if (!sessions.has(hit.source_path)) {
-              const session: SessionSample = {
-                path: hit.source_path,
-                agent: hit.agent,
-                workspace: hit.workspace || path.dirname(hit.source_path),
-                snippet: hit.snippet,
-                score: hit.score ?? 0,
-              };
-
-              // Score against gaps if analysis is provided
-              if (options.gapAnalysis) {
-                const gapResult = scoreSessionForGaps(hit.snippet, options.gapAnalysis);
-                session.gapScore = gapResult.score;
-                session.matchedCategories = gapResult.matchedCategories;
-                session.gapReason = gapResult.reason;
-              }
-
-              sessions.set(hit.source_path, session);
-            }
-          }
-        } catch {
-          // Ignore search errors
+  // Remote searches cap a response at five hits. Keep offsets aligned across
+  // hosts; local-only searches can inspect more hits per subprocess.
+  const pageSize = config.remoteCass?.enabled ? 5 : Math.min(50, Math.max(5, limit, processed.size));
+  const maxPages = 10;
+  const pending = queries.map((query) => ({ query, offset: 0, seenPages: new Set<string>() }));
+  while (pending.length > 0 && sessions.size < limit * 2) {
+    const batch = pending.splice(0, BATCH_SIZE);
+    const pages = await Promise.all(batch.map(async ({ query, offset }) => {
+      const searchOpts: CassSearchOptions = {
+        limit: pageSize, offset, days, workspace: options.workspace, agent: options.agent,
+      };
+      const result = await safeCassSearchWithDegraded(query, searchOpts, config.cassPath, config)
+        .catch(() => ({ hits: [] }));
+      return result.hits;
+    }));
+    for (const [index, hits] of pages.entries()) {
+      const cursor = batch[index];
+      for (const hit of hits) {
+        const key = normalizeSessionPath(hit.source_path);
+        if (!key) continue;
+        if (processed.has(key)) {
+          excluded.add(key);
+          continue;
         }
-      }),
-    );
+        if (sessions.has(key)) continue;
+        const session: SessionSample = {
+          path: hit.source_path,
+          agent: hit.agent,
+          workspace: hit.workspace || path.dirname(hit.source_path),
+          snippet: hit.snippet,
+          score: hit.score ?? 0,
+        };
+        if (options.gapAnalysis) {
+          const gap = scoreSessionForGaps(hit.snippet, options.gapAnalysis);
+          session.gapScore = gap.score;
+          session.matchedCategories = gap.matchedCategories;
+          session.gapReason = gap.reason;
+        }
+        sessions.set(key, session);
+      }
+      if (hits.length >= pageSize) {
+        const fingerprint = JSON.stringify(hits.map((hit) => [hit.source_path, hit.line_number, hit.timestamp]));
+        if (cursor.offset + pageSize >= maxPages * pageSize || cursor.seenPages.has(fingerprint)) {
+          searchTruncated = true;
+        } else {
+          cursor.seenPages.add(fingerprint);
+          cursor.offset += pageSize;
+          pending.push(cursor);
+        }
+      }
+    }
 
     queriesCompleted += batch.length;
     if (typeof options.onProgress === "function") {
@@ -348,27 +353,19 @@ async function sampleDiverseSessions(options: SampleOptions = {}): Promise<{
     }
   }
 
-  let allSessions = Array.from(sessions.values());
-  const totalFound = allSessions.length;
-
-  // Filter out already-processed sessions unless includeProcessed is true
-  if (!options.includeProcessed) {
-    const state = await loadOnboardState();
-    allSessions = filterUnprocessedSessions(allSessions, state);
-  }
+  const allSessions = Array.from(sessions.values());
 
   // Sort by gap score if available (higher scores first)
   if (options.fillGaps && options.gapAnalysis) {
     allSessions.sort((a, b) => (b.gapScore ?? 0) - (a.gapScore ?? 0));
   }
 
-  const filtered = totalFound - allSessions.length;
-
   // Return up to limit sessions
   return {
     sessions: allSessions.slice(0, limit),
-    totalFound,
-    filtered,
+    totalFound: sessions.size + excluded.size,
+    filtered: excluded.size,
+    searchTruncated: searchTruncated || pending.length > 0,
   };
 }
 
@@ -885,7 +882,7 @@ export async function onboardCommand(
 
     const progressFormat = options.json ? "json" : "text";
     const sampleProgressRef: { current: ProgressReporter | null } = { current: null };
-    const { sessions, totalFound, filtered } = await sampleDiverseSessions({
+    const { sessions, totalFound, filtered, searchTruncated } = await sampleDiverseSessions({
       limit: limitCheck.value,
       includeProcessed: options.includeProcessed,
       workspace: workspaceCheck.value,
@@ -920,7 +917,8 @@ export async function onboardCommand(
           sessions,
           totalFound,
           filtered,
-          sessionsRemaining: sessions.length,
+          sessionsRemaining: totalFound - filtered,
+          searchTruncated,
           gapAnalysis: options.fillGaps ? gapAnalysis : undefined,
         },
         { startedAtMs },
@@ -946,7 +944,9 @@ export async function onboardCommand(
       console.log("");
 
       if (sessions.length === 0) {
-        console.log(chalk.yellow("No unprocessed sessions found."));
+        console.log(chalk.yellow(searchTruncated
+          ? "No unprocessed sessions in the sampled search pages. Narrow the search by workspace, agent, or days."
+          : "No unprocessed sessions found."));
         if (progress.sessionsProcessed > 0) {
           console.log(chalk.dim(`You've analyzed ${progress.sessionsProcessed} sessions so far.`));
           console.log(

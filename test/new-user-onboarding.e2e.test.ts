@@ -307,6 +307,58 @@ describe("E2E: New User Onboarding", () => {
   });
 
   describe("Onboard Command Safety", () => {
+    test("samples later queries and pages when previously processed sessions fill the first results", () => {
+      expect(runCm(["init", "--json"], testDir).exitCode).toBe(0);
+      const hit = (n: number) => ({
+        source_path: `/sessions/s${n}.jsonl`, line_number: n, agent: "stub", snippet: `session ${n}`,
+      });
+      const done = [1, 2, 3, 4, 5].map(hit);
+      const state = {
+        version: 1, startedAt: new Date().toISOString(), lastUpdatedAt: new Date().toISOString(),
+        processedSessions: done.map((row) => ({
+          path: row.source_path, processedAt: new Date().toISOString(), rulesExtracted: 0,
+        })),
+        stats: { totalSessionsProcessed: done.length, totalRulesExtracted: 0 },
+      };
+      writeFileSync(join(testDir, ".cass-memory", "onboarding-state.json"), JSON.stringify(state));
+      const cass = join(testDir, "paging-cass");
+      writeFileSync(cass, `#!/bin/sh
+case "$*" in
+  search*"--offset 5"*"-- fix bug error") echo '${JSON.stringify([hit(7)])}' ;;
+  search*"--offset "*) echo '[]' ;;
+  search*"-- fix bug error") echo '${JSON.stringify(done)}' ;;
+  search*"-- test") echo '${JSON.stringify([hit(6)])}' ;;
+  timeline*) echo '{"groups":[]}' ;;
+  *) echo '[]' ;;
+esac
+`, { mode: 0o755 });
+      const sample = runCm(["onboard", "sample", "--limit", "2", "--json"], testDir, { CASS_PATH: cass });
+      expect(sample.exitCode).toBe(0);
+      const data = JSON.parse(sample.stdout).data;
+      expect(data.sessions.map((entry: { path: string }) => entry.path)).toEqual([hit(6).source_path, hit(7).source_path]);
+      expect(data).toMatchObject({ filtered: 5, totalFound: 7, sessionsRemaining: 2, searchTruncated: false });
+
+      const all = runCm(["onboard", "sample", "--limit", "1", "--include-processed", "--json"], testDir, { CASS_PATH: cass });
+      const included = JSON.parse(all.stdout).data;
+      expect(included.sessions[0].path).toBe(hit(1).source_path);
+      expect(included.filtered).toBe(0);
+      expect(included.sessionsRemaining).toBeGreaterThan(included.sessions.length);
+
+      // Some wrappers ignore offsets and repeat the same full page forever.
+      writeFileSync(cass, `#!/bin/sh
+case "$1" in
+  search) echo '${JSON.stringify(done)}' ;;
+  timeline) echo '{"groups":[]}' ;;
+  *) echo '[]' ;;
+esac
+`);
+      const repeated = runCm(["onboard", "sample", "--limit", "1", "--json"], testDir, { CASS_PATH: cass });
+      expect(repeated.exitCode).toBe(0);
+      expect(JSON.parse(repeated.stdout).data).toMatchObject({
+        sessions: [], filtered: 5, totalFound: 5, searchTruncated: true,
+      });
+    });
+
     test("onboard reset --json requires --yes", () => {
       const result = runCm(["onboard", "reset", "--json"], testDir);
       // Exit code 2 = user_input error (missing --yes flag)
