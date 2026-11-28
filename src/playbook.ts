@@ -60,6 +60,11 @@ export interface BlockedEntry {
   content: string;
   reason: string;
   forgottenAt: string;
+  replacementId?: string;
+}
+
+export function forgottenAntiPatternContent(content: string, reason: string): string {
+  return `AVOID: ${content}. ${reason}`;
 }
 
 /** @deprecated Use BlockedEntry instead */
@@ -1107,6 +1112,51 @@ export async function appendBlockedLog(entry: BlockedEntry, logPath: string): Pr
   });
 }
 
+/** Record one forget decision, reusing a replacement reserved before a failed save. */
+export async function reserveForgetBlock(entry: BlockedEntry, logPath: string): Promise<BlockedEntry> {
+  const expanded = expandPath(logPath);
+  return withLock(expanded, async () => {
+    await ensureDir(path.dirname(expanded));
+    let content = "";
+    try {
+      content = await readBoundedFile(expanded, PLAYBOOK_INPUT_LIMITS.maxBytes);
+    } catch (err: any) {
+      if (err?.code !== "ENOENT" || await fileExists(expanded)) throw err;
+    }
+    const lines = content.split("\n");
+    const matches: Array<{ index: number; entry: BlockedEntry }> = [];
+    for (const [index, line] of lines.entries()) {
+      let previous;
+      try { previous = JSON.parse(line); } catch { continue; }
+      if (previous?.id === entry.id && previous.content === entry.content && previous.reason === entry.reason) {
+        if (previous.replacementId !== undefined && (typeof previous.replacementId !== "string"
+          || !previous.replacementId.trim())) throw new Error(`Invalid inversion receipt for ${entry.id}`);
+        matches.push({ index, entry: previous });
+      }
+    }
+    const priorIds = new Set(matches.map(match => match.entry.replacementId).filter(Boolean));
+    if (priorIds.size > 1) throw new Error(`Conflicting inversion receipts for ${entry.id}`);
+    const replacementId = [...priorIds][0] ?? entry.replacementId;
+    if (matches.length) {
+      // A retry after the block write must use its reserved replacement ID.
+      // Upgrade pre-receipt rows in place without disturbing other decisions.
+      if (replacementId && priorIds.size === 0) {
+        for (const match of matches) {
+          lines[match.index] = JSON.stringify({ ...match.entry, replacementId });
+        }
+        const updated = lines.join("\n");
+        assertTextSize(updated, PLAYBOOK_INPUT_LIMITS.maxBytes, expanded);
+        await atomicWrite(expanded, updated);
+      }
+      return { ...matches[0].entry, replacementId };
+    }
+    const updated = content + (content && !content.endsWith("\n") ? "\n" : "") + JSON.stringify(entry) + "\n";
+    assertTextSize(updated, PLAYBOOK_INPUT_LIMITS.maxBytes, expanded);
+    await atomicWrite(expanded, updated);
+    return entry;
+  });
+}
+
 /**
  * Remove an entry from the blocked log by bullet ID.
  * This is needed when un-deprecating a bullet that was forgotten.
@@ -1272,21 +1322,23 @@ export async function loadMergedPlaybookWithSources(
   const repoToxicPath = repoDir ? path.join(repoDir, "toxic.log") : null;
   const repoToxic = repoToxicPath ? await loadBlockedLog(repoToxicPath) : [];
 
-  const allBlocked = [...globalBlocked, ...globalToxic, ...repoBlocked, ...repoToxic];
+  const allBlocked = [
+    ...[...globalBlocked, ...globalToxic].map(entry => ({ entry, repo: false })),
+    ...[...repoBlocked, ...repoToxic].map(entry => ({ entry, repo: true })),
+  ];
 
   if (allBlocked.length > 0) {
-    // Optimization: Deduplicate blocked entries by content hash
-    const uniqueBlocked = new Map<string, BlockedEntry>();
-    for (const entry of allBlocked) {
-      uniqueBlocked.set(hashContent(entry.content), entry);
+    // Share tokenization across identical content, but retain every decision:
+    // a separate block of the same text can still suppress an inverse.
+    const groups = new Map<string, typeof allBlocked>();
+    for (const block of allBlocked) {
+      const key = hashContent(block.entry.content);
+      const group = groups.get(key);
+      if (group) group.push(block);
+      else groups.set(key, [block]);
     }
-    const deduplicatedBlocked = Array.from(uniqueBlocked.values());
-
-    // Optimization: Pre-compute hashes and tokens for blocked entries
-    const blockedMeta = deduplicatedBlocked.map((entry) => ({
-      entry,
-      hash: hashContent(entry.content),
-      tokens: new Set(tokenize(entry.content)),
+    const blockedMeta = Array.from(groups, ([hash, blocks]) => ({
+      hash, blocks, entry: blocks[0].entry, tokens: new Set(tokenize(blocks[0].entry.content)),
     }));
 
     for (const b of merged.bullets) {
@@ -1299,6 +1351,10 @@ export async function loadMergedPlaybookWithSources(
       let isBlocked = false;
 
       for (const meta of blockedMeta) {
+        if (b.type === "anti-pattern" && b.isNegative && meta.blocks.every(({ entry, repo }) =>
+          entry.replacementId === b.id && repo === repoBulletIds.has(b.id)
+          && b.content === forgottenAntiPatternContent(entry.content, entry.reason))) continue;
+
         // 1. Exact Match
         if (meta.hash === bHash) {
           isBlocked = true;

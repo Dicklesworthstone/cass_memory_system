@@ -6,8 +6,9 @@ import { icon } from "../output.js";
 import { assertPlaybookWriteAllowed } from "../reflection-commit.js";
 import {
   addBullet,
-  appendBlockedLog,
+  reserveForgetBlock,
   deprecateBullet,
+  forgottenAntiPatternContent,
   loadPlaybook,
   resolveRepoPlaybookPath,
   savePlaybook,
@@ -16,6 +17,7 @@ import { ErrorCode } from "../types.js";
 import {
   expandPath,
   fileExists,
+  generateBulletId,
   now,
   printJsonResult,
   reportError,
@@ -97,38 +99,67 @@ export async function forgetCommand(
           ? path.join(path.dirname(repoPath!), "blocked.log")
           : path.join(resolveGlobalDir(), "blocked.log");
 
-      await appendBlockedLog(
+      const reason = flags.reason!;
+      const inverseContent = forgottenAntiPatternContent(bullet.content, reason);
+      const linked = bullet.replacedBy
+        ? playbook.bullets.filter(candidate => candidate.id === bullet.replacedBy)
+        : [];
+      const previous = linked.length === 1 && linked[0].type === "anti-pattern"
+        && linked[0].isNegative && linked[0].tags.includes("inverted")
+        && linked[0].content === inverseContent ? linked[0] : undefined;
+      if (flags.invert && bullet.replacedBy && !previous) {
+        throw new Error(`Bullet ${bulletId} already has replacement ${bullet.replacedBy}; its inversion cannot be changed by retrying forget.`);
+      }
+
+      // Publish the block first and remember its one replacement ID. A retry
+      // after a failed playbook write must complete that same replacement.
+      const receipt = await reserveForgetBlock(
         {
           id: bullet.id,
           content: bullet.content,
-          reason: flags.reason!,
+          reason,
           forgottenAt: now(),
+          replacementId: previous?.id ?? (flags.invert ? generateBulletId() : undefined),
         },
         blockedLogPath,
       );
 
-      // 2. Invert if requested
-      let antiPatternId: string | undefined;
-      if (flags.invert) {
-        const antiPattern = addBullet(
-          playbook,
-          {
-            content: `AVOID: ${bullet.content}. ${flags.reason}`,
-            category: bullet.category,
-            type: "anti-pattern",
-            isNegative: true,
-            tags: [...bullet.tags, "inverted"],
-          },
-          "forget-command",
-          config.defaultDecayHalfLife,
-        );
-        antiPatternId = antiPattern.id;
+      if (previous && receipt.replacementId !== previous.id) {
+        throw new Error(`Conflicting inversion receipts for ${bulletId}`);
       }
 
-      // 3. Deprecate original
-      deprecateBullet(playbook, bulletId, flags.reason!, antiPatternId);
-
-      await savePlaybook(playbook, savePath);
+      let antiPattern = previous;
+      let changed = false;
+      if (flags.invert && !antiPattern) {
+        antiPattern = addBullet(playbook, {
+          id: receipt.replacementId, content: inverseContent, category: bullet.category,
+          kind: "anti_pattern", type: "anti-pattern", isNegative: true,
+          tags: [...new Set([...bullet.tags, "inverted"])],
+        }, "forget-command", bullet.confidenceDecayHalfLifeDays);
+        changed = true;
+      }
+      if (antiPattern && (changed || (antiPattern.kind === "workflow_rule"
+        && antiPattern.sourceSessions.length === 1 && antiPattern.sourceSessions[0] === "forget-command"))) {
+        // Older forget inversions were stored as unrestricted workflow rules
+        // with a synthetic source. Repair that specific shape on retry.
+        antiPattern.kind = "anti_pattern";
+        antiPattern.scope = bullet.scope;
+        antiPattern.scopeKey = bullet.scopeKey;
+        antiPattern.workspace = bullet.workspace;
+        antiPattern.source = bullet.source;
+        antiPattern.searchPointer = bullet.searchPointer;
+        antiPattern.confidenceDecayHalfLifeDays = bullet.confidenceDecayHalfLifeDays;
+        antiPattern.sourceSessions = [...bullet.sourceSessions];
+        antiPattern.sourceAgents = [...bullet.sourceAgents];
+        changed = true;
+      }
+      const antiPatternId = antiPattern?.id;
+      const replacement = antiPatternId ?? bullet.replacedBy;
+      if (!bullet.deprecated || bullet.deprecationReason !== reason || bullet.replacedBy !== replacement) {
+        deprecateBullet(playbook, bulletId, reason, replacement);
+        changed = true;
+      }
+      if (changed) await savePlaybook(playbook, savePath);
 
       if (flags.json) {
         printJsonResult(

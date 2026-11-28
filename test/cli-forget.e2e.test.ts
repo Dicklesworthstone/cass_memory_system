@@ -10,9 +10,9 @@ import { describe, expect, it } from "bun:test";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { forgetCommand } from "../src/commands/forget.js";
-import { findBullet, loadPlaybook, savePlaybook } from "../src/playbook.js";
+import { findBullet, getActiveBullets, loadMergedPlaybook, loadPlaybook, savePlaybook } from "../src/playbook.js";
 import { createE2ELogger } from "./helpers/e2e-logger.js";
-import { createTestBullet, createTestPlaybook } from "./helpers/factories.js";
+import { createTestBullet, createTestConfig, createTestPlaybook } from "./helpers/factories.js";
 import { withTempCassHome } from "./helpers/temp.js";
 
 // Helper to capture console output
@@ -40,6 +40,107 @@ function captureConsole() {
 }
 
 describe("E2E: CLI forget command", () => {
+  it("retries one scoped inversion whose own block still rejects copies and respects independent blocks", async () => {
+    await withTempCassHome(async env => {
+      const content = "Verify staging snapshots backups replicas timestamps permissions schemas indexes clients queues metrics counters migrations workers caches manifests volumes endpoints secrets checksums records";
+      const original = createTestBullet({
+        id: "b-original", content, scope: "language", scopeKey: "typescript", workspace: env.home,
+        source: "manual", searchPointer: "staging migration", sourceSessions: ["/history/s1", "/history/s2"],
+        sourceAgents: ["codex", "claude"], confidenceDecayHalfLifeDays: 40,
+      });
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      await fs.writeFile(env.configPath, JSON.stringify(config));
+      await savePlaybook(createTestPlaybook([original, createTestBullet({ id: "b-copy", content })]), env.playbookPath);
+      const run = () => Bun.spawnSync([process.execPath, path.join(import.meta.dir, "../src/cm.ts"),
+        "forget", original.id, "--invert", "--reason", "obsolete", "--json"], { cwd: env.home });
+      const first = run();
+      expect(first.exitCode).toBe(0);
+      const id = JSON.parse(first.stdout.toString()).data.antiPatternId;
+      const blockPath = path.join(env.cassMemoryDir, "blocked.log");
+      const firstBook = await fs.readFile(env.playbookPath, "utf8");
+      const firstBlock = await fs.readFile(blockPath, "utf8");
+      const again = run();
+      expect(again.exitCode).toBe(0);
+      expect(JSON.parse(again.stdout.toString()).data.antiPatternId).toBe(id);
+      expect(await fs.readFile(blockPath, "utf8")).toBe(firstBlock);
+      expect(await fs.readFile(env.playbookPath, "utf8")).toBe(firstBook);
+      const active = getActiveBullets(await loadMergedPlaybook(config, { cwd: env.home }));
+      expect(active.map(b => b.id)).toEqual([id]);
+      expect(active[0]).toMatchObject({
+        scope: original.scope, scopeKey: original.scopeKey, workspace: original.workspace,
+        source: original.source, sourceSessions: original.sourceSessions, sourceAgents: original.sourceAgents,
+        searchPointer: original.searchPointer, confidenceDecayHalfLifeDays: 40,
+        kind: "anti_pattern", isNegative: true, helpfulCount: 0, harmfulCount: 0,
+      });
+
+      // A repository shadow with the same ID and text has no exemption from a global block.
+      const repo = path.join(env.home, "shadow");
+      await fs.mkdir(path.join(repo, ".cass"), { recursive: true });
+      expect(Bun.spawnSync(["git", "init", "--quiet", repo]).exitCode).toBe(0);
+      await savePlaybook(createTestPlaybook([active[0]]), path.join(repo, ".cass", "playbook.yaml"));
+      expect(getActiveBullets(await loadMergedPlaybook(config, { cwd: repo }))).toHaveLength(0);
+
+      // An independent block of identical content survives hash deduplication.
+      await fs.appendFile(blockPath, JSON.stringify({
+        id: "b-independent", content, forgottenAt: new Date().toISOString(), reason: "separate decision",
+      }) + "\n");
+      expect(getActiveBullets(await loadMergedPlaybook(config, { cwd: env.home }))).toHaveLength(0);
+    });
+  }, 60000);
+
+  it("repairs a pre-receipt forget inverse on retry and retains its existing ID and feedback", async () => {
+    await withTempCassHome(async env => {
+      const reason = "Incorrect";
+      const parent = createTestBullet({ id: "b-old", content: "Cache database responses without checking permissions",
+        sourceSessions: ["s1"], sourceAgents: ["codex"], scope: "framework", scopeKey: "react",
+        deprecated: true, state: "retired", maturity: "deprecated", deprecationReason: reason, replacedBy: "b-old-inverse" });
+      const inverse = createTestBullet({ id: parent.replacedBy, content: `AVOID: ${parent.content}. ${reason}`,
+        sourceSessions: ["forget-command"], tags: ["inverted"], type: "anti-pattern", isNegative: true,
+        helpfulCount: 1, feedbackEvents: [{ type: "helpful", timestamp: parent.createdAt }] });
+      await savePlaybook(createTestPlaybook([parent, inverse]), env.playbookPath);
+      const blockPath = path.join(env.cassMemoryDir, "blocked.log");
+      const unrelated = JSON.stringify({ id: "another", content: "Other policy", reason, forgottenAt: parent.createdAt });
+      await fs.writeFile(blockPath, unrelated + "\n" + JSON.stringify({
+        id: parent.id, content: parent.content, reason, forgottenAt: parent.createdAt,
+      }) + "\n");
+      const command = Bun.spawnSync([process.execPath, path.join(import.meta.dir, "../src/cm.ts"),
+        "forget", parent.id, "--invert", "--reason", reason, "--json"], { cwd: env.home });
+      expect(command.exitCode).toBe(0);
+      expect(JSON.parse(command.stdout.toString()).data.antiPatternId).toBe("b-old-inverse");
+      const saved = await loadPlaybook(env.playbookPath);
+      expect(saved.bullets).toHaveLength(2);
+      expect(findBullet(saved, inverse.id)).toMatchObject({
+        kind: "anti_pattern", scope: "framework", scopeKey: "react",
+        sourceSessions: ["s1"], sourceAgents: ["codex"], feedbackEvents: inverse.feedbackEvents, helpfulCount: 1,
+      });
+      const lines = (await fs.readFile(blockPath, "utf8")).trimEnd().split("\n");
+      expect(lines).toHaveLength(2);
+      expect(lines[0]).toBe(unrelated);
+      expect(JSON.parse(lines[1]).replacementId).toBe(inverse.id);
+    });
+  });
+
+  it("finishes a block whose playbook write was interrupted, using its reserved inversion ID", async () => {
+    await withTempCassHome(async env => {
+      const bullet = createTestBullet({ id: "b-retry", content: "Run every migration against production first" });
+      const reason = "Use staging";
+      const receipt = { id: bullet.id, content: bullet.content, reason, forgottenAt: new Date().toISOString(),
+        replacementId: "b-reserved" };
+      const blockPath = path.join(env.cassMemoryDir, "blocked.log");
+      const contents = JSON.stringify(receipt) + "\n";
+      await fs.writeFile(blockPath, contents);
+      await savePlaybook(createTestPlaybook([bullet]), env.playbookPath);
+      const retry = Bun.spawnSync([process.execPath, path.join(import.meta.dir, "../src/cm.ts"),
+        "forget", bullet.id, "--reason", reason, "--invert", "--json"], { cwd: env.home });
+      expect(retry.exitCode).toBe(0);
+      expect(JSON.parse(retry.stdout.toString()).data.antiPatternId).toBe("b-reserved");
+      const stored = await loadPlaybook(env.playbookPath);
+      expect(stored.bullets).toHaveLength(2);
+      expect(findBullet(stored, bullet.id)?.replacedBy).toBe("b-reserved");
+      expect(await fs.readFile(blockPath, "utf8")).toBe(contents);
+    });
+  });
+
   describe("validation", () => {
     it("requires --reason flag", async () => {
       const log = createE2ELogger("forget: requires reason");
