@@ -554,7 +554,7 @@ describe("orchestrateReflection (unit)", () => {
     });
   });
 
-  test("dryRun returns deltas but does not modify the playbook", async () => {
+  test("dryRun returns deltas without creating a diary or replacing one on forced replay", async () => {
     await withIsolatedHome(async (env) => {
       writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])), "utf-8");
 
@@ -608,6 +608,21 @@ describe("orchestrateReflection (unit)", () => {
 
             const saved = readPlaybook(env.playbookPath);
             expect((saved?.bullets || []).length).toBe(0);
+            expect(readdirSync(env.diaryDir)).toEqual([]);
+
+            const committed = await orchestrateReflection(config, { session: sessionPath, io });
+            expect(committed.errors).toEqual([]);
+            const files = readdirSync(env.diaryDir);
+            expect(files).toHaveLength(1);
+            const diaryPath = path.join(env.diaryDir, files[0]!);
+            const original = JSON.parse(readFileSync(diaryPath, "utf8"));
+            original.decisions = ["An operator annotated the saved diary."];
+            const annotated = JSON.stringify(original);
+            writeFileSync(diaryPath, annotated);
+            const preview = await orchestrateReflection(config, { session: sessionPath, force: true, dryRun: true, io });
+            expect(preview.sessionsProcessed).toBe(1);
+            expect(preview.errors).toEqual([]);
+            expect(readFileSync(diaryPath, "utf8")).toBe(annotated);
           },
         );
       });

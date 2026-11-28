@@ -371,6 +371,7 @@ if (prompt.includes("extract reusable lessons for a playbook")) {
         if (dryRun) expect(payload.data.deltas).toEqual([]);
         expect(await readFile(env.playbookPath, "utf8")).toBe(before);
         expect(await readFile(env.configPath, "utf8")).toBe(configBefore);
+        if (dryRun) expect(await fs.readdir(env.diaryDir)).toEqual([]);
         const log = new ProcessedLog(getProcessedLogPath());
         await log.load();
         expect(log.has(sessionPath)).toBe(false);
@@ -386,6 +387,7 @@ if (prompt.includes("extract reusable lessons for a playbook")) {
         expect(recovered.success).toBe(true);
         expect(recovered.data.failedSessions).toBeUndefined();
         expect(recovered.data.sessionsProcessed).toBe(1);
+        expect(await fs.readdir(env.diaryDir)).toHaveLength(1);
         const saved = await loadPlaybook(env.playbookPath);
         expect(saved.bullets.map(bullet => bullet.content)).toEqual([rule]);
         expect(saved.metadata.totalReflections).toBe(1);

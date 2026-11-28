@@ -192,6 +192,11 @@ export interface SessionMetadataHint {
   workspace?: string;
 }
 
+interface DiaryGenerationOptions extends SessionMetadataHint {
+  /** Reflection previews use the generated diary without replacing durable session evidence. */
+  persist?: boolean;
+}
+
 /**
  * Resolve the diary's `agent`/`workspace` for a session.
  *
@@ -403,17 +408,18 @@ export async function generateDiaryFast(
     throw new Error(`Failed to export session: ${sessionPath}`);
   }
 
-  return generateDiaryFastFromContent(sessionPath, sanitizedContent, config, hint);
+  const diary = buildFastDiary(sessionPath, sanitizedContent, hint);
+  await saveDiary(diary, config);
+  return diary;
 }
 
 // --- Main Generator ---
 
-async function generateDiaryFastFromContent(
+function buildFastDiary(
   sessionPath: string,
   sanitizedContent: string,
-  config: Config,
   hint?: SessionMetadataHint,
-): Promise<DiaryEntry> {
+): DiaryEntry {
   log(`Generating diary (fast mode) for ${sessionPath}...`);
 
   // 1. Extract Metadata
@@ -442,10 +448,6 @@ async function generateDiaryFastFromContent(
     searchAnchors: extractKeywords(summary + " " + (task || "")),
     relatedSessions: [],
   };
-
-  // 4. Save
-  await saveDiary(diary, config);
-  log(`Saved fast diary to ${expandPath(config.diaryDir)}/${diary.id}.json`);
 
   return diary;
 }
@@ -509,7 +511,7 @@ export async function generateDiaryFromContent(
   sessionPath: string,
   sanitizedContent: string,
   config: Config,
-  hint?: SessionMetadataHint,
+  options: DiaryGenerationOptions = {},
 ): Promise<DiaryEntry> {
   if (!sanitizedContent || sanitizedContent.trim().length === 0) {
     throw new Error(`Session content is empty after sanitization: ${sessionPath}`);
@@ -517,7 +519,9 @@ export async function generateDiaryFromContent(
 
   // Fast path when LLMs are disabled or unavailable
   if (process.env.CASS_MEMORY_LLM === "none") {
-    return generateDiaryFastFromContent(sessionPath, sanitizedContent, config, hint);
+    const diary = buildFastDiary(sessionPath, sanitizedContent, options);
+    if (options.persist !== false) await saveDiary(diary, config);
+    return diary;
   }
 
   log(`Generating diary for ${sessionPath}...`);
@@ -530,7 +534,7 @@ export async function generateDiaryFromContent(
   }
 
   // 1. Extract Metadata
-  const metadata = extractSessionMetadata(sessionPath, hint);
+  const metadata = extractSessionMetadata(sessionPath, options);
 
   // 2. LLM Extraction
   // `agent` is derived from the session path by extractSessionMetadata() and
@@ -580,7 +584,7 @@ export async function generateDiaryFromContent(
   const enrichedDiary = await enrichWithRelatedSessions(diary, config);
 
   // 5. Save
-  await saveDiary(enrichedDiary, config);
+  if (options.persist !== false) await saveDiary(enrichedDiary, config);
 
   return enrichedDiary;
 }

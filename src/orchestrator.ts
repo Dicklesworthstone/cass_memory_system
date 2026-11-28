@@ -838,11 +838,11 @@ export async function orchestrateReflection(
           continue;
         }
 
-        const diaryHint = {
+        const diary = await generateDiaryFromContent(sessionPath, sliceNote + content, sessionConfig, {
           agent: agentHints.get(sessionPath),
           ...(context.workspace ? { workspace: context.workspace } : {}),
-        };
-        const diary = await generateDiaryFromContent(sessionPath, sliceNote + content, sessionConfig, diaryHint);
+          persist: !options.dryRun,
+        });
 
         const reflectResult = await reflectOnSession(diary, context.snapshot, sessionConfig, options.io);
         proposedDeltas = reflectResult.deltas;
