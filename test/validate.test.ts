@@ -1,5 +1,8 @@
 import { describe, expect, it } from "bun:test";
+import { symlink, writeFile } from "node:fs/promises";
+import path from "node:path";
 import type { CassRunner } from "../src/cass.js";
+import { CM_SUBPROCESS_PAYLOAD_BEGIN } from "../src/subprocess-tag.js";
 import type { NewBulletData, PlaybookDelta } from "../src/types.js";
 import { evidenceCountGate, normalizeValidatorVerdict, validateDelta } from "../src/validate.js";
 import { createTestConfig } from "./helpers/factories.js";
@@ -354,7 +357,7 @@ describe("validateDelta", () => {
 // keyed on `sessionCount === 0`, so the common "near-noise hits" case
 // (sessionCount > 0 && successCount === 0) fell through to the rejecting LLM.
 describe("validateDelta — auto-draft bypass (Finding A, #54)", () => {
-  function createAddDelta(content: string): PlaybookDelta {
+  function createAddDelta(content: string): Extract<PlaybookDelta, { type: "add" }> {
     const bullet: NewBulletData = { content, category: "testing" };
     return { type: "add", bullet, reason: "test", sourceSession: "/tmp/session.jsonl" };
   }
@@ -362,10 +365,11 @@ describe("validateDelta — auto-draft bypass (Finding A, #54)", () => {
   // An LLMIO stub that records whether it was called. The bypass must NOT reach
   // the LLM; the non-bypass path must.
   function createRecordingLLMIO(verdict: "ACCEPT" | "REJECT" | "ACCEPT_WITH_CAUTION" | "REFINE") {
-    const calls: { called: boolean } = { called: false };
+    const calls = { called: false, prompt: "" };
     const io: any = {
-      generateObject: async <T>(_options: any): Promise<{ object: T }> => {
+      generateObject: async <T>(options: any): Promise<{ object: T }> => {
         calls.called = true;
+        calls.prompt = options.prompt;
         return {
           object: {
             verdict,
@@ -379,6 +383,67 @@ describe("validateDelta — auto-draft bypass (Finding A, #54)", () => {
     };
     return { io, calls };
   }
+
+  it("uses one project-filtered evidence set for the gate and the model", async () => {
+    await withTempDir("validation-evidence", async (dir) => {
+      const workspace = path.join(dir, "project");
+      const add = createAddDelta("Check the response encoding when decoding archived requests");
+      add.sourceSession = path.join(dir, "source.jsonl");
+      add.bullet = { ...add.bullet, scope: "workspace", workspace };
+      const hit = (name: string, snippet: string, project: string | undefined = workspace) => ({
+        source_path: path.join(dir, name), workspace: project, line_number: 1, agent: "stub", snippet,
+      });
+      const hits = [
+        hit("source.jsonl", "fixed the source-only-example"),
+        hit("one.jsonl", "fixed the independent-example", path.join(workspace, "src")),
+        hit("other.jsonl", "fixed the other-project-example", workspace + "-other"),
+        { ...hit("unknown.jsonl", "fixed the missing-project-example"), workspace: undefined },
+        hit("model.jsonl", "fixed the model-generated-example"),
+        hit("model.jsonl", CM_SUBPROCESS_PAYLOAD_BEGIN),
+      ];
+      const config = createTestConfig({
+        validationEnabled: true, validationLookbackDays: 17,
+        remoteCass: { enabled: true, hosts: [{ host: "remote-workstation" }] },
+      });
+      const searches: string[][] = [];
+      const runner = createCassRunnerForSearch(JSON.stringify(hits));
+      const search = runner.execFile;
+      runner.execFile = (file, args, options) => {
+        searches.push([...args]);
+        return search(file, args, options);
+      };
+      const { io, calls } = createRecordingLLMIO("ACCEPT");
+      const result = await validateDelta(add, config, runner, io);
+      expect(result.gate).toMatchObject({ sessionCount: 1, successCount: 1 });
+      expect(searches).toHaveLength(1);
+      expect(searches[0]).toContain("--workspace");
+      expect(searches[0]).toContain(workspace);
+      expect(searches[0]).toContain("17");
+      expect(calls.prompt).toContain("independent-example");
+      for (const excluded of ["source-only", "other-project", "missing-project", "model-generated"]) {
+        expect(calls.prompt).not.toContain(excluded + "-example");
+      }
+    });
+  });
+
+  it.skipIf(process.platform === "win32")("does not count aliases of the original transcript as corroboration", async () => {
+    await withTempDir("validation-alias", async (dir) => {
+      const add = createAddDelta("Use reproducible random seeds for reconciliation tests");
+      add.sourceSession = path.join(dir, "source.jsonl");
+      await writeFile(add.sourceSession, "");
+      const alias = path.join(dir, "alias.jsonl");
+      await symlink(add.sourceSession, alias);
+      const hits = [alias, add.sourceSession].map(source_path => ({
+        source_path, line_number: 1, agent: "stub", snippet: "fixed the issue",
+      }));
+      const { io, calls } = createRecordingLLMIO("REJECT");
+      const result = await validateDelta(add, createTestConfig({ validationEnabled: true }),
+        createCassRunnerForSearch(JSON.stringify(hits)), io);
+      expect(result.valid).toBe(true);
+      expect(result.gate).toMatchObject({ suggestedState: "draft", sessionCount: 0, successCount: 0 });
+      expect(calls.called).toBe(false);
+    });
+  });
 
   it("bypasses LLM and accepts as draft when sessions exist but successCount === 0 (near-noise hits)", async () => {
     // Two on-topic-but-non-corroborating hits: no SUCCESS/FAILURE language, and

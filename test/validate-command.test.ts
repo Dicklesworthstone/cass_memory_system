@@ -372,14 +372,10 @@ describe("validateCommand with dependency injection", () => {
               capture.restore();
             }
 
-            const output = capture.getOutput();
-            // The output should be valid JSON with our verdict
-            expect(output).toBeDefined();
-            // If gate rejects, we expect REJECT verdict
-            if (output.includes('"verdict"')) {
-              const parsed = JSON.parse(output);
-              expect(["REJECT", "ACCEPT", "ACCEPT_WITH_CAUTION"]).toContain(parsed.data?.verdict);
-            }
+            const parsed = JSON.parse(capture.getOutput());
+            expect(parsed.data.verdict).toBe("REJECT");
+            expect(parsed.data.evidence).toHaveLength(5);
+            expect(parsed.data.evidence[2].snippet).toBe("Crashed during deployment");
           } finally {
             process.chdir(originalCwd);
           }
@@ -418,13 +414,10 @@ describe("validateCommand with dependency injection", () => {
               capture.restore();
             }
 
-            const output = capture.getOutput();
-            expect(output).toBeDefined();
-            // If gate accepts, we expect ACCEPT verdict
-            if (output.includes('"verdict"')) {
-              const parsed = JSON.parse(output);
-              expect(["ACCEPT", "ACCEPT_WITH_CAUTION", "REJECT"]).toContain(parsed.data?.verdict);
-            }
+            const parsed = JSON.parse(capture.getOutput());
+            expect(parsed.data.verdict).toBe("ACCEPT");
+            expect(parsed.data.evidence).toHaveLength(5);
+            expect(parsed.data.evidence[4].session).toBe("/sess/5.jsonl");
           } finally {
             process.chdir(originalCwd);
           }

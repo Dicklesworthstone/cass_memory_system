@@ -865,7 +865,16 @@ export async function orchestrateReflection(
         // Validation
         const validatedDeltas: PlaybookDelta[] = [];
         for (const delta of reflectedDeltas) {
-          const validation = await validateDelta(delta, sessionConfig);
+          // The model supplies the scope, not the project identity. Bind the
+          // actual session project before looking for corroborating evidence.
+          if (delta.type === "add" && delta.bullet.scope === "workspace") {
+            if (projectRoot) delta.bullet.workspace = projectRoot;
+            else {
+              delta.bullet.scope = "global";
+              delete delta.bullet.workspace;
+            }
+          }
+          const validation = await validateDelta(delta, sessionConfig, undefined, options.io);
           if (validation.valid) {
             // Apply LLM refinement if suggested
             if (validation.result?.refinedRule && delta.type === "add") {
@@ -873,19 +882,6 @@ export async function orchestrateReflection(
             }
             validatedDeltas.push(delta);
           }
-        }
-
-        // #81: pin workspace-scoped rules to the session's project. The model
-        // never supplies the path; a rule whose project is unknown would match
-        // no workspace at all, so it stays global instead of vanishing.
-        for (const delta of validatedDeltas) {
-          if (delta.type !== "add" || delta.bullet.scope !== "workspace") continue;
-          if (!projectRoot) {
-            delta.bullet.scope = "global";
-            delete delta.bullet.workspace;
-            continue;
-          }
-          delta.bullet.workspace = projectRoot;
         }
 
         // Keep this session's entire change set local until every processing

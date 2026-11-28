@@ -2196,6 +2196,43 @@ describe("orchestrateReflection project-scoped rules (#81)", () => {
     return realpathSync(dir);
   }
 
+  test("validates project rules against their source project before curation", async () => {
+    await withIsolatedHome(async (env) => {
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+      const repo = makeGitRepo(path.join(env.home, "source-project"));
+      const other = makeGitRepo(path.join(env.home, "other-project"));
+      const session = path.join(env.home, "sessions", "migration.jsonl");
+      writeJsonlSession(session, [
+        { role: "user", cwd: repo, content: "Refresh the archived invoice fixtures before running a local migration." },
+      ]);
+      const foreignFailures = Array.from({ length: 3 }, (_, i) => ({
+        source_path: path.join(env.home, `other-${i}.jsonl`), workspace: other,
+        agent: "stub", line_number: 1, snippet: "failed to refresh the fixtures",
+      }));
+      const cassPath = await makeCassStub(env.home, { search: JSON.stringify(foreignFailures) });
+      const config = createTestConfig({
+        playbookPath: env.playbookPath, diaryDir: env.diaryDir, cassPath,
+        projectRuleRouting: "scoped", validationEnabled: true, maxReflectorIterations: 1,
+      });
+      writeFileSync(env.configPath, JSON.stringify(config));
+      await withEnv({ CASS_MEMORY_LLM: "none", CM_FORCE_CASS_SEARCH: "1" }, async () => {
+        await withLlmShim({ reflector: { deltas: [
+          { type: "add", bullet: { content: "Refresh invoice fixtures before running a local migration.",
+            category: "workflow", scope: "workspace", workspace: other } },
+          { type: "add", bullet: { content: "Refresh every archived fixture before any database migration.",
+            category: "workflow", scope: "global" } },
+        ] } }, async (io) => {
+          const result = await orchestrateReflection(config, { session, io });
+          expect(result.errors).toEqual([]);
+          expect(result.deltasGenerated).toBe(1);
+        });
+      });
+      expect(readPlaybook(env.playbookPath).bullets).toMatchObject([
+        { content: "Refresh invoice fixtures before running a local migration.", workspace: repo },
+      ]);
+    });
+  });
+
   test("workspace-scoped adds are pinned to the session's project root", async () => {
     await withIsolatedHome(async (env) => {
       writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])), "utf-8");

@@ -1,9 +1,9 @@
 import chalk from "chalk";
-import { type CassRunner, safeCassSearch } from "../cass.js";
+import type { CassRunner } from "../cass.js";
 import { loadConfig } from "../config.js";
 import { type LLMIO, runValidator } from "../llm.js";
-import { extractKeywords, printJsonResult } from "../utils.js";
-import { evidenceCountGate } from "../validate.js";
+import { printJsonResult } from "../utils.js";
+import { collectValidationEvidence, formatValidationEvidence } from "../validate.js";
 
 type ValidateOptions = {
   json?: boolean;
@@ -20,7 +20,7 @@ interface ValidationOutput {
   confidence: number;
   reason: string;
   refinedRule?: string | null;
-  evidence: Array<{ session: string; snippet: string; outcome?: string }>;
+  evidence: Array<{ session: string; snippet: string; outcome?: string; host?: string }>;
 }
 
 export async function validateCommand(
@@ -37,15 +37,14 @@ export async function validateCommand(
   const config = await loadConfig();
 
   // Step 1: evidence-count gate (cheap heuristic)
-  const gate = await evidenceCountGate(proposedRule, config, deps.cassRunner);
+  const { gate, hits } = await collectValidationEvidence(proposedRule, config, deps.cassRunner);
 
-  // Helper to format evidence for output
-  const evidenceFromHits = (hits: any[]) =>
-    hits.map((h) => ({
-      session: h.source_path,
-      snippet: h.snippet,
-      outcome: classifyOutcome(h.snippet || ""),
-    }));
+  const evidence = hits.map((h) => ({
+    session: h.source_path,
+    snippet: h.snippet,
+    outcome: classifyOutcome(h.snippet),
+    ...(h.origin?.kind === "remote" ? { host: h.origin.host } : {}),
+  }));
 
   // Strong failure -> auto reject
   if (!gate.passed && gate.failureCount !== undefined) {
@@ -54,7 +53,7 @@ export async function validateCommand(
       verdict: "REJECT",
       confidence: 0.9,
       reason: gate.reason,
-      evidence: [],
+      evidence,
     };
     return printResult(output, options, { command, startedAtMs });
   }
@@ -66,7 +65,7 @@ export async function validateCommand(
       verdict: "ACCEPT",
       confidence: 0.95,
       reason: gate.reason,
-      evidence: [],
+      evidence,
     };
     return printResult(output, options, { command, startedAtMs });
   }
@@ -83,24 +82,8 @@ export async function validateCommand(
     return printResult(output, options, { command, startedAtMs });
   }
 
-  // Step 2: Ambiguous -> gather evidence and run LLM validator
-  const hits = await safeCassSearch(
-    extractKeywords(proposedRule).join(" "),
-    {
-      limit: 10,
-      days: config.validationLookbackDays,
-    },
-    config.cassPath,
-    config,
-    deps.cassRunner,
-  );
-
-  const formattedEvidence = hits
-    .map(
-      (h) =>
-        `Session: ${h.source_path}\nSnippet: "${(h.snippet || "").trim()}"\nRelevance: ${h.score ?? "n/a"}`,
-    )
-    .join("\n---\n");
+  // Judge the same bounded evidence that produced the gate decision.
+  const formattedEvidence = formatValidationEvidence(hits);
 
   const llmResult = await runValidator(proposedRule, formattedEvidence, config, deps.io);
 
@@ -117,7 +100,7 @@ export async function validateCommand(
     confidence,
     reason: llmResult.reason,
     refinedRule: llmResult.suggestedRefinement,
-    evidence: evidenceFromHits(hits),
+    evidence,
   };
 
   return printResult(output, options, { command, startedAtMs });
@@ -177,7 +160,8 @@ function printResult(
   if (result.evidence.length > 0) {
     console.log(chalk.bold("\nEvidence (cass):"));
     result.evidence.slice(0, 5).forEach((e) => {
-      console.log(`- ${e.session}: ${e.snippet.slice(0, 140)}... (${e.outcome})`);
+      const host = e.host ? ` [${e.host}]` : "";
+      console.log(`- ${e.session}${host}: ${e.snippet.slice(0, 140)}... (${e.outcome})`);
     });
   }
 }

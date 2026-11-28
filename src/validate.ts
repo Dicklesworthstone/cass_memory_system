@@ -1,27 +1,16 @@
 import { type CassRunner, safeCassSearch } from "./cass.js";
 import { type LLMIO, runValidator, type ValidatorResult } from "./llm.js";
+import { containsCmSubprocessPayload, isCmSubprocessTranscriptPath } from "./subprocess-tag.js";
 import {
+  type CassHit,
   type Config,
   type DecisionLogEntry,
   type EvidenceGateResult,
   type PlaybookDelta,
-  ValidationEvidence,
   type ValidationResult,
 } from "./types.js";
 import { extractKeywords, log, now } from "./utils.js";
-
-// Shared helper so call sites can pass `safeCassSearch(...)` without
-// repeating the conditional runner-argument dance.
-function searchCass(
-  query: string,
-  options: { limit?: number; days?: number },
-  config: Config,
-  runner?: CassRunner,
-) {
-  return runner
-    ? safeCassSearch(query, options, config.cassPath, config, runner)
-    : safeCassSearch(query, options, config.cassPath, config);
-}
+import { normalizeWorkspacePath, workspaceMatches } from "./workspace.js";
 
 // --- Verdict Normalization ---
 
@@ -80,37 +69,67 @@ function matchesPatterns(text: string, patterns: RegExp[]): boolean {
   return patterns.some((pattern) => pattern.test(text));
 }
 
-export async function evidenceCountGate(
+/** Use a remote host's own path namespace; only local evidence can resolve local aliases. */
+function sessionKey(hit: CassHit): string {
+  return hit.origin?.kind === "remote"
+    ? JSON.stringify(["remote", hit.origin.host, hit.source_path])
+    : normalizeWorkspacePath(hit.source_path);
+}
+
+export async function collectValidationEvidence(
   content: string,
   config: Config,
   runner?: CassRunner,
-): Promise<EvidenceGateResult> {
+  proposal?: Extract<PlaybookDelta, { type: "add" }>,
+): Promise<{ gate: EvidenceGateResult; hits: CassHit[] }> {
   const keywords = extractKeywords(content);
-  if (keywords.length === 0) {
-    return {
-      passed: true,
-      reason: "No meaningful keywords found for evidence search. Proposing as draft.",
-      suggestedState: "draft",
-      sessionCount: 0,
-      successCount: 0,
-      failureCount: 0,
-    };
+  const projectScoped = proposal?.bullet.scope === "workspace";
+  const workspace = projectScoped ? proposal.bullet.workspace?.trim() : undefined;
+  if (!keywords.length || (projectScoped && !workspace)) {
+    return { gate: assessEvidence([], !keywords.length
+      ? "No meaningful keywords found for evidence search. Proposing as draft."
+      : "Workspace unknown. Proposing as draft."), hits: [] };
   }
 
-  const hits = await searchCass(
+  // Workspace identity is defined by the local checkout. An identical absolute
+  // path on a remote host does not establish it as the same project.
+  const searchConfig = workspace && config.remoteCass?.enabled
+    ? { ...config, remoteCass: { ...config.remoteCass, enabled: false } } : config;
+  const hits = await safeCassSearch(
     keywords.join(" "),
-    { limit: 20, days: config.validationLookbackDays },
-    config,
-    runner,
+    { limit: 20, days: config.validationLookbackDays, workspace },
+    config.cassPath, searchConfig, runner,
   );
 
+  const excluded = new Set<string>();
+  if (proposal?.sourceSession?.trim()) excluded.add(normalizeWorkspacePath(proposal.sourceSession));
+  // One marked snippet identifies the whole cm-generated transcript. Its
+  // other hits can contain convincing success/failure language copied from
+  // the same prompt, even when those snippets omit the marker.
+  for (const hit of hits) {
+    if (hit.source_path.trim() && (containsCmSubprocessPayload(hit.snippet) ||
+        isCmSubprocessTranscriptPath(hit.source_path, config.cliSubprocessCwd))) {
+      excluded.add(sessionKey(hit));
+    }
+  }
+  const evidence = hits.filter(hit =>
+    hit.source_path.trim() && !excluded.has(sessionKey(hit)) &&
+    (!workspace || (hit.origin?.kind !== "remote" && !!hit.workspace && workspaceMatches(workspace, hit.workspace))),
+  ).slice(0, 20);
+  return { gate: assessEvidence(evidence), hits: evidence };
+}
+
+export async function evidenceCountGate(content: string, config: Config, runner?: CassRunner): Promise<EvidenceGateResult> {
+  return (await collectValidationEvidence(content, config, runner)).gate;
+}
+
+function assessEvidence(hits: CassHit[], emptyReason = "No historical evidence found. Proposing as draft."): EvidenceGateResult {
   const sessions = new Set<string>();
   const successSessions = new Set<string>();
   const failureSessions = new Set<string>();
 
   for (const hit of hits) {
-    if (!hit.source_path) continue;
-    const sessionPath = hit.source_path;
+    const sessionPath = sessionKey(hit);
     sessions.add(sessionPath);
 
     const snippet = hit.snippet;
@@ -127,7 +146,7 @@ export async function evidenceCountGate(
   if (sessionCount === 0) {
     return {
       passed: true,
-      reason: "No historical evidence found. Proposing as draft.",
+      reason: emptyReason,
       suggestedState: "draft",
       sessionCount,
       successCount,
@@ -169,11 +188,11 @@ export async function evidenceCountGate(
 
 // --- Format Evidence for LLM ---
 
-function formatEvidence(hits: any[]): string {
+export function formatValidationEvidence(hits: CassHit[]): string {
   return hits
     .map(
-      (h: any) => `
-Session: ${h.source_path}
+      (h) => `
+Session: ${h.source_path}${h.origin?.kind === "remote" ? ` [${h.origin.host}]` : ""}
 Snippet: "${h.snippet}"
 Relevance: ${h.score}
 `,
@@ -231,7 +250,7 @@ export async function validateDelta(
   }
 
   // 1. Run Gate
-  const gate = await evidenceCountGate(content, config, runner);
+  const { gate, hits } = await collectValidationEvidence(content, config, runner, delta);
 
   if (!gate.passed) {
     log(`Rule rejected by evidence gate: ${gate.reason}`);
@@ -310,9 +329,7 @@ export async function validateDelta(
   }
 
   // 2. Run LLM
-  const keywords = extractKeywords(content);
-  const evidenceHits = await searchCass(keywords.join(" "), { limit: 10 }, config, runner);
-  const formattedEvidence = formatEvidence(evidenceHits);
+  const formattedEvidence = formatValidationEvidence(hits);
 
   const rawResult = await runValidator(content, formattedEvidence, config, io);
   const result = normalizeValidatorVerdict(rawResult);
