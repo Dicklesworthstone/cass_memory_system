@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdir } from "node:fs/promises";
+import { copyFile } from "node:fs/promises";
 import path from "node:path";
 import chalk from "chalk";
 import yaml from "yaml";
@@ -42,6 +42,7 @@ import {
   normalizeImportedFeedback,
   recoverTrustedPlaybookLimits,
   repairPlaybookEmbeddings,
+  resolveRepoPlaybookPath,
   type ScrubResult,
   savePlaybook,
   scrubFeedbackFromSessions,
@@ -79,7 +80,6 @@ import {
   printStructuredResult,
   readStdinText,
   reportError,
-  resolveRepoDir,
   truncate,
   validateOneOf,
 } from "../utils.js";
@@ -88,6 +88,19 @@ import { sameRuleInterpretation, sameRuleScope } from "../workspace.js";
 /** Very short rules ("Use Node 18" / "Use Node 20") only merge on exact text. */
 const MIN_TOKENS_FOR_SIMILAR_MERGE = 4;
 const MAX_IMPORT_DIAGNOSTICS = 20;
+
+function reportAmbiguousBullet(
+  id: string,
+  targetPath: string,
+  options: { json?: boolean; command: string; startedAtMs: number },
+): void {
+  reportError(`Multiple rules in ${targetPath} have ID ${id}; the requested change is ambiguous`, {
+    ...options,
+    code: ErrorCode.PLAYBOOK_CORRUPT,
+    details: { bulletId: id, path: targetPath },
+    hint: "Give each rule a distinct ID in the target playbook, then retry.",
+  });
+}
 
 // Helper function to format a bullet for detailed display
 function formatBulletDetails(
@@ -582,31 +595,18 @@ export async function playbookCommand(
       return;
     }
 
-    // Determine target path based on --repo flag
-    let targetPath = config.playbookPath;
-    if (flags.repo) {
-      const repoDir = await resolveRepoDir();
-      if (!repoDir) {
-        reportError("Not in a git repository. Cannot import to repo playbook.", {
-          code: ErrorCode.CONFIG_INVALID,
-          hint: "Run inside a git repo or omit --repo",
-          json: flags.json,
-          command,
-          startedAtMs,
-        });
-        return;
-      }
-      targetPath = path.join(repoDir, "playbook.yaml");
-      // Ensure file exists (or at least directory)
-      if (!(await fileExists(targetPath))) {
-        // If it doesn't exist, check if we can create it (init --repo logic check)
-        // But for import, we usually expect it to exist or we create it.
-        // Let's assume we can create it if the dir exists.
-        if (!(await fileExists(repoDir))) {
-          await mkdir(repoDir, { recursive: true });
-        }
-      }
+    const repoPath = flags.repo ? await resolveRepoPlaybookPath() : null;
+    if (flags.repo && !repoPath) {
+      reportError("Not in a git repository. Cannot import to repo playbook.", {
+        code: ErrorCode.CONFIG_INVALID,
+        hint: "Run inside a git repo or omit --repo",
+        json: flags.json,
+        command,
+        startedAtMs,
+      });
+      return;
     }
+    const targetPath = repoPath ?? config.playbookPath;
 
     const progressFormat = flags.json ? "json" : "text";
     const expandedFilePath = expandPath(filePath);
@@ -759,7 +759,14 @@ export async function playbookCommand(
     // instead of becoming a duplicate.
     await withLock(targetPath, async () => {
       const existingPlaybook = await loadPlaybook(targetPath);
-      const existingIds = new Set(existingPlaybook.bullets.map((b) => b.id));
+      const existingIds = new Set<string>();
+      const duplicateIds = new Set<string>();
+      const rejectAmbiguousTarget = (id: string): boolean => {
+        if (!duplicateIds.has(id)) return false;
+        mergeProgress.fail("Import stopped before saving");
+        reportAmbiguousBullet(id, targetPath, { json: flags.json, command, startedAtMs });
+        return true;
+      };
       const isActive = (b: PlaybookBullet) =>
         !(b.deprecated || b.maturity === "deprecated" || b.state === "retired");
       const byHash = new Map<string, PlaybookBullet[]>();
@@ -776,6 +783,8 @@ export async function playbookCommand(
         allowImplicitWorkspace: Boolean(flags.repo),
       });
       for (const b of existingPlaybook.bullets) {
+        if (existingIds.has(b.id)) duplicateIds.add(b.id);
+        existingIds.add(b.id);
         indexBullet(b);
       }
       const threshold =
@@ -784,6 +793,7 @@ export async function playbookCommand(
 
       for (let i = 0; i < importedBullets.length; i++) {
         const bullet = importedBullets[i];
+        if (rejectAmbiguousTarget(bullet.id)) return;
         const sameId = existingIds.has(bullet.id)
           ? existingPlaybook.bullets.find((b) => b.id === bullet.id)
           : undefined;
@@ -827,6 +837,7 @@ export async function playbookCommand(
                 )
               : undefined);
           if (similar) {
+            if (rejectAmbiguousTarget(similar.id)) return;
             feedbackMerged += mergeImportedBullet(similar, bullet, config);
             mergedInto.push({
               importedId: bullet.id,
@@ -847,7 +858,10 @@ export async function playbookCommand(
 
       // Contradictions between what was just imported and what was already there.
       const addedIds = new Set(newlyAdded.map((b) => b.id));
-      conflicts = findBulletConflicts(existingPlaybook.bullets)
+      const sources = repoPath
+        ? { repoRoot: path.dirname(path.dirname(repoPath)), repoBulletIds: existingIds }
+        : undefined;
+      conflicts = findBulletConflicts(existingPlaybook.bullets, sources)
         .filter((p) => addedIds.has(p.a.id) !== addedIds.has(p.b.id))
         .map((p) =>
           addedIds.has(p.a.id)
@@ -1070,38 +1084,41 @@ export async function playbookCommand(
       return;
     }
     const sourceSession = sessionPath || "manual-cli";
-    // Handle batch add via --file
-    if (flags.file) {
-      // Determine target path and scope based on --repo flag
-      let batchTargetPath = config.playbookPath;
-      const batchScope: "global" | "workspace" = flags.repo ? "workspace" : "global";
-      if (flags.repo) {
-        const repoDir = await resolveRepoDir();
-        if (!repoDir) {
-          reportError("Not in a git repository. Cannot add to repo playbook.", {
-            code: ErrorCode.CONFIG_INVALID,
-            hint: "Run inside a git repo or omit --repo",
-            json: flags.json,
-            command,
-            startedAtMs,
-          });
-          return;
-        }
-        batchTargetPath = path.join(repoDir, "playbook.yaml");
-        // Ensure .cass/ directory exists
-        if (!(await fileExists(repoDir))) {
-          await mkdir(repoDir, { recursive: true });
-        }
-      }
+    const content = args[0];
+    if (!flags.file && !content) {
+      reportError("Content required for add", {
+        code: ErrorCode.MISSING_REQUIRED,
+        details: { missing: "content", usage: "cm playbook add <content>" },
+        json: flags.json,
+        command,
+        startedAtMs,
+      });
+      return;
+    }
 
-      const result = await handleBatchAdd(config, flags, batchTargetPath, batchScope, sourceSession);
+    const repoPath = flags.repo ? await resolveRepoPlaybookPath() : null;
+    if (flags.repo && !repoPath) {
+      reportError("Not in a git repository. Cannot add to repo playbook.", {
+        code: ErrorCode.CONFIG_INVALID,
+        hint: "Run inside a git repo or omit --repo",
+        json: flags.json,
+        command,
+        startedAtMs,
+      });
+      return;
+    }
+    const targetPath = repoPath ?? config.playbookPath;
+    const scope = flags.repo ? "workspace" : "global";
+
+    if (flags.file) {
+      const result = await handleBatchAdd(config, flags, targetPath, scope, sourceSession);
 
       if (flags.json) {
         // Include target info in JSON output
         const jsonResult = {
           ...result,
           target: flags.repo ? "repo" : "global",
-          targetPath: batchTargetPath,
+          targetPath,
         };
         printJsonResult(command, jsonResult, { startedAtMs });
       } else {
@@ -1141,41 +1158,6 @@ export async function playbookCommand(
         console.log(chalk.dim(`Summary: ${parts.join(", ")} (${result.summary.total} total)`));
       }
       return;
-    }
-
-    // Single rule add (existing behavior)
-    const content = args[0];
-    if (!content) {
-      reportError("Content required for add", {
-        code: ErrorCode.MISSING_REQUIRED,
-        details: { missing: "content", usage: "cm playbook add <content>" },
-        json: flags.json,
-        command,
-        startedAtMs,
-      });
-      return;
-    }
-
-    // Determine target path and scope based on --repo flag
-    let targetPath = config.playbookPath;
-    const scope: "global" | "workspace" = flags.repo ? "workspace" : "global";
-    if (flags.repo) {
-      const repoDir = await resolveRepoDir();
-      if (!repoDir) {
-        reportError("Not in a git repository. Cannot add to repo playbook.", {
-          code: ErrorCode.CONFIG_INVALID,
-          hint: "Run inside a git repo or omit --repo",
-          json: flags.json,
-          command,
-          startedAtMs,
-        });
-        return;
-      }
-      targetPath = path.join(repoDir, "playbook.yaml");
-      // Ensure .cass/ directory exists
-      if (!(await fileExists(repoDir))) {
-        await mkdir(repoDir, { recursive: true });
-      }
     }
 
     await withLock(targetPath, async () => {
@@ -1283,8 +1265,7 @@ export async function playbookCommand(
     }
 
     // Determine target first (read-only check)
-    const repoDir = await resolveRepoDir();
-    const repoPath = repoDir ? path.join(repoDir, "playbook.yaml") : null;
+    const repoPath = await resolveRepoPlaybookPath();
 
     let savePath = config.playbookPath;
     let checkPlaybook = await loadPlaybook(config.playbookPath);
@@ -1310,19 +1291,26 @@ export async function playbookCommand(
       }
     }
 
-    if (!findBullet(checkPlaybook, id)) {
-      reportError(`Bullet ${id} not found`, {
-        code: ErrorCode.BULLET_NOT_FOUND,
-        details: { bulletId: id },
-        json: flags.json,
-        command,
-        startedAtMs,
-      });
-      return;
-    }
-
-    const candidate = findBullet(checkPlaybook, id);
-    const preview = candidate ? truncate(candidate.content.trim().replace(/\s+/g, " "), 100) : "";
+    const removalCandidate = (book: Playbook, missingMessage: string): PlaybookBullet | undefined => {
+      const matches = book.bullets.filter((b) => b.id === id);
+      if (matches.length > 1) {
+        reportAmbiguousBullet(id, savePath, { json: flags.json, command, startedAtMs });
+        return;
+      }
+      if (!matches.length) {
+        reportError(missingMessage, {
+          code: ErrorCode.BULLET_NOT_FOUND,
+          details: { bulletId: id },
+          json: flags.json,
+          command,
+          startedAtMs,
+        });
+      }
+      return matches[0];
+    };
+    const candidate = removalCandidate(checkPlaybook, `Bullet ${id} not found`);
+    if (!candidate) return;
+    const preview = truncate(candidate.content.trim().replace(/\s+/g, " "), 100);
 
     // Handle --dry-run: show what would happen without making changes
     if (flags.dryRun) {
@@ -1404,22 +1392,12 @@ export async function playbookCommand(
     await withLock(savePath, async () => {
       // Reload inside lock
       const playbook = await loadPlaybook(savePath);
-      const bullet = findBullet(playbook, id);
-
-      if (!bullet) {
-        reportError(`Bullet ${id} disappeared during lock acquisition`, {
-          code: ErrorCode.BULLET_NOT_FOUND,
-          details: { bulletId: id },
-          json: flags.json,
-          command,
-          startedAtMs,
-        });
-        return;
-      }
+      const bullet = removalCandidate(playbook, `Bullet ${id} disappeared during lock acquisition`);
+      if (!bullet) return;
 
       if (flags.hard) {
         const bulletPreview = truncate(bullet.content.trim().replace(/\s+/g, " "), 100);
-        playbook.bullets = playbook.bullets.filter((b) => b.id !== id);
+        playbook.bullets.splice(playbook.bullets.indexOf(bullet), 1);
         await savePlaybook(playbook, savePath);
 
         if (flags.json) {
@@ -1499,8 +1477,7 @@ async function handleScrub(
   const targets: Array<{ path: string; scope: "global" | "repo" }> = [];
   const globalPath = expandPath(config.playbookPath);
   if (await fileExists(globalPath)) targets.push({ path: globalPath, scope: "global" });
-  const repoDir = await resolveRepoDir();
-  const repoPath = repoDir ? path.join(repoDir, "playbook.yaml") : null;
+  const repoPath = await resolveRepoPlaybookPath();
   if (repoPath && repoPath !== globalPath && (await fileExists(repoPath))) {
     targets.push({ path: repoPath, scope: "repo" });
   }
@@ -1731,15 +1708,15 @@ async function handleRepair(
     if (flags.file !== undefined) {
       targetPath = flags.file;
     } else if (flags.repo) {
-      const repoDir = await resolveRepoDir();
-      if (!repoDir) {
+      const repoPath = await resolveRepoPlaybookPath();
+      if (!repoPath) {
         reportError("No repository found; use --file to name the trusted local playbook", {
           ...errorOptions,
           code: ErrorCode.INVALID_INPUT,
         });
         return;
       }
-      targetPath = path.join(repoDir, "playbook.yaml");
+      targetPath = repoPath;
     } else if (flags.recoverLimits) {
       // Ignore repository configuration when authorizing an increased budget.
       targetPath = (await resolveTrustedPlaybookPolicy()).path;

@@ -5,13 +5,16 @@
  * getting, exporting, and importing playbook bullets.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import yaml from "yaml";
 import { playbookCommand } from "../src/commands/playbook.js";
 import { onboardCommand } from "../src/commands/onboard.js";
+import { withLock } from "../src/lock.js";
 import { getOnboardProgress, getStatePath, markSessionProcessed } from "../src/onboard-state.js";
 import { PLAYBOOK_INPUT_LIMITS } from "../src/input-limits.js";
+import { withTempGitRepo } from "./helpers/git.js";
 import { createE2ELogger } from "./helpers/e2e-logger.js";
 import { TestEnv, withTempCassHome } from "./helpers/temp.js";
 
@@ -1788,6 +1791,156 @@ describe("E2E: cm playbook import never merges opposite rules", () => {
       expect(data.merged).toBe(0);
       expect(data.added).toBe(1);
       expect(data.conflicts.length).toBe(1);
+    });
+  });
+});
+
+describe("E2E: linked worktree playbook writes", () => {
+  it("writes to the repository playbook shown by get, preserves global collisions and honors local overrides", async () => {
+    await withTempCassHome(async (env) => {
+      await withTempGitRepo(async (mainDir) => {
+        const main = await realpath(mainDir);
+        const linked = path.join(await realpath(env.home), "linked");
+        execFileSync("git", ["worktree", "add", "--detach", linked], { cwd: main, stdio: "pipe" });
+        const mainBook = path.join(main, ".cass", "playbook.yaml");
+        const linkedBook = path.join(linked, ".cass", "playbook.yaml");
+        const collision = createTestBullet({ id: "shared", content: "Global version" });
+        const globalContents = yaml.stringify(createTestPlaybook([collision]));
+        await writeFile(env.playbookPath, globalContents);
+        await mkdir(path.dirname(mainBook));
+        const mainRule = {
+          ...createTestBullet({ id: "shared", content: "Always commit the generated lockfile", scope: "workspace" }),
+          embedding: [0.1, 0.2],
+          sourceSessions: ["polluted-session"],
+        };
+        await writeFile(mainBook, yaml.stringify(createTestPlaybook([mainRule])));
+        const batch = path.join(env.home, "batch.json");
+        const imported = path.join(env.home, "import.json");
+        await writeFile(batch, JSON.stringify([{ content: "Instrument staging services" }]));
+        await writeFile(imported, JSON.stringify({ bullets: [
+          createTestBullet({ id: "imported", content: "Never commit the generated lockfile", scope: "workspace", workspace: linked }),
+          createTestBullet({ id: "foreign", content: "Never commit the generated lockfile", scope: "workspace", workspace: env.home + "-unrelated" }),
+        ] }));
+
+        const run = async (
+          action: Parameters<typeof playbookCommand>[0],
+          args: string[],
+          flags: Parameters<typeof playbookCommand>[2] = {},
+        ) => {
+          const capture = captureConsole();
+          try {
+            await playbookCommand(action, args, { ...flags, json: true });
+            const response = JSON.parse(capture.logs.join("\n"));
+            if (!response.success) throw new Error(JSON.stringify(response));
+            return response.data;
+          } finally {
+            capture.restore();
+          }
+        };
+        const prevCwd = process.cwd();
+        process.chdir(linked);
+        try {
+          expect((await run("get", ["shared"])).bullet.content).toBe(mainRule.content);
+          expect((await run("add", ["Check replication lag"], { repo: true })).targetPath).toBe(mainBook);
+          expect((await run("add", [], { repo: true, file: batch })).targetPath).toBe(mainBook);
+          const result = await run("import", [imported], { repo: true });
+          expect(result.target).toBe(mainBook);
+          expect(result.conflicts).toEqual([expect.objectContaining({ importedId: "imported", existingId: "shared" })]);
+          expect((await run("scrub", [], { fromSessions: ["polluted-session"], dryRun: true })).playbooks)
+            .toContainEqual(expect.objectContaining({ path: mainBook, scope: "repo" }));
+          expect((await run("repair", [], { stripEmbeddings: true, repo: true })).path).toBe(mainBook);
+          expect((await run("remove", ["shared"], { dryRun: true })).plan.path).toBe(mainBook);
+          await run("remove", ["shared"]);
+          const saved = yaml.parse(await readFile(mainBook, "utf8"));
+          expect(saved.bullets.find((b: any) => b.id === "shared")).toMatchObject({ deprecated: true });
+          expect(saved.bullets.find((b: any) => b.id === "shared").embedding).toBeUndefined();
+          expect(saved.bullets.map((b: any) => b.content)).toContain("Instrument staging services");
+          expect(await Bun.file(linkedBook).exists()).toBe(false);
+          expect(await readFile(env.playbookPath, "utf8")).toBe(globalContents);
+
+          // A deliberately initialized checkout-local book continues to take precedence.
+          await mkdir(path.dirname(linkedBook), { recursive: true });
+          await writeFile(linkedBook, yaml.stringify(createTestPlaybook([])));
+          expect((await run("add", ["Limit this rule to the linked checkout"], { repo: true })).targetPath).toBe(linkedBook);
+          expect(yaml.parse(await readFile(mainBook, "utf8"))).toEqual(saved);
+        } finally {
+          process.chdir(prevCwd);
+        }
+      });
+    });
+  });
+});
+
+describe("E2E: ambiguous playbook mutations", () => {
+  it("refuses a duplicate-ID removal or import and leaves every original rule intact", async () => {
+    await withTempCassHome(async (env) => {
+      const id = "duplicated";
+      const first = createTestBullet({ id, content: "Always commit the generated lockfile" });
+      const second = createTestBullet({ id, content: "Retain every migration record" });
+      const original = yaml.stringify(createTestPlaybook([first, second]));
+      await writeFile(env.playbookPath, original);
+      const imported = path.join(env.home, "ambiguous.json");
+      const newRule = createTestBullet({ id: "would-be-new", content: "Review production logs weekly" });
+      const exitCode = process.exitCode;
+      const rejects = async (
+        action: Parameters<typeof playbookCommand>[0],
+        args: string[],
+        flags: Parameters<typeof playbookCommand>[2],
+      ) => {
+        const capture = captureConsole();
+        try {
+          await playbookCommand(action, args, { ...flags, json: true });
+          const result = JSON.parse(capture.logs.join("\n"));
+          expect(result.success).toBe(false);
+          expect(result.error).toMatchObject({ code: "PLAYBOOK_CORRUPT", details: { bulletId: id } });
+          expect(await readFile(env.playbookPath, "utf8")).toBe(original);
+        } finally {
+          capture.restore();
+        }
+      };
+      try {
+        for (const flags of [{}, { hard: true, dryRun: true }, { hard: true, yes: true }]) {
+          await rejects("remove", [id], flags);
+        }
+        await writeFile(imported, JSON.stringify({ bullets: [newRule, { ...first, content: "Replacement rule" }] }));
+        await rejects("import", [imported], { replace: true });
+        await writeFile(imported, JSON.stringify({ bullets: [newRule, { ...first, id: "different-incoming-id" }] }));
+        await rejects("import", [imported], {});
+      } finally {
+        process.exitCode = exitCode;
+      }
+    });
+  });
+
+  it("rechecks uniqueness after a concurrent writer adds a duplicate before hard removal obtains its lock", async () => {
+    await withTempCassHome(async (env) => {
+      const first = createTestBullet({ id: "duplicate-after-preview", content: "Keep the first rule" });
+      const original = yaml.stringify(createTestPlaybook([first]));
+      const concurrent = yaml.stringify(createTestPlaybook([first, { ...first, content: "Keep the second rule" }]));
+      await writeFile(env.playbookPath, original);
+      const capture = captureConsole();
+      const exitCode = process.exitCode;
+      try {
+        let removal!: Promise<void>;
+        await withLock(env.playbookPath, async () => {
+          let notify!: () => void;
+          const previewed = new Promise<void>(resolve => { notify = resolve; });
+          removal = playbookCommand("remove", [first.id], {
+            json: true, hard: true,
+            // Confirm after preflight while this writer still owns the lock.
+            get yes() { notify(); return true; },
+          });
+          await Promise.race([previewed, removal.then(() => { throw new Error("Remove ended before confirmation"); })]);
+          await writeFile(env.playbookPath, concurrent);
+        });
+        await removal;
+        const result = JSON.parse(capture.logs.join("\n"));
+        expect(result.error.code).toBe("PLAYBOOK_CORRUPT");
+        expect(await readFile(env.playbookPath, "utf8")).toBe(concurrent);
+      } finally {
+        capture.restore();
+        process.exitCode = exitCode;
+      }
     });
   });
 });
