@@ -336,7 +336,7 @@ function sanitizeOutcome(record: OutcomeRecord, config: Config): OutcomeRecord {
 export async function prepareOutcome(input: OutcomeInput, config: Config): Promise<OutcomeRecord> {
   const parsed = OutcomeInputSchema.parse(input);
   const workspace = outcomeWorkspace(parsed.workspace);
-  const record = enrichOutcomeWithContext({
+  const record: OutcomeRecord = {
     ...parsed,
     workspace,
     globalPlaybookPath: canonicalStoragePath(config.playbookPath),
@@ -344,7 +344,8 @@ export async function prepareOutcome(input: OutcomeInput, config: Config): Promi
     rulesUsed: [...new Set(parsed.rulesUsed ?? [])],
     recordedAt: new Date().toISOString(),
     path: await resolveOutcomeLogPath(workspace),
-  }, await loadContextLog(200, workspace));
+  };
+  await backfillOutcomeRules([record], workspace);
   const targets = await targetLookup(workspace, config);
   record.ruleTargets = [...new Set(record.rulesUsed ?? [])].map(ruleId => ({
     ruleId,
@@ -485,48 +486,55 @@ export async function loadOutcomes(config: Config, limit = 100, workspace?: stri
 
 // --- Feedback Application (Safe) ---
 
-async function loadContextLog(limit = 200, workspace?: string): Promise<ContextLogEntry[]> {
-  const logPath = await resolveContextLogPath(workspace);
-  if (!(await fileExists(logPath))) return [];
-  const content = await fs.readFile(logPath, "utf-8");
-  const lines = content.split("\n").filter(Boolean);
-  return lines
-    .slice(-limit)
-    .map((line) => {
-      try {
-        const value = JSON.parse(line);
-        if (!value || typeof value !== "object" || !Array.isArray(value.ruleIds)
-          || !value.ruleIds.every((id: unknown) => typeof id === "string" && id.length > 0)
-          || typeof value.timestamp !== "string"
-          || (value.workspace !== undefined && typeof value.workspace !== "string")) return null;
-        return value as ContextLogEntry;
-      } catch {
-        return null;
+/** Fill only unknown citations on these caller-owned records. Keep one best
+ * match per outcome; unrelated archive history never accumulates in memory. */
+async function backfillOutcomeRules(records: OutcomeRecord[], fallbackWorkspace: string): Promise<void> {
+  type Request = { record: OutcomeRecord; cutoff: number; bestTime: number };
+  const workspaces = new Map<string, Map<string, Request[]>>();
+  for (const record of records) {
+    // A frozen empty target list and a transcript's explicit abstention are
+    // both authoritative, as are rules supplied directly by the caller.
+    if (record.ruleTargets || record.transcriptEvidence || record.rulesUsed?.length) continue;
+    const cutoff = Date.parse(record.recordedAt);
+    if (!Number.isFinite(cutoff)) continue;
+    const owner = outcomeWorkspace(record.workspace ?? fallbackWorkspace);
+    let requests = workspaces.get(owner);
+    if (!requests) {
+      requests = new Map();
+      workspaces.set(owner, requests);
+    }
+    const request = { record, cutoff, bestTime: -Infinity };
+    const group = requests.get(record.sessionId);
+    if (group) group.push(request);
+    else requests.set(record.sessionId, [request]);
+  }
+
+  for (const [owner, requests] of workspaces) {
+    const root = resolveProjectRoot(owner);
+    for await (const line of recentLogLines(await resolveContextLogPath(owner))) {
+      let entry;
+      try { entry = JSON.parse(line); } catch { continue; }
+      const group = requests.get(entry?.session);
+      if (!group || typeof entry.timestamp !== "string" || !Array.isArray(entry.ruleIds)
+        || !entry.ruleIds.every((id: unknown) => typeof id === "string" && id.trim().length > 0)) continue;
+      const time = Date.parse(entry.timestamp);
+      if (!Number.isFinite(time)) continue;
+      if (entry.workspace !== undefined && (typeof entry.workspace !== "string"
+        || !entry.workspace.trim() || resolveProjectRoot(entry.workspace) !== root)) continue;
+
+      const ruleIds = [...new Set<string>(entry.ruleIds)];
+      for (const request of group) {
+        // Timestamps may be out of append order. The reverse scan breaks
+        // equal-time ties in favor of the last appended snapshot.
+        if (time > request.cutoff || time <= request.bestTime) continue;
+        request.bestTime = time;
+        request.record.rulesUsed = ruleIds;
+        // Logged rules were shown rather than explicitly cited (#56). An
+        // empty snapshot also wins, so earlier rules cannot inherit credit.
+        request.record.autoGraded = true;
       }
-    })
-    .filter((x): x is ContextLogEntry => Boolean(x));
-}
-
-function enrichOutcomeWithContext(
-  outcome: OutcomeRecord,
-  contextLog: ContextLogEntry[],
-): OutcomeRecord {
-  if (outcome.rulesUsed && outcome.rulesUsed.length > 0) return outcome;
-  if (!outcome.sessionId) return outcome;
-
-  const match = contextLog
-    .filter(
-      (e) => e.session === outcome.sessionId && Array.isArray(e.ruleIds) && e.ruleIds.length > 0
-        && (!e.workspace || !outcome.workspace
-          || resolveProjectRoot(e.workspace) === resolveProjectRoot(outcome.workspace)),
-    )
-    .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())[0];
-
-  if (!match) return outcome;
-  // The back-filled IDs come straight from the injected context log — these
-  // rules were *shown*, not deliberately cited — so mark the outcome auto-graded
-  // to apply the stricter harm-attribution policy (#56).
-  return { ...outcome, rulesUsed: match.ruleIds, autoGraded: true };
+    }
+  }
 }
 
 export async function applyOutcomeFeedback(
@@ -534,29 +542,19 @@ export async function applyOutcomeFeedback(
   config: Config,
   workspace?: string,
 ): Promise<{ applied: number; missing: string[] }> {
-  const list = Array.isArray(outcomes) ? outcomes : [outcomes];
+  const list = (Array.isArray(outcomes) ? outcomes : [outcomes]).map(raw => OutcomeRecordSchema.parse(raw));
   const fallbackWorkspace = outcomeWorkspace(workspace);
+  await backfillOutcomeRules(list, fallbackWorkspace);
 
   let applied = 0;
   const missing: string[] = [];
 
   // Pre-calculate updates: Map<PlaybookPath, Array<{ bulletId, feedback }>>
   const updates = new Map<string, Array<{ bulletId: string; feedback: FeedbackEvent }>>();
-  const contexts = new Map<string, ContextLogEntry[]>();
   const targets = new Map<string, Map<string, string>>();
 
-  for (const raw of list) {
-    const outcome = OutcomeRecordSchema.parse(raw);
-    const owner = outcomeWorkspace(outcome.workspace ?? fallbackWorkspace);
-    let enriched = outcome;
-    if (!outcome.ruleTargets) {
-      let contextLog = contexts.get(owner);
-      if (!contextLog) {
-        contextLog = await loadContextLog(200, owner);
-        contexts.set(owner, contextLog);
-      }
-      enriched = enrichOutcomeWithContext({ ...outcome, workspace: owner }, contextLog);
-    }
+  for (const enriched of list) {
+    const owner = outcomeWorkspace(enriched.workspace ?? fallbackWorkspace);
     if (!enriched.rulesUsed || enriched.rulesUsed.length === 0) continue;
 
     const scored = scoreImplicitFeedback(enriched);

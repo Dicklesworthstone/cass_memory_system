@@ -159,6 +159,67 @@ describe("applyOutcomeFeedback", () => {
 });
 
 describe("durable outcome identity and ownership", () => {
+  test("preparation finds the session beyond 200 unrelated context rows and excludes future evidence", async () => {
+    await withTempCassHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      await savePlaybook(createTestPlaybook([createTestBullet({ id: "b-shown" })]), config.playbookPath);
+      const context = (session: string, timestamp: string, ruleIds: string[]) =>
+        JSON.stringify({ session, workspace: env.home, timestamp, ruleIds });
+      const lines = [
+        context("original", "2001-01-01T00:00:00Z", ["b-shown", "b-shown"]),
+        ...Array.from({ length: 250 }, (_, i) => context(`other-${i}`, "2002-01-01T00:00:00Z", ["b-unrelated"])),
+        context("original", "9999-01-01T00:00:00Z", ["b-future"]),
+        context("original", "invalid", ["b-bad-time"]),
+        '{"unfinished":',
+      ];
+      await fs.writeFile(path.join(env.cassMemoryDir, "context-log.jsonl"), lines.join("\n"));
+      const record = await prepareOutcome({ sessionId: "original", workspace: env.home, outcome: "success" }, config);
+      expect(record).toMatchObject({ rulesUsed: ["b-shown"], autoGraded: true,
+        ruleTargets: [{ ruleId: "b-shown", playbookPath: config.playbookPath }] });
+    });
+  });
+
+  test("legacy replay uses the latest context at each outcome time, including empty snapshots", async () => {
+    await withTempCassHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      await savePlaybook(createTestPlaybook(["b-first", "b-tie", "b-final"].map(id => createTestBullet({ id }))), config.playbookPath);
+      const at = (day: number) => `2025-01-0${day}T12:00:00Z`;
+      const session = "multi-step";
+      await fs.writeFile(path.join(env.cassMemoryDir, "context-log.jsonl"), [
+        { timestamp: at(4), ruleIds: ["b-tie"] },
+        { timestamp: at(4), ruleIds: ["b-final"] }, // same-time last append wins
+        { timestamp: at(1), ruleIds: ["b-first"] }, // out of append order
+        { timestamp: at(3), ruleIds: [] }, // history-only retrieval
+      ].map(row => JSON.stringify({ ...row, session, workspace: env.home })).join("\n"));
+      const outcomes: OutcomeRecord[] = [at(2), at(3), at(4), "2024-01-01", "invalid"].map((recordedAt, i) => ({
+        id: `legacy-${i}`, sessionId: session, workspace: env.home, recordedAt,
+        outcome: "success", path: path.join(env.cassMemoryDir, "outcomes.jsonl"),
+      }));
+      await fs.writeFile(outcomes[0].path, outcomes.map(record => JSON.stringify(record)).join("\n") + "\n");
+      const replay = Bun.spawnSync([process.execPath, path.join(import.meta.dir, "../src/cm.ts"),
+        "outcome-apply", "--session", session, "--workspace", env.home, "--json"], { cwd: env.home });
+      expect(replay.exitCode).toBe(0);
+      expect(JSON.parse(replay.stdout.toString()).data).toMatchObject({ applied: 2, missing: [] });
+      expect((await loadPlaybook(config.playbookPath)).bullets.map(bullet => bullet.helpfulCount)).toEqual([1, 0, 1]);
+      expect((await applyOutcomeFeedback(outcomes, config)).applied).toBe(0);
+      expect(outcomes.every(record => record.rulesUsed === undefined)).toBe(true);
+    });
+  });
+
+  test("explicit citations, frozen targets and transcript abstention do not need a readable context log", async () => {
+    await withTempCassHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      await savePlaybook(createTestPlaybook([createTestBullet({ id: "b-explicit" })]), config.playbookPath);
+      await fs.mkdir(path.join(env.cassMemoryDir, "context-log.jsonl"));
+      const input = { sessionId: "explicit", workspace: env.home, outcome: "success" as const };
+      const explicit = await prepareOutcome({ ...input, rulesUsed: ["b-explicit"] }, config);
+      const abstention = await prepareOutcome({ ...input, autoGraded: true, transcriptEvidence: [] }, config);
+      expect(abstention.rulesUsed).toEqual([]);
+      expect(await applyOutcomeFeedback([{ ...explicit, ruleTargets: undefined },
+        { ...explicit, rulesUsed: [], ruleTargets: [] }, abstention], config)).toEqual({ applied: 1, missing: [] });
+    });
+  });
+
   test("prepared outcomes honor the caller's scoring and sanitization configuration", async () => {
     await withTempCassHome(async env => {
       const config = createTestConfig({ playbookPath: path.join(env.cassMemoryDir, "playbook.yaml") });
