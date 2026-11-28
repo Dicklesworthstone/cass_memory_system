@@ -47,8 +47,9 @@ function findSimilarBulletFromMeta(
     // Max Jaccard = min(A, B) / max(A, B).
     const sizeA = newTokens.size;
     const sizeB = meta.tokens.size;
-    if (sizeA === 0 && sizeB === 0) return b; // Both empty = match
-    if (sizeA === 0 || sizeB === 0) continue; // One empty = 0 similarity
+    // Exact text has already been checked. Empty token sets give no evidence
+    // that two different instructions should reinforce the same rule.
+    if (sizeA === 0 || sizeB === 0) continue;
 
     const maxPossible = Math.min(sizeA, sizeB) / Math.max(sizeA, sizeB);
     if (maxPossible < threshold) continue;

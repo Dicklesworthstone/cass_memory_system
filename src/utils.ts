@@ -1468,26 +1468,39 @@ export function contentHash(content: string): string {
   return hashContent(content);
 }
 
+// Separate writing systems that need dictionary word boundaries from adjacent
+// code. This keeps "C++" intact even when it appears inside Japanese prose.
+const DICTIONARY_SCRIPT_RUN = /([\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Thai}\p{scx=Lao}\p{scx=Khmer}\p{scx=Myanmar}]+)/u;
+const TECHNICAL_WORD = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*(?:[._+\-]+[\p{L}\p{N}][\p{L}\p{M}\p{N}]*)*[+#]*/gu;
+let wordSegmenter: Intl.Segmenter | undefined;
+
 export function tokenize(text: string): string[] {
   if (!text) return [];
-
-  // Improved regex: Keeps technical terms like C++, node.js, user_id, C#, .NET
-  // Matches:
-  // - Words starting with alphanumeric
-  // - Can have internal separators (dot, underscore, hyphen, plus) followed by alphanumerics
-  // - Can end with pluses or hashes (C++, C#)
-
-  const pattern = /[a-z0-9]+(?:[._\-+]+[a-z0-9]+)*[+#]*|[a-z0-9]+[+#]*/g;
-  const tokens = text.toLowerCase().match(pattern);
-
-  return (tokens || []).filter((t) => t.length >= 2); // Min length 2
+  const parts = text.toLowerCase().normalize("NFC").split(DICTIONARY_SCRIPT_RUN);
+  const tokens: string[] = [];
+  for (const [i, part] of parts.entries()) {
+    if (i % 2 === 1) {
+      wordSegmenter ??= new Intl.Segmenter("und", { granularity: "word" });
+      for (const word of wordSegmenter.segment(part)) {
+        // A single ideograph can be a complete word.
+        if (word.isWordLike) tokens.push(word.segment);
+      }
+    } else {
+      for (const word of part.match(TECHNICAL_WORD) ?? []) {
+        if (word.length >= 2) tokens.push(word);
+      }
+    }
+  }
+  return tokens;
 }
 
 export function jaccardSimilarity(a: string, b: string): number {
   const tokensA = new Set(tokenize(a));
   const tokensB = new Set(tokenize(b));
 
-  if (tokensA.size === 0 && tokensB.size === 0) return 1.0;
+  if (tokensA.size === 0 && tokensB.size === 0) {
+    return a.trim().toLowerCase() === b.trim().toLowerCase() ? 1 : 0;
+  }
   if (tokensA.size === 0 || tokensB.size === 0) return 0.0;
 
   const intersection = new Set([...tokensA].filter((x) => tokensB.has(x)));

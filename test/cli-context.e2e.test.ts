@@ -96,6 +96,34 @@ function createTestBullet(
 }
 
 describe("E2E: CLI context command", () => {
+  it("retrieves an unspaced Chinese rule and requests matching history in keyword mode", async () => {
+    await withTempCassHome(async (env) => {
+      await writeFile(env.configPath, JSON.stringify(createTestConfig({
+        playbookPath: env.playbookPath, semanticSearchEnabled: false,
+      })));
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createTestBullet({ id: "network", content: "修复网络连接" }),
+        createTestBullet({ id: "database", content: "备份数据库后再升级" }),
+      ])));
+      const cass = await makeCassStub(env.home, {
+        "网络": JSON.stringify([{ source_path: "/sessions/network.jsonl", line_number: 1,
+          agent: "codex", snippet: "检查网络", score: 1 }]),
+      });
+      const run = Bun.spawnSync([
+        process.execPath, fileURLToPath(new URL("../src/cm.ts", import.meta.url)),
+        "context", "网络", "--json",
+      ], {
+        cwd: env.home, env: { ...process.env, HOME: env.home, CASS_PATH: cass },
+        stdout: "pipe", stderr: "pipe",
+      });
+      expect(run.exitCode).toBe(0);
+      const { data } = JSON.parse(run.stdout.toString());
+      expect(data.semanticMode).toBe("keyword");
+      expect(data.relevantBullets.map((b: { id: string }) => b.id)).toEqual(["network"]);
+      expect(data.historySnippets.map((h: { snippet: string }) => h.snippet)).toEqual(["检查网络"]);
+    });
+  });
+
   it("accepts named scope selectors through the real CLI", async () => {
     await withTempCassHome(async (env) => {
       const content = "Review migration safety before deployment";

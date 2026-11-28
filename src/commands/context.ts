@@ -365,10 +365,10 @@ export function buildContextResult(
 
 function isSafeCassHistoryKeyword(token: string): boolean {
   const normalized = token.trim().toLowerCase();
-  if (!normalized || normalized.length < 2) {
+  if (!normalized) {
     return false;
   }
-  if (/^\d+$/.test(normalized)) {
+  if (/^\p{N}+$/u.test(normalized)) {
     return false;
   }
   if (PATHOLOGICAL_CASS_QUERY_TOKEN.test(normalized)) {

@@ -23,6 +23,17 @@ describe("curatePlaybook", () => {
   // DELTA HANDLING: ADD
   // =========================================================================
   describe("add delta", () => {
+    it("keeps distinct non-Latin and symbol-only rules while reinforcing exact repeats", () => {
+      const distinct = ["备份数据库后再升级", "修复网络连接", "→", "←"];
+      const deltas: PlaybookDelta[] = [...distinct, distinct[0], distinct[2]].map((content, i) => ({
+        type: "add", bullet: { content, category: "workflow" },
+        sourceSession: `/sessions/${i}`, reason: "Observed in session",
+      }));
+      const { playbook } = curatePlaybook(emptyPlaybook, deltas, config);
+      expect(playbook.bullets.map((b) => b.content)).toEqual(distinct);
+      expect(playbook.bullets.map((b) => b.sourceSessions.length)).toEqual([2, 1, 2, 1]);
+    });
+
     it("adds a new bullet to empty playbook", () => {
       const delta: PlaybookDelta = {
         type: "add",

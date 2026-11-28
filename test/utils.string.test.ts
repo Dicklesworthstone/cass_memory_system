@@ -103,9 +103,16 @@ describe("tokenize", () => {
     expect(tokens.length).toBeGreaterThan(0);
   });
 
-  it("handles unicode text", () => {
-    const tokens = tokenize("Café résumé");
-    expect(tokens.length).toBeGreaterThan(0);
+  it("keeps Unicode words and treats canonically equivalent spellings alike", () => {
+    expect(tokenize("Cafe\u0301 RÉSUMÉ Проверьте الاتصال")).toEqual([
+      "café", "résumé", "проверьте", "الاتصال",
+    ]);
+  });
+
+  it("segments unspaced text without breaking adjacent code identifiers", () => {
+    const tokens = tokenize("node.jsでC++のuser_idを検証");
+    for (const term of ["node.js", "c++", "user_id", "検証"]) expect(tokens).toContain(term);
+    expect(tokenize("鍵")).toEqual(["鍵"]);
   });
 
   it("removes special characters", () => {
@@ -145,6 +152,8 @@ describe("jaccardSimilarity", () => {
     expect(jaccardSimilarity("", "")).toBe(1.0);
     expect(jaccardSimilarity("hello", "")).toBe(0.0);
     expect(jaccardSimilarity("", "hello")).toBe(0.0);
+    expect(jaccardSimilarity("→", "←")).toBe(0.0);
+    expect(jaccardSimilarity("→", "→")).toBe(1.0);
   });
 
   it("is case-insensitive", () => {
