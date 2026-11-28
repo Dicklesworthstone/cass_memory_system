@@ -12,7 +12,10 @@ import chalk from "chalk";
 import { loadConfig } from "../config.js";
 import { withLock } from "../lock.js";
 import { icon } from "../output.js";
-import { loadPlaybook, removeFromBlockedLog, resolveRepoPlaybookPath, retractFeedbackEvent, savePlaybook } from "../playbook.js";
+import {
+  type BlockedEntry, deprecateBullet, forgottenAntiPatternContent, loadBlockedLog,
+  loadPlaybook, removeFromBlockedLog, resolveRepoPlaybookPath, retractFeedbackEvent, savePlaybook,
+} from "../playbook.js";
 import { assertPlaybookWriteAllowed } from "../reflection-commit.js";
 import { updateFeedbackMaturity } from "../scoring.js";
 import { type Config, ErrorCode, type FeedbackEvent, type PlaybookBullet } from "../types.js";
@@ -58,6 +61,7 @@ interface UndoResult {
     harmfulCount?: number;
     feedbackEventsCount?: number;
     deleted?: boolean;
+    withdrawnInverseId?: string;
   };
   message: string;
 }
@@ -119,6 +123,45 @@ function undoLastFeedback(bullet: PlaybookBullet): {
   }
 
   return { before, removedEvent: lastEvent };
+}
+
+const UNDONE_INVERSION_REASON = "Original rule restored by undo of forget inversion";
+
+function planDeprecationUndo(source: PlaybookBullet, bullets: PlaybookBullet[], entries: BlockedEntry[]) {
+  const related = entries.filter(entry => entry.id === source.id && entry.content === source.content);
+  const matchesInverse = (entry: BlockedEntry, inverse: PlaybookBullet) =>
+    entry.replacementId === inverse.id && inverse.type === "anti-pattern" && inverse.isNegative
+    && inverse.kind === "anti_pattern" && inverse.tags.includes("inverted")
+    && inverse.content === forgottenAntiPatternContent(source.content, entry.reason);
+
+  if (!source.deprecated) {
+    // Once the source and inverse are saved, a retry may still have to finish
+    // removing this specific block. An ordinary active bullet has no such undo.
+    const withdrawn = bullets.filter(candidate => candidate.deprecated && candidate.replacedBy === source.id
+      && candidate.deprecationReason === UNDONE_INVERSION_REASON && candidate.type === "anti-pattern"
+      && candidate.isNegative);
+    const decisions = related.filter(entry => withdrawn.some(inverse => matchesInverse(entry, inverse)));
+    return { decisions, inverse: undefined, alreadyRestored: withdrawn.length > 0 };
+  }
+
+  const eligible = related.filter(entry =>
+    source.deprecationReason === undefined || entry.reason === source.deprecationReason);
+  if (source.deprecationReason === undefined && new Set(eligible.map(entry => entry.reason)).size > 1) {
+    throw new Error(`Ambiguous block decisions for ${source.id}; cannot identify the deprecation to undo.`);
+  }
+  const linked = source.replacedBy
+    ? eligible.filter(entry => entry.replacementId === source.replacedBy)
+    : [];
+  if (linked.length === 0) {
+    // A curation replacement has its own lifecycle. A plain or legacy block
+    // can restore this rule, but cannot authorize retiring another rule.
+    return { decisions: eligible.filter(entry => !entry.replacementId), inverse: undefined, alreadyRestored: false };
+  }
+  const candidates = bullets.filter(candidate => candidate.id === source.replacedBy);
+  if (candidates.length > 1 || (candidates.length === 1 && !linked.every(entry => matchesInverse(entry, candidates[0])))) {
+    throw new Error(`Inversion receipt does not uniquely match replacement ${source.replacedBy} for ${source.id}.`);
+  }
+  return { decisions: linked, inverse: candidates[0], alreadyRestored: false };
 }
 
 /**
@@ -210,6 +253,11 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
 
       const preview = truncate(bullet.content.trim().replace(/\s+/g, " "), 100);
 
+      const blockedDir = loc === "repo" ? path.dirname(playbookPath) : resolveGlobalDir();
+      const blockPath = path.join(blockedDir, "blocked.log");
+      const restore = flags.hard || flags.feedback ? undefined
+        : planDeprecationUndo(bullet, currentPlaybook.bullets, await loadBlockedLog(blockPath));
+
       // Handle --dry-run: show what would happen without making changes
       if (flags.dryRun) {
         const events = bullet.feedbackEvents || [];
@@ -238,7 +286,7 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
           wouldChange = `Would remove last ${lastEvent.type} feedback from ${lastEvent.timestamp?.slice(0, 10) || "unknown"}`;
           applyCommand = `${cli} undo ${bulletId} --feedback`;
         } else {
-          if (!bullet.deprecated) {
+          if (!bullet.deprecated && !restore?.alreadyRestored) {
             reportError(`Bullet ${bulletId} is not deprecated`, {
               code: ErrorCode.INVALID_INPUT,
               hint: "Use --feedback to undo the last feedback event, or --hard to delete",
@@ -252,6 +300,11 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
           actionType = "un-deprecate";
           wouldChange =
             "Bullet would be restored to active state (deprecated → active, maturity reset to candidate if needed)";
+          if (restore?.inverse && !restore.inverse.deprecated) {
+            wouldChange += `; its forget inverse ${restore.inverse.id} would be retired`;
+          } else if (restore?.alreadyRestored) {
+            wouldChange = "The original is already restored; finish any pending removal of its block";
+          }
           applyCommand = `${cli} undo ${bulletId}`;
         }
 
@@ -387,7 +440,7 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
         };
       } else {
         // Default: un-deprecate
-        if (!bullet.deprecated) {
+        if (!bullet.deprecated && !restore?.alreadyRestored) {
           reportError(`Bullet ${bulletId} is not deprecated`, {
             code: ErrorCode.INVALID_INPUT,
             hint: "Use --feedback to undo the last feedback event, or --hard to delete",
@@ -399,14 +452,34 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
           return;
         }
 
-        const before = undeprecateBullet(bullet);
-
-        // Keep blocked state intact if the playbook still needs commit recovery.
+        if (!restore) throw new Error("Missing deprecation undo plan");
         await assertPlaybookWriteAllowed(playbookPath, currentPlaybook);
-        const blockedDir = loc === "repo" ? path.dirname(playbookPath) : resolveGlobalDir();
-        await removeFromBlockedLog(bulletId, path.join(blockedDir, "blocked.log"));
+        const inverse = restore.inverse;
+        const withdraw = inverse !== undefined && !inverse.deprecated;
+        const before = restore.alreadyRestored
+          ? { deprecated: bullet.deprecated, state: bullet.state, maturity: bullet.maturity }
+          : undeprecateBullet(bullet);
 
-        await savePlaybook(currentPlaybook, playbookPath);
+        if (restore.alreadyRestored) {
+          await removeFromBlockedLog(bulletId, blockPath, restore.decisions);
+        } else {
+          if (restore.decisions.some(entry => entry.replacementId && entry.replacementId === bullet.replacedBy)) {
+            bullet.replacedBy = undefined;
+          }
+          if (withdraw) {
+            // One playbook write switches both directions. Keep the block in
+            // force until the switch is durable; a retry recognizes the reverse
+            // link if removing the block fails after that write.
+            deprecateBullet(currentPlaybook, inverse.id, UNDONE_INVERSION_REASON, bulletId);
+            await savePlaybook(currentPlaybook, playbookPath);
+            await removeFromBlockedLog(bulletId, blockPath, restore.decisions);
+          } else {
+            // With no live inverse to withdraw, a failed save leaves the
+            // source retired and retryable through the ordinary restore path.
+            await removeFromBlockedLog(bulletId, blockPath, restore.decisions);
+            await savePlaybook(currentPlaybook, playbookPath);
+          }
+        }
 
         result = {
           bulletId,
@@ -416,8 +489,10 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
             deprecated: bullet.deprecated,
             state: bullet.state,
             maturity: bullet.maturity,
+            ...(withdraw ? { withdrawnInverseId: inverse.id } : {}),
           },
-          message: `Restored bullet ${bulletId} from deprecated state`,
+          message: restore.alreadyRestored ? `Bullet ${bulletId} is already restored`
+            : `Restored bullet ${bulletId} from deprecated state${withdraw ? ` and retired its forget inverse ${inverse.id}` : ""}`,
         };
       }
 

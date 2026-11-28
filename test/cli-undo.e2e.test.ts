@@ -7,7 +7,9 @@
  * - Hard deletes a bullet permanently (--hard)
  * - Supports dry-run mode (--dry-run)
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
+import fs from "node:fs/promises";
+import path from "node:path";
 import { undoCommand } from "../src/commands/undo.js";
 import { findBullet, loadPlaybook, savePlaybook } from "../src/playbook.js";
 import type { FeedbackEvent } from "../src/types.js";
@@ -40,6 +42,88 @@ function captureConsole() {
 }
 
 describe("E2E: CLI undo command", () => {
+  it("restores the source, withdraws its verified inverse and retries only its unfinished block removal", async () => {
+    await withTempCassHome(async env => {
+      const source = createTestBullet({ id: "b-source", content: "Use the production cluster for testing" });
+      await savePlaybook(createTestPlaybook([source]), env.playbookPath);
+      const run = (...args: string[]) => Bun.spawnSync([process.execPath,
+        path.join(import.meta.dir, "../src/cm.ts"), ...args, "--json"], { cwd: env.home });
+      const forget = run("forget", source.id, "--invert", "--reason", "unsafe");
+      expect(forget.exitCode).toBe(0);
+      const inverseId = JSON.parse(forget.stdout.toString()).data.antiPatternId;
+      const blockPath = path.join(env.cassMemoryDir, "blocked.log");
+      const receiptBytes = await fs.readFile(blockPath, "utf8");
+      const unrelated = "  " + JSON.stringify({
+        id: source.id, content: "An unrelated imported rule with the same ID", reason: "unsafe",
+        forgottenAt: "2020-01-01T00:00:00Z",
+      }) + "\n";
+      await fs.appendFile(blockPath, unrelated);
+      const book = await loadPlaybook(env.playbookPath);
+      const inverse = findBullet(book, inverseId)!;
+      inverse.helpfulCount = 1;
+      inverse.feedbackEvents.push({ type: "helpful", timestamp: "2026-01-01T00:00:00Z" });
+      book.bullets.push({ ...inverse, id: "b-independent" });
+      await savePlaybook(book, env.playbookPath);
+      const priorBytes = await fs.readFile(env.playbookPath, "utf8");
+      const preview = run("undo", source.id, "--dry-run");
+      expect(preview.exitCode).toBe(0);
+      expect(JSON.parse(preview.stdout.toString()).data.plan.wouldChange).toContain(inverseId);
+      expect(await fs.readFile(env.playbookPath, "utf8")).toBe(priorBytes);
+
+      const originalRename = fs.rename.bind(fs);
+      const rename = spyOn(fs, "rename").mockImplementation(async (from, to) => {
+        if (String(to) === blockPath) throw new Error("Injected interrupted block removal");
+        return originalRename(from, to);
+      });
+      const cwd = process.cwd();
+      const exitCode = process.exitCode;
+      const capture = captureConsole();
+      try {
+        process.chdir(env.home);
+        await undoCommand(source.id, { json: true });
+        expect(JSON.parse(capture.logs.join("")).success).toBe(false);
+      } finally {
+        rename.mockRestore();
+        capture.restore();
+        process.exitCode = exitCode;
+        process.chdir(cwd);
+      }
+      const restored = await loadPlaybook(env.playbookPath);
+      expect(findBullet(restored, source.id)).toMatchObject({ deprecated: false, state: "active" });
+      expect(findBullet(restored, source.id)?.replacedBy).toBeUndefined();
+      expect(findBullet(restored, inverseId)).toMatchObject({
+        deprecated: true, state: "retired", replacedBy: source.id,
+        helpfulCount: 1, feedbackEvents: inverse.feedbackEvents,
+      });
+      expect(findBullet(restored, "b-independent")?.deprecated).toBe(false);
+      expect(await fs.readFile(blockPath, "utf8")).toBe(receiptBytes + unrelated);
+      const committedBytes = await fs.readFile(env.playbookPath, "utf8");
+      for (let i = 0; i < 2; i++) {
+        const retry = run("undo", source.id);
+        expect(retry.exitCode).toBe(0);
+        expect(JSON.parse(retry.stdout.toString()).success).toBe(true);
+        expect(await fs.readFile(blockPath, "utf8")).toBe(unrelated);
+        expect(await fs.readFile(env.playbookPath, "utf8")).toBe(committedBytes);
+      }
+    });
+  }, 60000);
+
+  it("does not withdraw an independent replacement merely because a restored rule references it", async () => {
+    await withTempCassHome(async env => {
+      const source = createTestBullet({ id: "b-merged", content: "Use the old rule", deprecated: true,
+        state: "retired", deprecationReason: "merged", replacedBy: "b-replacement" });
+      const independent = createTestBullet({ id: "b-replacement", content: "AVOID: Use the old rule. merged",
+        type: "anti-pattern", kind: "anti_pattern", isNegative: true, tags: ["inverted"] });
+      await savePlaybook(createTestPlaybook([source, independent]), env.playbookPath);
+      const cmd = Bun.spawnSync([process.execPath, path.join(import.meta.dir, "../src/cm.ts"),
+        "undo", source.id, "--json"], { cwd: env.home });
+      expect(cmd.exitCode).toBe(0);
+      const restored = await loadPlaybook(env.playbookPath);
+      expect(findBullet(restored, source.id)?.deprecated).toBe(false);
+      expect(findBullet(restored, independent.id)?.deprecated).toBe(false);
+    });
+  });
+
   describe("un-deprecate action (default)", () => {
     it("restores a deprecated bullet to active state", async () => {
       const log = createE2ELogger("undo: un-deprecate bullet");

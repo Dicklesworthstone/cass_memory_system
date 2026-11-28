@@ -1163,39 +1163,26 @@ export async function reserveForgetBlock(entry: BlockedEntry, logPath: string): 
  * Remove an entry from the blocked log by bullet ID.
  * This is needed when un-deprecating a bullet that was forgotten.
  */
-export async function removeFromBlockedLog(bulletId: string, logPath: string): Promise<boolean> {
+export async function removeFromBlockedLog(
+  bulletId: string, logPath: string, decisions?: readonly BlockedEntry[],
+): Promise<boolean> {
   const expanded = expandPath(logPath);
-  return await withLock(expanded, async () => {
+  const key = (entry: BlockedEntry) =>
+    JSON.stringify([entry.content, entry.reason, entry.forgottenAt, entry.replacementId ?? null]);
+  const selected = decisions && new Set(decisions.map(key));
+  if (selected?.size === 0) return false;
+  return withLock(expanded, async () => {
     try {
       const content = await readBoundedFile(expanded, PLAYBOOK_INPUT_LIMITS.maxBytes);
-      const lines = content.split("\n");
-      const filteredLines: string[] = [];
-      let found = false;
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-
-        try {
-          const entry = JSON.parse(trimmed);
-          if (entry.id === bulletId) {
-            found = true;
-            continue; // Skip this entry
-          }
-          filteredLines.push(trimmed);
-        } catch {
-          // Keep malformed lines to not lose data
-          filteredLines.push(trimmed);
-        }
-      }
-
-      if (found) {
-        // Write back the filtered entries
-        const newContent = filteredLines.length > 0 ? filteredLines.join("\n") + "\n" : "";
-        await atomicWrite(expanded, newContent);
-      }
-
-      return found;
+      // Retain the exact bytes of other decisions, including malformed legacy lines.
+      const kept = content.split(/(?<=\n)/).filter(line => {
+        let entry;
+        try { entry = JSON.parse(line); } catch { return true; }
+        return entry?.id !== bulletId || (selected !== undefined && !selected.has(key(entry)));
+      }).join("");
+      if (kept === content) return false;
+      await atomicWrite(expanded, kept);
+      return true;
     } catch (err: any) {
       if (err?.code === "ENOENT" && !(await fileExists(expanded))) return false;
       throw err;
