@@ -5,8 +5,8 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { getSanitizeConfig, loadConfig } from "./config.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
-import { isCmSubprocessTranscriptPath, slugifyProjectDir } from "./subprocess-tag.js";
-import { canonicalWorkspacePath, workspaceMatches } from "./workspace.js";
+import { isCmSubprocessTranscriptPath } from "./subprocess-tag.js";
+import { workspaceMatches } from "./workspace.js";
 import {
   type CassHit,
   CassHitSchema,
@@ -1285,23 +1285,13 @@ export type DiscoveryEligibility = "new" | "grown" | "retry" | "skip";
 /** Bytes read from a transcript's head when looking for its working directory. */
 const WORKSPACE_SNIFF_BYTES = 64 * 1024;
 
-/**
- * Whether a discovered session ran inside `workspace` (the directory or a
- * subdirectory of it). Tries, in order: the workspace cass reported; the
- * Claude Code per-project transcript folder, whose name is the slugged cwd;
- * the `cwd` stamped in the transcript's first records. Unknown -> false, so a
- * workspace filter never lets other projects' sessions through.
- */
-export function sessionInWorkspace(session: DiscoveredSession, workspace: string): boolean {
-  if (session.workspace) return workspaceMatches(workspace, session.workspace);
-  const root = canonicalWorkspacePath(workspace);
-  const slug = slugifyProjectDir(root);
-  const normalized = session.path.replace(/\\/g, "/");
-  if (slug && (normalized.includes(`/${slug}/`) || normalized.includes(`/${slug}-`))) return true;
+/** Read bounded provenance from the original file when an export omits its working directory. */
+export function readSessionWorkspace(sessionPath: string): string | undefined {
   try {
-    const fd = fsSync.openSync(session.path, "r");
+    const fd = fsSync.openSync(expandPath(sessionPath), fsSync.constants.O_RDONLY | fsSync.constants.O_NONBLOCK);
     let head: string;
     try {
+      if (!fsSync.fstatSync(fd).isFile()) return undefined;
       const buf = Buffer.alloc(WORKSPACE_SNIFF_BYTES);
       const n = fsSync.readSync(fd, buf, 0, buf.length, 0);
       head = buf.subarray(0, n).toString("utf-8");
@@ -1318,11 +1308,18 @@ export function sessionInWorkspace(session: DiscoveredSession, workspace: string
         }
       })
       .filter(Boolean);
-    const cwd = extractSessionWorkspace(records);
-    return cwd ? workspaceMatches(workspace, cwd) : false;
+    return extractSessionWorkspace(records);
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+/** A project folder slug loses path separators and punctuation. Only recorded directories establish membership. */
+export function sessionInWorkspace(session: DiscoveredSession, workspace: string): boolean {
+  const indexed = extractSessionWorkspace([session]);
+  if (indexed && !workspaceMatches(workspace, indexed)) return false;
+  const recorded = readSessionWorkspace(session.path);
+  return recorded ? workspaceMatches(workspace, recorded) : indexed !== undefined;
 }
 
 export async function findUnprocessedSessions(
@@ -1417,6 +1414,8 @@ export async function findUnprocessedSessions(
       (g.sessions || []).map((s) => {
         const t = s.startTime ? Date.parse(s.startTime) : Number.NaN;
         const session: DiscoveredSession = { path: s.path, agent: s.agent };
+        const workspace = extractSessionWorkspace([s]);
+        if (workspace) session.workspace = workspace;
         if (typeof s.messageCount === "number" && s.messageCount > 0) {
           session.messageCount = s.messageCount;
         }
@@ -1456,9 +1455,8 @@ export async function findUnprocessedSessions(
         if (seenPaths.has(hit.source_path)) continue;
         seenPaths.add(hit.source_path);
         const session: DiscoveredSession = { path: hit.source_path, agent: hit.agent };
-        if (typeof hit.workspace === "string" && hit.workspace.trim()) {
-          session.workspace = hit.workspace.trim();
-        }
+        const workspace = extractSessionWorkspace([hit]);
+        if (workspace) session.workspace = workspace;
         allSessions.push(session);
         // Keep classifier errors outside the search fallback catch: a broken
         // eligibility check must not look like a successful empty discovery.

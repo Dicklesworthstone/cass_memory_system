@@ -898,6 +898,13 @@ cm reflect --workspace ~/code/api --agent claude,codex --json
 0 2 * * * /usr/local/bin/cm reflect --days 7 >> ~/.cass-memory/reflect.log 2>&1
 ```
 
+With `--workspace`, automatic discovery requires a working directory recorded
+by cass or the session transcript. Claude project folder names alone are
+ambiguous because directory separators and punctuation both become hyphens.
+For an older session without workspace metadata, supply its path explicitly
+with `--session <path> --workspace <directory>`. A conflicting recorded
+directory stops that explicit request before reflection or feedback.
+
 If session discovery or processing fails, `cm reflect` exits nonzero and its
 JSON envelope has `success: false` with `error.code: "REFLECTION_FAILED"`.
 Successful work from other sessions remains committed and is reported in `data`,

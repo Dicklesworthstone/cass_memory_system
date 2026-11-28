@@ -3040,15 +3040,15 @@ describe("orchestrateReflection session workspace ownership", () => {
     });
   });
 
-  test("an automatic workspace filter cannot turn a sibling slug match into rule ownership", async () => {
+  test("an automatic workspace filter excludes an ambiguous sibling slug before extraction or feedback", async () => {
     await withWorkspaceReflection(async f => {
-      // The legacy discovery filter accepts /<requested-slug>-... as a
-      // possible subdirectory. A sibling name has the same ambiguous form.
+      // A sibling's slug looks just like a subdirectory of the requested project.
       const sibling = `${f.alpha}-old`;
       renameSync(f.beta, sibling);
       const siblingPath = path.join(sibling, ".cass", "playbook.yaml");
       const alphaBefore = readFileSync(f.alphaPath, "utf-8");
       const siblingBefore = readFileSync(siblingPath, "utf-8");
+      const globalBefore = readFileSync(f.env.playbookPath, "utf-8");
       const session = path.join(f.env.home, ".claude", "projects", slugifyProjectDir(sibling), "legacy.jsonl");
       writeJsonlSession(session, [
         { role: "user", content: "Investigate the old project's release process and record which checks were useful." },
@@ -3057,20 +3057,68 @@ describe("orchestrateReflection session workspace ownership", () => {
       f.discover([{ path: session }]);
       const prompts: string[] = [];
       const result = await f.run(prompt => { prompts.push(prompt); return { deltas: [] }; }, { workspace: f.alpha });
-      // Prove real discovery selected it; the ownership check must protect
-      // both repositories even though the filter let the transcript through.
-      expect(result.sessionsProcessed).toBe(1);
+      expect(result.sessionsProcessed).toBe(0);
       expect(result.errors).toEqual([]);
-      expect(result.autoOutcome?.inlineFeedbackDeltas).toBe(1);
+      expect(result.autoOutcome).toBeUndefined();
       expect(result.repoResult).toBeUndefined();
-      expect(prompts.join("\n")).not.toContain("ALPHA_ONLY");
-      expect(prompts.join("\n")).not.toContain("BETA_ONLY");
+      expect(prompts).toEqual([]);
+      expect(readdirSync(f.env.diaryDir)).toEqual([]);
       expect(readFileSync(f.alphaPath, "utf-8")).toBe(alphaBefore);
       expect(readFileSync(siblingPath, "utf-8")).toBe(siblingBefore);
-      expect(result.globalResult?.decisionLog?.some(entry => entry.action === "rejected" && entry.bulletId === "b-aaa111")).toBe(true);
+      expect(readFileSync(f.env.playbookPath, "utf-8")).toBe(globalBefore);
       const log = new ProcessedLog(getProcessedLogPath(f.alpha));
       await log.load();
-      expect(log.get(session)?.recordCount).toBe(2);
+      expect(log.get(session)).toBeUndefined();
+    });
+  });
+
+  test("rechecks exported metadata even when the timeline would admit a session", async () => {
+    await withWorkspaceReflection(async f => {
+      const session = f.session("stale-index", f.beta, "// [cass: helpful b-aaa111] - beta only");
+      // The cwd is beyond the bounded discovery sniff and is visible on export.
+      const transcript = readFileSync(session, "utf8");
+      writeFileSync(session, JSON.stringify({ padding: "x".repeat(70_000) }) + "\n" + transcript);
+      f.discover([{ path: session, workspace: f.alpha }]);
+      const events: string[] = [];
+      const prompts: string[] = [];
+      const result = await f.run(prompt => { prompts.push(prompt); return { deltas: [] }; }, {
+        workspace: f.alpha, onProgress: event => events.push(event.phase),
+      });
+      expect(events).toContain("session_skip");
+      expect(prompts).toEqual([]);
+      expect(result.sessionsProcessed).toBe(0);
+      expect(result.errors).toEqual([]);
+      expect(readdirSync(f.env.diaryDir)).toEqual([]);
+      const ledger = new ProcessedLog(getProcessedLogPath(f.alpha));
+      await ledger.load();
+      expect(ledger.get(session)).toBeUndefined();
+      expect(readPlaybook(f.betaPath).bullets[0].helpfulCount).toBe(0);
+    });
+  });
+
+  test("an explicit workspace mismatch leaves a prior watermark intact on incremental and forced runs", async () => {
+    await withWorkspaceReflection(async f => {
+      const session = f.session("rewritten-workspace", f.alpha, "Document the integration test commands for the release.");
+      const original = await f.run(undefined, { workspace: f.alpha, session });
+      expect(original.sessionsProcessed).toBe(1);
+      const ledger = new ProcessedLog(getProcessedLogPath(f.alpha));
+      await ledger.load();
+      const before = ledger.get(session);
+      expect(before?.recordCount).toBe(2);
+      f.session("rewritten-workspace", f.beta, "// [cass: helpful b-aaa111] - useful for this other project's release");
+      for (const force of [false, true]) {
+        const prompts: string[] = [];
+        const result = await f.run(prompt => { prompts.push(prompt); return { deltas: [] }; }, {
+          workspace: f.alpha, session, force,
+        });
+        expect(result.sessionsProcessed).toBe(0);
+        expect(result.errors.join(" ")).toContain("outside the requested workspace");
+        expect(prompts).toEqual([]);
+        await ledger.load();
+        expect(ledger.get(session)).toEqual(before);
+      }
+      expect(readdirSync(f.env.diaryDir)).toHaveLength(1);
+      expect(readPlaybook(f.betaPath).bullets[0].helpfulCount).toBe(0);
     });
   });
 

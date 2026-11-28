@@ -915,7 +915,7 @@ describe("findUnprocessedSessions discovery failures (#78)", () => {
 });
 
 describe("findUnprocessedSessions agent list and workspace filter", () => {
-  const timeline = (sessions: Array<{ path: string; agent: string }>) =>
+  const timeline = (sessions: Array<{ path: string; agent: string; workspace?: string }>) =>
     JSON.stringify({
       groups: [
         {
@@ -939,7 +939,7 @@ describe("findUnprocessedSessions agent list and workspace filter", () => {
     expect(result.map((s) => s.path).sort()).toEqual(["a.jsonl", "b.jsonl"]);
   });
 
-  it("keeps only sessions that ran in the workspace (slug folder or transcript cwd)", async () => {
+  it("admits recorded workspaces before applying the batch limit, including timeline-only provenance", async () => {
     const { mkdtempSync, mkdirSync, writeFileSync, realpathSync } = await import("node:fs");
     const os = await import("node:os");
     const path = await import("node:path");
@@ -950,7 +950,7 @@ describe("findUnprocessedSessions agent list and workspace filter", () => {
     mkdirSync(project, { recursive: true });
     mkdirSync(other, { recursive: true });
 
-    // Claude layout: the transcript folder is the slugged cwd.
+    // A slug on its own cannot distinguish a directory separator from '-'.
     const claudeDir = path.join(base, ".claude", "projects", slugifyProjectDir(project));
     mkdirSync(claudeDir, { recursive: true });
     const inSlug = path.join(claudeDir, "s1.jsonl");
@@ -970,11 +970,13 @@ describe("findUnprocessedSessions agent list and workspace filter", () => {
           { path: codexIn, agent: "codex" },
           { path: codexOut, agent: "codex" },
           { path: unknown, agent: "codex" },
+          { path: "timeline-only.jsonl", agent: "claude", workspace: project },
         ]),
       },
     });
-    const result = await findUnprocessedSessions(new Set(), { workspace: project }, "cass", runner);
-    expect(result.map((s) => s.path).sort()).toEqual([codexIn, inSlug].sort());
+    const result = await findUnprocessedSessions(new Set(), { workspace: project, maxSessions: 2 }, "cass", runner);
+    expect(result.map((s) => s.path).sort()).toEqual([codexIn, "timeline-only.jsonl"].sort());
+    expect(result.find(s => s.path === "timeline-only.jsonl")?.workspace).toBe(project);
   });
 });
 

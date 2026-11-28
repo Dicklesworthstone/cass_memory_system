@@ -7,6 +7,7 @@ import {
   extractSessionWorkspace,
   findUnprocessedSessions,
   formatSessionRecords,
+  readSessionWorkspace,
 } from "./cass.js";
 import { HOOK_ACTIVE_ENV } from "./commands/hook.js";
 import { getSanitizeConfig, loadConfig } from "./config.js";
@@ -681,11 +682,27 @@ export async function orchestrateReflection(
       let proposedDeltas: PlaybookDelta[] | undefined;
 
       try {
-        let content: string;
-        let records: unknown[] | null;
+        let content = "";
         let sliceNote = "";
+        if (!incremental) {
+          const exported = await cassExport(sessionPath, "text", config.cassPath, config);
+          if (exported === null) throw new Error(`Failed to export session: ${sessionPath}`);
+          content = exported;
+        }
+        const records = await cassExportRecords(sessionPath, config.cassPath);
+        const recordedWorkspace = (records && extractSessionWorkspace(records)) || readSessionWorkspace(sessionPath);
+        const sessionWorkspace = recordedWorkspace ?? discovered?.workspace;
+        // Discovery can be stale. Check again before refreshing an old
+        // watermark, sending a diary to a provider, or attributing feedback.
+        if (options.workspace && (sessionWorkspace ? !workspaceMatches(configWorkspace, sessionWorkspace) : !options.session)) {
+          const reason = sessionWorkspace
+            ? `Session workspace ${sessionWorkspace} is outside the requested workspace ${configWorkspace}`
+            : `Session no longer has workspace metadata for the requested workspace ${configWorkspace}`;
+          if (options.session) errors.push(`${sessionPath}: ${reason}`);
+          options.onProgress?.({ phase: "session_skip", index: i + 1, totalSessions: unprocessed.length, sessionPath, reason });
+          continue;
+        }
         if (incremental) {
-          records = await cassExportRecords(sessionPath, config.cassPath);
           if (records === null) {
             throw new Error(`Failed to export session: ${sessionPath}`);
           }
@@ -723,27 +740,13 @@ export async function orchestrateReflection(
           }
           content = formatSessionRecords(records.slice(watermark), config);
           sliceNote = `[Continuation of a session reflected earlier: records ${watermark + 1}-${total} only. Earlier turns were already reflected.]\n\n`;
-        } else {
-          const exported = await cassExport(sessionPath, "text", config.cassPath, config);
-          // A session that could not be exported at all (missing file, cass and
-          // the fallback parser both failed) is an error that leaves it
-          // unprocessed for retry, not an "empty session" to mark done (#85).
-          if (exported === null) {
-            throw new Error(`Failed to export session: ${sessionPath}`);
-          }
-          content = exported;
-          // Watermark for the next pass, taken right after the transcript was
-          // exported. If records cannot be read the entry has no watermark and
-          // the session is simply never resumed (the pre-#85 behaviour).
-          records = await cassExportRecords(sessionPath, config.cassPath);
         }
         const watermarkFields = records ? watermarkFor(records) : {};
 
         // Discovery/transcript provenance wins over a requested filter. An
         // explicit session with no metadata may use the caller's workspace;
         // an automatic discovery with no provenance cannot borrow its repo.
-        const sessionWorkspace =
-          discovered?.workspace ?? (records ? extractSessionWorkspace(records) : undefined);
+
         const requestedWorkspace = sessionWorkspace ?? (options.session ? options.workspace : undefined);
         const context = await contextForSession(
           requestedWorkspace ?? (options.session ? runWorkspace : undefined),
