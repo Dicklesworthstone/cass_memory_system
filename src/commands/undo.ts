@@ -12,20 +12,18 @@ import chalk from "chalk";
 import { loadConfig } from "../config.js";
 import { withLock } from "../lock.js";
 import { icon } from "../output.js";
-import { findBullet, loadPlaybook, removeFromBlockedLog, savePlaybook } from "../playbook.js";
+import { loadPlaybook, removeFromBlockedLog, resolveRepoPlaybookPath, savePlaybook } from "../playbook.js";
 import { assertPlaybookWriteAllowed } from "../reflection-commit.js";
-import { calculateMaturityState, getEffectiveScore } from "../scoring.js";
+import { calculateMaturityState, FEEDBACK_DEPRECATION_REASON } from "../scoring.js";
 import { type Config, ErrorCode, type FeedbackEvent, type PlaybookBullet } from "../types.js";
 import {
   confirmDangerousAction,
   expandPath,
-  fileExists,
   getCliName,
   now,
   printJsonResult,
   reportError,
   resolveGlobalDir,
-  resolveRepoDir,
   truncate,
 } from "../utils.js";
 
@@ -129,28 +127,19 @@ function undoLastFeedback(bullet: PlaybookBullet): {
 async function findBulletLocation(
   bulletId: string,
   config: Config,
-): Promise<{
-  playbook: ReturnType<typeof loadPlaybook> extends Promise<infer T> ? T : never;
-  path: string;
-  location: "global" | "repo";
-} | null> {
-  // Check repo-level first (git root). Only use it when `.cass/playbook.yaml` exists.
-  const repoDir = await resolveRepoDir();
-  const repoPath = repoDir ? path.join(repoDir, "playbook.yaml") : null;
-  if (repoPath && (await fileExists(repoPath))) {
-    const repoPlaybook = await loadPlaybook(repoPath);
-    const bullet = findBullet(repoPlaybook, bulletId);
-    if (bullet) {
-      return { playbook: repoPlaybook, path: repoPath, location: "repo" };
+  repoPath: string | null,
+): Promise<{ path: string; location: "global" | "repo" } | null> {
+  if (repoPath) {
+    const repoPlaybook = await loadPlaybook(repoPath, { untrusted: true });
+    if (repoPlaybook.bullets.some((bullet) => bullet.id === bulletId)) {
+      return { path: repoPath, location: "repo" };
     }
   }
 
-  // Check global
   const globalPath = expandPath(config.playbookPath);
   const globalPlaybook = await loadPlaybook(globalPath);
-  const bullet = findBullet(globalPlaybook, bulletId);
-  if (bullet) {
-    return { playbook: globalPlaybook, path: globalPath, location: "global" };
+  if (globalPlaybook.bullets.some((bullet) => bullet.id === bulletId)) {
+    return { path: globalPath, location: "global" };
   }
 
   return null;
@@ -161,18 +150,18 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
   const command = "undo";
   const config = await loadConfig();
   const cli = getCliName();
-  const repoDir = await resolveRepoDir();
+  const repoPath = await resolveRepoPlaybookPath();
 
   // Find which playbook contains this bullet
   let location: Awaited<ReturnType<typeof findBulletLocation>>;
   try {
-    location = await findBulletLocation(bulletId, config);
+    location = await findBulletLocation(bulletId, config, repoPath);
   } catch (err: any) {
     const message = err?.message || String(err);
     reportError(err instanceof Error ? err : message, {
       code: ErrorCode.PLAYBOOK_CORRUPT,
-      hint: repoDir
-        ? `Fix or remove the repo playbook at ${path.join(repoDir, "playbook.yaml")} (or run from outside the repo).`
+      hint: repoPath
+        ? `Check the repository playbook at ${repoPath} and the global playbook at ${config.playbookPath}.`
         : "Fix your playbook file and re-run.",
       details: { bulletId },
       json: flags.json,
@@ -193,14 +182,26 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
     return;
   }
 
-  const { playbook, path: playbookPath, location: loc } = location;
+  const { path: playbookPath, location: loc } = location;
 
   // Use withLock for consistent concurrent access safety
   try {
     await withLock(playbookPath, async () => {
       // Reload inside lock to prevent race conditions
-      const currentPlaybook = await loadPlaybook(playbookPath);
-      const bullet = findBullet(currentPlaybook, bulletId);
+      const currentPlaybook = await loadPlaybook(playbookPath, { untrusted: loc === "repo" });
+      const matches = currentPlaybook.bullets.filter((candidate) => candidate.id === bulletId);
+      if (matches.length > 1) {
+        reportError(`Ambiguous bullet ID ${bulletId}: ${matches.length} rules in ${playbookPath}.`, {
+          code: ErrorCode.VALIDATION_FAILED,
+          hint: "Resolve duplicate IDs before undoing a rule.",
+          details: { bulletId, path: playbookPath },
+          json: flags.json,
+          command,
+          startedAtMs,
+        });
+        return;
+      }
+      const bullet = matches[0];
 
       if (!bullet) {
         // Throw to release lock and propagate error to outer try/catch
@@ -338,11 +339,7 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
           harmfulCount: bullet.harmfulCount,
         };
 
-        const index = currentPlaybook.bullets.findIndex((b) => b.id === bulletId);
-        if (index === -1) {
-          throw new Error(`Bullet ${bulletId} not found in ${playbookPath} during deletion.`);
-        }
-        currentPlaybook.bullets.splice(index, 1);
+        currentPlaybook.bullets.splice(currentPlaybook.bullets.indexOf(bullet), 1);
         await savePlaybook(currentPlaybook, playbookPath);
 
         result = {
@@ -369,20 +366,15 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
           return;
         }
 
-        // Recalculate maturity state
-        bullet.maturity = calculateMaturityState(bullet, config);
-
-        // If it was auto-deprecated and now looks healthy, restore it
-        if (
-          bullet.deprecated &&
-          bullet.deprecationReason?.includes("Automatically deprecated") &&
-          bullet.maturity !== "deprecated"
-        ) {
-          bullet.deprecated = false;
-          bullet.deprecatedAt = undefined;
-          bullet.state = "active";
-          bullet.deprecationReason = undefined;
-        }
+        // Score the remaining evidence without the sticky retirement caused by feedback.
+        const feedbackRetirement = bullet.deprecated && !bullet.replacedBy &&
+          bullet.deprecationReason === FEEDBACK_DEPRECATION_REASON;
+        const maturity = calculateMaturityState(
+          feedbackRetirement ? { ...bullet, deprecated: false, maturity: "candidate" } : bullet,
+          config,
+        );
+        if (feedbackRetirement && maturity !== "deprecated") undeprecateBullet(bullet);
+        bullet.maturity = maturity;
 
         await savePlaybook(currentPlaybook, playbookPath);
 
@@ -394,6 +386,9 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
             helpfulCount: bullet.helpfulCount,
             harmfulCount: bullet.harmfulCount,
             feedbackEventsCount: (bullet.feedbackEvents || []).length,
+            deprecated: bullet.deprecated,
+            state: bullet.state,
+            maturity: bullet.maturity,
           },
           message: `Removed last ${removedEvent.type} feedback from ${bulletId}`,
         };
@@ -415,12 +410,8 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
 
         // Keep blocked state intact if the playbook still needs commit recovery.
         await assertPlaybookWriteAllowed(playbookPath, currentPlaybook);
-        // Also remove from blocklist(s) so it doesn't get re-blocked on next load
-        await removeFromBlockedLog(bulletId, path.join(resolveGlobalDir(), "blocked.log"));
-        if (repoDir) {
-          const repoBlockedLog = path.join(repoDir, "blocked.log");
-          await removeFromBlockedLog(bulletId, repoBlockedLog);
-        }
+        const blockedDir = loc === "repo" ? path.dirname(playbookPath) : resolveGlobalDir();
+        await removeFromBlockedLog(bulletId, path.join(blockedDir, "blocked.log"));
 
         await savePlaybook(currentPlaybook, playbookPath);
 

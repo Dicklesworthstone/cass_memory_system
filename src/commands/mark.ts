@@ -3,7 +3,7 @@ import { loadConfig } from "../config.js";
 import { withLock } from "../lock.js";
 import { icon } from "../output.js";
 import { loadPlaybook, resolveRepoPlaybookPath, savePlaybook } from "../playbook.js";
-import { calculateMaturityState, getEffectiveScore } from "../scoring.js";
+import { calculateMaturityState, FEEDBACK_DEPRECATION_REASON, getEffectiveScore } from "../scoring.js";
 import { ErrorCode, type FeedbackEvent, type HarmfulReason, HarmfulReasonEnum } from "../types.js";
 import {
   expandPath,
@@ -113,8 +113,7 @@ export async function recordFeedback(
         targetBullet.deprecatedAt = now();
         targetBullet.state = "retired";
         targetBullet.deprecationReason =
-          targetBullet.deprecationReason ||
-          "Automatically deprecated due to harmful feedback ratio";
+          targetBullet.deprecationReason || FEEDBACK_DEPRECATION_REASON;
       }
 
       await savePlaybook(targetPlaybook, saveTarget);

@@ -8,10 +8,12 @@
  * - Error handling for non-existent bullets
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import yaml from "yaml";
+import { recordFeedback } from "../src/commands/mark.js";
 import { undoCommand } from "../src/commands/undo.js";
 import type { Playbook, PlaybookBullet } from "../src/types.js";
 import {
@@ -453,6 +455,100 @@ describe("undoCommand integration", () => {
   async function writePlaybook(path: string, playbook: Playbook) {
     writeFileSync(path, yaml.stringify(playbook));
   }
+
+  test("undo in a linked worktree restores its repository rule and leaves the global block intact", async () => {
+    await withTempCassHome(async (env) => {
+      await withTempGitRepo(async (repo) => {
+        const linked = join(env.home, "linked");
+        execFileSync("git", ["worktree", "add", "--detach", linked], { cwd: repo, stdio: "pipe" });
+        const id = "b-same-id";
+        const forgotten = { id, deprecated: true, state: "retired", maturity: "deprecated" } as const;
+        const local = factoryCreateBullet({ ...forgotten, content: "An old repository rule" });
+        const global = factoryCreateBullet({ ...forgotten, content: "An unrelated global rule" });
+        const repoDir = join(repo, ".cass");
+        mkdirSync(repoDir, { recursive: true });
+        const repoFile = join(repoDir, "playbook.yaml");
+        const repoBlock = join(repoDir, "blocked.log");
+        const globalBlock = join(env.cassMemoryDir, "blocked.log");
+        await writePlaybook(repoFile, factoryCreatePlaybook([local]));
+        await writePlaybook(env.playbookPath, factoryCreatePlaybook([global]));
+        const entry = (content: string) => JSON.stringify({ id, content, reason: "retired", forgottenAt: new Date().toISOString() }) + "\n";
+        writeFileSync(repoBlock, entry(local.content));
+        const globalEntry = entry(global.content);
+        writeFileSync(globalBlock, globalEntry);
+
+        const original = process.cwd();
+        const capture = captureConsole();
+        try {
+          process.chdir(linked);
+          await undoCommand(id, { json: true });
+          expect(capture.getOutput()).toContain("un-deprecate");
+          expect(yaml.parse(readFileSync(repoFile, "utf8")).bullets[0].deprecated).toBe(false);
+          expect(yaml.parse(readFileSync(env.playbookPath, "utf8")).bullets[0].deprecated).toBe(true);
+          expect(readFileSync(repoBlock, "utf8")).toBe("");
+          expect(readFileSync(globalBlock, "utf8")).toBe(globalEntry);
+        } finally {
+          process.chdir(original);
+          capture.restore();
+        }
+      });
+    });
+  });
+
+  test("undo rejects duplicate IDs even for a confirmed hard delete", async () => {
+    await withTempCassHome(async (env) => {
+      const id = "b-duplicate-undo";
+      const rules = ["Keep the first instruction", "Preserve the second instruction"]
+        .map((content) => factoryCreateBullet({ id, content }));
+      await writePlaybook(env.playbookPath, factoryCreatePlaybook(rules));
+      const before = readFileSync(env.playbookPath, "utf8");
+      const original = process.cwd();
+      const capture = captureConsole();
+      try {
+        process.chdir(env.home);
+        await undoCommand(id, { hard: true, yes: true, json: true });
+        expect(capture.getOutput()).toContain("Ambiguous bullet ID");
+        expect(readFileSync(env.playbookPath, "utf8")).toBe(before);
+      } finally {
+        process.chdir(original);
+        capture.restore();
+      }
+    });
+  });
+
+  test("undo re-evaluates a feedback retirement and preserves a manual retirement", async () => {
+    await withTempCassHome(async (env) => {
+      const auto = factoryCreateBullet({ id: "b-feedback-retired", state: "active" });
+      const manual = factoryCreateBullet({
+        id: "b-manual-retirement", state: "retired", maturity: "deprecated", deprecated: true,
+        deprecationReason: "Superseded by a new workflow", harmfulCount: 1,
+        feedbackEvents: [{ type: "harmful", timestamp: new Date().toISOString() }],
+      });
+      await writePlaybook(env.playbookPath, factoryCreatePlaybook([auto, manual]));
+      const original = process.cwd();
+      const capture = captureConsole();
+      try {
+        process.chdir(env.home);
+        for (let i = 0; i < 4; i++) await recordFeedback(auto.id, { harmful: true });
+        const rules = () => yaml.parse(readFileSync(env.playbookPath, "utf8")).bullets;
+        expect(rules()[0].deprecated).toBe(true);
+        await undoCommand(auto.id, { feedback: true, json: true });
+        expect(rules()[0].deprecated).toBe(true);
+        await undoCommand(auto.id, { feedback: true, json: true });
+        expect(rules()[0]).toMatchObject({
+          deprecated: false, state: "active", maturity: "candidate", harmfulCount: 2,
+        });
+        await undoCommand(manual.id, { feedback: true, json: true });
+        expect(rules()[1]).toMatchObject({
+          deprecated: true, state: "retired", maturity: "deprecated", harmfulCount: 0,
+          deprecationReason: manual.deprecationReason,
+        });
+      } finally {
+        process.chdir(original);
+        capture.restore();
+      }
+    });
+  });
 
   test("returns error when bullet not found (JSON mode)", async () => {
     await withTempCassHome(async (env) => {

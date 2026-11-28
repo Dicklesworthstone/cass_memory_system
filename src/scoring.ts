@@ -136,6 +136,8 @@ export function getFeedbackMultiplier(bullet: PlaybookBullet, config: Config): n
 // Maturity transitions
 // ---------------------------------------------------------------------------
 
+export const FEEDBACK_DEPRECATION_REASON = "Automatically deprecated due to harmful feedback ratio";
+
 export function calculateMaturityState(bullet: PlaybookBullet, config: Config): BulletMaturity {
   if (bullet.maturity === "deprecated" || bullet.deprecated) return "deprecated";
 
