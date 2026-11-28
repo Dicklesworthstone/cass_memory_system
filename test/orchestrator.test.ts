@@ -3145,7 +3145,9 @@ describe("orchestrateReflection session workspace ownership", () => {
     await withWorkspaceReflection(async f => {
       const session = path.join(f.env.home, "wrapped.json");
       const messages = [{ role: "user", content: "Investigate the deployment workflow and preserve the lessons from this session." }];
-      writeFileSync(session, JSON.stringify({ workspace: f.beta, messages }, null, 2));
+      writeFileSync(session, JSON.stringify({
+        workspace: f.beta, messages: [...messages, { role: "assistant", content: "Long transcript. ".repeat(6000) }],
+      }, null, 2));
       const exported = messages.map(message => ({ ...message, cwd: f.alpha }));
       writeFileSync(f.config.cassPath, `#!${process.execPath}\nconst args = process.argv.slice(2);
 if (args[0] === "export") console.log(args.includes("json") ? ${JSON.stringify(JSON.stringify(exported))} : "Recording a session with the model's normal export.");

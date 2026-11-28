@@ -981,6 +981,24 @@ describe("findUnprocessedSessions agent list and workspace filter", () => {
 });
 
 describe("sessionInWorkspace", () => {
+  it("reads only complete JSON envelope fields or array entries inside the discovery budget", async () => {
+    const { withTempDir } = await import("./helpers/temp.js");
+    const { readSessionWorkspace } = await import("../src/cass.js");
+    const fs = await import("node:fs/promises");
+    const path = await import("node:path");
+    await withTempDir("cass-bounded-workspace", async dir => {
+      const file = path.join(dir, "transcript.json");
+      const padding = "large message".repeat(7000);
+      const disguised = JSON.stringify({ text: 'quote ", escaped slash \\, braces ]},', cwd: "/decoy" });
+      await fs.writeFile(file, JSON.stringify({ note: disguised, meta: { debug: { cwd: "/decoy" } }, workspace: "/real", messages: [padding] }, null, 2));
+      expect(readSessionWorkspace(file)).toBe("/real");
+      await fs.writeFile(file, JSON.stringify([{ payload: { cwd: "/array" } }, { content: padding }]));
+      expect(readSessionWorkspace(file)).toBe("/array");
+      await fs.writeFile(file, JSON.stringify({ note: disguised, meta: { debug: { cwd: "/decoy" } }, messages: [padding], workspace: "/past-budget" }));
+      expect(readSessionWorkspace(file)).toBeUndefined();
+    });
+  });
+
   it("uses the workspace cass reported when present", async () => {
     const { sessionInWorkspace } = await import("../src/cass.js");
     expect(sessionInWorkspace({ path: "/x.jsonl", agent: "a", workspace: "/srv/app/api" }, "/srv/app")).toBe(true);

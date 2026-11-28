@@ -1285,24 +1285,58 @@ export type DiscoveryEligibility = "new" | "grown" | "retry" | "skip";
 /** Bytes read from a transcript's head when looking for its working directory. */
 const WORKSPACE_SNIFF_BYTES = 64 * 1024;
 
+/**
+ * Close a truncated root object/array immediately after its last complete
+ * member. Only JSON.parse interprets keys and values. Commas in strings or
+ * nested messages never establish a top-level field boundary.
+ */
+function completeJsonPrefix(partial: string): string | undefined {
+  const head = partial.trimStart();
+  const close = head[0] === "{" ? "}" : head[0] === "[" ? "]" : undefined;
+  if (!close) return undefined;
+  let depth = 0;
+  let quoted = false;
+  let lastComma = -1;
+  for (let i = 0; i < head.length; i++) {
+    const ch = head[i];
+    if (quoted) {
+      if (ch === "\\") i++; // The next character belongs to this escape.
+      else if (ch === '"') quoted = false;
+    } else if (ch === '"') {
+      quoted = true;
+    } else if (ch === "{" || ch === "[") {
+      depth++;
+    } else if (ch === "}" || ch === "]") {
+      if (--depth === 0) return head.slice(0, i + 1);
+    } else if (ch === "," && depth === 1) {
+      lastComma = i;
+    }
+  }
+  return lastComma >= 0 ? head.slice(0, lastComma) + close : undefined;
+}
+
 /** Read bounded provenance from the original file when an export omits its working directory. */
 export function readSessionWorkspace(sessionPath: string): string | undefined {
   try {
     const fd = fsSync.openSync(expandPath(sessionPath), fsSync.constants.O_RDONLY | fsSync.constants.O_NONBLOCK);
     let head: string;
+    let truncated: boolean;
     try {
-      if (!fsSync.fstatSync(fd).isFile()) return undefined;
+      const stat = fsSync.fstatSync(fd);
+      if (!stat.isFile()) return undefined;
       const buf = Buffer.alloc(WORKSPACE_SNIFF_BYTES);
       const n = fsSync.readSync(fd, buf, 0, buf.length, 0);
       head = buf.subarray(0, n).toString("utf-8");
+      truncated = n < stat.size;
     } finally {
       fsSync.closeSync(fd);
     }
     if (path.extname(sessionPath).toLowerCase() === ".json") {
-      // A JSON export can keep the cwd on its envelope while normalizing
-      // the messages separately. Read small whole JSON files, including
-      // indented ones, within the same budget as line-delimited transcripts.
-      const parsed: unknown = JSON.parse(head);
+      // A JSON file may keep the cwd on its envelope, ahead of a large
+      // messages array. Metadata beyond the bounded prefix remains unknown.
+      const json = truncated ? completeJsonPrefix(head) : head;
+      if (!json) return undefined;
+      const parsed: unknown = JSON.parse(json);
       if (Array.isArray(parsed)) return extractSessionWorkspace(parsed);
       const messages = (parsed as { messages?: unknown } | null)?.messages;
       return extractSessionWorkspace([parsed]) ?? (Array.isArray(messages) ? extractSessionWorkspace(messages) : undefined);

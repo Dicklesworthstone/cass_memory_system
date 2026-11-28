@@ -903,7 +903,10 @@ by cass or the session transcript. Claude project folder names alone are
 ambiguous because directory separators and punctuation both become hyphens.
 For an older session without workspace metadata, supply its path explicitly
 with `--session <path> --workspace <directory>`. A conflicting recorded
-directory stops that explicit request before reflection or feedback.
+directory stops that explicit request before reflection or feedback. Discovery
+reads at most the first 64 KiB of a local transcript for workspace metadata.
+For a large JSON envelope or array, only complete fields or entries in that
+prefix contribute file metadata. Reflection also checks the structured export.
 
 If session discovery or processing fails, `cm reflect` exits nonzero and its
 JSON envelope has `success: false` with `error.code: "REFLECTION_FAILED"`.
