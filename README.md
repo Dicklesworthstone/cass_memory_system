@@ -1045,6 +1045,15 @@ cm hook session-end --transcript ~/.codex/sessions/2026/10/06/rollout.jsonl
 
 **Should agents write their own lessons?** They don't need to. cm is built so that a separate reflection step pulls lessons out of the transcript, and the working agent can just finish its task. If your agents do end with a list such as `Lessons for memory: ...`, that is fine input: the diary step reads it like any other text in the transcript, as long as it falls inside the window above (the end of a session always does). Treat such lists as hints for the diary, not as rules: cm still checks candidate rules against history and feedback before trusting them.
 
+**Generate a diary from an archived session.** `cm diary ./session.jsonl --json`
+uses the session's recorded project for extraction settings, even when you run
+the command from another repository. Use `--raw` to read the transcript directly,
+or `--workspace /path/to/project` to select a different project's extraction
+settings. The diary keeps the original session's workspace and agent; an unknown
+source stays unknown. Redaction patterns from your user settings, the calling
+project, the recorded project, and any explicit workspace are combined before
+content reaches the provider or the saved diary.
+
 ---
 
 ## 🛠️ CLI Reference

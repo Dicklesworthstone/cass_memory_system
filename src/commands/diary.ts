@@ -4,12 +4,14 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import chalk from "chalk";
+import { readSessionMetadata } from "../cass.js";
 import { getSanitizeConfig, loadConfig } from "../config.js";
 import { formatRawSession, generateDiary, generateDiaryFromContent } from "../diary.js";
 import { iconPrefix } from "../output.js";
 import { compileExtraPatterns, sanitize } from "../sanitize.js";
 import { ErrorCode } from "../types.js";
 import { expandPath, printJsonResult, reportError } from "../utils.js";
+import { normalizeWorkspacePath } from "../workspace.js";
 
 export interface DiaryCommandOptions {
   /** Output format: json or human-readable */
@@ -18,6 +20,8 @@ export interface DiaryCommandOptions {
   save?: boolean;
   /** Skip cass export, use raw file */
   raw?: boolean;
+  /** Select project extraction settings without replacing recorded source identity */
+  workspace?: string;
 }
 
 /**
@@ -50,9 +54,38 @@ export async function diaryCommand(
     return;
   }
 
-  const config = await loadConfig();
-
   try {
+    // Archived transcripts usually live outside the project they describe.
+    // Read provenance before selecting project policy or exporting content.
+    const recorded = readSessionMetadata(validatedPath);
+    const callerWorkspace = normalizeWorkspacePath(process.cwd());
+    const sourceWorkspace = recorded.workspace ? normalizeWorkspacePath(recorded.workspace) : undefined;
+    const selectedWorkspace = options.workspace?.trim() ? normalizeWorkspacePath(options.workspace) : undefined;
+    const callerConfig = await loadConfig({}, { cwd: callerWorkspace });
+    const sourceConfig = sourceWorkspace && sourceWorkspace !== callerWorkspace
+      ? await loadConfig({}, { cwd: sourceWorkspace })
+      : callerConfig;
+    const selectedConfig = !selectedWorkspace || selectedWorkspace === sourceWorkspace
+      ? sourceConfig
+      : selectedWorkspace === callerWorkspace
+        ? callerConfig
+        : await loadConfig({}, { cwd: selectedWorkspace });
+    // An explicit destination controls extraction policy, never provenance.
+    // Keep every applicable project's additive redactions at both the raw
+    // and cass-export boundaries; loadConfig still owns the trust policy.
+    const config = {
+      ...selectedConfig,
+      sanitization: {
+        ...selectedConfig.sanitization,
+        extraPatterns: [...new Set([
+          ...callerConfig.sanitization.extraPatterns,
+          ...sourceConfig.sanitization.extraPatterns,
+          ...selectedConfig.sanitization.extraPatterns,
+        ])],
+      },
+    };
+    const metadata = { agent: recorded.agent, workspace: sourceWorkspace };
+
     // Generate the diary
     let diary: import("../types.js").DiaryEntry;
     if (options.raw) {
@@ -69,9 +102,9 @@ export async function diaryCommand(
       };
       const sanitized = sanitize(formatted, compiledConfig);
 
-      diary = await generateDiaryFromContent(validatedPath, sanitized, config);
+      diary = await generateDiaryFromContent(validatedPath, sanitized, config, metadata);
     } else {
-      diary = await generateDiary(validatedPath, config);
+      diary = await generateDiary(validatedPath, config, metadata);
     }
 
     // Handle output

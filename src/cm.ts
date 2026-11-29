@@ -689,12 +689,14 @@ export function createProgram(argv: string[] = process.argv): Command {
     .argument("<session>", "Path to the session file (.jsonl, .json, .md)")
     .option("--save", "Save to the diary directory instead of only printing")
     .option("--raw", "Read the file directly instead of exporting it through cass")
+    .option("--workspace <path>", "Use this project's extraction settings (defaults to the session's recorded project)")
     .option("-j, --json", "Output JSON")
     .addHelpText("after", () =>
       formatCommandExamples([
         "diary ~/.claude/projects/myapp/session.jsonl --json",
         "diary ./session.jsonl --save",
         "diary ./transcript.md --raw --json",
+        "diary ./session.jsonl --workspace /path/to/project --json",
       ]),
     )
     .action(async (session: string, opts: any) => await diaryCommand(session, opts));

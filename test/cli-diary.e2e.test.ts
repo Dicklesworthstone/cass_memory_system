@@ -8,11 +8,12 @@
  * - Error handling for missing sessions
  */
 import { describe, expect, it } from "bun:test";
-import { writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { readSessionMetadata } from "../src/cass.js";
 import { diaryCommand } from "../src/commands/diary.js";
 import { createE2ELogger } from "./helpers/e2e-logger.js";
-import { withTempCassHome } from "./helpers/temp.js";
+import { makeCassStub, withTempCassHome, type TestEnv } from "./helpers/temp.js";
 
 function captureConsole() {
   const logs: string[] = [];
@@ -36,6 +37,220 @@ function captureConsole() {
     },
   };
 }
+
+const privateMarkers = ["GLOBAL_CANARY", "CALLER_CANARY", "SOURCE_CANARY", "SELECTED_CANARY"];
+
+async function withProjectDiaries(
+  run: (fixture: { env: TestEnv; caller: string; source: string; selected: string; session: string }) => Promise<void>,
+) {
+  await withTempCassHome(async (env) => {
+    const originalCwd = process.cwd();
+    const originalLLM = process.env.CASS_MEMORY_LLM;
+    const originalCass = process.env.CASS_PATH;
+    const caller = path.join(env.home, "caller");
+    const source = path.join(env.home, "source");
+    const selected = path.join(env.home, "selected");
+    const session = path.join(env.home, "archived-session.jsonl");
+    try {
+      for (const [project, marker] of [[caller, "CALLER"], [source, "SOURCE"], [selected, "SELECTED"]]) {
+        await mkdir(path.join(project, ".cass"), { recursive: true });
+        const initialized = Bun.spawnSync(["git", "init", "--quiet", project], { env: process.env, stdout: "pipe", stderr: "pipe" });
+        if (initialized.exitCode !== 0) throw new Error(initialized.stderr.toString());
+        await writeFile(path.join(project, ".cass", "config.json"), JSON.stringify({
+          provider: "openai", model: `${marker.toLowerCase()}-diary-model`,
+          sanitization: { extraPatterns: [`${marker}_CANARY`] },
+          // Repository config must not redirect persistence or provider traffic.
+          diaryDir: path.join(project, "untrusted-diary"),
+          baseUrl: "http://127.0.0.1:1/untrusted-provider",
+        }));
+      }
+      await writeFile(env.configPath, JSON.stringify({
+        embeddingModel: "none", crossAgent: { enabled: false },
+        sanitization: { extraPatterns: ["GLOBAL_CANARY"] },
+      }));
+      await writeFile(session, [
+        JSON.stringify({ type: "session_meta", payload: { cwd: source, originator: "codex_cli_rs" } }),
+        JSON.stringify({ type: "response_item", payload: {
+          type: "message", role: "user",
+          content: [{ type: "input_text", text: `Raw authentication task ${privateMarkers.join(" ")}.` }],
+        } }),
+        JSON.stringify({ role: "assistant", content: "Completed authentication changes. All tests passed." }),
+      ].join("\n"));
+      process.env.CASS_PATH = await makeCassStub(env.home, {
+        export: `User: Exported authentication task ${privateMarkers.join(" ")}.\nAssistant: All tests passed.`,
+        search: "[]",
+      });
+      process.env.CASS_MEMORY_LLM = "none";
+      process.chdir(caller);
+      await run({ env, caller, source, selected, session });
+    } finally {
+      process.chdir(originalCwd);
+      if (originalLLM === undefined) delete process.env.CASS_MEMORY_LLM;
+      else process.env.CASS_MEMORY_LLM = originalLLM;
+      if (originalCass === undefined) delete process.env.CASS_PATH;
+      else process.env.CASS_PATH = originalCass;
+    }
+  }, "diary-projects");
+}
+
+async function diaryJson(session: string, options: Parameters<typeof diaryCommand>[1] = {}) {
+  const capture = captureConsole();
+  try {
+    await diaryCommand(session, { ...options, json: true });
+    return JSON.parse(capture.logs.join("\n"));
+  } finally {
+    capture.restore();
+  }
+}
+
+describe("diary project policy and provenance", () => {
+  for (const raw of [true, false]) {
+    it(`uses recorded project metadata and redactions for ${raw ? "raw" : "exported"} sessions`, async () => {
+      await withProjectDiaries(async ({ env, caller, source, session }) => {
+        const result = await diaryJson(session, { raw });
+        expect(result.success).toBe(true);
+        expect(result.data.diary.workspace).toBe(source);
+        expect(result.data.diary.agent).toBe("codex");
+        expect(result.data.savedTo).toBe(path.join(env.diaryDir, `${result.data.diary.id}.json`));
+        const stored = await readFile(result.data.savedTo, "utf8");
+        expect(JSON.parse(stored)).toEqual(result.data.diary);
+        expect(stored).toContain(`${raw ? "Raw" : "Exported"} authentication task`);
+        for (const marker of privateMarkers.slice(0, 3)) expect(stored).not.toContain(marker);
+        expect(process.cwd()).toBe(caller);
+      });
+    });
+  }
+
+  it("combines caller, source, and selected project redactions without rewriting source identity", async () => {
+    await withProjectDiaries(async ({ caller, source, selected, session }) => {
+      const result = await diaryJson(session, { raw: true, workspace: path.relative(caller, selected) });
+      expect(result.success).toBe(true);
+      expect(result.data.diary.workspace).toBe(source);
+      expect(result.data.diary.agent).toBe("codex");
+      const stored = await readFile(result.data.savedTo, "utf8");
+      expect(stored).toContain("authentication task");
+      for (const marker of privateMarkers) expect(stored).not.toContain(marker);
+    });
+  });
+
+  it("does not invent source metadata from the caller, selection, or transcript prose", async () => {
+    await withProjectDiaries(async ({ env, selected }) => {
+      const session = path.join(env.home, "unknown.jsonl");
+      await writeFile(session, JSON.stringify({ role: "user", content: `Using codex in ${selected}. CALLER_CANARY SELECTED_CANARY` }));
+      const result = await diaryJson(session, { raw: true, workspace: selected });
+      expect(result.success).toBe(true);
+      expect(result.data.diary.agent).toBe("unknown");
+      expect(result.data.diary.workspace).toBeUndefined();
+      const stored = await readFile(result.data.savedTo, "utf8");
+      expect(stored).not.toContain("CALLER_CANARY");
+      expect(stored).not.toContain("SELECTED_CANARY");
+    });
+  });
+
+  it("bounds metadata reads and recognizes structured agent envelopes", async () => {
+    await withTempCassHome(async (env) => {
+      const session = path.join(env.home, "metadata.jsonl");
+      for (const [record, agent] of [
+        [{ type: "session_meta", payload: { cwd: env.home, originator: "codex_cli_rs" } }, "codex"],
+        [{ type: "assistant", sessionId: "claude-session", cwd: env.home, message: { role: "assistant", content: [] } }, "claude"],
+        [{ type: "session", version: 3, id: "pi-session", cwd: env.home, agent: "pi" }, "pi_agent"],
+        [{ agent: "gemini_cli", workspace: env.home }, "gemini"],
+      ] as const) {
+        await writeFile(session, JSON.stringify(record));
+        expect(readSessionMetadata(session)).toEqual({ agent, workspace: env.home });
+      }
+      // Pi and Oh My Pi share this envelope; it cannot identify the agent.
+      await writeFile(session, JSON.stringify({ type: "session", version: 3, id: "session", cwd: env.home }));
+      expect(readSessionMetadata(session)).toEqual({ workspace: env.home });
+      const jsonSession = path.join(env.home, "metadata.json");
+      const metadata = { agent: "claude_code", workspace: env.home };
+      const padding = "large message ".repeat(6000);
+      await writeFile(jsonSession, JSON.stringify({ ...metadata, messages: [padding] }));
+      expect(readSessionMetadata(jsonSession)).toEqual({ agent: "claude", workspace: env.home });
+      await writeFile(jsonSession, JSON.stringify({ messages: [padding], ...metadata }));
+      expect(readSessionMetadata(jsonSession)).toEqual({});
+      await writeFile(session, `${JSON.stringify({ role: "user", content: JSON.stringify(metadata) })}\n${padding}\n${JSON.stringify(metadata)}`);
+      expect(readSessionMetadata(session)).toEqual({});
+    }, "diary-metadata");
+  });
+
+  it("preserves path attribution when related agents share a transcript format", async () => {
+    await withProjectDiaries(async ({ env, source }) => {
+      const session = path.join(env.home, ".omp", "agent", "sessions", "session.jsonl");
+      await mkdir(path.dirname(session), { recursive: true });
+      await writeFile(session, [
+        JSON.stringify({ type: "session", version: 3, id: "session", cwd: source }),
+        JSON.stringify({ role: "user", content: "Fix authentication." }),
+      ].join("\n"));
+      const result = await diaryJson(session, { raw: true });
+      expect(result.success).toBe(true);
+      expect(result.data.diary.agent).toBe("omp");
+      expect(result.data.diary.workspace).toBe(source);
+    });
+  });
+
+  it("selects project model policy and sanitizes both paths before provider delivery", async () => {
+    await withProjectDiaries(async ({ env, caller, source, selected, session }) => {
+      const requests: { model: string; messages: unknown[] }[] = [];
+      const server = Bun.serve({
+        hostname: "127.0.0.1", port: 0,
+        fetch: async (request) => {
+          if (new URL(request.url).pathname !== "/v1/chat/completions") return new Response("not found", { status: 404 });
+          const body = await request.json() as { model: string; messages: unknown[] };
+          requests.push(body);
+          return Response.json({
+            id: "diary-test", object: "chat.completion", created: 1, model: body.model,
+            choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: JSON.stringify({
+              status: "success", accomplishments: ["Completed authentication changes."],
+              decisions: [], challenges: [], preferences: [], keyLearnings: [], tags: [],
+            }) } }],
+            usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
+          });
+        },
+      });
+      try {
+        delete process.env.CASS_MEMORY_LLM;
+        await writeFile(env.configPath, JSON.stringify({
+          provider: "openai", apiKey: "local-test-key", baseUrl: `http://127.0.0.1:${server.port}/v1`,
+          embeddingModel: "none", crossAgent: { enabled: false },
+          sanitization: { extraPatterns: ["GLOBAL_CANARY"] },
+          llmTimeoutMs: 2000, llmTotalTimeoutMs: 5000,
+        }));
+        for (const raw of [true, false]) {
+          for (const workspace of [undefined, path.relative(caller, selected)]) {
+            const result = await diaryJson(session, { raw, workspace });
+            expect(result.success).toBe(true);
+            expect(result.data.diary.workspace).toBe(source);
+            const request = requests.at(-1)!;
+            expect(request.model).toBe(`${workspace ? "selected" : "source"}-diary-model`);
+            const prompt = JSON.stringify(request.messages);
+            expect(prompt).toContain(`${raw ? "Raw" : "Exported"} authentication task`);
+            for (const marker of privateMarkers.slice(0, workspace ? 4 : 3)) expect(prompt).not.toContain(marker);
+            expect(prompt).toContain(source);
+            expect(prompt).toContain("codex");
+          }
+        }
+        expect(requests).toHaveLength(4);
+      } finally {
+        server.stop(true);
+      }
+    });
+  });
+
+  it("accepts explicit workspace selection through the real CLI", async () => {
+    await withProjectDiaries(async ({ caller, source, selected, session }) => {
+      const cli = path.resolve(import.meta.dir, "../src/cm.ts");
+      const result = Bun.spawnSync([process.execPath, cli, "diary", session, "--raw", "--workspace", path.relative(caller, selected), "--json"], {
+        cwd: caller, env: process.env, stdout: "pipe", stderr: "pipe",
+      });
+      expect(result.exitCode).toBe(0);
+      const payload = JSON.parse(result.stdout.toString());
+      expect(payload.success).toBe(true);
+      expect(payload.data.diary.workspace).toBe(source);
+      for (const marker of privateMarkers) expect(JSON.stringify(payload.data.diary)).not.toContain(marker);
+    });
+  });
+});
 
 describe("E2E: CLI diary command", () => {
   it("writes diary from raw session and returns JSON with savedTo", async () => {

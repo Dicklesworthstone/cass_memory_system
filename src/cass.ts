@@ -1282,8 +1282,8 @@ export interface DiscoveredSession {
  */
 export type DiscoveryEligibility = "new" | "grown" | "retry" | "skip";
 
-/** Bytes read from a transcript's head when looking for its working directory. */
-const WORKSPACE_SNIFF_BYTES = 64 * 1024;
+/** Bytes read from a transcript's head when looking for source metadata. */
+const SESSION_METADATA_BYTES = 64 * 1024;
 
 /**
  * Close a truncated root object/array immediately after its last complete
@@ -1315,46 +1315,76 @@ function completeJsonPrefix(partial: string): string | undefined {
   return lastComma >= 0 ? head.slice(0, lastComma) + close : undefined;
 }
 
-/** Read bounded provenance from the original file when an export omits its working directory. */
-export function readSessionWorkspace(sessionPath: string): string | undefined {
+export interface SessionMetadata {
+  agent?: string;
+  workspace?: string;
+}
+
+/** Read bounded provenance from the original file when an export omits metadata. */
+export function readSessionMetadata(sessionPath: string): SessionMetadata {
   try {
     const fd = fsSync.openSync(expandPath(sessionPath), fsSync.constants.O_RDONLY | fsSync.constants.O_NONBLOCK);
     let head: string;
     let truncated: boolean;
     try {
       const stat = fsSync.fstatSync(fd);
-      if (!stat.isFile()) return undefined;
-      const buf = Buffer.alloc(WORKSPACE_SNIFF_BYTES);
+      if (!stat.isFile()) return {};
+      const buf = Buffer.alloc(SESSION_METADATA_BYTES);
       const n = fsSync.readSync(fd, buf, 0, buf.length, 0);
       head = buf.subarray(0, n).toString("utf-8");
       truncated = n < stat.size;
     } finally {
       fsSync.closeSync(fd);
     }
+    let records: unknown[];
     if (path.extname(sessionPath).toLowerCase() === ".json") {
       // A JSON file may keep the cwd on its envelope, ahead of a large
       // messages array. Metadata beyond the bounded prefix remains unknown.
       const json = truncated ? completeJsonPrefix(head) : head;
-      if (!json) return undefined;
+      if (!json) return {};
       const parsed: unknown = JSON.parse(json);
-      if (Array.isArray(parsed)) return extractSessionWorkspace(parsed);
       const messages = (parsed as { messages?: unknown } | null)?.messages;
-      return extractSessionWorkspace([parsed]) ?? (Array.isArray(messages) ? extractSessionWorkspace(messages) : undefined);
+      records = Array.isArray(parsed) ? parsed : [parsed, ...(Array.isArray(messages) ? messages : [])];
+    } else {
+      records = head
+        .split("\n")
+        .map((line) => {
+          try {
+            return JSON.parse(line);
+          } catch {
+            return null;
+          }
+        })
+        .filter(Boolean);
     }
-    const records = head
-      .split("\n")
-      .map((line) => {
-        try {
-          return JSON.parse(line);
-        } catch {
-          return null;
-        }
-      })
-      .filter(Boolean);
-    return extractSessionWorkspace(records);
+    const workspace = extractSessionWorkspace(records);
+    const agent = extractSessionAgent(records);
+    return { ...(workspace ? { workspace } : {}), ...(agent ? { agent } : {}) };
   } catch {
-    return undefined;
+    return {};
   }
+}
+
+/** A workspace query uses the same bounded source metadata as diary generation. */
+export function readSessionWorkspace(sessionPath: string): string | undefined {
+  return readSessionMetadata(sessionPath).workspace;
+}
+
+/** Recognize structural metadata only; transcript prose cannot establish agent identity. */
+function extractSessionAgent(records: unknown[]): string | undefined {
+  for (const record of records.slice(0, 500)) {
+    if (!record || typeof record !== "object") continue;
+    const r = record as Record<string, any>;
+    for (const candidate of [r.agent, r.meta?.agent, r.type === "session_meta" ? r.payload?.agent : undefined]) {
+      if (typeof candidate !== "string") continue;
+      const agent = canonicalAgentName(candidate);
+      if (agent && !["unknown", "user", "assistant", "system", "tool"].includes(agent)) return agent;
+    }
+    if (r.type === "session_meta" && r.payload && typeof r.payload === "object") return "codex";
+    if ((r.type === "user" || r.type === "assistant") && typeof r.sessionId === "string"
+      && typeof r.cwd === "string" && r.message?.role === r.type) return "claude";
+  }
+  return undefined;
 }
 
 /** A project folder slug loses path separators and punctuation. Only recorded directories establish membership. */
