@@ -11,7 +11,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { withLock } from "./lock.js";
-import { atomicWrite, expandPath, resolveGlobalDir, warn } from "./utils.js";
+import { atomicWrite, expandPath, fileExists, resolveGlobalDir, warn } from "./utils.js";
 
 // Schema version for future migrations
 const STATE_VERSION = 1;
@@ -25,7 +25,7 @@ const ProcessedSessionSchema = z.object({
   rulesExtracted: z.number().int().min(0),
   ruleIds: z.array(z.string()).optional(), // IDs already credited on top of any historical count
   skipped: z.boolean().optional(), // True if marked done without extracting rules
-});
+}).passthrough();
 
 export type ProcessedSession = z.infer<typeof ProcessedSessionSchema>;
 
@@ -40,8 +40,8 @@ const OnboardStateSchema = z.object({
   stats: z.object({
     totalSessionsProcessed: z.number().int().min(0),
     totalRulesExtracted: z.number().int().min(0),
-  }),
-});
+  }).passthrough(),
+}).passthrough();
 
 export type OnboardState = z.infer<typeof OnboardStateSchema>;
 
@@ -77,36 +77,44 @@ export function getStatePath(): string {
 
 /**
  * Load onboarding state from disk.
- * Returns empty state if file doesn't exist or is invalid.
+ * Only an absent file starts fresh. An unreadable or unsupported history must
+ * not make completed sessions eligible again or be overwritten by the next mark.
  */
 export async function loadOnboardState(): Promise<OnboardState> {
   const statePath = getStatePath();
-
+  let raw: string;
   try {
-    const raw = await fs.readFile(statePath, "utf-8");
-    const parsed = JSON.parse(raw);
-
-    const result = OnboardStateSchema.safeParse(parsed);
-    if (!result.success) {
-      warn(`[onboard] Invalid state file; starting fresh (${statePath})`);
-      return createEmptyState();
-    }
-
-    // Check version for future migrations
-    if (result.data.version !== STATE_VERSION) {
-      warn(
-        `[onboard] State version mismatch (${result.data.version} vs ${STATE_VERSION}); starting fresh`,
-      );
-      return createEmptyState();
-    }
-
-    return result.data;
+    raw = await fs.readFile(statePath, "utf-8");
   } catch (err: any) {
-    if (err?.code !== "ENOENT") {
-      warn(`[onboard] Failed to load state (${statePath}): ${err.message}`);
+    // ENOENT can also mean a dangling symlink. Only confirmed absence permits
+    // initialization; every other read failure must preserve the history.
+    if (err?.code === "ENOENT" && !(await fileExists(statePath))) {
+      return createEmptyState();
     }
-    return createEmptyState();
+    throw new Error(`Unable to read onboarding state at ${statePath}: ${err?.message || String(err)}`, { cause: err });
   }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Invalid onboarding state JSON at ${statePath}. Repair the existing history before continuing.`, { cause: err });
+  }
+  return validateOnboardState(parsed, statePath);
+}
+
+function validateOnboardState(value: unknown, statePath: string): OnboardState {
+  const result = OnboardStateSchema.safeParse(value);
+  if (!result.success) {
+    throw new Error(`Invalid onboarding state at ${statePath}. Repair the existing history before continuing.`, { cause: result.error });
+  }
+  if (result.data.version !== STATE_VERSION) {
+    throw new Error(
+      `Unsupported onboarding state version ${result.data.version} at ${statePath} (expected ${STATE_VERSION}). `
+      + "Use a compatible cass-memory version or migrate the existing history before continuing.",
+    );
+  }
+  return result.data;
 }
 
 /**
@@ -115,17 +123,22 @@ export async function loadOnboardState(): Promise<OnboardState> {
 export async function saveOnboardState(state: OnboardState): Promise<void> {
   const statePath = getStatePath();
 
-  // Update lastUpdatedAt
-  state.lastUpdatedAt = new Date().toISOString();
-
-  // Recompute stats from processedSessions for consistency
-  state.stats = {
-    totalSessionsProcessed: state.processedSessions.length,
-    totalRulesExtracted: state.processedSessions.reduce((sum, s) => sum + s.rulesExtracted, 0),
-  };
+  // Validate before replacing durable progress. Publish the timestamp and
+  // recomputed counters to the caller only after the write succeeds.
+  const next = validateOnboardState({
+    ...state,
+    lastUpdatedAt: new Date().toISOString(),
+    stats: {
+      ...state.stats,
+      totalSessionsProcessed: state.processedSessions.length,
+      totalRulesExtracted: state.processedSessions.reduce((sum, s) => sum + s.rulesExtracted, 0),
+    },
+  }, statePath);
 
   try {
-    await atomicWrite(statePath, JSON.stringify(state, null, 2));
+    await atomicWrite(statePath, JSON.stringify(next, null, 2));
+    state.lastUpdatedAt = next.lastUpdatedAt;
+    state.stats = next.stats;
   } catch (err: any) {
     warn(`[onboard] Failed to save state (${statePath}): ${err.message}`);
     throw err;

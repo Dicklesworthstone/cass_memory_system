@@ -11,8 +11,8 @@
  * - getOnboardProgress() returns summary
  * - filterUnprocessedSessions() filters correctly
  */
-import { describe, expect, test } from "bun:test";
-import { readFile, writeFile } from "node:fs/promises";
+import { describe, expect, spyOn, test } from "bun:test";
+import fs, { lstat, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   createEmptyState,
@@ -91,19 +91,30 @@ describe("onboard-state - Unit Tests", () => {
       });
     });
 
-    test("returns empty state when file is invalid JSON", async () => {
+    test("rejects malformed JSON without replacing the existing history", async () => {
       await withTempCassHome(async (env) => {
         const statePath = path.join(env.cassMemoryDir, "onboarding-state.json");
-        await writeFile(statePath, "{ invalid json");
+        const raw = '{"version":1,"processedSessions":[{"path":"/sessions/learned.jsonl","rulesExtracted":7}]';
+        await writeFile(statePath, raw);
 
-        const state = await loadOnboardState();
-
-        expect(state.version).toBe(1);
-        expect(state.processedSessions).toEqual([]);
+        await expect(loadOnboardState()).rejects.toThrow("Invalid onboarding state JSON");
+        await expect(markSessionProcessed("/sessions/new.jsonl", ["b-new"])).rejects.toThrow("Invalid onboarding state JSON");
+        expect(await readFile(statePath, "utf-8")).toBe(raw);
       });
     });
 
-    test("returns empty state when schema validation fails", async () => {
+    test("does not treat an existing empty file as a missing history", async () => {
+      await withTempCassHome(async (env) => {
+        const statePath = path.join(env.cassMemoryDir, "onboarding-state.json");
+        await writeFile(statePath, "");
+
+        await expect(markSessionProcessed("/sessions/new.jsonl", 1)).rejects.toThrow("Invalid onboarding state JSON");
+        await expect(getOnboardProgress()).rejects.toThrow("Invalid onboarding state JSON");
+        expect(await readFile(statePath, "utf-8")).toBe("");
+      });
+    });
+
+    test("rejects schema-invalid history before marking another session", async () => {
       await withTempCassHome(async (env) => {
         const invalidState = {
           version: 1,
@@ -113,29 +124,64 @@ describe("onboard-state - Unit Tests", () => {
         const statePath = path.join(env.cassMemoryDir, "onboarding-state.json");
         await writeFile(statePath, JSON.stringify(invalidState));
 
-        const state = await loadOnboardState();
-
-        expect(state.processedSessions).toEqual([]);
+        await expect(loadOnboardState()).rejects.toThrow("Invalid onboarding state");
+        await expect(markSessionProcessed("/sessions/new.jsonl", 1)).rejects.toThrow("Invalid onboarding state");
+        expect(await readFile(statePath, "utf-8")).toBe(JSON.stringify(invalidState));
       });
     });
 
-    test("returns empty state when version mismatches", async () => {
+    test("preserves progress written by an unsupported version", async () => {
       await withTempCassHome(async (env) => {
         const futureState: OnboardState = {
           version: 999, // Future version
           startedAt: "2025-01-01T00:00:00Z",
           lastUpdatedAt: "2025-01-02T00:00:00Z",
-          processedSessions: [],
-          stats: { totalSessionsProcessed: 0, totalRulesExtracted: 0 },
+          processedSessions: [{
+            path: "/sessions/learned.jsonl", processedAt: "2025-01-01T00:00:00Z",
+            rulesExtracted: 2, ruleIds: ["b-first", "b-second"],
+          }],
+          stats: { totalSessionsProcessed: 1, totalRulesExtracted: 2 },
         };
 
         const statePath = path.join(env.cassMemoryDir, "onboarding-state.json");
         await writeFile(statePath, JSON.stringify(futureState));
 
-        const state = await loadOnboardState();
+        await expect(loadOnboardState()).rejects.toThrow("Unsupported onboarding state version 999");
+        await expect(markSessionProcessed("/sessions/new.jsonl", 1)).rejects.toThrow("Unsupported onboarding state version 999");
+        expect(await readFile(statePath, "utf-8")).toBe(JSON.stringify(futureState));
+      });
+    });
 
-        // Should start fresh due to version mismatch
-        expect(state.version).toBe(1);
+    test("propagates a transient read failure without overwriting durable receipts", async () => {
+      await withTempCassHome(async (env) => {
+        await markSessionProcessed("/sessions/learned.jsonl", ["b-first", "b-second"]);
+        const statePath = path.join(env.cassMemoryDir, "onboarding-state.json");
+        const before = await readFile(statePath, "utf-8");
+        const readFailure = Object.assign(new Error("simulated storage read failure"), { code: "EIO" });
+        // Inject only the failed read; locking, persistence and retry use the
+        // real filesystem, including the previously committed receipts.
+        const read = spyOn(fs, "readFile").mockRejectedValueOnce(readFailure);
+        try {
+          await expect(markSessionProcessed("/sessions/new.jsonl", ["b-third"])).rejects.toThrow("Unable to read onboarding state");
+        } finally {
+          read.mockRestore();
+        }
+        expect(await readFile(statePath, "utf-8")).toBe(before);
+
+        const state = await markSessionProcessed("/sessions/new.jsonl", ["b-third"]);
+        expect(state.processedSessions).toHaveLength(2);
+        expect(state.stats.totalRulesExtracted).toBe(3);
+        expect(state.processedSessions[0].ruleIds).toEqual(["b-first", "b-second"]);
+      });
+    });
+
+    test.skipIf(process.platform === "win32")("does not overwrite a dangling history symlink", async () => {
+      await withTempCassHome(async (env) => {
+        const statePath = path.join(env.cassMemoryDir, "onboarding-state.json");
+        await symlink(path.join(env.cassMemoryDir, "missing-history.json"), statePath);
+
+        await expect(markSessionProcessed("/sessions/new.jsonl", 1)).rejects.toThrow();
+        expect((await lstat(statePath)).isSymbolicLink()).toBe(true);
       });
     });
   });
@@ -196,6 +242,20 @@ describe("onboard-state - Unit Tests", () => {
         expect(saved.lastUpdatedAt).not.toBe(originalTime);
       });
     });
+
+    test("rejects invalid replacement state before changing the saved history", async () => {
+      await withTempCassHome(async (env) => {
+        const state = await markSessionProcessed("/sessions/learned.jsonl", ["b-first"]);
+        const statePath = path.join(env.cassMemoryDir, "onboarding-state.json");
+        const before = await readFile(statePath, "utf-8");
+        const timestamp = state.lastUpdatedAt;
+        state.processedSessions[0].rulesExtracted = -1;
+
+        await expect(saveOnboardState(state)).rejects.toThrow("Invalid onboarding state");
+        expect(await readFile(statePath, "utf-8")).toBe(before);
+        expect(state.lastUpdatedAt).toBe(timestamp);
+      });
+    });
   });
 
   describe("isSessionProcessed", () => {
@@ -236,6 +296,27 @@ describe("onboard-state - Unit Tests", () => {
   });
 
   describe("markSessionProcessed", () => {
+    test("retains same-version extension metadata while recording new progress", async () => {
+      await withTempCassHome(async (env) => {
+        const state = createEmptyState();
+        state.producer = { version: "future-compatible" };
+        state.stats.importedSessions = 1;
+        state.processedSessions = [{
+          path: "/sessions/learned.jsonl", processedAt: new Date().toISOString(),
+          rulesExtracted: 1, ruleIds: ["b-first"], source: { agent: "codex" },
+        }];
+        const statePath = path.join(env.cassMemoryDir, "onboarding-state.json");
+        await writeFile(statePath, JSON.stringify(state));
+
+        await markSessionProcessed("/sessions/learned.jsonl", ["b-first", "b-second"]);
+        const saved = JSON.parse(await readFile(statePath, "utf-8"));
+        expect(saved.producer).toEqual(state.producer);
+        expect(saved.stats).toEqual({ totalSessionsProcessed: 1, totalRulesExtracted: 2, importedSessions: 1 });
+        expect(saved.processedSessions[0].source).toEqual({ agent: "codex" });
+        expect(saved.processedSessions[0].ruleIds).toEqual(["b-first", "b-second"]);
+      });
+    });
+
     test("preserves counts from older entries while crediting concurrent new extractions once", async () => {
       await withTempCassHome(async () => {
         const session = "/sessions/example.jsonl";
