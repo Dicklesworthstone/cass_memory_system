@@ -8,6 +8,7 @@ import {
   type OutcomeStatus,
   prepareOutcome,
   persistOutcomeRecord,
+  recordOutcome,
   replayOutcomeLog,
   type Sentiment,
   scoreImplicitFeedback,
@@ -32,6 +33,7 @@ import { normalizeWorkspacePath } from "../workspace.js";
 export { detectSentiment, scoreImplicitFeedback } from "../outcome.js";
 
 export async function outcomeCommand(flags: {
+  requestId?: string;
   session?: string;
   status?: string;
   rules?: string;
@@ -207,7 +209,9 @@ export async function outcomeCommand(flags: {
   const config = await loadConfig({}, { cwd: workspace });
   let prepared: OutcomeRecord;
   try {
-    prepared = await prepareOutcome(input, config);
+    prepared = flags.requestId === undefined
+      ? await prepareOutcome(input, config)
+      : await recordOutcome(input, config, flags.requestId);
   } catch (err) {
     reportError(err instanceof Error ? err : String(err), {
       code: ErrorCode.VALIDATION_FAILED, json: flags.json, command, startedAtMs,
@@ -223,7 +227,8 @@ export async function outcomeCommand(flags: {
     if (flags.json) {
       printJsonResult(
         command,
-        { feedbackRecorded: false, rulesProvided: prepared.rulesUsed ?? [] },
+        { feedbackRecorded: false, rulesProvided: prepared.rulesUsed ?? [],
+          ...(flags.requestId !== undefined ? { outcomeId: prepared.id } : {}) },
         {
           effect: false,
           reason,
@@ -237,9 +242,9 @@ export async function outcomeCommand(flags: {
   }
 
   // 3. Record (Log)
-  let recordedOutcome: OutcomeRecord;
+  let recordedOutcome = prepared;
   try {
-    recordedOutcome = await persistOutcomeRecord(prepared, config);
+    if (flags.requestId === undefined) recordedOutcome = await persistOutcomeRecord(prepared, config);
   } catch (err) {
     reportError(err instanceof Error ? err : String(err), {
       code: ErrorCode.FILE_WRITE_FAILED,
@@ -260,6 +265,7 @@ export async function outcomeCommand(flags: {
       command,
       {
         applied: result.applied,
+        outcomeId: recordedOutcome.id,
         missing: result.missing,
         type: scored.type,
         weight: scored.decayedValue,

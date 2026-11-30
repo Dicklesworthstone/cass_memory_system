@@ -376,6 +376,15 @@ replaying the log from another directory cannot redirect feedback. Replaying an
 event applies it at most once per rule. An ID that was unknown when recorded does
 not later credit an unrelated rule created with that ID.
 
+For automated submissions, pass a stable `--request-id` to `cm outcome` or
+`requestId` to MCP `cm_outcome`. Retry with the same workspace and outcome
+details after a lost response. The retry returns the original event ID and
+uses the original rule owners, even if the checkout has since acquired its
+own playbook. A changed payload or global playbook produces an error.
+Use a new request ID for each independent observation in a session. A keyed
+submission also records an empty briefing so a later retry cannot credit rules
+that appeared after that observation.
+
 After a project or linked worktree gains a local playbook, `outcome-apply`
 can still replay events recorded for that checkout in its previous shared log.
 It fills `--limit` from the current log first, then looks in the main

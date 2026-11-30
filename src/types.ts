@@ -964,6 +964,7 @@ function validateTranscriptEvidence(
 export const OutcomeInputSchema = OutcomeInputObjectSchema.superRefine(validateTranscriptEvidence);
 export const OutcomeRecordSchema = OutcomeInputObjectSchema.extend({
   id: z.string().min(1).optional(),
+  requestDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   recordedAt: z.string().min(1),
   path: z.string().min(1),
   // A workspace ledger can contain work for several configured global books.

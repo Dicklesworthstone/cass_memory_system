@@ -936,6 +936,7 @@ export function createProgram(argv: string[] = process.argv): Command {
     .description("Record implicit feedback from a session outcome for shown rules")
     .argument("<status>", "Outcome status: success|failure|mixed|partial")
     .argument("[rules]", "Comma-separated rule IDs used (omit to use the session's logged briefing)")
+    .option("--request-id <key>", "Reuse this submission ID when retrying after a lost response")
     .option("--session <path>", "Session identifier for provenance and briefing lookup")
     .option("--workspace <path>", "Workspace used to retrieve the rules (defaults to cwd)")
     .option("--duration <seconds>", "Task duration in seconds", toInt)

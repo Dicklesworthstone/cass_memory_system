@@ -372,6 +372,7 @@ const TOOL_DEFS = [
     inputSchema: {
       type: "object",
       properties: {
+        requestId: { type: "string", minLength: 1, maxLength: 256, description: "Stable ID for one submission in this workspace. Reuse it after a lost response to avoid duplicate feedback." },
         sessionId: { type: "string" },
         outcome: { type: "string", description: "success | failure | mixed | partial" },
         rulesUsed: { type: "array", items: { type: "string" } },
@@ -896,6 +897,10 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       if (args.apply !== undefined && typeof args.apply !== "boolean") {
         throw new Error("apply must be a boolean");
       }
+      if (args.rulesUsed !== undefined &&
+        (!Array.isArray(args.rulesUsed) || args.rulesUsed.some((id: unknown) => typeof id !== "string"))) {
+        throw new Error("rulesUsed must be an array of strings");
+      }
       const rulesUsed = Array.isArray(args?.rulesUsed)
         ? args.rulesUsed
             .filter((r: unknown): r is string => typeof r === "string" && r.trim().length > 0)
@@ -921,6 +926,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
           workspace,
         },
         config,
+        args.requestId,
       );
       const recovery = {
         tool: "cm_outcome_apply",

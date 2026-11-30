@@ -796,6 +796,61 @@ describe("E2E: outcome workspace ownership", () => {
 });
 
 describe("E2E: MCP outcome learning and recovery", () => {
+  it("deduplicates concurrent submissions and a CLI retry with the same request ID after a storage transition", async () => {
+    await withOutcomeWorkspaces(async ({ home, globalPlaybook }) => {
+      const workspace = path.join(home, "new-keyed-project");
+      runGit("init", "--quiet", workspace);
+      const args = { workspace, sessionId: "lost-response", requestId: "client event 1",
+        outcome: "success", rulesUsed: [SHARED_OUTCOME_RULE] };
+      const [first, concurrent] = await Promise.all([callOutcomeTool(args), callOutcomeTool(args)]);
+      expect(first.id).toBe(concurrent.id);
+      expect(first.recordedAt).toBe(concurrent.recordedAt);
+      expect([first.feedback.applied, concurrent.feedback.applied].sort()).toEqual([0, 1]);
+
+      const local = path.join(workspace, ".cass", "playbook.yaml");
+      await savePlaybook(createTestPlaybook([createTestBullet({ id: SHARED_OUTCOME_RULE,
+        content: "New local rule must not inherit earlier feedback", scope: "workspace" })]), local);
+      const { result, payload } = runOutcomeCli(workspace, "outcome", "success", SHARED_OUTCOME_RULE,
+        "--session", args.sessionId, "--request-id", args.requestId);
+      expect(result.exitCode).toBe(0);
+      expect(payload.data).toMatchObject({ applied: 0, outcomeId: first.id });
+      expect(await feedbackCount(globalPlaybook)).toBe(1);
+      expect(await feedbackCount(local)).toBe(0);
+      expect((await readFile(first.path, "utf8")).trim().split("\n")).toHaveLength(1);
+      expect(await Bun.file(path.join(workspace, ".cass", "outcomes.jsonl")).exists()).toBe(false);
+
+      const conflict = await serveTest.routeRequest({ jsonrpc: "2.0", id: 2, method: "tools/call",
+        params: { name: "cm_outcome", arguments: { ...args, outcome: "failure" } } });
+      expect("error" in conflict).toBe(true);
+      if ("error" in conflict) expect(conflict.error.message).toContain("different outcome request");
+      const separate = await callOutcomeTool({ ...args, requestId: "client event 2" });
+      expect(separate.id).not.toBe(first.id);
+      expect(await feedbackCount(local)).toBe(1);
+    });
+  });
+
+  it("freezes an empty briefing for a retry and rejects malformed request IDs and rule lists", async () => {
+    await withOutcomeWorkspaces(async ({ requested, requestedPlaybook }) => {
+      const args = { workspace: requested, sessionId: "before-briefing", requestId: "empty-briefing", outcome: "success" };
+      for (const overrides of [{ requestId: "" }, { requestId: 4 }, { rulesUsed: "not an array" }, { rulesUsed: [42] }]) {
+        const response = await serveTest.routeRequest({ jsonrpc: "2.0", id: 2, method: "tools/call",
+          params: { name: "cm_outcome", arguments: { ...args, ...overrides } } });
+        expect("error" in response).toBe(true);
+      }
+      const first = await callOutcomeTool(args);
+      expect(first.feedback.status).toBe("not_applicable");
+      await writeFile(path.join(requested, ".cass", "context-log.jsonl"), JSON.stringify({
+        workspace: requested, session: args.sessionId, ruleIds: [SHARED_OUTCOME_RULE],
+        timestamp: new Date().toISOString(),
+      }) + "\n");
+      const retry = await callOutcomeTool(args);
+      expect(retry.id).toBe(first.id);
+      expect(retry.rulesUsed).toEqual([]);
+      expect(await feedbackCount(requestedPlaybook)).toBe(0);
+      expect((await readFile(first.path, "utf8")).trim().split("\n")).toHaveLength(1);
+    });
+  });
+
   it("recovers an exact event from the earlier global ledger after the checkout acquires a colliding local rule", async () => {
     await withOutcomeWorkspaces(async ({ home, globalPlaybook }) => {
       const workspace = path.join(home, "new-mcp-project");

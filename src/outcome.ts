@@ -102,6 +102,7 @@ export interface OutcomeInput {
 
 export interface OutcomeRecord extends OutcomeInput {
   id?: string;
+  requestDigest?: string;
   recordedAt: string;
   path: string;
   globalPlaybookPath?: string;
@@ -412,8 +413,45 @@ export async function persistOutcomeRecord(record: OutcomeRecord, config: Config
   return cleaned;
 }
 
-export async function recordOutcome(input: OutcomeInput, config: Config): Promise<OutcomeRecord> {
-  return persistOutcomeRecord(await prepareOutcome(input, config), config);
+export async function recordOutcome(input: OutcomeInput, config: Config, requestId?: string): Promise<OutcomeRecord> {
+  if (requestId === undefined) return persistOutcomeRecord(await prepareOutcome(input, config), config);
+  if (typeof requestId !== "string" || !requestId.trim() || requestId.length > 256) {
+    throw new Error("requestId must be a non-empty string of at most 256 characters");
+  }
+
+  const parsed = OutcomeInputSchema.parse(input);
+  const workspace = outcomeWorkspace(parsed.workspace);
+  const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const id = `request-${hash([workspace, requestId])}`;
+  const privacy = getSanitizeConfig(config);
+  const digest = hash({
+    sessionId: parsed.sessionId, outcome: parsed.outcome, workspace,
+    rulesUsed: [...new Set(parsed.rulesUsed ?? [])].sort(),
+    notes: parsed.notes ? sanitize(parsed.notes, privacy) : parsed.notes,
+    task: parsed.task ? sanitize(parsed.task, privacy) : parsed.task,
+    sentiment: parsed.sentiment ?? "neutral",
+    hadRetries: parsed.hadRetries ?? false,
+    durationSec: parsed.durationSec, errorCount: parsed.errorCount ?? 0,
+    autoGraded: parsed.autoGraded ?? false, transcriptEvidence: parsed.transcriptEvidence,
+  });
+  // A checkout can acquire a local playbook between submissions. Serialize
+  // by request across all of its ledgers and reuse the original briefing,
+  // timestamp and owners even if the client's first response was lost.
+  return withLock(path.join(resolveGlobalDir(), id), async () => {
+    const [prior] = await loadOutcomes(config, 1, workspace, undefined, id);
+    if (prior) {
+      if (prior.workspace !== workspace || prior.requestDigest !== digest) {
+        throw new Error("requestId already belongs to a different outcome request");
+      }
+      if (prior.globalPlaybookPath !== canonicalStoragePath(config.playbookPath)) {
+        throw new Error("Outcome request was recorded with a different global playbook; replay using its original owner");
+      }
+      // Reflush an uncertain prior append before acknowledging success.
+      return persistOutcomeRecord(prior, config);
+    }
+    const prepared = await prepareOutcome(parsed, config);
+    return persistOutcomeRecord({ ...prepared, id, requestDigest: digest }, config);
+  });
 }
 
 // Scan from the append end, retaining at most one unfinished record plus a
@@ -487,6 +525,9 @@ export async function loadOutcomes(config: Config, limit = 100, workspace?: stri
       // even under the same session ID.
       if (logPath !== preferredLog &&
         (!parsed.data.workspace || resolveCheckoutRoot(parsed.data.workspace) !== root)) continue;
+      if (parsed.data.requestDigest && normalizeWorkspacePath(parsed.data.path) !== logPath) {
+        throw new Error("Stored outcome request does not belong to this ledger");
+      }
       matches.push(sanitizeOutcome(parsed.data, config));
       if (limit > 0 && matches.length >= limit) return matches.reverse();
     }
