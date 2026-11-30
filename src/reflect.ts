@@ -431,6 +431,7 @@ export async function reflectOnSession(
   playbook: Playbook,
   config: Config,
   io?: LLMIO,
+  sessionContent?: string,
 ): Promise<ReflectionResult> {
   log(`Reflecting on diary ${diary.id}...`);
 
@@ -513,6 +514,7 @@ export async function reflectOnSession(
         config,
         io,
         proposedRuleTexts(allDeltas),
+        sessionContent,
       );
 
       // `output.deltas` are strict-mode LLM deltas (see issue #44) — null

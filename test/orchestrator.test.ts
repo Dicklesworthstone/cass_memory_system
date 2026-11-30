@@ -453,6 +453,45 @@ describe("orchestrateReflection after legacy playbook repair (#99)", () => {
 });
 
 describe("orchestrateReflection (unit)", () => {
+  test("persists a source-grounded lesson when the diary omitted its concrete command", async () => {
+    await withIsolatedHome(async env => {
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+      const sessionPath = path.join(env.home, "sessions", "source-evidence.jsonl");
+      const command = "psql --single-transaction -v ON_ERROR_STOP=1 -f migration.sql";
+      const learned = `Run migrations with ${command} to stop and roll back on a failed statement.`;
+      writeJsonlSession(sessionPath, [
+        { role: "user", content: "Repair the interrupted database migration while preserving the existing data." },
+        { role: "assistant", content: `The original migration failed midway. ${command} prevented partial changes on retry.` },
+      ]);
+      const config = createTestConfig({
+        playbookPath: env.playbookPath, diaryDir: env.diaryDir, cassPath: "/__missing__/cass",
+        validationEnabled: false, semanticSearchEnabled: false, maxReflectorIterations: 1,
+      });
+      await withEnv({ CASS_MEMORY_LLM: "none" }, async () => {
+        await withLlmShim({ reflector: (prompt: string) => {
+          const diary = prompt.split("<session_diary>\n")[1]!.split("\n</session_diary>")[0]!;
+          const evidence = prompt.split("<session_evidence>\n")[1]!.split("\n</session_evidence>")[0]!;
+          expect(diary).not.toContain(command);
+          expect(evidence).toContain(command);
+          expect(evidence).toContain("The original migration failed midway");
+          return { deltas: [{ type: "add", bullet: { content: learned, category: "database" } }] };
+        } }, async io => {
+          const result = await orchestrateReflection(config, { session: sessionPath, io });
+          expect(result.errors).toEqual([]);
+          expect(result.sessionsProcessed).toBe(1);
+          expect(result.deltasGenerated).toBe(1);
+        });
+      });
+      const saved = readPlaybook(env.playbookPath);
+      expect(saved.bullets).toHaveLength(1);
+      expect(saved.bullets[0].content).toBe(learned);
+      expect(saved.bullets[0].sourceSessions).toEqual([sessionPath]);
+      const ledger = new ProcessedLog(expandPath(getProcessedLogPath()));
+      await ledger.load();
+      expect(ledger.get(sessionPath)?.recordCount).toBe(2);
+    });
+  });
+
   test("processes a single session and persists add delta to global playbook", async () => {
     await withIsolatedHome(async (env) => {
       writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])), "utf-8");
@@ -2048,6 +2087,11 @@ describe("orchestrateReflection incremental sessions (#85)", () => {
             expect(feedbackDeltas(second.dryRunDeltas)).toEqual(["harmful:b-new1"]);
             expect(prompts.length).toBeGreaterThan(0);
             expect(prompts.join("\n")).not.toContain("OLDTURN");
+            const evidence = prompts[0]!.split("<session_evidence>\n")[1]!.split("\n</session_evidence>")[0]!;
+            expect(evidence).toContain("NEWTURN");
+            expect(evidence).toContain("records 3-4 only");
+            expect(evidence).toContain("// [cass: harmful b-new1]");
+            expect(evidence).not.toContain("b-old1");
 
             // Committed for real, the watermark advances to the new end.
             const committed = await orchestrateReflection(config, { session: sessionPath, io });
@@ -2109,11 +2153,16 @@ describe("orchestrateReflection incremental sessions (#85)", () => {
         cassPath: "/__missing__/cass",
         validationEnabled: false,
       });
+      const prompts: string[] = [];
       await withEnv({ CASS_MEMORY_LLM: "none" }, async () => {
         await withLlmShim(
-          { reflector: { deltas: [{ type: "helpful", bulletId: "b-fromreflector" }] } },
+          { reflector: (prompt: string) => {
+            prompts.push(prompt);
+            return { deltas: [{ type: "helpful", bulletId: "b-fromreflector" }] };
+          } },
           async (io) => {
             await orchestrateReflection(config, { session: sessionPath, io });
+            prompts.length = 0;
             const forced = await orchestrateReflection(config, {
               session: sessionPath,
               io,
@@ -2123,6 +2172,11 @@ describe("orchestrateReflection incremental sessions (#85)", () => {
             expect(forced.sessionsProcessed).toBe(1);
             // Neither the old inline feedback nor reflector feedback is re-counted.
             expect(feedbackDeltas(forced.dryRunDeltas)).toEqual([]);
+            expect(prompts.length).toBeGreaterThan(0);
+            const evidence = prompts[0]!.split("<session_evidence>\n")[1]!.split("\n</session_evidence>")[0]!;
+            expect(evidence).toContain("OLDTURN");
+            expect(evidence).toContain("// [cass: helpful b-old1]");
+            expect(evidence).not.toContain("Continuation of a session reflected earlier");
           },
         );
       });
@@ -3112,7 +3166,8 @@ describe("orchestrateReflection session workspace ownership", () => {
         "Consolidate the archive verification instructions for this project.");
       const third = f.session("03-beta", f.beta, "Update the integration test command separately.");
       f.discover([{ path: first }, { path: second }, { path: third }]);
-      const revised = "Verify every archive signature before promoting release artifacts.";
+      // Preserve the evidenced publication gate while clarifying what to verify.
+      const revised = "Verify every archive signature before publishing.";
       const result = await f.run(prompt => {
         if (prompt.includes("ALPHA_ONLY")) return { deltas: [
           { type: "replace", bulletId: shared.id, newContent: revised },

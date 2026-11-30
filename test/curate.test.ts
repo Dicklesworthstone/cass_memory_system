@@ -564,6 +564,46 @@ describe("curatePlaybook", () => {
       }));
     });
 
+    it("allows clarifying evidenced advice without changing its publication gate", () => {
+      const event = createFeedbackEvent("helpful");
+      const bullet = createTestBullet({
+        content: "Verify release archives before publishing.",
+        state: "active", helpfulCount: 1, feedbackEvents: [event],
+      });
+      const clarified = "Verify every archive signature before publishing.";
+      const result = curatePlaybook(createTestPlaybook([bullet]), [
+        { type: "replace", bulletId: bullet.id, newContent: clarified },
+      ], config);
+
+      expect(result.applied).toBe(1);
+      expect(bullet.content).toBe(clarified);
+      expect(bullet.helpfulCount).toBe(1);
+      expect(bullet.feedbackEvents).toEqual([event]);
+    });
+
+    it.each([
+      ["changed", "Verify every archive signature before promoting release artifacts."],
+      ["removed", "Verify release archives."],
+      ["reversed", "Verify release archives after publishing."],
+    ])("retains evidenced advice when its publication gate is %s", (_, replacement) => {
+      const event = createFeedbackEvent("helpful");
+      const original = "Verify release archives before publishing.";
+      const bullet = createTestBullet({
+        content: original, state: "active", helpfulCount: 1, feedbackEvents: [event],
+      });
+      const result = curatePlaybook(createTestPlaybook([bullet]), [
+        { type: "replace", bulletId: bullet.id, newContent: replacement },
+      ], config);
+
+      expect(result.applied).toBe(0);
+      expect(bullet.content).toBe(original);
+      expect(bullet.helpfulCount).toBe(1);
+      expect(bullet.feedbackEvents).toEqual([event]);
+      expect(result.decisionLog).toContainEqual(expect.objectContaining({
+        bulletId: bullet.id, action: "rejected", reason: expect.stringContaining("separate rule"),
+      }));
+    });
+
     it("keeps later feedback in the batch attached to the instruction that earned it", () => {
       const bullet = createTestBullet({ content: "Never commit generated lockfiles" });
       const result = curatePlaybook(createTestPlaybook([bullet]), [

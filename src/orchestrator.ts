@@ -863,7 +863,12 @@ export async function orchestrateReflection(
         });
 
         sourceAgentsBySession.set(sessionPath, diary.agent);
-        const reflectResult = await reflectOnSession(diary, context.snapshot, sessionConfig, options.io);
+        // Preserve original details that diary summarization can omit. The
+        // reflector receives exactly this session's sanitized segment: a
+        // continuation must never reintroduce previously reflected turns.
+        const reflectResult = await reflectOnSession(
+          diary, context.snapshot, sessionConfig, options.io, sliceNote + content,
+        );
         proposedDeltas = reflectResult.deltas;
         if (reflectResult.failure !== undefined) {
           // A later pass can fail after earlier passes produced useful
