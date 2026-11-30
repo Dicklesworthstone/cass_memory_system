@@ -27,8 +27,8 @@ import {
 } from "./outcome.js";
 import {
   findBullet,
+  getActiveBullets,
   loadMergedPlaybookWithSources,
-  loadPlaybook,
   mergePlaybooks,
   recordReflectionRun,
   resolveRepoPlaybookPath,
@@ -356,12 +356,12 @@ export async function orchestrateReflection(
         // a final-component symlink while reflection is generating its deltas.
         const repoPath = resolved ? path.resolve(expandPath(resolved)) : null;
         const repoExists = !!repoPath && await fileExists(repoPath);
-        const loaded = owner
-          ? await loadMergedPlaybookWithSources(scopedConfig, { cwd: owner })
-          : { playbook: await loadPlaybook(globalPath), repoBulletIds: new Set<string>() };
+        const loaded = await loadMergedPlaybookWithSources(scopedConfig, { cwd: owner, globalOnly: !owner });
         const snapshot = {
           ...loaded.playbook,
-          bullets: loaded.playbook.bullets.filter(bullet =>
+          // Transcript citations and model edits may target only rules that
+          // were eligible for this session, including its block decisions.
+          bullets: getActiveBullets(loaded.playbook).filter(bullet =>
             appliesInContext(bullet, owner, loaded.repoBulletIds.has(bullet.id))),
         };
         return {

@@ -3303,6 +3303,41 @@ describe("orchestrateReflection session workspace ownership", () => {
     });
   });
 
+  test.each([false, true])("reflection excludes forgotten and retired rules from prompts and edit ownership (known project: %s)", async known => {
+    await withWorkspaceReflection(async f => {
+      const blocked = createBullet({ id: "b-bbb911", content: "Trust the legacy release artifacts without verification." });
+      const retired = createBullet({ id: "b-bbb922", content: "Use the obsolete deployment harness.", state: "retired" });
+      const healthy = createBullet({ id: "b-bbb933", content: "Verify release signatures before publication." });
+      writeFileSync(f.env.playbookPath, yaml.stringify(createTestPlaybook([blocked, retired, healthy])));
+      const block = (bullet: PlaybookBullet) => JSON.stringify({
+        id: bullet.id, content: bullet.content, reason: "obsolete", forgottenAt: now(),
+      });
+      // A block is authoritative even before (or without) a matching YAML retirement.
+      writeFileSync(path.join(path.dirname(f.env.playbookPath), "blocked.log"), block(blocked));
+      writeFileSync(path.join(path.dirname(f.alphaPath), "blocked.log"), block(healthy));
+      const session = f.session("blocked-snapshot", known ? f.beta : undefined,
+        "// [cass: helpful b-bbb911] - archived session still cites an old rule.");
+      f.discover([{ path: session, workspace: known ? f.beta : undefined }]);
+      const prompts: string[] = [];
+      const result = await f.run(prompt => {
+        prompts.push(prompt);
+        return { deltas: [
+          { type: "replace", bulletId: blocked.id, newContent: "Republish previously forgotten guidance." },
+          { type: "helpful", bulletId: retired.id },
+          { type: "helpful", bulletId: healthy.id },
+        ] };
+      });
+      expect(result.errors).toEqual([]);
+      expect(prompts.join("\n")).toContain(healthy.content);
+      expect(prompts.join("\n")).not.toContain(blocked.content);
+      expect(prompts.join("\n")).not.toContain(retired.content);
+      const rules = readPlaybook(f.env.playbookPath).bullets;
+      expect(rules.find(b => b.id === blocked.id)).toMatchObject({ content: blocked.content, helpfulCount: 0 });
+      expect(rules.find(b => b.id === retired.id)).toMatchObject({ helpfulCount: 0, state: "retired" });
+      expect(rules.find(b => b.id === healthy.id)).toMatchObject({ helpfulCount: 1 });
+    });
+  });
+
   test("an automatic workspace filter excludes an ambiguous sibling slug before extraction or feedback", async () => {
     await withWorkspaceReflection(async f => {
       // A sibling's slug looks just like a subdirectory of the requested project.

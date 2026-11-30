@@ -1281,16 +1281,17 @@ export async function resolveRepoPlaybookPath(
 /**
  * Load the global playbook merged with the repo playbook of the git checkout
  * containing `options.cwd` (default: the process cwd), and report which
- * bullets came from the repo playbook.
+ * bullets came from the repo playbook. Pass globalOnly when there is no
+ * trusted session workspace: global block decisions still apply.
  */
 export async function loadMergedPlaybookWithSources(
   config: Config,
-  options: { cwd?: string } = {},
+  options: { cwd?: string; globalOnly?: boolean } = {},
 ): Promise<MergedPlaybookWithSources> {
   const globalPlaybook = await loadPlaybook(config.playbookPath);
 
   let repoPlaybook: Playbook | null = null;
-  const repoPath = await resolveRepoPlaybookPath(options);
+  const repoPath = options.globalOnly ? null : await resolveRepoPlaybookPath(options);
   const repoDir = repoPath ? path.dirname(repoPath) : null;
 
   if (repoPath && (await fileExists(repoPath))) {
