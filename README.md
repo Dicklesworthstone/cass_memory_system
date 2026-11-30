@@ -376,6 +376,12 @@ replaying the log from another directory cannot redirect feedback. Replaying an
 event applies it at most once per rule. An ID that was unknown when recorded does
 not later credit an unrelated rule created with that ID.
 
+After a project or linked worktree gains a local playbook, `outcome-apply`
+can still replay events recorded for that checkout in its previous shared log.
+It fills `--limit` from the current log first, then looks in the main
+worktree and global logs for records carrying the checkout's workspace.
+Use `--session` to recover a specific session even behind newer events.
+
 Omitting the rule list requires `--session`. The CLI uses the latest logged
 briefing for that session and checkout. These inferred citations use the
 automatic grading policy, including its guard against assigning a failure to

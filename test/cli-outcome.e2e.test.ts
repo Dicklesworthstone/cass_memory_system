@@ -465,18 +465,54 @@ describe("E2E: outcome workspace ownership", () => {
         sessionId: "linked-session", outcome: "success", rulesUsed: [SHARED_OUTCOME_RULE], workspace: linked,
       });
       expect(record.path).toBe(path.join(requested, ".cass", "outcomes.jsonl"));
-      const { result, payload } = runOutcomeCli(launch, "outcome-apply", "--workspace", linked);
-      expect(result.exitCode).toBe(0);
-      expect(payload.data.applied).toBe(1);
-      expect(await feedbackCount(requestedPlaybook)).toBe(1);
+      // Same session ID, but this record belongs only to the main checkout.
+      await callOutcomeTool({
+        sessionId: "linked-session", outcome: "failure", rulesUsed: [SHARED_OUTCOME_RULE], workspace: requested,
+      });
       const linkedPlaybook = path.join(linked, ".cass", "playbook.yaml");
       await savePlaybook(createTestPlaybook([createTestBullet({
         id: SHARED_OUTCOME_RULE, content: "Run independent linked checkout checks", scope: "workspace",
       })]), linkedPlaybook);
-      expect((await applyOutcomeFeedback(record, await loadConfig())).applied).toBe(0);
+      const { result, payload } = runOutcomeCli(launch, "outcome-apply", "--workspace", linked);
+      expect(result.exitCode).toBe(0);
+      expect(payload.data).toMatchObject({ applied: 1, totalOutcomes: 1 });
+      expect(await feedbackCount(requestedPlaybook)).toBe(1);
+      expect(runOutcomeCli(launch, "outcome-apply", "--workspace", linked).payload.data.applied).toBe(0);
       expect(await feedbackCount(linkedPlaybook)).toBe(0);
       expect(await feedbackCount(launchPlaybook)).toBe(0);
       expect(await feedbackCount(globalPlaybook)).toBe(0);
+    });
+  });
+
+  it("replays a pre-initialization global event after a project adds a colliding rule", async () => {
+    await withOutcomeWorkspaces(async ({ home, launch, globalPlaybook }) => {
+      const project = path.join(home, "new-project");
+      runGit("init", "--quiet", project);
+      const unrelated = path.join(home, "unrelated");
+      await mkdir(unrelated);
+      const sessionId = "bootstrap-session";
+      const rulesUsed = [SHARED_OUTCOME_RULE];
+      const earlier = await callOutcomeTool({ sessionId, outcome: "success", workspace: project, rulesUsed });
+      await callOutcomeTool({ sessionId, outcome: "failure", workspace: unrelated, rulesUsed });
+      // Unscoped historical rows have no evidence of which checkout owns them.
+      await appendFile(earlier.path, JSON.stringify({ ...earlier, id: "unscoped", workspace: undefined }) + "\n");
+      const local = path.join(project, ".cass", "playbook.yaml");
+      await savePlaybook(createTestPlaybook([createTestBullet({ id: SHARED_OUTCOME_RULE })]), local);
+      await callOutcomeTool({ sessionId, outcome: "success", workspace: project, rulesUsed });
+
+      const args = ["--workspace", project, "--session", sessionId];
+      const bounded = runOutcomeCli(launch, "outcome-apply", ...args, "--limit", "1");
+      expect(bounded.result.exitCode).toBe(0);
+      expect(bounded.payload.data).toMatchObject({ applied: 1, outcomesSelected: 1 });
+      expect(await feedbackCount(local)).toBe(1);
+      expect(await feedbackCount(globalPlaybook)).toBe(0);
+      const replay = runOutcomeCli(launch, "outcome-apply", ...args);
+      expect(replay.result.exitCode).toBe(0);
+      expect(replay.payload.data).toMatchObject({ applied: 1, outcomesSelected: 2 });
+      const learned = (await loadPlaybook(globalPlaybook)).bullets[0];
+      expect(learned.helpfulCount).toBe(1);
+      expect(learned.harmfulCount).toBe(0);
+      expect(runOutcomeCli(launch, "outcome-apply", ...args).payload.data.applied).toBe(0);
     });
   });
 

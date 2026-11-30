@@ -464,16 +464,31 @@ async function* recentLogLines(filePath: string): AsyncGenerator<string> {
 }
 
 export async function loadOutcomes(config: Config, limit = 100, workspace?: string, sessionId?: string): Promise<OutcomeRecord[]> {
-  const targetPath = await resolveOutcomeLogPath(workspace);
+  const owner = outcomeWorkspace(workspace);
+  const root = resolveCheckoutRoot(owner);
+  const preferredLog = normalizeWorkspacePath(await resolveOutcomeLogPath(owner));
+  const { logDirs } = await outcomeLocations(owner, config);
+  // If a checkout gains its own playbook, its existing events stay in the
+  // shared worktree or global log. Prefer the active ledger for bounded reads,
+  // then walk the earlier storage tiers (main worktree before global).
+  const paths = new Set([preferredLog, ...logDirs.slice().reverse().map(dir =>
+    normalizeWorkspacePath(path.join(dir, "outcomes.jsonl")))]);
   const matches: OutcomeRecord[] = [];
-  for await (const line of recentLogLines(targetPath)) {
-    let value;
-    try { value = JSON.parse(line); } catch { continue; }
-    if (sessionId !== undefined && value?.sessionId !== sessionId) continue;
-    const parsed = OutcomeRecordSchema.safeParse(value);
-    if (!parsed.success) continue;
-    matches.push(sanitizeOutcome(parsed.data, config));
-    if (limit > 0 && matches.length >= limit) break;
+  for (const logPath of paths) {
+    for await (const line of recentLogLines(logPath)) {
+      let value;
+      try { value = JSON.parse(line); } catch { continue; }
+      if (sessionId !== undefined && value?.sessionId !== sessionId) continue;
+      const parsed = OutcomeRecordSchema.safeParse(value);
+      if (!parsed.success) continue;
+      // Only the active ledger can supply legacy rows without workspace
+      // provenance. Historical ledgers can also contain other checkouts,
+      // even under the same session ID.
+      if (logPath !== preferredLog &&
+        (!parsed.data.workspace || resolveCheckoutRoot(parsed.data.workspace) !== root)) continue;
+      matches.push(sanitizeOutcome(parsed.data, config));
+      if (limit > 0 && matches.length >= limit) return matches.reverse();
+    }
   }
   return matches.reverse();
 }
