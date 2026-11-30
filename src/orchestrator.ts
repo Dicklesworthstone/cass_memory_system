@@ -29,6 +29,7 @@ import {
   findBullet,
   getActiveBullets,
   loadMergedPlaybookWithSources,
+  loadRuleBlockFilter,
   mergePlaybooks,
   recordReflectionRun,
   resolveRepoPlaybookPath,
@@ -211,29 +212,27 @@ function appliesInContext(bullet: PlaybookBullet, workspace: string | undefined,
   return repository;
 }
 
-/** Curation lifecycle must not alter other projects' rules stored in the global file. */
-function scopedPlaybook(playbook: Playbook, context: ReflectionContext, repository: boolean): Playbook {
+/** Keep hidden rules out of lifecycle and duplicate processing. Retain the
+ * original objects when saving, including legacy occurrences with equal IDs. */
+function curationLayer(stored: Playbook, context: ReflectionContext, repository: boolean,
+  isBlocked: (bullet: PlaybookBullet, repository: boolean) => boolean) {
+  const excluded = new Set(stored.bullets.filter(b =>
+    !appliesInContext(b, context.workspace, repository) || isBlocked(b, repository)));
+  const playbook = { ...stored, bullets: stored.bullets.filter(b => !excluded.has(b)) };
   return {
-    ...playbook,
-    bullets: playbook.bullets.filter(bullet => appliesInContext(bullet, context.workspace, repository)),
-  };
-}
-
-function retainOtherScopes(stored: Playbook, scoped: Playbook, context: ReflectionContext, repository: boolean): Playbook {
-  // scopedPlaybook and the curator retain the actual bullet objects. Track
-  // those occurrences rather than IDs: a repaired legacy file may contain
-  // different rules with the same ID, and an unrelated reflection must not
-  // replace all of them with the last occurrence. Identity also survives
-  // curation reordering/removal without pairing different rules by position.
-  const retained = new Set(scoped.bullets);
-  const originals = new Set(stored.bullets);
-  return {
-    ...scoped,
-    bullets: [
-      ...stored.bullets.filter(bullet =>
-        !appliesInContext(bullet, context.workspace, repository) || retained.has(bullet)),
-      ...scoped.bullets.filter(bullet => !originals.has(bullet)),
-    ],
+    playbook,
+    excluded,
+    restore(): Playbook {
+      const retained = new Set(playbook.bullets);
+      const originals = new Set(stored.bullets);
+      return {
+        ...playbook,
+        bullets: [
+          ...stored.bullets.filter(b => excluded.has(b) || retained.has(b)),
+          ...playbook.bullets.filter(b => !originals.has(b)),
+        ],
+      };
+    },
   };
 }
 
@@ -1209,8 +1208,13 @@ export async function orchestrateReflection(
       const storedGlobal = await transaction.loadPlaybook(globalPath);
       const storedRepo = repoPath && (context.repoExists || repoAcceptsAdds)
         ? await transaction.loadPlaybook(repoPath) : null;
-      const globalPlaybook = scopedPlaybook(storedGlobal, context, false);
-      const repoPlaybook = storedRepo ? scopedPlaybook(storedRepo, context, true) : null;
+      // Recheck current decisions after the model returns. A project block may
+      // hide a global rule here without changing that rule for other projects.
+      const isBlocked = await loadRuleBlockFilter(repoDir);
+      const globalLayer = curationLayer(storedGlobal, context, false, isBlocked);
+      const repoLayer = storedRepo ? curationLayer(storedRepo, context, true, isBlocked) : null;
+      const globalPlaybook = globalLayer.playbook;
+      const repoPlaybook = repoLayer?.playbook ?? null;
       let localGlobalResult: CurationResult | undefined;
       let localRepoResult: CurationResult | undefined;
       const recordResult = (target: Playbook, result: CurationResult) => {
@@ -1220,11 +1224,22 @@ export async function orchestrateReflection(
       const boundOwner = (id: string): Playbook | undefined => {
         const ownerPath = context.ruleOwners.get(id);
         if (!ownerPath) return undefined;
-        const target = ownerPath === repoPath ? repoPlaybook : globalPlaybook;
-        if (!target || !findBullet(target, id)) {
+        const layer = ownerPath === repoPath ? repoLayer : globalLayer;
+        const current = layer && findBullet(layer.playbook, id);
+        if (!current) {
+          if (layer && [...layer.excluded].some(b => b.id === id)) return undefined;
           throw new Error(`Rule ${id} is no longer available in its original playbook ${ownerPath}; reflection was not committed`);
         }
-        return target;
+        return layer && isActiveBullet(current) ? layer.playbook : undefined;
+      };
+      const rejectBlockedText = (target: Playbook, operation: string, content: string): boolean => {
+        if (!isBlocked({ content })) return false;
+        recordResult(target, {
+          playbook: target, applied: 0, skipped: 1, conflicts: [], promotions: [], inversions: [], pruned: 0,
+          decisionLog: [{ timestamp: now(), phase: "add", action: "rejected",
+            reason: "Proposed instruction matches a forget decision", details: { operation } }],
+        });
+        return true;
       };
 
       // Keep the layer the session actually saw even if a concurrent writer
@@ -1248,7 +1263,11 @@ export async function orchestrateReflection(
       // used stale sources, lost scope, and could retire rules after an add was
       // rejected or deduplicated into an unrelated rule.
       const processedDeltas = deltas.filter((delta) => delta.type !== "merge");
-      const mergeDeltas = deltas.filter((delta) => delta.type === "merge");
+      const mergeDeltas = deltas.filter(delta => delta.type === "merge").filter(delta => {
+        const target = repoPlaybook && delta.bulletIds.every(id => context.ruleOwners.get(id) === repoPath)
+          ? repoPlaybook : globalPlaybook;
+        return !rejectBlockedText(target, "merge", delta.mergedContent);
+      });
 
       // Partition deltas (Routing Logic)
       const globalDeltas: PlaybookDelta[] = [];
@@ -1256,13 +1275,17 @@ export async function orchestrateReflection(
 
       for (const delta of processedDeltas) {
         if (delta.type === "add") {
-          if (delta.bullet.scope === "workspace" && repoAcceptsAdds && repoPlaybook) {
+          const target = delta.bullet.scope === "workspace" && repoAcceptsAdds && repoPlaybook
+            ? repoPlaybook : globalPlaybook;
+          if (rejectBlockedText(target, "add", delta.bullet.content)) continue;
+          if (target === repoPlaybook) {
             const { workspace: _workspace, ...bullet } = delta.bullet;
             repoDeltas.push({ ...delta, bullet });
           } else globalDeltas.push(delta);
           continue;
         }
         const target = boundOwner(delta.bulletId);
+        if (target && delta.type === "replace" && rejectBlockedText(target, "replace", delta.newContent)) continue;
         if (target === repoPlaybook && repoPlaybook) repoDeltas.push(delta);
         else if (target === globalPlaybook) globalDeltas.push(delta);
         else {
@@ -1431,12 +1454,12 @@ export async function orchestrateReflection(
       // Stage complete replacement images before changing any live file. The
       // durable commit keeps cross-layer replacements and their retirements
       // together, including their exact IDs if the process is interrupted.
-      const globalToSave = retainOtherScopes(storedGlobal, globalPlaybook, context, false);
+      const globalToSave = globalLayer.restore();
       await transaction.savePlaybook(globalToSave, globalPath, { updateLastReflection: true });
       if (localGlobalResult) globalResult = accumulateCurationResult(globalResult,
         { ...localGlobalResult, playbook: globalToSave });
-      if (localRepoResult && storedRepo && repoPlaybook && repoPath) {
-        const repoToSave = retainOtherScopes(storedRepo, repoPlaybook, context, true);
+      if (localRepoResult && repoLayer && repoPath) {
+        const repoToSave = repoLayer.restore();
         await transaction.savePlaybook(repoToSave, repoPath, { updateLastReflection: true });
         const saved = { ...localRepoResult, playbook: repoToSave };
         repoResult = accumulateCurationResult(repoResult, saved);

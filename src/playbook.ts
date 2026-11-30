@@ -43,6 +43,7 @@ import {
   generateBulletId,
   hashContent,
   jaccardSimilarity,
+  jaccardSimilaritySets,
   log,
   error as logError,
   now,
@@ -1303,6 +1304,20 @@ export async function loadMergedPlaybookWithSources(
 
   const merged = mergePlaybooks(globalPlaybook, repoPlaybook);
 
+  const isBlocked = await loadRuleBlockFilter(repoDir);
+  for (const bullet of merged.bullets) {
+    if (!bullet.deprecated && isBlocked(bullet, repoBulletIds.has(bullet.id))) {
+      // A legacy file may contain two occurrences with the same ID.
+      retireBullet(bullet, "BLOCKED_CONTENT");
+    }
+  }
+  return { playbook: merged, repoRoot, repoBulletIds };
+}
+
+type BlockCandidate = Pick<PlaybookBullet, "content"> & Partial<Pick<PlaybookBullet, "type" | "id" | "isNegative">>;
+
+/** Compile the same project and global forget decisions for retrieval and learning. */
+export async function loadRuleBlockFilter(repoDir: string | null): Promise<(bullet: BlockCandidate, repository?: boolean) => boolean> {
   const globalBlocked = await loadBlockedLog(path.join(resolveGlobalDir(), "blocked.log"));
   const globalToxic = await loadBlockedLog(path.join(resolveGlobalDir(), "toxic_bullets.log"));
 
@@ -1317,70 +1332,34 @@ export async function loadMergedPlaybookWithSources(
     ...[...repoBlocked, ...repoToxic].map(entry => ({ entry, repo: true })),
   ];
 
-  if (allBlocked.length > 0) {
-    // Share tokenization across identical content, but retain every decision:
-    // a separate block of the same text can still suppress an inverse.
-    const groups = new Map<string, typeof allBlocked>();
-    for (const block of allBlocked) {
-      const key = hashContent(block.entry.content);
-      const group = groups.get(key);
-      if (group) group.push(block);
-      else groups.set(key, [block]);
-    }
-    const blockedMeta = Array.from(groups, ([hash, blocks]) => ({
-      hash, blocks, entry: blocks[0].entry, tokens: new Set(tokenize(blocks[0].entry.content)),
-    }));
+  if (!allBlocked.length) return () => false;
 
-    for (const b of merged.bullets) {
-      if (b.deprecated) continue;
-
-      const bHash = hashContent(b.content);
-      const bTokens = tokenize(b.content);
-      const bTokenSet = new Set(bTokens);
-
-      let isBlocked = false;
-
-      for (const meta of blockedMeta) {
-        if (b.type === "anti-pattern" && b.isNegative && meta.blocks.every(({ entry, repo }) =>
-          entry.replacementId === b.id && repo === repoBulletIds.has(b.id)
-          && b.content === forgottenAntiPatternContent(entry.content, entry.reason))) continue;
-
-        // 1. Exact Match
-        if (meta.hash === bHash) {
-          isBlocked = true;
-          break;
-        }
-
-        // 2. Semantic Match (Jaccard)
-        if (bTokens.length === 0 || meta.tokens.size === 0) continue;
-
-        const maxPossibleIntersection = Math.min(bTokenSet.size, meta.tokens.size);
-        const minPossibleUnion = Math.max(bTokenSet.size, meta.tokens.size);
-
-        // Fast skip
-        if (maxPossibleIntersection / minPossibleUnion <= 0.85) continue;
-
-        const intersectionSize = [...bTokenSet].filter((x) => meta.tokens.has(x)).length;
-        const unionSize = new Set([...bTokenSet, ...meta.tokens]).size;
-
-        if (unionSize > 0 && intersectionSize / unionSize > 0.85) {
-          log(
-            `Blocked content: "${b.content.slice(0, 50)}"... matches blocked "${meta.entry.content.slice(0, 50)}"...`,
-            true,
-          );
-          isBlocked = true;
-          break;
-        }
-      }
-
-      if (isBlocked) {
-        // Keep state fields consistent with other deprecations
-        deprecateBullet(merged, b.id, "BLOCKED_CONTENT");
-      }
-    }
+  // Identical blocks share tokenization, while each decision still matters
+  // when checking whether a stored inversion is the authorized replacement.
+  const groups = new Map<string, typeof allBlocked>();
+  for (const block of allBlocked) {
+    const key = hashContent(block.entry.content);
+    const group = groups.get(key);
+    if (group) group.push(block);
+    else groups.set(key, [block]);
   }
-
-  return { playbook: merged, repoRoot, repoBulletIds };
+  const blockedMeta = Array.from(groups, ([hash, blocks]) => ({
+    hash, blocks, tokens: new Set(tokenize(blocks[0].entry.content)),
+  }));
+  return (b, repository = false) => {
+    const hash = hashContent(b.content);
+    const tokens = new Set(tokenize(b.content));
+    return blockedMeta.some(meta => {
+      if (b.id && b.type === "anti-pattern" && b.isNegative && meta.blocks.every(({ entry, repo }) =>
+        entry.replacementId === b.id && repo === repository
+        && b.content === forgottenAntiPatternContent(entry.content, entry.reason))) return false;
+      if (meta.hash === hash) return true;
+      // The smaller/larger ratio bounds the best possible Jaccard score.
+      const maxOverlap = Math.min(tokens.size, meta.tokens.size);
+      return maxOverlap > 0.85 * Math.max(tokens.size, meta.tokens.size)
+        && jaccardSimilaritySets(tokens, meta.tokens) > 0.85;
+    });
+  };
 }
 
 // --- Bullet Management ---
@@ -1447,7 +1426,11 @@ export function deprecateBullet(
 ): boolean {
   const bullet = findBullet(playbook, id);
   if (!bullet) return false;
+  retireBullet(bullet, reason, replacedBy);
+  return true;
+}
 
+function retireBullet(bullet: PlaybookBullet, reason: string, replacedBy?: string): void {
   bullet.deprecated = true;
   bullet.deprecatedAt = now();
   bullet.deprecationReason = reason;
@@ -1455,8 +1438,6 @@ export function deprecateBullet(
   bullet.state = "retired";
   bullet.maturity = "deprecated";
   bullet.updatedAt = now();
-
-  return true;
 }
 
 // --- Playbook Import Merge ---
