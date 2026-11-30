@@ -1809,13 +1809,15 @@ const ValidatorOutputSchema = z
 // Helper interface for ValidatorOutput
 type ValidatorOutput = z.infer<typeof ValidatorOutputSchema>;
 
+export const VALIDATOR_EVIDENCE_CHARS = 30_000;
+
 export async function runValidator(
   proposedRule: string,
   formattedEvidence: string,
   config: Config,
   io: LLMIO = DEFAULT_LLM_IO,
 ): Promise<ValidatorResult> {
-  const safeEvidence = truncateForContext(formattedEvidence, { maxChars: 30000 });
+  const safeEvidence = truncateForContext(formattedEvidence, { maxChars: VALIDATOR_EVIDENCE_CHARS });
 
   const prompt = fillPrompt(PROMPTS.validator, {
     proposedRule,

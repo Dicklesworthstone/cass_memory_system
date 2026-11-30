@@ -1,5 +1,5 @@
 import { type CassRunner, cassSessionKey, safeCassSearch } from "./cass.js";
-import { type LLMIO, runValidator, type ValidatorResult } from "./llm.js";
+import { type LLMIO, runValidator, VALIDATOR_EVIDENCE_CHARS, type ValidatorResult } from "./llm.js";
 import { containsCmSubprocessPayload, isCmSubprocessTranscriptPath } from "./subprocess-tag.js";
 import {
   type CassHit,
@@ -88,27 +88,43 @@ export async function collectValidationEvidence(
   // path on a remote host does not establish it as the same project.
   const searchConfig = workspace && config.remoteCass?.enabled
     ? { ...config, remoteCass: { ...config.remoteCass, enabled: false } } : config;
-  const hits = await safeCassSearch(
-    keywords.join(" "),
-    { limit: 20, days: config.validationLookbackDays, workspace },
-    config.cassPath, searchConfig, runner,
-  );
-
+  // cass ranks messages. The first page can consist entirely of the proposing
+  // transcript, or one long session with dozens of matches. Search a bounded
+  // window for independent sessions; SSH limits each origin to five per page.
+  const query = keywords.join(" ");
+  const pageSize = searchConfig.remoteCass?.enabled && searchConfig.remoteCass.hosts.length ? 5 : 20;
+  const bySession = new Map<string, Map<string, CassHit>>();
   const excluded = new Set<string>();
   if (proposal?.sourceSession?.trim()) excluded.add(normalizeWorkspacePath(proposal.sourceSession));
-  // One marked snippet identifies the whole cm-generated transcript. Its
-  // other hits can contain convincing success/failure language copied from
-  // the same prompt, even when those snippets omit the marker.
-  for (const hit of hits) {
-    if (hit.source_path.trim() && (containsCmSubprocessPayload(hit.snippet) ||
-        isCmSubprocessTranscriptPath(hit.source_path, config.cliSubprocessCwd))) {
-      excluded.add(cassSessionKey(hit));
+  const seenPages = new Set<string>();
+  let evidence: CassHit[] = [];
+  for (let page = 0; page < 8; page++) {
+    const hits = await safeCassSearch(query, {
+      limit: pageSize, offset: page * pageSize, days: config.validationLookbackDays, workspace,
+    }, config.cassPath, searchConfig, runner);
+    if (!hits.length) break;
+    const fingerprint = JSON.stringify(hits.map(hit => [hit.origin, hit.source_path, hit.line_number]));
+    if (seenPages.has(fingerprint)) break;
+    seenPages.add(fingerprint);
+    for (const hit of hits) {
+      if (!hit.source_path.trim()) continue;
+      const key = cassSessionKey(hit);
+      // A marker on a later page invalidates earlier excerpts from this session.
+      if (containsCmSubprocessPayload(hit.snippet) || containsCmSubprocessPayload(hit.title ?? "") ||
+          isCmSubprocessTranscriptPath(hit.source_path, config.cliSubprocessCwd)) {
+        excluded.add(key);
+        bySession.delete(key);
+        continue;
+      }
+      if (excluded.has(key) || !hit.snippet.trim() || hit.snippet.length > VALIDATOR_EVIDENCE_CHARS ||
+          (workspace && (hit.origin?.kind === "remote" || !hit.workspace || !workspaceMatches(workspace, hit.workspace)))) continue;
+      const snippets = bySession.get(key) ?? new Map<string, CassHit>();
+      if (!snippets.has(hit.snippet)) snippets.set(hit.snippet, hit);
+      bySession.set(key, snippets);
     }
+    evidence = selectValidationEvidence(bySession);
+    if (hits.length < pageSize || new Set(evidence.map(cassSessionKey)).size >= MAX_EVIDENCE_HITS) break;
   }
-  const evidence = hits.filter(hit =>
-    hit.source_path.trim() && !excluded.has(cassSessionKey(hit)) &&
-    (!workspace || (hit.origin?.kind !== "remote" && !!hit.workspace && workspaceMatches(workspace, hit.workspace))),
-  ).slice(0, 20);
   return { gate: assessEvidence(evidence), hits: evidence };
 }
 
@@ -170,8 +186,9 @@ export function hasValidationOutcomeSignal(gate: EvidenceGateResult): boolean {
 
 // --- Format Evidence for LLM ---
 
-export function formatValidationEvidence(hits: CassHit[]): string {
-  return `These are search matches, not proof that the proposed rule was followed.
+const MAX_EVIDENCE_HITS = 20;
+const EVIDENCE_SEPARATOR = "\n---\n";
+const EVIDENCE_INSTRUCTIONS = `These are search matches, not proof that the proposed rule was followed.
 Judge whether the actual instruction is supported or contradicted, including its
 negation, conditions, and exceptions. A failed session can support a prohibition;
 a successful session can support the opposite of the proposed rule.
@@ -179,16 +196,42 @@ For each supporting or contradicting evidence entry, cite its evidence number
 followed by the complete Snippet, for example "[1] exact snippet text".
 Copy the Snippet exactly; do not invent citations or paraphrase them.
 
-` + hits
-    .map(
-      (h, index) => `
-Evidence [${index + 1}]
+`;
+
+function evidenceEntry(h: CassHit, number: number): string {
+  return `
+Evidence [${number}]
 Session: ${h.source_path}${h.origin?.kind === "remote" ? ` [${h.origin.host}]` : ""}
 Snippet: "${h.snippet}"
 Relevance: ${h.score}
-`,
-    )
-    .join("\n---\n");
+`;
+}
+
+export function formatValidationEvidence(hits: CassHit[]): string {
+  return EVIDENCE_INSTRUCTIONS + hits.map((hit, i) => evidenceEntry(hit, i + 1)).join(EVIDENCE_SEPARATOR);
+}
+
+function selectValidationEvidence(bySession: Map<string, Map<string, CassHit>>): CassHit[] {
+  // Allocate one excerpt per session before taking a second. Prefer messages
+  // with an observable outcome, regardless of its polarity, within a session.
+  const hasOutcome = (hit: CassHit) => matchesPatterns(hit.snippet, SUCCESS_PATTERNS) ||
+    matchesPatterns(hit.snippet, FAILURE_PATTERNS);
+  const groups = [...bySession.values()].map(snippets => [...snippets.values()].sort((a, b) =>
+    Number(hasOutcome(b)) - Number(hasOutcome(a)) || (b.score ?? 0) - (a.score ?? 0)));
+  const selected: CassHit[] = [];
+  let remaining = VALIDATOR_EVIDENCE_CHARS - EVIDENCE_INSTRUCTIONS.length;
+  for (let round = 0; groups.some(group => round < group.length); round++) {
+    for (const group of groups) {
+      const hit = group[round];
+      if (!hit) continue;
+      const cost = evidenceEntry(hit, selected.length + 1).length + (selected.length ? EVIDENCE_SEPARATOR.length : 0);
+      if (cost > remaining) continue;
+      selected.push(hit);
+      remaining -= cost;
+      if (selected.length === MAX_EVIDENCE_HITS) return selected;
+    }
+  }
+  return selected;
 }
 
 /** Bind model citations to the evidence actually supplied, before granting trust. */

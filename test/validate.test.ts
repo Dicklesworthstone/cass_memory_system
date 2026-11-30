@@ -4,7 +4,8 @@ import path from "node:path";
 import type { CassRunner } from "../src/cass.js";
 import { CM_SUBPROCESS_PAYLOAD_BEGIN } from "../src/subprocess-tag.js";
 import type { CassHit, NewBulletData, PlaybookDelta } from "../src/types.js";
-import { evidenceCountGate, groundValidatorVerdict, normalizeValidatorVerdict, validateDelta } from "../src/validate.js";
+import { collectValidationEvidence, evidenceCountGate, formatValidationEvidence, groundValidatorVerdict, normalizeValidatorVerdict, validateDelta } from "../src/validate.js";
+import { VALIDATOR_EVIDENCE_CHARS } from "../src/llm.js";
 import { createTestConfig } from "./helpers/factories.js";
 import { withTempDir } from "./helpers/temp.js";
 
@@ -23,6 +24,52 @@ function createCassRunnerForSearch(stdout: string): CassRunner {
 }
 
 describe("validate.ts evidence gate", () => {
+  it("finds independent evidence behind pages of self-matches and prolific sessions", async () => {
+    const sourceSession = "/archive/proposal.jsonl";
+    const hit = (source_path: string, line_number: number, snippet: string, title?: string) =>
+      ({ source_path, line_number, snippet, title, agent: "codex" });
+    const pages = [
+      ...Array.from({ length: 20 }, (_, i) => hit(sourceSession, i + 1, "success in source")),
+      ...Array.from({ length: 19 }, (_, i) => hit("/archive/verbose", i + 1, `resolved issue ${i}`)),
+      hit("/archive/generated", 1, "resolved by generated suggestion"),
+      hit("/archive/generated", 2, "another discussion", CM_SUBPROCESS_PAYLOAD_BEGIN),
+      ...Array.from({ length: 5 }, (_, i) => hit(`/archive/independent-${i}`, 1, `resolved independently ${i}`)),
+    ];
+    const offsets: number[] = [];
+    const runner = createCassRunnerForSearch("");
+    runner.execFile = async (_file, args) => {
+      const offset = args.includes("--offset") ? Number(args[args.indexOf("--offset") + 1]) : 0;
+      const limit = Number(args[args.indexOf("--limit") + 1]);
+      offsets.push(offset);
+      return { stdout: JSON.stringify(pages.slice(offset, offset + limit)), stderr: "" };
+    };
+    const { hits, gate } = await collectValidationEvidence("Validate persisted record counts", createTestConfig(),
+      runner, { type: "add", reason: "test", sourceSession, bullet: { category: "testing", content: "Validate persisted record counts" } });
+    expect(offsets).toEqual([0, 20, 40]);
+    expect(gate).toMatchObject({ sessionCount: 6, successCount: 6 });
+    expect(hits).toHaveLength(20);
+    expect(new Set(hits.slice(0, 6).map(h => h.source_path)).size).toBe(6);
+    expect(hits.some(h => h.source_path === sourceSession || h.source_path === "/archive/generated")).toBe(false);
+  });
+
+  it("uses only complete, prompt-visible snippets for decisions and citations", async () => {
+    const hits = [
+      { source_path: "oversize", line_number: 1, snippet: "failed to compile " + "x".repeat(VALIDATOR_EVIDENCE_CHARS), agent: "stub" },
+      ...Array.from({ length: 8 }, (_, i) => ({
+        source_path: `session-${i}`, line_number: 1, snippet: `sample ${i} ` + "x".repeat(5000), agent: "stub",
+      })),
+    ];
+    const selected = await collectValidationEvidence("Validate persisted record counts", createTestConfig(),
+      createCassRunnerForSearch(JSON.stringify(hits)));
+    expect(selected.gate.failureCount).toBe(0);
+    expect(selected.gate.sessionCount).toBeGreaterThan(1);
+    expect(selected.gate.sessionCount).toBeLessThan(hits.length - 1);
+    expect(selected.gate.sessionCount).toBe(selected.hits.length);
+    const prompt = formatValidationEvidence(selected.hits);
+    expect(prompt.length).toBeLessThanOrEqual(VALIDATOR_EVIDENCE_CHARS);
+    for (const hit of selected.hits) expect(prompt).toContain(hit.snippet);
+  });
+
   it("normalizes REFINE verdict to ACCEPT_WITH_CAUTION", () => {
     const input = {
       valid: false,
