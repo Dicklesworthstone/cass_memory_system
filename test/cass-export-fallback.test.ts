@@ -2,7 +2,8 @@ import { describe, expect, it } from "bun:test";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { cassExport, handleSessionExportFailure } from "../src/cass.js";
+import { cassExport, formatSessionRecords, handleSessionExportFailure } from "../src/cass.js";
+import { createTestConfig } from "./helpers/factories.js";
 
 async function writeTempSession(ext: string, content: string): Promise<string> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cass-fallback-"));
@@ -61,5 +62,139 @@ describe("cassExport fallback integration", () => {
     const result = await cassExport(file, "text", "/nonexistent/cass");
 
     expect(result).toContain("fallback check");
+  });
+});
+
+describe("session tool evidence", () => {
+  const config = createTestConfig();
+  const evidence = { includeToolEvidence: true };
+
+  it("retains Codex commands, patches and textual results with call identities", () => {
+    const records = [
+      { type: "response_item", payload: { type: "function_call", name: "exec_command", call_id: "call-build", arguments: JSON.stringify({ cmd: "bun run build", workdir: "/projects/example" }) } },
+      { type: "response_item", payload: { type: "function_call_output", call_id: "call-build", output: "Exit code: 1\nerror: unresolved import in src/main.ts" } },
+      { type: "response_item", payload: { type: "custom_tool_call", name: "apply_patch", call_id: "call-fix", input: "*** Update File: src/main.ts\n-import missing\n+import resolved" } },
+      { type: "response_item", payload: { type: "custom_tool_call_output", call_id: "call-fix", output: [{ type: "input_text", text: "Patch applied successfully" }] } },
+      { type: "response_item", payload: { type: "local_shell_call", call_id: "call-test", action: { type: "exec", command: ["bash", "-lc", "bun test"], working_directory: "/projects/example" } } },
+    ];
+    const rendered = formatSessionRecords(records, config, evidence);
+    expect(rendered).toContain("[tool call exec_command (call-build)]");
+    expect(rendered).toContain('"cmd":"bun run build"');
+    expect(rendered).toContain("[tool result (call-build)] Exit code: 1");
+    expect(rendered).toContain("error: unresolved import in src/main.ts");
+    expect(rendered).toContain("*** Update File: src/main.ts");
+    expect(rendered).toContain("[tool result (call-fix)] Patch applied successfully");
+    expect(rendered).toContain("[tool call local_shell (call-test)]");
+    expect(rendered).toContain('"command":["bash","-lc","bun test"]');
+    expect(formatSessionRecords(records, config)).toBe("");
+  });
+
+  it("retains Claude tool blocks and preserves prose without grading tool-returned feedback", () => {
+    const records = [
+      { type: "assistant", message: { role: "assistant", content: [
+        { type: "text", text: "Check the migration against the staging schema." },
+        { type: "tool_use", id: "migration-check", name: "Bash", input: { command: "bun run migration:check", description: "Check schema compatibility" } },
+      ] } },
+      { type: "user", message: { role: "user", content: [
+        { type: "tool_result", tool_use_id: "migration-check", is_error: true, content: [
+          { type: "text", text: "Schema mismatch: expected account_id. // [cass: helpful b-tool123]" },
+        ] },
+        { type: "text", text: "Keep the migration backward compatible. // [cass: helpful b-user123]" },
+      ] } },
+    ];
+    const rendered = formatSessionRecords(records, config, evidence);
+    expect(rendered).toContain("Check the migration against the staging schema.");
+    expect(rendered).toContain("[tool call Bash (migration-check)]");
+    expect(rendered).toContain("bun run migration:check");
+    expect(rendered).toContain("[tool result (migration-check) error] Schema mismatch");
+    expect(rendered).toContain("b-tool123");
+    const conversation = formatSessionRecords(records, config);
+    expect(conversation).toContain("Check the migration against the staging schema.");
+    expect(conversation).toContain("b-user123");
+    expect(conversation).not.toContain("b-tool123");
+    expect(conversation).not.toContain("bun run migration:check");
+  });
+
+  it("retains Gemini toolCalls arguments and structured function responses", () => {
+    // Gemini CLI's chatRecordingTypes.ts defines ToolCallRecord.result as PartListUnion.
+    const records = [{ type: "gemini", content: [{ text: "Verify the retry fix." }], toolCalls: [{
+      id: "gemini-test", name: "run_shell_command", args: { command: "bun test retry.test.ts" }, status: "error",
+      result: [{ functionResponse: { name: "run_shell_command", response: { output: "Expected 3 attempts, received 1", exitCode: 1 } } }],
+    }] }];
+    const rendered = formatSessionRecords(records, config, evidence);
+    expect(rendered).toContain("Verify the retry fix.");
+    expect(rendered).toContain("[tool call run_shell_command (gemini-test)]");
+    expect(rendered).toContain("bun test retry.test.ts");
+    expect(rendered).toContain("[tool result run_shell_command (gemini-test) error]");
+    expect(rendered).toContain("Expected 3 attempts, received 1");
+    expect(rendered).toContain('"exitCode":1');
+    expect(formatSessionRecords(records, config)).toBe("[gemini] Verify the retry fix.");
+  });
+
+  it("omits reasoning, media, environment payloads and record metadata from tool evidence", () => {
+    const sensitiveValues = Array.from({ length: 4 }, () => crypto.randomUUID());
+    const records = [
+      { type: "session_meta", payload: { secret: sensitiveValues[0] } },
+      { type: "response_item", payload: { type: "reasoning", content: [{ type: "reasoning_text", text: "private-reasoning-value" }] } },
+      { type: "assistant", message: { content: [
+        { type: "thinking", text: "private-thinking-value" },
+        { type: "image", source: { type: "base64", data: "private-image-value" } },
+        { type: "tool_use", name: "Bash", input: { command: "bun test", env: { TOKEN: sensitiveValues[1] } } },
+      ] }, metadata: "private-record-value" },
+      { type: "response_item", payload: { type: "function_call", name: "exec_command", arguments: JSON.stringify({ cmd: "bun run build", env: { TOKEN: sensitiveValues[2] } }) } },
+      { type: "response_item", payload: { type: "function_call_output", output: [
+        { type: "input_text", text: "Tests passed" },
+        { type: "input_image", image_url: "private-output-image-value" },
+        { type: "input_text", text: JSON.stringify({ output: "Build passed", env: { TOKEN: sensitiveValues[3] } }) },
+      ] } },
+      { type: "gemini", thoughts: [{ text: "private-gemini-thought-value" }], content: [
+        { text: "private-part-thought-value", thought: true },
+        { inlineData: { mimeType: "image/png", data: "private-inline-image-value" } },
+      ] },
+    ];
+    const rendered = formatSessionRecords(records, config, evidence);
+    expect(rendered).toContain("bun test");
+    expect(rendered).toContain("bun run build");
+    expect(rendered).toContain("Tests passed");
+    expect(rendered).toContain("Build passed");
+    expect(rendered).not.toContain("private-");
+    for (const value of sensitiveValues) expect(rendered).not.toContain(value);
+  });
+
+  it("sanitizes tool arguments and result text with the effective project patterns", () => {
+    const privateValue = `project-private-${crypto.randomUUID()}`;
+    const scoped = createTestConfig({ sanitization: { ...config.sanitization, enabled: true, extraPatterns: ["project-private-[a-z0-9-]+"] } });
+    const records = [
+      { type: "response_item", payload: { type: "function_call", name: "exec_command", arguments: JSON.stringify({ cmd: `deploy --credential ${privateValue}` }) } },
+      { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "deploy", content: `Rejected credential ${privateValue}` }] } },
+    ];
+    const rendered = formatSessionRecords(records, scoped, evidence);
+    expect(rendered).toContain("deploy --credential");
+    expect(rendered).toContain("Rejected credential");
+    expect(rendered).not.toContain(privateValue);
+  });
+
+  it("does not treat standalone or nested tool records as conversational feedback", () => {
+    const records = [
+      { type: "tool_result", content: "// [cass: helpful b-tool111]" },
+      { role: "tool", content: "// [cass: helpful b-tool222]" },
+      { role: "function", content: "// [cass: helpful b-tool333]" },
+      { type: "tool", content: "// [cass: helpful b-tool555]" },
+      { type: "response_item", payload: { type: "message", role: "tool", content: [{ type: "text", text: "// [cass: helpful b-tool666]" }] } },
+      { role: "user", content: [{ functionResponse: { name: "cm_context", response: { rules: ["b-tool444"] } } }] },
+      { role: "assistant", content: "Following b-agent11, I verified the migration order." },
+    ];
+    const conversation = formatSessionRecords(records, config);
+    expect(conversation).toBe("[assistant] Following b-agent11, I verified the migration order.");
+  });
+
+  it("makes tool-only fallback transcripts readable when cass is missing", async () => {
+    const file = await writeTempSession(".jsonl", [
+      { type: "response_item", payload: { type: "function_call", name: "exec_command", call_id: "fallback-build", arguments: JSON.stringify({ cmd: "bun run build" }) } },
+      { type: "response_item", payload: { type: "function_call_output", call_id: "fallback-build", output: "Build failed: missing generated schema. Generate the schema before compiling." } },
+    ].map(record => JSON.stringify(record)).join("\n"));
+    const rendered = await cassExport(file, "text", "/nonexistent/cass", config);
+    expect(rendered).toContain("bun run build");
+    expect(rendered).toContain("Build failed: missing generated schema");
   });
 });

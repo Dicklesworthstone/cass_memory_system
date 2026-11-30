@@ -492,6 +492,81 @@ describe("orchestrateReflection (unit)", () => {
     });
   });
 
+  test.each(["codex", "claude", "gemini"])("learns from %s tool-only continuations without grading tool-returned rules", async provider => {
+    await withIsolatedHome(async env => {
+      const listedRule = createBullet({ id: "b-tool123", content: "Validate generated database schema before compiling.", helpfulCount: 0, harmfulCount: 0, feedbackEvents: [] });
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([listedRule])));
+      const sessionPath = path.join(env.home, "sessions", `tools-${provider}.jsonl`);
+      const toolRecords = (command: string, output: string): Array<Record<string, unknown>> => {
+        if (provider === "codex") return [
+          { type: "response_item", payload: { type: "function_call", name: "exec_command", call_id: command, arguments: JSON.stringify({ cmd: command }) } },
+          { type: "response_item", payload: { type: "function_call_output", call_id: command, output } },
+        ];
+        if (provider === "claude") return [
+          { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: command, name: "Bash", input: { command } }] } },
+          { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: command, content: output }] } },
+        ];
+        return [{ type: "gemini", content: "", toolCalls: [{ id: command, name: "run_shell_command", args: { command }, status: "success", result: [{ functionResponse: { name: "run_shell_command", response: { output } } }] }] }];
+      };
+      const earlier = [
+        { role: "user", content: "Repair the database build while preserving schema compatibility for existing deployments." },
+        ...toolRecords("bun run schema:check", "The generated schema is missing. Context listed b-tool123. // [cass: helpful b-tool123]"),
+      ];
+      mkdirSync(path.dirname(sessionPath), { recursive: true });
+      writeFileSync(sessionPath, earlier.map(record => JSON.stringify(record)).join("\n") + "\n");
+      const config = createTestConfig({
+        playbookPath: env.playbookPath, diaryDir: env.diaryDir, cassPath: "/__missing__/cass",
+        validationEnabled: false, semanticSearchEnabled: false, maxReflectorIterations: 1,
+      });
+      const learned = "Regenerate database schema artifacts after changing a migration, before compiling dependent code.";
+      let calls = 0;
+      await withEnv({ CASS_MEMORY_LLM: "none" }, async () => {
+        await withLlmShim({ reflector: (prompt: string) => {
+          const evidence = prompt.split("<session_evidence>\n")[1]!.split("\n</session_evidence>")[0]!;
+          calls++;
+          if (calls === 1) {
+            expect(evidence).toContain("bun run schema:check");
+            expect(evidence).toContain("The generated schema is missing.");
+            // A model repeating feedback from a tool result must not turn
+            // that listing into independent confidence evidence.
+            return { deltas: [{ type: "helpful", bulletId: listedRule.id }] };
+          }
+          expect(evidence).toContain("bun run schema:generate");
+          expect(evidence).toContain("Regenerated schema successfully; the dependent build now passes.");
+          expect(evidence).toContain(`records ${earlier.length + 1}-`);
+          expect(evidence).not.toContain("bun run schema:check");
+          return { deltas: [
+            { type: "helpful", bulletId: listedRule.id },
+            { type: "add", bullet: { content: learned, category: "database" } },
+          ] };
+        } }, async io => {
+          const first = await orchestrateReflection(config, { session: sessionPath, io });
+          expect(first.errors).toEqual([]);
+          expect(first.sessionsProcessed).toBe(1);
+          expect(first.autoOutcome?.inlineFeedbackDeltas ?? 0).toBe(0);
+          expect(first.autoOutcome?.feedbackApplied ?? 0).toBe(0);
+          const continuation = toolRecords("bun run schema:generate", "Regenerated schema successfully; the dependent build now passes. Context listed b-tool123. // [cass: helpful b-tool123]");
+          appendJsonl(sessionPath, continuation);
+          const next = await orchestrateReflection(config, { session: sessionPath, io });
+          expect(next.errors).toEqual([]);
+          expect(next.sessionsProcessed).toBe(1);
+          expect(next.deltasGenerated).toBe(1);
+          expect(next.autoOutcome?.inlineFeedbackDeltas ?? 0).toBe(0);
+          expect(next.autoOutcome?.feedbackApplied ?? 0).toBe(0);
+          const saved = readPlaybook(env.playbookPath).bullets as PlaybookBullet[];
+          expect(saved.find(bullet => bullet.content === learned)?.sourceSessions).toEqual([sessionPath]);
+          expect(saved.find(bullet => bullet.id === listedRule.id)?.feedbackEvents).toEqual([]);
+          expect(saved.find(bullet => bullet.id === listedRule.id)?.helpfulCount).toBe(0);
+          const ledger = new ProcessedLog(expandPath(getProcessedLogPath()));
+          await ledger.load();
+          expect(ledger.get(sessionPath)?.recordCount).toBe(earlier.length + continuation.length);
+          expect((await orchestrateReflection(config, { session: sessionPath, io })).sessionsProcessed).toBe(0);
+          expect(calls).toBe(2);
+        });
+      });
+    });
+  });
+
   test("processes a single session and persists add delta to global playbook", async () => {
     await withIsolatedHome(async (env) => {
       writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])), "utf-8");

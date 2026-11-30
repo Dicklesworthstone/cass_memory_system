@@ -106,19 +106,116 @@ export interface SafeCassSearchResult {
 
 // --- Helpers ---
 
-function coerceContent(raw: any): string | null {
+interface SessionRenderOptions {
+  /** Include executed tool inputs/results for reflection, not automatic rule attribution. */
+  includeToolEvidence?: boolean;
+}
+
+const MAX_SESSION_CONTENT_DEPTH = 32;
+const NON_TEXT_CONTENT_TYPES = new Set([
+  "reasoning", "thinking", "redacted_thinking", "reasoning_text",
+  "image", "input_image", "image_url", "audio", "input_audio", "output_audio", "file",
+]);
+const TOOL_CONTENT_TYPES = new Set([
+  "tool", "tool_use", "tool_result", "function_call", "function_call_output",
+  "custom_tool_call", "custom_tool_call_output", "local_shell_call",
+]);
+const NON_TEXT_DATA_URL = /^data:(?:image|audio|video|application)\/[^,]*;base64,/i;
+const PRIVATE_TOOL_FIELDS = new Set([
+  "env", "environment", "thinking", "thoughts", "thoughtSignature", "thought_signature",
+  "encrypted_content", "encrypted_function_args", "signature",
+  "inlineData", "inline_data", "fileData", "file_data", "image_url", "audio_url",
+]);
+
+/** Select tool data, never the surrounding record's credentials, reasoning or media. */
+function textToolData(value: unknown, depth = 0): unknown {
+  if (depth > MAX_SESSION_CONTENT_DEPTH) return "[nested tool data omitted]";
+  if (typeof value === "string") {
+    return NON_TEXT_DATA_URL.test(value)
+      ? "[non-text tool data omitted]" : value;
+  }
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(item => textToolData(item, depth + 1)).filter(item => item !== undefined);
+  const record = value as Record<string, unknown>;
+  if (record.thought === true || (typeof record.type === "string" && NON_TEXT_CONTENT_TYPES.has(record.type))) {
+    return undefined;
+  }
+  return Object.fromEntries(Object.entries(record)
+    .filter(([key]) => !PRIVATE_TOOL_FIELDS.has(key))
+    .map(([key, item]) => [key, textToolData(item, depth + 1)])
+    .filter(([, item]) => item !== undefined));
+}
+
+function renderToolData(value: unknown): string {
+  if (typeof value === "string" && /^[\s]*[\[{]/.test(value)) {
+    // Codex stores function arguments as a JSON string. Inspect its fields
+    // before rendering just as we do for Claude/Gemini's object arguments.
+    try { value = JSON.parse(value); } catch { /* Preserve malformed input as evidence. */ }
+  }
+  const selected = textToolData(value);
+  return typeof selected === "string" ? selected : JSON.stringify(selected) ?? "";
+}
+
+function toolLabel(kind: "call" | "result", name: unknown, id?: unknown, failed = false): string {
+  const label = typeof name === "string" && name ? ` ${name}` : "";
+  const identifier = typeof id === "string" && id ? ` (${id})` : "";
+  return `[tool ${kind}${label}${identifier}${failed ? " error" : ""}]`;
+}
+
+function renderToolOutput(value: unknown, options: SessionRenderOptions, depth: number): string {
+  if (depth > MAX_SESSION_CONTENT_DEPTH) return "[nested tool data omitted]";
+  if (Array.isArray(value)) {
+    return value.map(item => renderToolOutput(item, options, depth + 1)).filter(Boolean).join("\n");
+  }
+  // JSON strings are common tool responses too. Apply the same field policy
+  // as arguments rather than bypassing it through the plain-text branch.
+  const content = coerceContent(value, options, depth + 1);
+  return renderToolData(content ?? value);
+}
+
+function formatToolEntry(entry: any, options: SessionRenderOptions, depth: number): string | null {
+  if (!options.includeToolEvidence || !entry || typeof entry !== "object") return null;
+  if (entry.type === "tool_use" || entry.type === "function_call" || entry.type === "custom_tool_call") {
+    return `${toolLabel("call", entry.name ?? entry.tool, entry.call_id ?? entry.id)} ${renderToolData(entry.arguments ?? entry.input)}`.trimEnd();
+  }
+  if (entry.type === "local_shell_call" && entry.action?.type === "exec") {
+    return `${toolLabel("call", "local_shell", entry.call_id ?? entry.id)} ${renderToolData(entry.action)}`;
+  }
+  if (entry.type === "tool_result" || entry.type === "function_call_output" || entry.type === "custom_tool_call_output") {
+    const output = entry.output ?? entry.content;
+    const content = renderToolOutput(output, options, depth + 1);
+    return `${toolLabel("result", entry.name ?? entry.tool, entry.call_id ?? entry.tool_use_id, entry.is_error === true)} ${content}`.trimEnd();
+  }
+  // Gemini's PartListUnion stores function calls/responses alongside text.
+  if (entry.functionCall) {
+    const call = entry.functionCall;
+    return `${toolLabel("call", call.name, call.id)} ${renderToolData(call.args)}`.trimEnd();
+  }
+  if (entry.functionResponse) {
+    const result = entry.functionResponse;
+    return `${toolLabel("result", result.name, result.id)} ${renderToolData(result.response)}`.trimEnd();
+  }
+  return null;
+}
+
+function coerceContent(raw: any, options: SessionRenderOptions = {}, depth = 0): string | null {
+  if (depth > MAX_SESSION_CONTENT_DEPTH) return null;
   if (!raw) return null;
-  if (typeof raw === "string") return raw;
+  if (typeof raw === "string") return NON_TEXT_DATA_URL.test(raw) ? null : raw;
 
   if (Array.isArray(raw)) {
-    const parts = raw.map((p) => coerceContent(p)).filter((v): v is string => Boolean(v));
+    const parts = raw.map((p) => coerceContent(p, options, depth + 1)).filter((v): v is string => Boolean(v));
     return parts.length ? parts.join("\n") : null;
   }
 
   if (typeof raw === "object") {
+    if (raw.thought === true || NON_TEXT_CONTENT_TYPES.has(raw.type)) return null;
+    if (!options.includeToolEvidence && (TOOL_CONTENT_TYPES.has(raw.type) || raw.functionCall || raw.functionResponse)) return null;
+    const tool = formatToolEntry(raw, options, depth);
+    if (tool) return tool;
     if (typeof raw.text === "string") return raw.text;
     // Recurse into content if it's an array (e.g., Claude multi-block format)
-    if (Array.isArray(raw.content)) return coerceContent(raw.content);
+    if (Array.isArray(raw.content)) return coerceContent(raw.content, options, depth + 1);
     if (typeof raw.content === "string") return raw.content;
     if (typeof raw.message === "string") return raw.message;
     // Codex CLI: content blocks have type: "input_text" or "output_text" with text field
@@ -130,18 +227,21 @@ function coerceContent(raw: any): string | null {
   return null;
 }
 
-function formatSessionEntry(entry: any): string | null {
+function formatSessionEntry(entry: any, options: SessionRenderOptions): string | null {
+  if (entry?.thought === true || NON_TEXT_CONTENT_TYPES.has(entry?.type)) return null;
+  if (!options.includeToolEvidence && (TOOL_CONTENT_TYPES.has(entry?.type) || entry?.role === "tool"
+      || entry?.role === "function" || entry?.message?.role === "tool" || entry?.functionCall || entry?.functionResponse)) return null;
   // Handle Codex CLI format: { type: "response_item", payload: { type: "message", role: "user", content: [...] } }
   if (entry?.type === "response_item" && entry?.payload) {
     const payload = entry.payload;
     if (payload?.type === "message" && payload?.role && payload?.content) {
-      const content = coerceContent(payload.content);
+      if (!options.includeToolEvidence && (payload.role === "tool" || payload.role === "function")) return null;
+      const content = coerceContent(payload.content, options);
       if (content) {
         return `[${payload.role}] ${content}`;
       }
     }
-    // Other response_item types (function_call, etc.)
-    return null;
+    return formatToolEntry(payload, options, 0);
   }
 
   // Handle session_meta entries (Codex CLI)
@@ -149,15 +249,30 @@ function formatSessionEntry(entry: any): string | null {
     return null; // Skip metadata entries
   }
 
-  // Standard format: { role: "user", content: "..." }
-  const content = coerceContent(entry?.content ?? entry?.text ?? entry?.message ?? entry);
-  if (!content) return null;
+  const tool = formatToolEntry(entry, options, 0);
+  if (tool) return tool;
+
+  // Standard/Claude messages, plus Gemini's adjacent ToolCallRecord list.
+  const content = coerceContent(entry?.content ?? entry?.text ?? entry?.message ?? entry, options);
+  const parts = content ? [content] : [];
+  if (options.includeToolEvidence && Array.isArray(entry?.toolCalls)) {
+    for (const call of entry.toolCalls) {
+      if (!call || typeof call !== "object" || typeof call.name !== "string") continue;
+      parts.push(`${toolLabel("call", call.name, call.id)} ${renderToolData(call.args)}`.trimEnd());
+      if (call.result !== undefined && call.result !== null) {
+        const result = renderToolOutput(call.result, options, 0);
+        parts.push(`${toolLabel("result", call.name, call.id, call.status === "error")} ${result}`.trimEnd());
+      }
+    }
+  }
+  if (parts.length === 0) return null;
   const speaker = entry?.role || entry?.type || entry?.agent;
-  return speaker ? `[${speaker}] ${content}` : content;
+  const joined = parts.join("\n");
+  return speaker ? `[${speaker}] ${joined}` : joined;
 }
 
-function joinMessages(entries: any[]): string | null {
-  const parts = entries.map((e) => formatSessionEntry(e)).filter((v): v is string => Boolean(v));
+function joinMessages(entries: any[], options: SessionRenderOptions = {}): string | null {
+  const parts = entries.map((e) => formatSessionEntry(e, options)).filter((v): v is string => Boolean(v));
   return parts.length ? parts.join("\n") : null;
 }
 
@@ -950,7 +1065,7 @@ export async function handleSessionExportFailure(
             return line;
           }
         });
-      const joined = joinMessages(parsed);
+      const joined = joinMessages(parsed, { includeToolEvidence: true });
       return joined ? sanitize(joined, compiledConfig) : null;
     }
 
@@ -962,7 +1077,7 @@ export async function handleSessionExportFailure(
           : Array.isArray(parsed?.messages)
             ? parsed.messages
             : null;
-        const joined = messages ? joinMessages(messages) : null;
+        const joined = messages ? joinMessages(messages, { includeToolEvidence: true }) : null;
         return joined ? sanitize(joined, compiledConfig) : null;
       } catch (parseErr: any) {
         log(`Fallback JSON parse failed for ${sessionPath}: ${parseErr.message}`, true);
@@ -1503,10 +1618,13 @@ export async function findUnprocessedSessions(
 /**
  * Render exported session records (see `cassExportRecords`) as sanitized
  * transcript text, e.g. only the records added since the last reflection (#85).
- * Returns "" when no record carries readable content.
+ * Automatic attribution uses conversation alone; reflection opts into tool
+ * evidence so commands, edits and failures remain available without treating
+ * tool-returned rule listings as the agent's own feedback.
+ * Returns "" when no record carries content allowed by that policy.
  */
-export function formatSessionRecords(records: unknown[], config: Config): string {
-  const joined = joinMessages(records);
+export function formatSessionRecords(records: unknown[], config: Config, options: SessionRenderOptions = {}): string {
+  const joined = joinMessages(records, options);
   if (!joined) return "";
   const sanitizeConfig = getSanitizeConfig(config);
   return sanitize(joined, {

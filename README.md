@@ -1059,6 +1059,14 @@ cm hook session-end --transcript ~/.codex/sessions/2026/10/06/rollout.jsonl
 
 **Long sessions: reflect often.** The diary step reads at most `diaryMaxInputChars` (default 50,000) characters of a transcript: the start, the end, and error/correction lines picked from the middle (see [Reflection Settings](#reflection-settings)). A session that goes on for hours can be much longer than that. `cm reflect` remembers how far into each session it got, and when a session has grown it reflects only the new part. Running it often (from a hook, or cron every 30–60 minutes) therefore keeps each new part small enough to be read in full. Raising `diaryMaxInputChars` is the other option when your model has the context for it.
 
+Reflection includes textual tool inputs and results from Codex, Claude Code, and
+Gemini CLI transcripts: executed commands, patches, error output, and test results
+remain available to the diary and reflector, including continuations containing
+only tool activity. Project redaction applies before this evidence reaches the
+model; environment payloads, reasoning blocks, and media are omitted. Automatic
+rule feedback uses conversational evidence separately, so a tool response listing
+playbook rules or feedback examples cannot award those rules confidence.
+
 **Should agents write their own lessons?** They don't need to. cm is built so that a separate reflection step pulls lessons out of the transcript, and the working agent can just finish its task. If your agents do end with a list such as `Lessons for memory: ...`, that is fine input: the diary step reads it like any other text in the transcript, as long as it falls inside the window above (the end of a session always does). Treat such lists as hints for the diary, not as rules: cm still checks candidate rules against history and feedback before trusting them.
 
 **Generate a diary from an archived session.** `cm diary ./session.jsonl --json`

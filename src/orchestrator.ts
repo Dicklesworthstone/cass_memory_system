@@ -752,7 +752,7 @@ export async function orchestrateReflection(
             }
             continue;
           }
-          content = formatSessionRecords(records.slice(watermark), config);
+          content = formatSessionRecords(records.slice(watermark), config, { includeToolEvidence: true });
           sliceNote = `[Continuation of a session reflected earlier: records ${watermark + 1}-${total} only. Earlier turns were already reflected.]\n\n`;
         }
         const watermarkFields = records ? watermarkFor(records) : {};
@@ -773,14 +773,19 @@ export async function orchestrateReflection(
         // render the original records with this project's additional privacy
         // patterns as well as the run's protections.
         const rendered = records
-          ? formatSessionRecords(incremental ? records.slice(watermark) : records, sessionConfig)
+          ? formatSessionRecords(incremental ? records.slice(watermark) : records, sessionConfig, { includeToolEvidence: true })
           : "";
         const sanitization = getSanitizeConfig(sessionConfig);
         content = rendered || sanitize(content, {
           ...sanitization, extraPatterns: compileExtraPatterns(sanitization.extraPatterns),
         });
-        // Feedback and outcome grading must only see previously ungraded turns.
-        let gradingSource = content;
+        // Tool inputs/results explain what happened, but a tool listing rules
+        // is not evidence that the agent followed or judged those rules.
+        // Keep attribution on conversational records, including abstention
+        // when a continuation contains only tool evidence.
+        let gradingSource = records
+          ? formatSessionRecords(incremental ? records.slice(watermark) : records, sessionConfig)
+          : content;
         let gradingStartRecord = incremental ? (watermark ?? 0) : 0;
         if (forceFull && previouslyGraded) {
           gradingSource = "";
@@ -880,9 +885,10 @@ export async function orchestrateReflection(
 
         // A forced full pass over an already-reflected transcript cannot tell
         // which turns a reflector helpful/harmful judgement came from, so it
-        // contributes rule changes only (#85).
+        // contributes rule changes only (#85). Tool-only evidence can teach
+        // new procedures, but cannot grade rules returned by those tools.
         const reflectedDeltas =
-          forceFull && previouslyGraded
+          (forceFull && previouslyGraded) || !gradingSource.trim()
             ? reflectResult.deltas.filter((d) => d.type !== "helpful" && d.type !== "harmful")
             : reflectResult.deltas;
 
@@ -958,6 +964,22 @@ export async function orchestrateReflection(
                 // Each annotation owns only its actual source record.
                 sessionDeltaEvidence.set(delta, [entry.recordKey]);
                 inlineDeltas.push(delta);
+              }
+            }
+            // A context response or file read may contain rule IDs and even
+            // feedback examples. An explicit empty key set prevents those
+            // tool-only citations from falling back to inferred session-level
+            // feedback when the reflector repeats them. Other conversational
+            // judgments keep their existing attribution policy.
+            const cited = (source: string): Set<string> => new Set([
+              ...extractRuleIdsFromTranscript(source),
+              ...parseInlineFeedback(source).map(feedback => feedback.bulletId.toLowerCase()),
+            ]);
+            const conversationalIds = cited(gradableContent);
+            const sourceIds = cited(content);
+            for (const ruleId of context.ruleOwners.keys()) {
+              if (sourceIds.has(ruleId.toLowerCase()) && !conversationalIds.has(ruleId.toLowerCase())) {
+                sessionEvidence.set(ruleId, []);
               }
             }
           } else inlineDeltas.push(...inlineFeedbackToDeltas(parseInlineFeedback(gradableContent), sessionPath));
