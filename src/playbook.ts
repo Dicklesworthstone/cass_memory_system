@@ -1757,6 +1757,14 @@ export function exportToMarkdown(
   return md;
 }
 
+/** Keep feedback addressable and preserve the applicability of instructions
+ * when a mixed-language or multi-framework playbook is rendered as prose. */
+function projectedRuleText(bullet: PlaybookBullet): string {
+  const named = bullet.scope === "language" || bullet.scope === "framework" || bullet.scope === "task";
+  const scope = named ? ` (${bullet.scope}: ${bullet.scopeKey?.trim() || "unspecified"})` : "";
+  return `${bullet.content}${scope} [${bullet.id}]`;
+}
+
 /**
  * Export playbook in AGENTS.md format.
  * Structured format with maturity badges and effectiveness metrics.
@@ -1778,7 +1786,7 @@ export function exportToAgentsMd(
   );
 
   // Group by category
-  const categories: Record<string, PlaybookBullet[]> = {};
+  const categories: Record<string, PlaybookBullet[]> = Object.create(null);
   for (const b of sortedRules) {
     if (!categories[b.category]) categories[b.category] = [];
     categories[b.category].push(b);
@@ -1806,7 +1814,7 @@ export function exportToAgentsMd(
       const iconPrefix = icon ? `${icon} ` : "";
       const score = getEffectiveScore(b, config).toFixed(1);
       const counts = options.showCounts ? ` [${b.helpfulCount ?? 0}+/${b.harmfulCount ?? 0}-]` : "";
-      md += `- ${iconPrefix}${b.content}${counts} _(score: ${score})_\n`;
+      md += `- ${iconPrefix}${projectedRuleText(b)}${counts} _(score: ${score})_\n`;
     }
     md += "\n";
   }
@@ -1817,7 +1825,7 @@ export function exportToAgentsMd(
     for (const b of slice) {
       const counts = options.showCounts ? ` [${b.helpfulCount ?? 0}+/${b.harmfulCount ?? 0}-]` : "";
       const avoidPrefix = iconPrefix("warning") || "AVOID: ";
-      md += `- ${avoidPrefix}${b.content}${counts}\n`;
+      md += `- ${avoidPrefix}${projectedRuleText(b)}${counts}\n`;
     }
     md += "\n";
   }
@@ -1843,7 +1851,7 @@ export function exportToClaudeMd(
   );
 
   // Group by category
-  const categories: Record<string, PlaybookBullet[]> = {};
+  const categories: Record<string, PlaybookBullet[]> = Object.create(null);
   for (const b of sortedRules) {
     if (!categories[b.category]) categories[b.category] = [];
     categories[b.category].push(b);
@@ -1856,16 +1864,17 @@ export function exportToClaudeMd(
     md += `## ${cat}\n\n`;
     const slice = options.topN ? bullets.slice(0, options.topN) : bullets;
     for (const b of slice) {
-      md += `- ${b.content}\n`;
+      md += `- ${projectedRuleText(b)}\n`;
     }
     md += "\n";
   }
 
   if (antiPatterns.length > 0) {
     md += `## IMPORTANT: Avoid These Patterns\n\n`;
-    const slice = options.topN ? antiPatterns.slice(0, options.topN) : antiPatterns;
+    const ranked = antiPatterns.sort((a, b) => getEffectiveScore(b, config) - getEffectiveScore(a, config));
+    const slice = options.topN ? ranked.slice(0, options.topN) : ranked;
     for (const b of slice) {
-      md += `- DO NOT: ${b.content}\n`;
+      md += `- ${projectedRuleText(b)}\n`;
     }
     md += "\n";
   }

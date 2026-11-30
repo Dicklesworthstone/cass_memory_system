@@ -165,6 +165,36 @@ describe("project command - Unit Tests", () => {
     });
   });
 
+  test("projects the selected checkout and stack with addressable rules and pitfalls", async () => {
+    await withTempCassHome(async (env) => {
+      await withTempGitRepo(async (repo) => {
+        const bullets = [
+          createTestBullet({ id: "b-local", content: "Check the local fixtures", scope: "workspace" }),
+          createTestBullet({ id: "b-rust", content: "Borrow the buffer", scope: "language", scopeKey: "rust" }),
+          createTestBullet({ id: "b-js", content: "Clone the buffer", scope: "language", scopeKey: "javascript" }),
+          createTestBullet({ id: "b-framework", content: "Avoid blocking the runtime", scope: "framework", scopeKey: "tokio", isNegative: true }),
+          createTestBullet({ id: "b-test", content: "Run a property test", scope: "task", scopeKey: "testing" }),
+        ];
+        mkdirSync(path.join(repo, ".cass"), { recursive: true });
+        writeFileSync(path.join(repo, ".cass", "playbook.yaml"), yaml.stringify(createTestPlaybook(bullets)));
+        await withCwd(env.home, async () => {
+          for (const format of ["agents.md", "claude.md"]) {
+            const { output } = await captureConsoleLog(() => projectCommand({
+              workspace: repo, format, language: "rust", taskType: "deployment", json: true,
+            }));
+            const content = JSON.parse(output).data.content;
+            expect(content).toContain("Check the local fixtures [b-local]");
+            expect(content).toContain("Borrow the buffer (language: rust) [b-rust]");
+            expect(content).toContain("Avoid blocking the runtime (framework: tokio) [b-framework]");
+            expect(content).not.toContain("Clone the buffer");
+            expect(content).not.toContain("Run a property test");
+            expect(content).not.toContain("DO NOT: Avoid");
+          }
+        });
+      });
+    });
+  });
+
   test("exports agents.md with --per-category and --showCounts=false", async () => {
     await withEnvAsync({ CASS_MEMORY_CLI_NAME: "cm" }, async () => {
       await withTempCassHome(async (env) => {
@@ -251,7 +281,7 @@ describe("project command - Unit Tests", () => {
         expect(payload.data?.format).toBe("claude.md");
         expect(payload.data?.content).toStartWith("<project_rules>");
         expect(payload.data?.content).toContain(`- ${rule.content}`);
-        expect(payload.data?.content).toContain(`- DO NOT: ${anti.content}`);
+        expect(payload.data?.content).toContain(`- ${anti.content} [${anti.id}]`);
       });
     });
   });

@@ -767,6 +767,10 @@ export function createProgram(argv: string[] = process.argv): Command {
   program
     .command("project")
     .description("Export playbook for project documentation")
+    .option("--workspace <path>", "Project whose applicable rules and configuration to export (default for instructions: cwd)")
+    .option("--language <name>", "Exact scopeKey for language-scoped rules")
+    .option("--framework <name>", "Exact scopeKey for framework-scoped rules")
+    .option("--task-type <name>", "Exact scopeKey for task-scoped rules")
     .option("--format <fmt>", "Output format: agents.md, claude.md, raw, yaml, json", "agents.md")
     .option("--output <path>", "Write to file instead of stdout")
     .option("--force", "Overwrite existing output file")

@@ -4,7 +4,10 @@ import { withLock } from "../lock.js";
 import { loadConfig } from "../config.js";
 import { icon } from "../output.js";
 import { exportToAgentsMd, exportToClaudeMd, loadMergedPlaybookWithSources } from "../playbook.js";
-import { bulletAppliesToWorkspace, resolveWorkspaceFilter } from "./context.js";
+import {
+  bulletAppliesToNamedScopes, bulletAppliesToWorkspace, type NamedScopeFilters,
+  parseNamedScopeFilters, resolveWorkspaceFilter,
+} from "./context.js";
 import { ErrorCode } from "../types.js";
 import {
   atomicWrite,
@@ -89,7 +92,8 @@ async function writeSection(file: string, generated: string): Promise<number> {
   });
 }
 
-export async function projectCommand(flags: {
+export async function projectCommand(flags: NamedScopeFilters & {
+  workspace?: string;
   output?: string;
   force?: boolean;
   section?: boolean;
@@ -185,19 +189,32 @@ export async function projectCommand(flags: {
     return;
   }
 
+  let namedScopes: NamedScopeFilters;
+  const selectedWorkspace = validateNonEmptyString(flags.workspace, "workspace", { allowUndefined: true, trim: true });
   try {
-    const config = await loadConfig();
-    const sources = await loadMergedPlaybookWithSources(config);
+    if (!selectedWorkspace.ok) throw new Error(selectedWorkspace.message);
+    namedScopes = parseNamedScopeFilters(flags);
+  } catch (err) {
+    reportError(err instanceof Error ? err : String(err), {
+      code: ErrorCode.INVALID_INPUT, json: flags.json, command, startedAtMs,
+    });
+    return;
+  }
+
+  try {
+    const workspace = resolveWorkspaceFilter(selectedWorkspace.value);
+    const config = await loadConfig({}, { cwd: workspace });
+    const sources = await loadMergedPlaybookWithSources(config, { cwd: workspace });
     const format = formatCheck.value;
-    const workspace = resolveWorkspaceFilter();
-    // Raw formats remain complete playbook dumps. Agent instructions describe
-    // the working project and must not carry over another project's rules.
-    const playbook = format === "raw" || format === "json" || format === "yaml"
-      ? sources.playbook
-      : {
-          ...sources.playbook,
-          bullets: sources.playbook.bullets.filter((b) => bulletAppliesToWorkspace(b, workspace, sources)),
-        };
+    const rawFormat = format === "raw" || format === "json" || format === "yaml";
+    // Unfiltered raw exports are used as complete playbook dumps.
+    const filterWorkspace = !rawFormat || selectedWorkspace.value !== undefined;
+    const playbook = {
+      ...sources.playbook,
+      bullets: sources.playbook.bullets.filter((b) =>
+        (!filterWorkspace || bulletAppliesToWorkspace(b, workspace, sources))
+        && bulletAppliesToNamedScopes(b, namedScopes)),
+    };
     const showCounts = flags.showCounts !== false; // default true
 
     const topN = perCategoryCheck.value ?? topCheck.value;

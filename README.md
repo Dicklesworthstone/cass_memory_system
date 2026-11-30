@@ -1279,6 +1279,8 @@ cm update                     # Re-runs the documented install script (interacti
 
 # Preview rules for AGENTS.md
 cm project --format agents.md
+# Export rules for another project's stack, including rule IDs for cm why and cm mark
+cm project --workspace ~/code/api --language typescript --framework express
 # Append or refresh the generated section while preserving hand-written instructions
 cm project --section --output AGENTS.md
 cm project --format claude.md --section --output CLAUDE.md
