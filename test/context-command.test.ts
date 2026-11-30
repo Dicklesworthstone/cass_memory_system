@@ -23,7 +23,8 @@ import { createTestBullet, createTestConfig, createTestPlaybook } from "./helper
 import { withTempGitRepo } from "./helpers/git.js";
 import { withTempCassHome } from "./helpers/temp.js";
 import { CONFIG_INPUT_LIMITS } from "../src/input-limits.js";
-import { ContextResultSchema } from "../src/types.js";
+import { saveTrauma } from "../src/trauma.js";
+import { ContextResultSchema, type TraumaEntry } from "../src/types.js";
 
 /**
  * Capture console output during async function execution.
@@ -714,6 +715,172 @@ describe("contextWithoutCass", () => {
       } finally {
         capture.restore();
       }
+    });
+  });
+});
+
+describe("context trauma warning parity", () => {
+  function trauma(id: string, pattern: string, overrides: Partial<TraumaEntry> = {}): TraumaEntry {
+    return {
+      id,
+      severity: "CRITICAL",
+      pattern,
+      scope: "global",
+      status: "active",
+      trigger_event: {
+        session_path: `/sessions/${id}.jsonl`,
+        timestamp: new Date().toISOString(),
+        human_message: `Do not repeat ${id}`,
+      },
+      created_at: new Date().toISOString(),
+      ...overrides,
+    };
+  }
+
+  test("preserves active warnings with no history, no rules, and a failed playbook fallback", async () => {
+    await withTempCassHome(async (env) => {
+      const config = createTestConfig({ playbookPath: env.playbookPath, semanticSearchEnabled: false });
+      writeFileSync(env.configPath, JSON.stringify(config));
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+      await saveTrauma(trauma("trauma-database", "DROP\\s+DATABASE"));
+      const expected = {
+        pattern: "DROP\\s+DATABASE",
+        reason: "Do not repeat trauma-database",
+        reference: "/sessions/trauma-database.jsonl",
+      };
+      const observed: unknown[] = [];
+      const { result } = await generateContextResult("DROP DATABASE production", {
+        workspace: env.home, history: 0, limit: 0,
+      }, { onTraumaWarning: (warning) => observed.push(warning) });
+      expect(result.traumaWarning).toEqual(expected);
+      expect(observed).toEqual([expected]);
+      expect(result.historySnippets).toEqual([]);
+      expect(result.relevantBullets).toEqual([]);
+      expect(ContextResultSchema.safeParse(result).success).toBe(true);
+
+      const offline = await contextWithoutCass("DROP DATABASE production", config, { workspace: env.home });
+      expect(offline.traumaWarning).toEqual(expected);
+
+      // A corrupt playbook must not suppress a separate, valid safety registry.
+      writeFileSync(env.playbookPath, "bullets: [unterminated");
+      const unavailable = await contextWithoutCass("DROP DATABASE production", config, { workspace: env.home });
+      expect(unavailable.traumaWarning).toEqual(expected);
+      expect(unavailable.relevantBullets).toEqual([]);
+    });
+  });
+
+  test("CLI and MCP share the requested project's warning, including relative and nested workspaces", async () => {
+    await withTempCassHome(async (env) => {
+      writeFileSync(env.configPath, JSON.stringify(createTestConfig({
+        playbookPath: env.playbookPath, semanticSearchEnabled: false,
+      })));
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+      await withTempGitRepo(async (launchRepo) => {
+        await withTempGitRepo(async (requestedRepo) => {
+          const task = "deploy production";
+          await saveTrauma(trauma("trauma-launch-only", task, {
+            scope: "project", projectPath: launchRepo,
+          }));
+          await saveTrauma(trauma("trauma-requested-only", task, {
+            scope: "project", projectPath: requestedRepo,
+          }));
+          const nested = path.join(requestedRepo, "src");
+          mkdirSync(nested, { recursive: true });
+          const originalCwd = process.cwd();
+          try {
+            process.chdir(launchRepo);
+            const workspace = path.relative(launchRepo, nested);
+            const { result } = await generateContextResult(task, { workspace, history: 0 });
+            expect(result.traumaWarning?.reason).toBe("Do not repeat trauma-requested-only");
+
+            const capture = captureConsole();
+            try {
+              await contextCommand(task, { workspace, history: 0, json: true });
+              const cli = JSON.parse(capture.getOutput());
+              expect(cli.success).toBe(true);
+              expect(cli.data.traumaWarning).toEqual(result.traumaWarning);
+              expect(capture.getErrors().match(/CRITICAL WARNING/g)).toHaveLength(1);
+              expect(capture.getErrors()).toContain("trauma-requested-only");
+              expect(capture.getErrors()).not.toContain("trauma-launch-only");
+            } finally {
+              capture.restore();
+            }
+
+            const { __test } = await import("../src/commands/serve.js");
+            const request = (selected: string, id: number) => __test.routeRequest({
+              jsonrpc: "2.0", id, method: "tools/call",
+              params: { name: "cm_context", arguments: { task, workspace: selected, history: 0 } },
+            });
+            const [mcp, other] = await Promise.all([request(nested, 1), request(launchRepo, 2)]);
+            if (!("result" in mcp) || !("result" in other)) throw new Error(JSON.stringify([mcp, other]));
+            const mcpData = JSON.parse(mcp.result.content[0].text);
+            expect(mcpData.traumaWarning).toEqual(result.traumaWarning);
+            expect(mcp.result.structuredContent.traumaWarning).toEqual(result.traumaWarning);
+            expect(JSON.parse(other.result.content[0].text).traumaWarning.reason).toBe("Do not repeat trauma-launch-only");
+            expect(process.cwd()).toBe(launchRepo);
+
+            const outside = await generateContextResult(task, { workspace: env.home, history: 0 });
+            expect(outside.result.traumaWarning).toBeUndefined();
+          } finally {
+            process.chdir(originalCwd);
+          }
+        });
+      });
+    });
+  });
+
+  test("sanitizes matching trauma details before returning or printing them", async () => {
+    await withTempCassHome(async (env) => {
+      writeFileSync(env.configPath, JSON.stringify(createTestConfig({
+        playbookPath: env.playbookPath,
+        semanticSearchEnabled: false,
+        sanitization: { enabled: true, extraPatterns: ["private-safety-token"], auditLog: false, auditLevel: "off" },
+      })));
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+      await saveTrauma(trauma("trauma-secret", "deploy private-safety-token", {
+        trigger_event: {
+          session_path: "/sessions/private-safety-token.jsonl",
+          timestamp: new Date().toISOString(),
+          human_message: "Do not reuse private-safety-token",
+        },
+      }));
+      const capture = captureConsole();
+      try {
+        await contextCommand("deploy private-safety-token", { workspace: env.home, history: 0, json: true });
+        const result = JSON.parse(capture.getOutput()).data;
+        expect(result.traumaWarning).toEqual({
+          pattern: "deploy [REDACTED]",
+          reason: "Do not reuse [REDACTED]",
+          reference: "/sessions/[REDACTED].jsonl",
+        });
+        expect(capture.getErrors()).not.toContain("private-safety-token");
+        expect(capture.getErrors()).toContain("[REDACTED]");
+      } finally {
+        capture.restore();
+      }
+    });
+  });
+
+  test("ignores healed, malformed, and unrelated entries and reloads changes between calls", async () => {
+    await withTempCassHome(async (env) => {
+      writeFileSync(env.configPath, JSON.stringify(createTestConfig({
+        playbookPath: env.playbookPath, semanticSearchEnabled: false,
+      })));
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+      const file = path.join(env.cassMemoryDir, "traumas.jsonl");
+      const inactive = [
+        trauma("trauma-healed", "deploy production", { status: "healed" }),
+        trauma("trauma-unrelated", "DROP DATABASE"),
+        trauma("trauma-invalid-regex", "[invalid"),
+      ];
+      writeFileSync(file, "invalid json\n" + inactive.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+      const before = await generateContextResult("deploy production", { workspace: env.home, history: 0 });
+      expect(before.result.traumaWarning).toBeUndefined();
+      expect(before.result.deprecatedWarnings.join(" ")).toContain("invalid trauma entries");
+      expect(before.result.deprecatedWarnings.join(" ")).toContain("invalid regex patterns");
+      await saveTrauma(trauma("trauma-new", "deploy production"));
+      const after = await generateContextResult("deploy production", { workspace: env.home, history: 0 });
+      expect(after.result.traumaWarning?.reason).toBe("Do not repeat trauma-new");
     });
   });
 });

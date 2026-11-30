@@ -656,16 +656,30 @@ function contextSelectionOptions(
   };
 }
 
-async function lookupTraumaWarning(task: string, workspace: string | undefined, warnings: string[]): Promise<ContextResult["traumaWarning"]> {
+async function lookupTraumaWarning(
+  task: string,
+  workspace: string | undefined,
+  warnings: string[],
+  config: Config,
+): Promise<ContextResult["traumaWarning"]> {
+  const traumaWarnings: string[] = [];
+  const sanitizeConfig = getSanitizeConfig(config);
   try {
-    const match = await findContextTrauma(task, workspace, warnings);
+    const match = await findContextTrauma(task, workspace, traumaWarnings);
+    // Match the original pattern, then sanitize details before returning them
+    // to an agent or the CLI's early stderr warning.
     if (match) return {
-      pattern: match.pattern,
-      reason: match.trigger_event.human_message || "You previously caused a catastrophe with this pattern.",
-      reference: match.trigger_event.session_path,
+      pattern: sanitize(match.pattern, sanitizeConfig),
+      reason: sanitize(
+        match.trigger_event.human_message || "You previously caused a catastrophe with this pattern.",
+        sanitizeConfig,
+      ),
+      reference: sanitize(match.trigger_event.session_path, sanitizeConfig),
     };
   } catch (error) {
-    warnings.push(`Could not check active trauma warnings: ${error instanceof Error ? error.message : "lookup failed"}`);
+    traumaWarnings.push(`Could not check active trauma warnings: ${error instanceof Error ? error.message : "lookup failed"}`);
+  } finally {
+    warnings.push(...traumaWarnings.map(warning => sanitize(warning, sanitizeConfig)));
   }
   return undefined;
 }
@@ -688,9 +702,9 @@ export async function generateContextResult(
   // absolute paths stored on bullets.
   const effectiveWorkspace = resolveWorkspaceFilter(flags.workspace);
   const warnings: string[] = [];
-  const traumaWarning = await lookupTraumaWarning(task, effectiveWorkspace, warnings);
-  if (traumaWarning) options.onTraumaWarning?.(traumaWarning);
   const config = await loadConfig({}, { cwd: effectiveWorkspace });
+  const traumaWarning = await lookupTraumaWarning(task, effectiveWorkspace, warnings, config);
+  if (traumaWarning) options.onTraumaWarning?.(traumaWarning);
 
   // The repo playbook comes from the workspace being asked about, not from
   // wherever this process happens to run (matters for `cm serve`, #81).
@@ -899,11 +913,14 @@ export async function contextWithoutCass(
   const filters = parseContextFilters(options);
   const effectiveWorkspace = resolveWorkspaceFilter(workspace);
   const warnings = ["Context generated without historical data (cass unavailable)"];
-  const traumaWarning = await lookupTraumaWarning(task, effectiveWorkspace, warnings);
+  // Preserve safety warnings even if the playbook itself also fails to load.
+  const traumaWarning = await lookupTraumaWarning(task, effectiveWorkspace, warnings, config);
 
   warn(`cass unavailable - showing playbook only${reason ? ` (${reason})` : ""}`);
 
   try {
+    // Mirror generateContextResult: default workspace to cwd and canonicalize
+    // so workspace-scoped rules surface in the cass-unavailable fallback too.
     const sources = await loadMergedPlaybookWithSources(
       config,
       effectiveWorkspace ? { cwd: effectiveWorkspace } : {},
@@ -1169,8 +1186,9 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
   try {
     const { result, rules, antiPatterns, cassHits, warnings, suggestedQueries, historySkipped } =
       await generateContextResult(normalizedTask, normalizedFlags, {
-        onTraumaWarning: ({ pattern, reason, reference }) => {
-          // VISCERAL SCREAM TO STDERR (Always visible)
+        onTraumaWarning: (warning) => {
+          // Emit before retrieval work, including for JSON/TOON callers.
+          // The shared builder includes the same sanitized warning in data.
           const mark = iconPrefix("warning").trim();
           const marks = mark ? mark.repeat(3) : "";
           const banner = marks
@@ -1178,11 +1196,11 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
             : "CRITICAL WARNING: VISCERAL SAFETY INTERVENTION";
           console.error(chalk.bgRed.white.bold(`\n${banner}`));
           console.error(
-            chalk.red.bold(`You are inquiring about a pattern that has previously caused TRAUMA.`),
+            chalk.red.bold("You are inquiring about a pattern that has previously caused TRAUMA."),
           );
-          console.error(chalk.red(`Pattern: ${pattern}`));
-          console.error(chalk.red(`Reason:  ${reason}`));
-          console.error(chalk.red(`Ref:     ${reference}`));
+          console.error(chalk.red(`Pattern: ${warning.pattern}`));
+          console.error(chalk.red(`Reason:  ${warning.reason}`));
+          console.error(chalk.red(`Ref:     ${warning.reference}`));
           console.error(chalk.bgRed.white.bold("DO NOT PROCEED WITHOUT EXTREME CAUTION.\n"));
         },
         onProgress: (event) => {

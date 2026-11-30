@@ -2,9 +2,12 @@ import { describe, expect, it } from "bun:test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { CassRunner } from "../src/cass.js";
+import { CONFIG_INPUT_LIMITS } from "../src/input-limits.js";
 import {
+  CONTEXT_TRAUMA_LIMITS,
   DOOM_PATTERNS,
   extractExecutedCommands,
+  findContextTrauma,
   findMatchingTrauma,
   healTraumaById,
   loadTraumas,
@@ -17,6 +20,7 @@ import {
 } from "../src/trauma.js";
 import type { TraumaEntry } from "../src/types.js";
 import { createTestConfig, withTempCassHome, withTempDir } from "./helpers/index.js";
+import { withTempGitRepo } from "./helpers/git.js";
 
 /**
  * Create a CassRunner stub for trauma tests.
@@ -169,6 +173,44 @@ describe("DOOM_PATTERNS - Pattern Validation", () => {
 // loadTraumas - Loading from JSONL files
 // =============================================================================
 describe("loadTraumas - Loading from JSONL files", () => {
+  it("loads the selected workspace's registry without changing cwd or mixing projects", async () => {
+    await withTempCassHome(async (env) => {
+      await withTempGitRepo(async (launchRepo) => {
+        await withTempGitRepo(async (requestedRepo) => {
+          const global: TraumaEntry = {
+            id: "trauma-global",
+            severity: "CRITICAL",
+            pattern: "global-risk",
+            scope: "global",
+            status: "active",
+            trigger_event: { session_path: "/sessions/global.jsonl", timestamp: new Date().toISOString() },
+            created_at: new Date().toISOString(),
+          };
+          await saveTrauma(global);
+          await saveTrauma({ ...global, id: "trauma-launch", scope: "project", projectPath: launchRepo });
+          await saveTrauma({ ...global, id: "trauma-requested", scope: "project", projectPath: requestedRepo });
+          const nested = join(requestedRepo, "src", "commands");
+          await mkdir(nested, { recursive: true });
+          const originalCwd = process.cwd();
+          try {
+            process.chdir(launchRepo);
+            const [requested, implicit, outside] = await Promise.all([
+              loadTraumas(nested),
+              loadTraumas(),
+              loadTraumas(env.home),
+            ]);
+            expect(requested.map((t) => t.id)).toEqual(["trauma-global", "trauma-requested"]);
+            expect(implicit.map((t) => t.id)).toEqual(["trauma-global", "trauma-launch"]);
+            expect(outside.map((t) => t.id)).toEqual(["trauma-global"]);
+            expect(process.cwd()).toBe(launchRepo);
+          } finally {
+            process.chdir(originalCwd);
+          }
+        });
+      });
+    });
+  });
+
   it("returns empty array when no trauma files exist", async () => {
     await withTempCassHome(async (env) => {
       const traumas = await loadTraumas();
@@ -536,6 +578,99 @@ describe("findMatchingTrauma - Pattern matching", () => {
   it("returns null for empty trauma list", () => {
     const result = findMatchingTrauma("rm -rf /", []);
     expect(result).toBeNull();
+  });
+});
+
+// =============================================================================
+// findContextTrauma - Bounded matching for shared context servers
+// =============================================================================
+describe("findContextTrauma - Bounded matching", () => {
+  function entry(id: string, pattern: string): TraumaEntry {
+    return {
+      id,
+      severity: "CRITICAL",
+      pattern,
+      scope: "global",
+      status: "active",
+      trigger_event: { session_path: "/sessions/incident.jsonl", timestamp: new Date().toISOString() },
+      created_at: new Date().toISOString(),
+    };
+  }
+
+  it("reports invalid patterns and still supports valid lookbehind and backreferences", async () => {
+    await withTempCassHome(async (env) => {
+      await saveTrauma(entry("invalid", "[broken"));
+      await saveTrauma(entry("advanced", String.raw`(?<=deploy\s)(prod|staging)\s+\1`));
+      const warnings: string[] = [];
+      const match = await findContextTrauma("DEPLOY prod prod", env.home, warnings);
+      expect(match?.id).toBe("advanced");
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain("1 active trauma warnings with invalid regex patterns");
+    });
+  });
+
+  it("bounds task bytes without truncating away a possible matching suffix", async () => {
+    await withTempCassHome(async (env) => {
+      await saveTrauma(entry("suffix", "danger$"));
+      const prefix = "é".repeat(CONTEXT_TRAUMA_LIMITS.maxTaskBytes / 2);
+      await expect(findContextTrauma(`${prefix}danger`, env.home, [])).rejects.toThrow("Input limit exceeded");
+      expect((await findContextTrauma("danger", env.home, []))?.id).toBe("suffix");
+    });
+  });
+
+  it("limits concurrent checks and releases capacity after successful matches", async () => {
+    await withTempCassHome(async (env) => {
+      await saveTrauma(entry("database", "DROP DATABASE"));
+      const results = await Promise.allSettled(Array.from(
+        { length: CONTEXT_TRAUMA_LIMITS.maxConcurrentChecks + 2 },
+        () => findContextTrauma("drop database production", env.home, []),
+      ));
+      const completed = results.filter(result => result.status === "fulfilled");
+      const rejected = results.filter(result => result.status === "rejected");
+      expect(completed).toHaveLength(CONTEXT_TRAUMA_LIMITS.maxConcurrentChecks);
+      expect(completed.every(result => result.value?.id === "database")).toBe(true);
+      expect(rejected).toHaveLength(2);
+      expect(rejected.every(result => String(result.reason).includes("is busy"))).toBe(true);
+      expect((await findContextTrauma("drop database production", env.home, []))?.id).toBe("database");
+    });
+  });
+
+  it("times out pathological matching while the server stays responsive, then accepts healthy checks", async () => {
+    await withTempCassHome(async (env) => {
+      // Several catastrophic patterns also cover engines with an internal
+      // backtracking limit on one regex: the whole batch has a fixed deadline.
+      const pathological = Array.from({ length: 100 }, (_, i) => entry(`slow-${i}`, "^(a+)+$"));
+      const registry = join(env.cassMemoryDir, "traumas.jsonl");
+      await writeFile(registry, pathological.map(item => JSON.stringify(item)).join("\n") + "\n");
+      let mainThreadResponded = false;
+      const tick = setTimeout(() => { mainThreadResponded = true; }, 10);
+      try {
+        await expect(findContextTrauma("a".repeat(60_000) + "!", env.home, [])).rejects.toThrow("timed out");
+        expect(mainThreadResponded).toBe(true);
+      } finally {
+        clearTimeout(tick);
+      }
+
+      await writeFile(registry, JSON.stringify(entry("healthy", "DROP DATABASE")) + "\n");
+      const healthy = await Promise.all(Array.from(
+        { length: CONTEXT_TRAUMA_LIMITS.maxConcurrentChecks },
+        () => findContextTrauma("drop database production", env.home, []),
+      ));
+      expect(healthy.every(match => match?.id === "healthy")).toBe(true);
+    });
+  });
+
+  it("reports a registry beyond the entry limit without treating it as checked", async () => {
+    await withTempCassHome(async (env) => {
+      const registry = join(env.cassMemoryDir, "traumas.jsonl");
+      const line = JSON.stringify(entry("database", "DROP DATABASE")) + "\n";
+      await writeFile(registry, line.repeat(CONFIG_INPUT_LIMITS.maxArrayLength + 1));
+      const warnings: string[] = [];
+      expect(await findContextTrauma("drop database production", env.home, warnings)).toBeUndefined();
+      expect(warnings.join(" ")).toContain("maximum warning count");
+      await writeFile(registry, line);
+      expect((await findContextTrauma("drop database production", env.home, []))?.id).toBe("database");
+    });
   });
 });
 
