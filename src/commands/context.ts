@@ -20,9 +20,8 @@ import { sanitize } from "../sanitize.js";
 import { getEffectiveScore, getFeedbackMultiplier } from "../scoring.js";
 import {
   cosineSimilarity,
-  embedText,
   isValidEmbedding,
-  loadOrComputeEmbeddingsForBullets,
+  prepareQueryEmbeddings,
   resolveSemanticEnabled,
 } from "../semantic.js";
 import { findContextTrauma } from "../trauma.js";
@@ -505,20 +504,10 @@ export async function scoreBulletsEnhanced(
   const useSemantic = semanticEnabled && semanticWeight > 0;
   if (useSemantic) {
     try {
-      queryEmbedding =
-        options.queryEmbedding ?? await embedText(task, { model: embeddingModel, config });
-      if (!isValidEmbedding(queryEmbedding)) {
-        throw new Error("Embedding backend returned an unusable query embedding");
-      }
-
-      if (!options.skipEmbeddingLoad) {
-        await loadOrComputeEmbeddingsForBullets(bullets, {
-          model: embeddingModel,
-          config,
-          expectedDimensions: queryEmbedding.length,
-          onProgress: options.onSemanticProgress,
-        });
-      }
+      queryEmbedding = await prepareQueryEmbeddings(task, bullets, {
+        model: embeddingModel, config, queryEmbedding: options.queryEmbedding,
+        ensureEmbeddings: !options.skipEmbeddingLoad, onProgress: options.onSemanticProgress,
+      });
       comparableEmbeddings = bullets.filter((bullet) =>
         isValidEmbedding(bullet.embedding, queryEmbedding!.length),
       ).length;

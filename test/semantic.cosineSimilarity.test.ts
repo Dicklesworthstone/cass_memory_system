@@ -289,7 +289,7 @@ describe("semantic: provider output and request ownership", () => {
         requests.push(request);
         if (Array.isArray(request.input)) {
           configureEmbeddingBackend(alternate);
-          return new Response("batch unavailable", { status: 503 });
+          return new Response("batch input too large", { status: 413 });
         }
         return embeddingResponse(request, [1, 0]);
       }, async config => {
@@ -307,6 +307,86 @@ describe("semantic: provider output and request ownership", () => {
           expect(alternateRequests).toBe(0);
           expect(result.cache.runtimeId).toBe(createEmptyEmbeddingCache(undefined, { config }).runtimeId);
         });
+      });
+    });
+  });
+
+  test("keeps completed chunks and stops requests on a provider outage", async () => {
+    await withTempCassHome(async () => {
+      let unavailable = true;
+      const requests: Array<string | string[]> = [];
+      const rules = Array.from({ length: 130 }, (_, i) => createTestBullet({ id: `b-${i}`, content: `rule ${i}` }));
+      await withOllamaServer(request => {
+        requests.push(request.input);
+        if (unavailable && Array.isArray(request.input) && request.input.includes("rule 64")) {
+          return new Response("provider offline", { status: 503 });
+        }
+        return embeddingResponse(request, [0, 1]);
+      }, async config => {
+        const partial = await loadOrComputeEmbeddingsForBullets(rules, { config });
+        expect(partial.stats).toEqual({ reused: 0, computed: 64, skipped: 66 });
+        expect(requests).toHaveLength(2);
+        expect(rules.filter(b => b.embedding)).toHaveLength(64);
+        unavailable = false;
+        requests.length = 0;
+        const complete = await loadOrComputeEmbeddingsForBullets(rules, { config });
+        expect(complete.stats).toEqual({ reused: 64, computed: 66, skipped: 0 });
+        expect(requests.flat()).toEqual(rules.slice(64).map(b => b.content));
+      });
+    });
+  });
+
+  test("retries malformed rows only and stops retrying when the provider fails", async () => {
+    await withTempCassHome(async () => {
+      const calls: Array<string | string[]> = [];
+      await withOllamaServer(request => {
+        calls.push(request.input);
+        if (Array.isArray(request.input)) {
+          return Response.json({ embeddings: [[1, 0], [], [0, 1], [], []] });
+        }
+        return request.input === "fixable"
+          ? embeddingResponse(request, [1, 1])
+          : new Response("rate limited", { status: 429 });
+      }, async config => {
+        const texts = ["first valid", "fixable", "other valid", "offline", "untouched"];
+        const rules = texts.map(content => createTestBullet({ content }));
+        const result = await loadOrComputeEmbeddingsForBullets(rules, { config });
+        expect(calls).toEqual([texts, "fixable", "offline"]);
+        expect(result.stats).toEqual({ reused: 0, computed: 3, skipped: 2 });
+        expect(rules.map(b => b.embedding)).toEqual([[1, 0], [1, 1], [0, 1], undefined, undefined]);
+      });
+    });
+  });
+
+  test("one deadline owns query and corpus requests, including a stalled response body", async () => {
+    await withTempCassHome(async () => {
+      await withOllamaServer(request => {
+        if (typeof request.input === "string") return embeddingResponse(request, [1, 0]);
+        return new Response(new ReadableStream({
+          start(controller) { controller.enqueue(new TextEncoder().encode('{"embeddings":')); },
+        }));
+      }, async config => {
+        const deadline = new AbortController();
+        const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+        const timeoutSpy = spyOn(AbortSignal, "timeout").mockImplementation(ms =>
+          ms === 30_000 ? deadline.signal : realTimeout(ms));
+        const realFetch = globalThis.fetch;
+        const signals: Array<AbortSignal | null | undefined> = [];
+        const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (url, init) => {
+          signals.push(init?.signal);
+          const response = await realFetch(url, init);
+          if (signals.length === 2) queueMicrotask(() => deadline.abort());
+          return response;
+        }) as typeof fetch);
+        try {
+          await expect(findSimilarBulletsSemantic("query", [createTestBullet()], 1, { config }))
+            .rejects.toThrow();
+          expect(signals).toEqual([deadline.signal, deadline.signal]);
+          expect(timeoutSpy.mock.calls.filter(([ms]) => ms === 30_000)).toHaveLength(1);
+        } finally {
+          fetchSpy.mockRestore();
+          timeoutSpy.mockRestore();
+        }
       });
     });
   });

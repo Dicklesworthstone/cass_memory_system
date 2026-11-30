@@ -24,6 +24,7 @@ export const DEFAULT_EMBEDDING_MODEL = "Xenova/all-MiniLM-L6-v2";
 export const EMBEDDING_CACHE_VERSION = "3.0";
 const OLLAMA_EMBEDDING_CACHE_VERSION = "2.0";
 const OLLAMA_EMBED_TIMEOUT_MS = 30_000;
+const OLLAMA_BATCH_SIZE = 64;
 
 let embedderCache: { model: string; promise: Promise<any>; ready: boolean } | null = null;
 const modelCacheProbes = new Map<string, Promise<boolean>>();
@@ -44,6 +45,7 @@ interface OllamaConfig {
 export interface EmbeddingOptions {
   model?: string;
   config?: SemanticConfigInput;
+  signal?: AbortSignal;
 }
 
 interface EmbeddingRuntime {
@@ -51,6 +53,7 @@ interface EmbeddingRuntime {
   readonly model: string;
   readonly baseUrl: string;
   readonly cacheIdentity: string;
+  readonly signal?: AbortSignal;
 }
 
 const ollamaConfig: OllamaConfig = {
@@ -154,6 +157,17 @@ function resolveEmbeddingRuntime(options: EmbeddingOptions = {}): EmbeddingRunti
   return { backend, model, baseUrl, cacheIdentity };
 }
 
+/** The query, every corpus chunk and any individual retries share one deadline. */
+function startEmbeddingRuntime(options: EmbeddingOptions): EmbeddingRuntime {
+  const runtime = resolveEmbeddingRuntime(options);
+  let signal = options.signal;
+  if (runtime.backend === "ollama") {
+    const deadline = AbortSignal.timeout(OLLAMA_EMBED_TIMEOUT_MS);
+    signal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  }
+  return { ...runtime, signal };
+}
+
 /** A usable embedding has finite coordinates, a nonzero norm and known size. */
 export function isValidEmbedding(value: unknown, expectedDimensions?: number): value is number[] {
   if (!Array.isArray(value) || value.length === 0) return false;
@@ -178,25 +192,23 @@ function requireValidEmbedding(
   return value;
 }
 
-/**
- * Embed a single text using Ollama's /api/embed endpoint.
- *
- * @param text - The text to embed (must be non-empty after trimming)
- * @returns The embedding vector as a number array
- * @throws Error with descriptive message on connection failure, model not found, etc.
- */
-async function embedTextOllama(text: string, runtime: EmbeddingRuntime): Promise<number[]> {
+/** A batch rejected for its inputs can be retried one rule at a time. */
+class OllamaInputError extends Error {}
+
+async function requestOllamaEmbeddings(input: string | string[], runtime: EmbeddingRuntime): Promise<unknown[]> {
   const url = `${runtime.baseUrl}/api/embed`;
 
+  runtime.signal?.throwIfAborted();
   let response: Response;
   try {
     response = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model: runtime.model, input: text }),
-      signal: AbortSignal.timeout(OLLAMA_EMBED_TIMEOUT_MS),
+      body: JSON.stringify({ model: runtime.model, input }),
+      signal: runtime.signal,
     });
   } catch (err: unknown) {
+    runtime.signal?.throwIfAborted();
     const message = err instanceof Error ? err.message : String(err);
     if (message.includes("ECONNREFUSED") || message.includes("fetch failed")) {
       throw new Error(
@@ -215,19 +227,18 @@ async function embedTextOllama(text: string, runtime: EmbeddingRuntime): Promise
           `Pull it with: ollama pull ${runtime.model}`,
       );
     }
+    if ([400, 413, 422].includes(response.status)) {
+      throw new OllamaInputError(`Ollama rejected embedding input (HTTP ${response.status}): ${body}`);
+    }
     throw new Error(`Ollama embedding failed (HTTP ${response.status}): ${body}`);
   }
 
-  const json = (await response.json()) as { embeddings?: unknown[] };
-  if (
-    !json.embeddings ||
-    !Array.isArray(json.embeddings) ||
-    json.embeddings.length !== 1
-  ) {
-    throw new Error("Unexpected Ollama response: missing or empty embeddings array");
+  const count = typeof input === "string" ? 1 : input.length;
+  const json = (await response.json()) as { embeddings?: unknown[] } | null;
+  if (!Array.isArray(json?.embeddings) || json.embeddings.length !== count) {
+    throw new OllamaInputError(`Unexpected Ollama response: expected ${count} embeddings`);
   }
-
-  return requireValidEmbedding(json.embeddings[0], undefined, "Ollama");
+  return json.embeddings;
 }
 
 /**
@@ -245,8 +256,6 @@ async function batchEmbedOllama(
   runtime: EmbeddingRuntime,
   onProgress?: (event: { processed: number; total: number }) => void,
 ): Promise<number[][]> {
-  const url = `${runtime.baseUrl}/api/embed`;
-
   // Filter out empty strings but track indices
   const cleaned = texts.map((t) => (typeof t === "string" ? t.trim() : ""));
   const output: number[][] = new Array(cleaned.length);
@@ -263,56 +272,15 @@ async function batchEmbedOllama(
 
   // Ollama supports batch embed via an array in the input field.
   // Send in chunks to avoid overwhelming the server with huge payloads.
-  const BATCH_SIZE = 64;
   let dimensions: number | undefined;
-  for (let start = 0; start < nonEmpty.length; start += BATCH_SIZE) {
-    const batch = nonEmpty.slice(start, start + BATCH_SIZE);
+  for (let start = 0; start < nonEmpty.length; start += OLLAMA_BATCH_SIZE) {
+    const batch = nonEmpty.slice(start, start + OLLAMA_BATCH_SIZE);
     const batchTexts = batch.map((b) => b.text);
 
-    let response: Response;
-    try {
-      response = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model: runtime.model, input: batchTexts }),
-        signal: AbortSignal.timeout(OLLAMA_EMBED_TIMEOUT_MS),
-      });
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      if (message.includes("ECONNREFUSED") || message.includes("fetch failed")) {
-        throw new Error(
-          `Ollama connection refused at ${runtime.baseUrl}. ` +
-            `Is Ollama running? Start it with: ollama serve`,
-        );
-      }
-      throw new Error(`Ollama batch embedding request failed: ${message}`);
-    }
-
-    if (!response.ok) {
-      const body = await response.text().catch(() => "(no body)");
-      if (response.status === 404 || body.includes("not found")) {
-        throw new Error(
-          `Ollama model "${runtime.model}" not found. ` +
-            `Pull it with: ollama pull ${runtime.model}`,
-        );
-      }
-      throw new Error(`Ollama batch embedding failed (HTTP ${response.status}): ${body}`);
-    }
-
-    const json = (await response.json()) as { embeddings?: unknown[] };
-    if (
-      !json.embeddings ||
-      !Array.isArray(json.embeddings) ||
-      json.embeddings.length !== batchTexts.length
-    ) {
-      throw new Error(
-        `Unexpected Ollama batch response: expected ${batchTexts.length} embeddings, ` +
-          `got ${json.embeddings?.length ?? 0}`,
-      );
-    }
+    const vectors = await requestOllamaEmbeddings(batchTexts, runtime);
 
     for (let i = 0; i < batch.length; i++) {
-      const embedding = requireValidEmbedding(json.embeddings[i], dimensions, "Ollama");
+      const embedding = requireValidEmbedding(vectors[i], dimensions, "Ollama");
       dimensions ??= embedding.length;
       output[batch[i].index] = embedding;
     }
@@ -481,7 +449,7 @@ export async function getEmbedder(
 }
 
 export async function embedText(text: string, options: EmbeddingOptions = {}): Promise<number[]> {
-  return embedTextWithRuntime(text, resolveEmbeddingRuntime(options));
+  return embedTextWithRuntime(text, startEmbeddingRuntime(options));
 }
 
 async function embedTextWithRuntime(
@@ -494,7 +462,8 @@ async function embedTextWithRuntime(
   if (!cleaned) return [];
 
   if (runtime.backend === "ollama") {
-    return embedTextOllama(cleaned, runtime);
+    const [vector] = await requestOllamaEmbeddings(cleaned, runtime);
+    return requireValidEmbedding(vector, undefined, "Ollama");
   }
 
   const embedder = await getEmbedder(runtime.model, options);
@@ -517,7 +486,7 @@ export async function batchEmbed(
     onProgress?: (event: { processed: number; total: number }) => void;
   } = {},
 ): Promise<number[][]> {
-  return batchEmbedWithRuntime(texts, batchSize, resolveEmbeddingRuntime(options), options.onProgress);
+  return batchEmbedWithRuntime(texts, batchSize, startEmbeddingRuntime(options), options.onProgress);
 }
 
 async function batchEmbedWithRuntime(
@@ -734,7 +703,7 @@ export async function loadOrComputeEmbeddingsForBullets(
   bullets: PlaybookBullet[],
   options: BulletEmbeddingOptions = {},
 ): Promise<{ cache: EmbeddingCache; stats: EmbeddingStats }> {
-  return loadOrComputeEmbeddingsWithRuntime(bullets, options, resolveEmbeddingRuntime(options));
+  return loadOrComputeEmbeddingsWithRuntime(bullets, options, startEmbeddingRuntime(options));
 }
 
 async function loadOrComputeEmbeddingsWithRuntime(
@@ -823,92 +792,52 @@ async function loadOrComputeEmbeddingsWithRuntime(
     });
 
     if (runtime.model !== "none" && toCompute.length > 0) {
+      type Pending = (typeof toCompute)[number];
+      const recordVector = ({ bullet, contentHash }: Pending, vector: unknown): boolean => {
+        if (!isValidEmbedding(vector, dimensions)) return false;
+        dimensions ??= vector.length;
+        bullet.embedding = vector;
+        cache.bullets[bullet.id] = { contentHash, embedding: vector, computedAt: new Date().toISOString() };
+        computed++;
+        return true;
+      };
+      const local = runtime.backend !== "ollama";
+      const chunkSize = local ? 32 : OLLAMA_BATCH_SIZE;
+      const initiallySkipped = skipped;
       try {
-        const embeddings = await batchEmbedWithRuntime(
-          toCompute.map((x) => x.bullet.content),
-          32,
-          runtime,
-          (event) => {
-            emitProgress({
-              phase: "progress",
-              current: event.processed,
-              total: event.total,
-              reused,
-              computed,
-              skipped,
-              message: "Computing semantic embeddings...",
-            });
-          },
-        );
-
-        // Validate the whole batch before mutating bullets or counting it.
-        // Otherwise a later invalid vector would double-count an earlier one
-        // when the per-text fallback runs.
-        for (const embedding of embeddings) {
-          requireValidEmbedding(embedding, dimensions);
-          dimensions ??= embedding.length;
-        }
-
-        for (let i = 0; i < toCompute.length; i++) {
-          const { bullet, contentHash } = toCompute[i];
-          const embedding = embeddings[i] || [];
-
-          bullet.embedding = embedding;
-          cache.bullets[bullet.id] = {
-            contentHash,
-            embedding,
-            computedAt: new Date().toISOString(),
-          };
-          computed++;
-        }
-      } catch (err: any) {
-        warn(
-          `[semantic] batchEmbed failed; falling back to per-text embedding. ${err?.message || ""}`.trim(),
-        );
-
-        let processed = 0;
-        for (const { bullet, contentHash } of toCompute) {
+        for (let start = 0; start < totalToCompute; start += chunkSize) {
+          runtime.signal?.throwIfAborted();
+          const chunk = toCompute.slice(start, start + chunkSize);
+          const texts = chunk.map(item => item.bullet.content.trim());
+          let vectors: unknown[] = [];
           try {
-            const embedding = requireValidEmbedding(
-              await embedTextWithRuntime(bullet.content, runtime),
-              dimensions,
-            );
-            dimensions ??= embedding.length;
-
-            bullet.embedding = embedding;
-            cache.bullets[bullet.id] = {
-              contentHash,
-              embedding,
-              computedAt: new Date().toISOString(),
-            };
-            computed++;
-            processed++;
-            emitProgress({
-              phase: "progress",
-              current: processed,
-              total: totalToCompute,
-              reused,
-              computed,
-              skipped,
-              message: "Computing semantic embeddings...",
-            });
-          } catch (innerErr: any) {
-            warn(
-              `[semantic] embedText failed for bullet ${bullet.id}: ${innerErr?.message || innerErr}`,
-            );
-            skipped++;
-            processed++;
-            emitProgress({
-              phase: "progress",
-              current: processed,
-              total: totalToCompute,
-              reused,
-              computed,
-              skipped,
-              message: "Computing semantic embeddings...",
-            });
+            vectors = local ? await batchEmbedWithRuntime(texts, chunkSize, runtime)
+              : await requestOllamaEmbeddings(texts, runtime);
+          } catch (err) {
+            if (!local && !(err instanceof OllamaInputError)) throw err;
+            warn(`[semantic] Retrying rejected embedding batch by rule: ${err}`);
           }
+          const retry = chunk.filter((item, index) => !recordVector(item, vectors[index]));
+          for (const item of retry) {
+            runtime.signal?.throwIfAborted();
+            try {
+              // A malformed individual vector can be skipped; a network or
+              // provider failure must end this operation's remaining requests.
+              const vector = local ? await embedTextWithRuntime(item.bullet.content, runtime)
+                : (await requestOllamaEmbeddings(item.bullet.content.trim(), runtime))[0];
+              if (!recordVector(item, vector)) skipped++;
+            } catch (err) {
+              if (!local && !(err instanceof OllamaInputError)) throw err;
+              warn(`[semantic] embedText failed for bullet ${item.bullet.id}: ${err}`);
+              skipped++;
+            }
+          }
+          emitProgress({ phase: "progress", current: start + chunk.length, total: totalToCompute,
+            reused, computed, skipped, message: "Computing semantic embeddings..." });
         }
+      } catch (err) {
+        warn(`[semantic] Stopping embedding requests; retaining available vectors: ${err}`);
+        skipped = initiallySkipped + totalToCompute - computed;
       }
     } else {
       skipped += toCompute.length;
@@ -940,7 +869,7 @@ async function loadOrComputeEmbeddingsWithRuntime(
     });
 
     return { cache, stats: { reused, computed, skipped } };
-  });
+  }, { signal: runtime.signal });
 }
 
 export async function loadOrComputeEmbeddings(
@@ -953,6 +882,22 @@ export async function loadOrComputeEmbeddings(
 export interface SimilarBulletMatch {
   bullet: PlaybookBullet;
   similarity: number;
+}
+
+/** Establish the query dimensions and hydrate rules under the same request budget. */
+export async function prepareQueryEmbeddings(
+  query: string,
+  bullets: PlaybookBullet[],
+  options: BulletEmbeddingOptions & { queryEmbedding?: number[]; ensureEmbeddings?: boolean } = {},
+): Promise<number[]> {
+  const runtime = startEmbeddingRuntime(options);
+  const queryEmbedding = requireValidEmbedding(
+    options.queryEmbedding ?? await embedTextWithRuntime(query, runtime), undefined, "Query embedder",
+  );
+  if (options.ensureEmbeddings !== false) {
+    await loadOrComputeEmbeddingsWithRuntime(bullets, { ...options, expectedDimensions: queryEmbedding.length }, runtime);
+  }
+  return queryEmbedding;
 }
 
 export async function findSimilarBulletsSemantic(
@@ -978,20 +923,7 @@ export async function findSimilarBulletsSemantic(
       ? options.threshold
       : undefined;
 
-  const runtime = resolveEmbeddingRuntime(options);
-  const queryEmbedding = requireValidEmbedding(
-    options.queryEmbedding !== undefined
-      ? options.queryEmbedding
-      : await embedTextWithRuntime(cleaned, runtime),
-    undefined,
-    "Query embedder",
-  );
-  if (options.ensureEmbeddings !== false) {
-    await loadOrComputeEmbeddingsWithRuntime(candidates, {
-      cachePath: options.cachePath,
-      expectedDimensions: queryEmbedding.length,
-    }, runtime);
-  }
+  const queryEmbedding = await prepareQueryEmbeddings(cleaned, candidates, options);
 
   const matches: SimilarBulletMatch[] = [];
   let usable = 0;
@@ -1031,13 +963,11 @@ export async function findSemanticDuplicates(
   const candidates = bullets.filter((b) => Boolean(b?.id) && Boolean(b?.content));
   if (candidates.length < 2) return [];
 
-  const runtime = resolveEmbeddingRuntime(options);
-
   const ensureEmbeddings = options.ensureEmbeddings !== false;
   if (ensureEmbeddings) {
     await loadOrComputeEmbeddingsWithRuntime(candidates, {
       cachePath: options.cachePath,
-    }, runtime);
+    }, startEmbeddingRuntime(options));
   }
 
   const pairs: SemanticDuplicatePair[] = [];
@@ -1394,7 +1324,7 @@ export function formatSemanticModeMessage(
 export async function warmupEmbeddings(
   options: EmbeddingOptions & { showProgress?: boolean } = {},
 ): Promise<WarmupResult> {
-  const runtime = resolveEmbeddingRuntime(options);
+  const runtime = startEmbeddingRuntime(options);
   const startTime = Date.now();
 
   try {
@@ -1480,7 +1410,7 @@ export async function buildSemanticDedupIndex(
   config: SemanticConfigInput & { embeddingModel?: string; semanticDedupThreshold?: number },
 ): Promise<SemanticDedupIndex | undefined> {
   if (newContents.length === 0) return undefined;
-  const runtime = resolveEmbeddingRuntime({ config });
+  const runtime = startEmbeddingRuntime({ config });
   const status = await resolveSemanticEnabled(config);
   if (!status.enabled) return undefined;
   const threshold =
