@@ -126,6 +126,22 @@ async function writeOutcomeRegistry(f: Fixture, logs: string[], owner = f.env.pl
 }
 
 describe("archive recovery guard", () => {
+  test("allows first-time writes and archive checks before creating a journal", async () => {
+    await withTempCassHome(async env => {
+      const journal = path.dirname(reflectionCommitPendingPath(env.playbookPath));
+      await expect(fs.stat(journal)).rejects.toMatchObject({ code: "ENOENT" });
+      await savePlaybook(createEmptyPlaybook(), env.playbookPath);
+      await assertPlaybookArchiveAllowed(env.playbookPath);
+      await expect(fs.stat(journal)).rejects.toMatchObject({ code: "ENOENT" });
+
+      // An existing journal path that cannot be scanned must still block writes.
+      await fs.mkdir(path.dirname(journal), { recursive: true });
+      await fs.writeFile(journal, "unexpected file");
+      await expect(savePlaybook(createEmptyPlaybook(), env.playbookPath)).rejects.toThrow();
+      await expect(assertPlaybookArchiveAllowed(env.playbookPath)).rejects.toThrow();
+    });
+  });
+
   test("a fresh playbook needs no recovery directories or writes to permit archival", async () => {
     await withFixture(async f => {
       const before = await snapshotRecoveryFiles(f.env);

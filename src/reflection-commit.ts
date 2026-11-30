@@ -270,6 +270,20 @@ async function syncFileAndParents(
   await ensureDurableDirectory(path.dirname(file));
 }
 
+/** Some Bun versions defer opening the directory until the first read. Keep
+ * that read inside the missing-directory check, separate from processing entries. */
+async function* optionalDirectoryEntries(directory: string) {
+  let started = false;
+  try {
+    for await (const entry of await fs.opendir(directory)) {
+      started = true;
+      yield entry;
+    }
+  } catch (error: any) {
+    if (started || error?.code !== "ENOENT" || await fileExists(directory)) throw error;
+  }
+}
+
 interface PlaybookWrite {
   path: string;
   replacement: unknown;
@@ -292,17 +306,10 @@ async function assertPlaybookWritesAllowed(writes: PlaybookWrite[], recovering?:
   }
   if (!destinations.size) return;
 
-  let entries;
-  try {
-    entries = await fs.opendir(directory);
-  } catch (error: any) {
-    if (error?.code === "ENOENT" && !(await fileExists(directory))) return;
-    throw error;
-  }
   let examined = 0;
   let remainingManifestBytes = REFLECTION_COMMIT_LIMITS.maxPendingManifestBytes;
   const ledgerBudget = { remainingBytes: PROCESSED_LOG_RECOVERY_MAX_BYTES };
-  for await (const entry of entries) {
+  for await (const entry of optionalDirectoryEntries(directory)) {
     if (++examined > REFLECTION_COMMIT_LIMITS.maxCleanupEntries) {
       throw new InputLimitError(directory, "pending reflection write check exceeds the journal directory entry limit");
     }
@@ -516,16 +523,10 @@ export async function assertPlaybookArchiveAllowed(filePath: string): Promise<vo
     logs.add(file);
   };
 
-  let journals;
-  try {
-    journals = await fs.opendir(journalDirectory);
-  } catch (error: any) {
-    if (error?.code !== "ENOENT" || await fileExists(journalDirectory)) throw error;
-  }
-  if (journals) {
+  {
     let examined = 0;
     let remainingBytes = REFLECTION_COMMIT_LIMITS.maxPendingManifestBytes;
-    for await (const entry of journals) {
+    for await (const entry of optionalDirectoryEntries(journalDirectory)) {
       if (++examined > REFLECTION_COMMIT_LIMITS.maxCleanupEntries) {
         throw new InputLimitError(journalDirectory, "archive check exceeds the journal directory entry limit");
       }
@@ -571,15 +572,9 @@ export async function assertPlaybookArchiveAllowed(filePath: string): Promise<vo
     }
   }
 
-  let ledgers;
-  try {
-    ledgers = await fs.opendir(ledgerDirectory);
-  } catch (error: any) {
-    if (error?.code !== "ENOENT" || await fileExists(ledgerDirectory)) throw error;
-  }
-  if (ledgers) {
+  {
     let examined = 0;
-    for await (const entry of ledgers) {
+    for await (const entry of optionalDirectoryEntries(ledgerDirectory)) {
       if (++examined > PENDING_OUTCOME_LIMITS.maxDiscoveryEntries) {
         throw new InputLimitError(ledgerDirectory, "archive check exceeds the pending-outcome discovery entry limit");
       }
