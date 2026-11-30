@@ -1234,6 +1234,7 @@ export const AuditResultSchema = z.object({
   stats: z.object({
     sessionsDiscovered: z.number().optional(),
     sessionsFailed: z.number().optional(),
+    sessionsSkipped: z.number().optional(),
     sessionsScanned: z.number(),
     rulesChecked: z.number(),
     violationsFound: z.number(),

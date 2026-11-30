@@ -4,7 +4,7 @@ import { type CassRunner, cassTimeline } from "../cass.js";
 import { loadConfig } from "../config.js";
 import { getAvailableProviders, type LLMIO } from "../llm.js";
 import { iconPrefix } from "../output.js";
-import { getActiveBullets, loadMergedPlaybook } from "../playbook.js";
+import { loadMergedPlaybookWithSources } from "../playbook.js";
 import { scanForTraumas } from "../trauma.js";
 import { type AuditResult, ErrorCode } from "../types.js";
 import { getCliName, printJsonResult, reportError, validatePositiveInt } from "../utils.js";
@@ -89,7 +89,7 @@ export async function auditCommand(
       return;
     }
 
-    const playbook = await loadMergedPlaybook(config);
+    const sources = await loadMergedPlaybookWithSources(config);
 
     // Get recent sessions
     const timeline = cassRunner
@@ -99,11 +99,15 @@ export async function auditCommand(
     if (timeline.error !== undefined) {
       throw new Error(timeline.timedOut ? "Session discovery timed out." : "Could not read the session timeline.");
     }
-    const sessions = [...new Set(timeline.groups.flatMap((group) =>
-      group.sessions.map((session) => session.path).filter((p) => typeof p === "string" && p.trim()),
-    ))];
+    const sessions = new Map<string, { path: string; workspace?: string }>();
+    for (const group of timeline.groups) {
+      for (const session of group.sessions) {
+        if (typeof session.path !== "string" || !session.path.trim()) continue;
+        if (!sessions.get(session.path)?.workspace) sessions.set(session.path, session);
+      }
+    }
 
-    if (sessions.length === 0) {
+    if (sessions.size === 0) {
       if (flags.json) {
         printJsonResult(
           command,
@@ -113,6 +117,7 @@ export async function auditCommand(
               sessionsDiscovered: 0,
               sessionsScanned: 0,
               sessionsFailed: 0,
+              sessionsSkipped: 0,
               rulesChecked: 0,
               violationsFound: 0,
               bySeverity: { high: 0, medium: 0, low: 0 },
@@ -128,20 +133,22 @@ export async function auditCommand(
     }
 
     // Scan
-    const { violations, failures, sessionsScanned } = await auditSessions(
-      sessions,
-      playbook,
+    const { violations, failures, sessionsScanned, sessionsSkipped, rulesChecked } = await auditSessions(
+      [...sessions.values()],
+      sources.playbook,
       config,
       deps.io,
       cassRunner,
+      sources,
     );
 
     // Stats
     const stats = {
-      sessionsDiscovered: sessions.length,
+      sessionsDiscovered: sessions.size,
       sessionsScanned,
+      sessionsSkipped,
       sessionsFailed: failures.length,
-      rulesChecked: sessionsScanned ? getActiveBullets(playbook).length : 0,
+      rulesChecked,
       violationsFound: violations.length,
       bySeverity: {
         high: violations.filter((v) => v.severity === "high").length,
@@ -157,7 +164,7 @@ export async function auditCommand(
     };
 
     if (failures.length) {
-      const message = `Audit incomplete: scanned ${sessionsScanned} of ${sessions.length} sessions.`;
+      const message = `Audit incomplete: ${failures.length} of ${sessions.size} sessions failed.`;
       if (!flags.json) {
         for (const failure of failures) console.error(`  ${failure.stage} failed: ${failure.sessionPath}`);
       }
@@ -172,6 +179,7 @@ export async function auditCommand(
     } else {
       console.log(chalk.bold(`AUDIT RESULTS (last ${days} days)`));
       console.log(`Sessions scanned: ${stats.sessionsScanned}`);
+      if (sessionsSkipped) console.log(`Sessions with no applicable rules: ${sessionsSkipped}`);
       console.log(`Violations found: ${stats.violationsFound}`);
       console.log("");
 

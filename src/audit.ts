@@ -1,9 +1,12 @@
 import { z } from "zod";
-import { type CassRunner, cassExport } from "./cass.js";
+import { type CassRunner, cassExport, readSessionMetadata } from "./cass.js";
+import { loadConfig } from "./config.js";
 import { fillPrompt, type LLMIO, llmWithFallback, PROMPTS } from "./llm.js";
-import { getActiveBullets } from "./playbook.js";
+import { getActiveBullets, type MergedPlaybookWithSources, ruleWorkspace } from "./playbook.js";
+import { compileExtraPatterns, sanitize } from "./sanitize.js";
 import type { AuditViolation, Config, Playbook } from "./types.js";
 import { truncateForContext, warn } from "./utils.js";
+import { normalizeWorkspacePath, workspaceMatches } from "./workspace.js";
 
 export async function scanSessionsForViolations(
   sessions: string[],
@@ -12,19 +15,23 @@ export async function scanSessionsForViolations(
   io?: LLMIO,
   cassRunner?: CassRunner,
 ): Promise<AuditViolation[]> {
-  return (await auditSessions(sessions, playbook, config, io, cassRunner)).violations;
+  return (await auditSessions(sessions.map(path => ({ path })), playbook, config, io, cassRunner)).violations;
 }
 
 export async function auditSessions(
-  sessions: string[],
+  sessions: Array<{ path: string; workspace?: string }>,
   playbook: Playbook,
   config: Config,
   io?: LLMIO,
   cassRunner?: CassRunner,
+  sources?: Pick<MergedPlaybookWithSources, "repoRoot" | "repoBulletIds">,
 ) {
   const violations: AuditViolation[] = [];
-  const failures: Array<{ sessionPath: string; stage: "export" | "evaluation" }> = [];
+  type Stage = "policy" | "export" | "evaluation";
+  const failures: Array<{ sessionPath: string; stage: Stage }> = [];
+  const rulesChecked = new Set<string>();
   let sessionsScanned = 0;
+  let sessionsSkipped = 0;
   // Use getActiveBullets for consistent filtering (includes maturity !== "deprecated")
   const activeBullets = getActiveBullets(playbook);
 
@@ -57,21 +64,46 @@ export async function auditSessions(
     );
   }
 
-  // Pre-generate rules list string once (optimization)
-  const rulesList = activeBullets.map((b) => `- [${b.id}] ${b.content}`).join("\n");
+  const callerWorkspace = normalizeWorkspacePath(process.cwd());
+  const policies = new Map<string, Promise<Config>>();
+  function sourcePolicy(workspace?: string): Promise<Config> {
+    if (!workspace || workspace === callerWorkspace) return Promise.resolve(config);
+    let policy = policies.get(workspace);
+    if (!policy) {
+      policy = loadConfig({}, { cwd: workspace }).then(source => ({
+        ...source,
+        sanitization: {
+          ...source.sanitization,
+          extraPatterns: [...new Set([...config.sanitization.extraPatterns, ...source.sanitization.extraPatterns])],
+        },
+      }));
+      policies.set(workspace, policy);
+    }
+    return policy;
+  }
 
   // Simple concurrency batching
   for (let i = 0; i < sessions.length; i += CONCURRENCY) {
     const chunk = sessions.slice(i, i + CONCURRENCY);
 
     const results = await Promise.all(
-      chunk.map(async (sessionPath) => {
-        let stage: "export" | "evaluation" = "export";
+      chunk.map(async (session) => {
+        const sessionPath = session.path;
+        let stage: Stage = "policy";
         try {
-          // Pass config to ensure sanitization overrides are respected
-          const content = cassRunner
-            ? await cassExport(sessionPath, "text", config.cassPath, config, cassRunner)
-            : await cassExport(sessionPath, "text", config.cassPath, config);
+          const recordedWorkspace = readSessionMetadata(sessionPath).workspace || session.workspace;
+          const workspace = recordedWorkspace ? normalizeWorkspacePath(recordedWorkspace) : undefined;
+          const applicable = activeBullets.filter(bullet => {
+            if (bullet.scope !== "workspace") return true;
+            const scope = ruleWorkspace(bullet, sources);
+            return !!scope && !!workspace && workspaceMatches(scope, workspace);
+          });
+          if (applicable.length === 0) return { skipped: true } as const;
+          const policy = await sourcePolicy(workspace);
+          const redaction = { ...policy.sanitization, extraPatterns: compileExtraPatterns(policy.sanitization.extraPatterns) };
+          const rulesList = applicable.map(b => `- [${b.id}] ${sanitize(b.content, redaction)}`).join("\n");
+          stage = "export";
+          const content = await cassExport(sessionPath, "text", config.cassPath, policy, cassRunner);
           if (!content?.trim()) return { sessionPath, stage } as const;
           stage = "evaluation";
 
@@ -86,25 +118,25 @@ export async function auditSessions(
           });
 
           // Use fallback for resilience
-          const result = await llmWithFallback(AuditOutputSchema, prompt, config, io);
+          const result = await llmWithFallback(AuditOutputSchema, prompt, policy, io);
 
           const findings: AuditViolation[] = [];
           for (const res of result.results) {
             if (res.status === "violated") {
-              const bullet = activeBullets.find((b) => b.id === res.ruleId);
+              const bullet = applicable.find((b) => b.id === res.ruleId);
               if (bullet) {
                 findings.push({
                   bulletId: bullet.id,
-                  bulletContent: bullet.content,
+                  bulletContent: sanitize(bullet.content, redaction),
                   sessionPath,
-                  evidence: res.evidence,
+                  evidence: sanitize(res.evidence, redaction),
                   severity: bullet.maturity === "proven" ? "high" : "medium",
                   timestamp: new Date().toISOString(),
                 });
               }
             }
           }
-          return { findings };
+          return { findings, applicable };
         } catch {
           // Provider errors may contain request text. Report the failed
           // stage and source without copying transcript content to output.
@@ -113,8 +145,11 @@ export async function auditSessions(
       }),
     );
     for (const result of results) {
-      if (result.findings) {
+      if (result.skipped) {
+        sessionsSkipped++;
+      } else if (result.findings) {
         sessionsScanned++;
+        for (const bullet of result.applicable) rulesChecked.add(bullet.id);
         violations.push(...result.findings);
       } else {
         failures.push({ sessionPath: result.sessionPath, stage: result.stage });
@@ -122,5 +157,5 @@ export async function auditSessions(
     }
   }
 
-  return { violations, failures, sessionsScanned };
+  return { violations, failures, sessionsScanned, sessionsSkipped, rulesChecked: rulesChecked.size };
 }

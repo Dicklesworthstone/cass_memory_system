@@ -7,7 +7,9 @@
  * - Privacy: sanitization applied before LLM audit
  */
 import { describe, expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import yaml from "yaml";
 import { scanSessionsForViolations } from "../src/audit.js";
 import type { CassRunner } from "../src/cass.js";
@@ -109,6 +111,48 @@ type AuditJson = {
 };
 
 describe("audit command - Unit Tests", () => {
+  test("audits workspace rules only in their source project and redacts both sides of the provider call", async () => {
+    await withTempCassHome(async (env) => {
+      const caller = path.join(env.home, "caller");
+      const source = path.join(env.home, "source");
+      for (const [dir, pattern] of [[caller, "CALLER_ONLY"], [source, "SOURCE_ONLY"]]) {
+        mkdirSync(path.join(dir, ".cass"), { recursive: true });
+        execFileSync("git", ["init", "-q", dir]);
+        writeFileSync(path.join(dir, ".cass/config.json"), JSON.stringify({ sanitization: { extraPatterns: [pattern] } }));
+      }
+      writeFileSync(env.configPath, JSON.stringify({ apiKey: "audit-fixture-key" }));
+      const scoped = createTestBullet({ id: "b-source", scope: "workspace", workspace: source, content: "Check SOURCE_ONLY data." });
+      const portable = createTestBullet({ id: "b-portable", scope: "workspace", workspace: undefined, content: "Caller repository rule." });
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([scoped])));
+      writeFileSync(path.join(caller, ".cass/playbook.yaml"), yaml.stringify(createTestPlaybook([portable])));
+      const archived = path.join(env.home, "archived.jsonl");
+      writeFileSync(archived, JSON.stringify({ cwd: source }));
+      const sessions = [{ path: archived }, { path: "/timeline-only", workspace: caller }, { path: "/unknown" }];
+      const runner = createCassRunnerStub({
+        timeline: JSON.stringify({ groups: [{ sessions }] }), exportText: "Transcript for CALLER_ONLY.",
+      });
+      const prompts: string[] = [];
+      const io: LLMIO = {
+        generateObject: async <T>(opts: any) => {
+          prompts.push(opts.prompt);
+          return { object: {
+            results: [scoped, portable].map(b => ({ ruleId: b.id, status: "violated", evidence: b.content })),
+            summary: null,
+          } as T };
+        },
+      };
+      const { output } = await withCwd(caller, () => captureConsoleLog(() => auditCommand({ json: true }, { io, cassRunner: runner })));
+      const result = JSON.parse(output).data;
+      expect(result.stats).toMatchObject({ sessionsDiscovered: 3, sessionsScanned: 2, sessionsSkipped: 1, rulesChecked: 2 });
+      expect(result.violations.map((v: { bulletId: string; sessionPath: string }) => [v.bulletId, v.sessionPath]))
+        .toEqual([[scoped.id, archived], [portable.id, "/timeline-only"]]);
+      expect(prompts).toHaveLength(2);
+      expect(prompts.some(p => p.includes(scoped.id) && p.includes(portable.id))).toBe(false);
+      expect(prompts.join(" ")).not.toMatch(/CALLER_ONLY|SOURCE_ONLY/);
+      expect(output).not.toMatch(/CALLER_ONLY|SOURCE_ONLY/);
+    });
+  });
+
   test("distinguishes failed discovery, partial scan and total evaluation failure", async () => {
     await withTempCassHome(async (env) => withCwd(env.home, async () => {
       writeFileSync(env.configPath, JSON.stringify({ apiKey: "audit-fixture-key" }));
