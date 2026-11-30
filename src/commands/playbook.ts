@@ -552,7 +552,7 @@ export async function playbookCommand(
     // Filter bullets based on --all flag
     const bulletsToExport = flags.all
       ? playbook.bullets
-      : playbook.bullets.filter((b) => !b.deprecated);
+      : getActiveBullets(playbook);
 
     // Prepare bullets for export (strip non-portable fields)
     const exportedBullets = bulletsToExport.map(prepareBulletForExport);
@@ -670,6 +670,16 @@ export async function playbookCommand(
         json: flags.json,
         command,
         startedAtMs,
+      });
+      return;
+    }
+
+    const patterns = PlaybookSchema.shape.deprecatedPatterns.safeParse(importedData?.deprecatedPatterns);
+    if (!patterns.success) {
+      reportError("Invalid deprecated patterns in imported playbook", {
+        code: ErrorCode.VALIDATION_FAILED,
+        details: { path: filePath, errors: formatValidationIssues(patterns.error) },
+        json: flags.json, command, startedAtMs,
       });
       return;
     }
@@ -885,6 +895,16 @@ export async function playbookCommand(
               },
         );
 
+      // Match the global/repo merge policy: retain the existing warning for
+      // each exact pattern, and add previously unknown warnings in file order.
+      const knownPatterns = new Set(existingPlaybook.deprecatedPatterns.map(entry => entry.pattern));
+      let deprecatedPatternsAdded = 0;
+      for (const entry of patterns.data) {
+        if (knownPatterns.has(entry.pattern)) continue;
+        existingPlaybook.deprecatedPatterns.push(entry);
+        knownPatterns.add(entry.pattern);
+        deprecatedPatternsAdded++;
+      }
       mergeProgress.update(importedBullets.length, "Saving playbook...");
       await savePlaybook(existingPlaybook, targetPath);
       mergeProgress.complete(
@@ -900,6 +920,7 @@ export async function playbookCommand(
             added,
             merged,
             feedbackEventsMerged: feedbackMerged,
+            deprecatedPatternsAdded,
             mergedInto,
             skipped,
             updated,
@@ -913,6 +934,7 @@ export async function playbookCommand(
         console.log(chalk.green(`${icon("success")} Imported playbook from ${filePath}`));
         console.log(chalk.dim(`  Target: ${targetPath}`));
         console.log(`  - ${chalk.green(added)} bullets added`);
+        if (deprecatedPatternsAdded > 0) console.log(`  - ${deprecatedPatternsAdded} deprecation warnings added`);
         if (merged > 0) {
           console.log(
             `  - ${chalk.cyan(merged)} bullets merged into existing rules (${feedbackMerged} feedback events combined)`,

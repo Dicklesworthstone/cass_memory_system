@@ -128,6 +128,8 @@ describe("playbook export command", () => {
       const bullets = [
         createTestBullet({ id: "b-active", content: "Active rule", deprecated: false }),
         createTestBullet({ id: "b-deprecated", content: "Deprecated rule", deprecated: true }),
+        createTestBullet({ id: "b-retired", state: "retired" }),
+        createTestBullet({ id: "b-deprecated-maturity", maturity: "deprecated" }),
       ];
       const playbook = createTestPlaybook(bullets);
       await savePlaybookToPath(playbook, playbookPath);
@@ -238,6 +240,46 @@ describe("playbook import command", () => {
       else process.env[key] = value;
     }
     if (originalHome) process.env.HOME = originalHome;
+  });
+
+  it("round-trips deprecation warnings in a pattern-only export and preserves local decisions", async () => {
+    await withTempCassHome(async env => {
+      const warning = { pattern: "legacy_api", reason: "API removed", replacement: "new_api", deprecatedAt: "2026-01-01" };
+      const local = { ...warning, pattern: "shared", reason: "Local guidance" };
+      const source = createTestPlaybook([]);
+      source.deprecatedPatterns = [warning, { ...local, reason: "Incoming guidance" }];
+      await savePlaybookToPath(source, env.playbookPath);
+      const input = path.join(env.home, "export.json");
+      const capture = captureConsole();
+      const cwd = process.cwd();
+      try {
+        process.chdir(env.home);
+        await playbookCommand("export", [], { json: true });
+        await writeFile(input, capture.logs.join("\n"));
+        await savePlaybookToPath({ ...source, deprecatedPatterns: [local] }, env.playbookPath);
+        for (const added of [1, 0]) {
+          capture.logs.length = 0;
+          await playbookCommand("import", [input], { json: true });
+          expect(JSON.parse(capture.logs.join("\n")).data.deprecatedPatternsAdded).toBe(added);
+        }
+        expect(yaml.parse(await readFile(env.playbookPath, "utf8")).deprecatedPatterns).toEqual([local, warning]);
+
+        const before = await readFile(env.playbookPath, "utf8");
+        await writeFile(input, JSON.stringify({ bullets: [createTestBullet()], deprecatedPatterns: [{ pattern: 17 }] }));
+        capture.logs.length = 0;
+        const exitCode = process.exitCode;
+        try {
+          await playbookCommand("import", [input], { json: true });
+          expect(JSON.parse(capture.logs.join("\n")).success).toBe(false);
+        } finally {
+          process.exitCode = exitCode;
+        }
+        expect(await readFile(env.playbookPath, "utf8")).toBe(before);
+      } finally {
+        process.chdir(cwd);
+        capture.restore();
+      }
+    });
   });
 
   it("imports bullets from YAML file", async () => {
