@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "bun:test";
 import { curatePlaybook } from "../src/curate";
-import { retractFeedbackEvent } from "../src/playbook";
+import { getActiveBullets, retractFeedbackEvent } from "../src/playbook";
 import { hashContent } from "../src/utils";
 import type { Config, Playbook, PlaybookBullet, PlaybookDelta } from "../src/types";
 import {
@@ -694,6 +694,66 @@ describe("curatePlaybook", () => {
   // ANTI-PATTERN INVERSION
   // =========================================================================
   describe("anti-pattern inversion", () => {
+    for (const [name, marker] of [
+      ["retired state", { state: "retired" }],
+      ["deprecated maturity", { maturity: "deprecated" }],
+      ["deprecated flag", { deprecated: true }],
+    ] as const) {
+      for (const feedback of ["helpful", "harmful"] as const) {
+        it(`preserves a rule with ${name} despite ${feedback} history`, () => {
+          const retired = createTestBullet({
+            id: "retired-rule",
+            content: "Use the retired deployment procedure",
+            state: "active",
+            maturity: "candidate",
+            deprecated: false,
+            ...marker,
+            feedbackEvents: Array.from({ length: 5 }, () => createFeedbackEvent(feedback)),
+            helpfulCount: feedback === "helpful" ? 5 : 0,
+            harmfulCount: feedback === "harmful" ? 5 : 0,
+          });
+          const before = structuredClone(retired);
+          const result = curatePlaybook(createTestPlaybook([retired]), [], config);
+
+          expect(result.playbook.bullets).toEqual([before]);
+          expect(result.inversions).toEqual([]);
+          expect(result.promotions).toEqual([]);
+          expect(result.pruned).toBe(0);
+          expect(getActiveBullets(result.playbook)).toEqual([]);
+        });
+      }
+    }
+
+    for (const [name, marker] of [
+      ["type", { type: "anti-pattern" }],
+      ["kind", { kind: "anti_pattern" }],
+      ["negative flag", { isNegative: true }],
+    ] as const) {
+      it(`retires a harmful warning identified by ${name} without inverting it again`, () => {
+        const warning = createTestBullet({
+          id: "incorrect-warning",
+          content: "AVOID: Running deployment smoke tests",
+          type: "rule",
+          kind: "workflow_rule",
+          isNegative: false,
+          ...marker,
+          harmfulCount: 5,
+          helpfulCount: 0,
+          feedbackEvents: Array.from({ length: 5 }, () => createFeedbackEvent("harmful")),
+        });
+        const result = curatePlaybook(createTestPlaybook([warning]), [], config);
+
+        expect(result.inversions).toEqual([]);
+        expect(result.playbook.bullets).toHaveLength(1);
+        expect(result.pruned).toBe(1);
+        expect(warning.deprecated).toBe(true);
+        expect(warning.state).toBe("retired");
+        expect(warning.maturity).toBe("deprecated");
+        expect(warning.replacedBy).toBeUndefined();
+        expect(getActiveBullets(result.playbook)).toEqual([]);
+      });
+    }
+
     it("inverts bullet with high harmful count", () => {
       const now = new Date().toISOString();
       const harmfulBullet = createTestBullet({

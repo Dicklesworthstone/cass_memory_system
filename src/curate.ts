@@ -1,5 +1,5 @@
 import path from "node:path";
-import { addBullet, createFeedbackAppender, deprecateBullet, findBullet, type MergedPlaybookWithSources, ruleWorkspace } from "./playbook.js";
+import { addBullet, createFeedbackAppender, deprecateBullet, findBullet, getActiveBullets, isAntiPattern, type MergedPlaybookWithSources, ruleWorkspace } from "./playbook.js";
 import { checkForDemotion, checkForPromotion, getDecayedCounts } from "./scoring.js";
 import { cosineSimilarity, type SemanticDedupIndex } from "./semantic.js";
 import type {
@@ -1470,9 +1470,11 @@ function applyCurationLifecycle(targetPlaybook: Playbook, config: Config, result
   const inversions: InversionReport[] = [];
   const invertedBulletIds = new Set<string>();
 
-  // Iterate over a copy to safely mutate the array (adding anti-patterns) during iteration
-  for (const bullet of [...targetPlaybook.bullets]) {
-    if (bullet.deprecated || bullet.pinned || bullet.kind === "anti_pattern") continue;
+  // Use the retrieval lifecycle predicate: any retirement marker must keep a
+  // rule retired, including legacy/imported entries with inconsistent flags.
+  // The filtered array also lets inversion safely append new warnings.
+  for (const bullet of getActiveBullets(targetPlaybook)) {
+    if (bullet.pinned) continue;
 
     const { decayedHarmful, decayedHelpful } = getDecayedCounts(bullet, config);
     const pruneThreshold = config.pruneHarmfulThreshold ?? 3;
@@ -1480,7 +1482,7 @@ function applyCurationLifecycle(targetPlaybook: Playbook, config: Config, result
     const epsilon = 0.01;
 
     if (decayedHarmful >= pruneThreshold - epsilon && decayedHarmful > decayedHelpful * 2) {
-      if (bullet.isNegative) {
+      if (isAntiPattern(bullet)) {
         deprecateBullet(
           targetPlaybook,
           bullet.id,
@@ -1536,9 +1538,8 @@ function applyCurationLifecycle(targetPlaybook: Playbook, config: Config, result
   result.inversions.push(...inversions);
 
   // 2. Promotions & Demotions (after inversion so we don't double-deprecate)
-  // Iterate over a copy to avoid issues if we were to modify the array structure (though we currently don't remove)
-  for (const bullet of [...targetPlaybook.bullets]) {
-    if (bullet.deprecated || invertedBulletIds.has(bullet.id)) continue;
+  for (const bullet of getActiveBullets(targetPlaybook)) {
+    if (invertedBulletIds.has(bullet.id)) continue;
 
     const oldMaturity = bullet.maturity;
     const promoted = checkForPromotion(bullet, config);
