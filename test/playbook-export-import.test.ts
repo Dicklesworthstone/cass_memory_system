@@ -582,6 +582,42 @@ describe("playbook import command", () => {
     });
   });
 
+  it("keeps local and incoming withdrawals when repeatedly replacing a rule", async () => {
+    await withTempCassHome(async env => {
+      const key = (digit: string) => `te1:${digit.repeat(64)}`;
+      const event = (digits: string[]) => ({
+        type: "harmful" as const, timestamp: new Date().toISOString(),
+        transcriptEvidenceKeys: digits.map(key),
+      });
+      const local = createTestBullet({ id: "corrected", retractedFeedbackKeys: [key("1")] });
+      await savePlaybookToPath(createTestPlaybook([local]), env.playbookPath);
+      const replacement = {
+        ...local, content: "Revised guidance", state: "retired", deprecated: true,
+        maturity: "deprecated", deprecationReason: "Automatically deprecated due to harmful feedback ratio",
+        harmfulCount: 3, feedbackEvents: [event(["1"]), event(["2"]), event(["1", "3"])],
+        retractedFeedbackKeys: [key("2")],
+      };
+      const input = path.join(env.home, "stale.json");
+      await writeFile(input, JSON.stringify({ bullets: [replacement] }));
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const capture = captureConsole();
+        try {
+          await playbookCommand("import", [input], { json: true, replace: true });
+          expect(JSON.parse(capture.logs.join("\n")).data.updated).toBe(1);
+        } finally {
+          capture.restore();
+        }
+        const [saved] = yaml.parse(await readFile(env.playbookPath, "utf8")).bullets;
+        expect(saved.content).toBe("Revised guidance");
+        expect(saved.feedbackEvents).toEqual([{ ...replacement.feedbackEvents[2], transcriptEvidenceKeys: [key("3")] }]);
+        expect(saved.harmfulCount).toBe(1);
+        expect(saved.maturity).toBe("candidate");
+        expect(saved.deprecated).toBe(false);
+        expect(saved.retractedFeedbackKeys.sort()).toEqual([key("1"), key("2")]);
+      }
+    });
+  });
+
   it("does not combine same-id feedback when the imported scope has changed", async () => {
     await withTempDir("playbook-import-scope-collision", async (dir) => {
       const playbookPath = path.join(dir, "playbook.yaml");

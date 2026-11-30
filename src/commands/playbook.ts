@@ -701,7 +701,6 @@ export async function playbookCommand(
           pinned: bulletsArray[i].pinned ?? false,
         };
         const validated = PlaybookBulletSchema.parse(bullet);
-        normalizeImportedFeedback(validated, config);
         importedBullets.push(validated);
       } catch (err: any) {
         validationFailureCount++;
@@ -797,6 +796,14 @@ export async function playbookCommand(
         const sameId = existingIds.has(bullet.id)
           ? existingPlaybook.bullets.find((b) => b.id === bullet.id)
           : undefined;
+        // A replacement keeps the rule's identity. Apply all known withdrawals
+        // before selecting independent observations from the incoming history.
+        if (flags.replace && sameId?.retractedFeedbackKeys?.length) {
+          bullet.retractedFeedbackKeys = [...new Set([
+            ...sameId.retractedFeedbackKeys, ...(bullet.retractedFeedbackKeys ?? []),
+          ])];
+        }
+        normalizeImportedFeedback(bullet, config);
         if (sameId) {
           if (flags.replace) {
             const idx = existingPlaybook.bullets.indexOf(sameId);
