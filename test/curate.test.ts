@@ -549,6 +549,52 @@ describe("curatePlaybook", () => {
       expect(result.playbook.bullets[0].content).toBe("New improved content");
     });
 
+    it("preserves the instruction and evidence when a proposed edit reverses validated advice", () => {
+      const event = createFeedbackEvent("helpful");
+      const bullet = createTestBullet({ content: "Always commit generated lockfiles",
+        state: "active", helpfulCount: 1, feedbackEvents: [event] });
+      const result = curatePlaybook(createTestPlaybook([bullet]), [
+        { type: "replace", bulletId: bullet.id, newContent: "Never commit generated lockfiles" },
+      ], config);
+      expect(result.applied).toBe(0);
+      expect(bullet.content).toBe("Always commit generated lockfiles");
+      expect(bullet.feedbackEvents).toEqual([event]);
+      expect(result.decisionLog).toContainEqual(expect.objectContaining({
+        bulletId: bullet.id, action: "rejected", reason: expect.stringContaining("separate rule"),
+      }));
+    });
+
+    it("keeps later feedback in the batch attached to the instruction that earned it", () => {
+      const bullet = createTestBullet({ content: "Never commit generated lockfiles" });
+      const result = curatePlaybook(createTestPlaybook([bullet]), [
+        { type: "replace", bulletId: bullet.id, newContent: "Always commit generated lockfiles" },
+        { type: "helpful", bulletId: bullet.id, sourceSession: "/sessions/review" },
+      ], config);
+      expect(result.applied).toBe(1);
+      expect(bullet.content).toBe("Never commit generated lockfiles");
+      expect(bullet.helpfulCount).toBe(1);
+    });
+
+    it.each([
+      { deprecated: true }, { state: "retired" as const }, { maturity: "deprecated" as const },
+    ])("retains historical text on a retired rule (%j)", (marker) => {
+      const bullet = createTestBullet({ ...marker, content: "Run integration tests" });
+      const result = curatePlaybook(createTestPlaybook([bullet]), [
+        { type: "replace", bulletId: bullet.id, newContent: "Run unit tests only" },
+      ], config);
+      expect(result.applied).toBe(0);
+      expect(bullet.content).toBe("Run integration tests");
+    });
+
+    it("rejects an empty replacement without erasing the original guidance", () => {
+      const bullet = createTestBullet({ content: "Run integration tests" });
+      const result = curatePlaybook(createTestPlaybook([bullet]), [
+        { type: "replace", bulletId: bullet.id, newContent: "  " },
+      ], config);
+      expect(result.applied).toBe(0);
+      expect(bullet.content).toBe("Run integration tests");
+    });
+
     it("skips replace for non-existent bullet", () => {
       const playbook = createTestPlaybook([]);
 

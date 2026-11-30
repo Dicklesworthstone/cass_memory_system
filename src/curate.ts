@@ -892,8 +892,10 @@ export function curatePlaybook(
   };
 
   const judgedRules = new Map<string, Set<string>>();
+  const feedbackTargets = new Set<string>();
   for (const delta of deltas) {
     if (delta.type !== "helpful" && delta.type !== "harmful") continue;
+    feedbackTargets.add(delta.bulletId);
     const session = delta.sourceSession ?? "";
     const rules = judgedRules.get(session) ?? new Set<string>();
     rules.add(delta.bulletId);
@@ -1325,6 +1327,26 @@ export function curatePlaybook(
           break;
         }
         const oldContent = bullet.content;
+        // Feedback and validation belong to the original instruction. Reversing
+        // it in place would credit the opposite advice with the same history.
+        // Consider feedback later in this batch too, independent of delta order.
+        const hasEvidence = bullet.state === "active" || bullet.maturity !== "candidate"
+          || bullet.pinned || !!bullet.lastValidatedAt || bullet.feedbackEvents.length > 0
+          || bullet.helpfulCount > 0 || bullet.harmfulCount > 0 || feedbackTargets.has(bullet.id);
+        let rejection: string | undefined;
+        if (!delta.newContent.trim()) rejection = "Replacement content must not be empty";
+        else if (bullet.deprecated || bullet.maturity === "deprecated" || bullet.state === "retired") {
+          rejection = "Cannot rewrite the historical instruction of a retired rule";
+        } else if (hasEvidence && directivesDisagree(splitDirectiveClauses(oldContent), splitDirectiveClauses(delta.newContent))) {
+          rejection = "Replacement changes the original directive; propose a separate rule to collect independent evidence";
+        }
+        if (rejection) {
+          logDecision(decisionLog, "add", "rejected", rejection, {
+            bulletId: bullet.id, content: delta.newContent.slice(0, 100),
+            details: { previousContent: oldContent.slice(0, 100) },
+          });
+          break;
+        }
         bullet.content = delta.newContent;
         bullet.updatedAt = now();
         indexBullet(bullet);
