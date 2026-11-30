@@ -842,9 +842,10 @@ async function handleToolCall(name: string, args: any): Promise<any> {
           ),
         );
         maybeProfile("memory_search cass search", t0);
-        result.cass = hits.map((h) => ({
+        result.cass = hits.slice(0, limit).map((h) => ({
           path: h.source_path,
           agent: h.agent,
+          origin: h.origin,
           score: h.score,
           snippet: h.snippet,
           timestamp: h.timestamp,

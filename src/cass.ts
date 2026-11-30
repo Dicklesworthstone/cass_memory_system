@@ -744,22 +744,7 @@ export async function safeCassSearchWithDegraded(
     extraPatterns: compileExtraPatterns(sanitizeConfig.extraPatterns),
   };
 
-  // Helper to sanitize and tag hits with origin
-  const processLocalHits = (hits: CassHit[]): CassHit[] =>
-    hits.map((hit) => ({
-      ...hit,
-      snippet: sanitize(hit.snippet, compiledConfig),
-      origin: hit.origin || { kind: "local" as const },
-    }));
-
-  const processRemoteHits = (hits: CassHit[]): CassHit[] =>
-    hits.map((hit) => ({
-      ...hit,
-      snippet: sanitize(hit.snippet, compiledConfig),
-      // origin already set by sshCassSearch
-    }));
-
-  // Start remote searches in parallel if enabled (don't wait for local availability check)
+  // Start remote searches before the local search, including in degraded mode.
   const remoteSearchPromises: Array<
     Promise<{ host: string; label: string; hits: CassHit[]; error?: unknown }>
   > = [];
@@ -782,120 +767,67 @@ export async function safeCassSearchWithDegraded(
     }
   }
 
-  // Handle local cass unavailable
-  if (!force && availability.fallbackMode !== "none") {
-    // Still try to get remote results even if local is unavailable
-    const remoteResults = await Promise.all(remoteSearchPromises);
-    const remoteHits = remoteResults.flatMap((r) => processRemoteHits(r.hits));
-    const remoteDegraded = remoteResults
-      .filter((r) => r.error)
-      .map((r) => ({
-        host: r.host,
-        ...classifyRemoteCassSearchFailure(r.error, r.host, r.label, query, remoteSearchOptions),
-      }));
-
-    return {
-      hits: remoteHits,
-      degraded: {
-        available: false,
-        reason: "NOT_FOUND",
-        message: availability.message,
-        suggestedFix: ["cargo install coding-agent-search", "cass index"],
-      },
-      remoteDegraded: remoteDegraded.length > 0 ? remoteDegraded : undefined,
-    };
-  }
-
+  let localHits: CassHit[] = [];
+  let degraded: CassDegradedInfo | undefined;
   const expandedCassPath = expandPath(cassPath);
   const resolvedCassPath = availability.resolvedCassPath || expandedCassPath;
-  const resolvedCassPathForOutput =
-    availability.resolvedCassPath && availability.resolvedCassPath !== expandedCassPath
-      ? availability.resolvedCassPath
-      : undefined;
-
-  try {
-    // Run local search
-    const localHits = await cassSearch(query, options, resolvedCassPath, runner);
-    const processedLocalHits = processLocalHits(localHits);
-
-    // Await remote results
-    const remoteResults = await Promise.all(remoteSearchPromises);
-    const remoteHits = remoteResults.flatMap((r) => processRemoteHits(r.hits));
-    const remoteDegraded = remoteResults
-      .filter((r) => r.error)
-      .map((r) => ({
-        host: r.host,
-        ...classifyRemoteCassSearchFailure(r.error, r.host, r.label, query, remoteSearchOptions),
-      }));
-
-    // Merge and sort by score (higher first), local hits preferred for equal scores
-    const allHits = [...processedLocalHits, ...remoteHits].sort((a, b) => {
-      const scoreDiff = (b.score || 0) - (a.score || 0);
-      if (scoreDiff !== 0) return scoreDiff;
-      // Prefer local hits when scores are equal
-      return (a.origin?.kind === "local" ? 0 : 1) - (b.origin?.kind === "local" ? 0 : 1);
-    });
-
-    return {
-      hits: allHits,
-      resolvedCassPath: resolvedCassPathForOutput,
-      remoteDegraded: remoteDegraded.length > 0 ? remoteDegraded : undefined,
+  if (!force && availability.fallbackMode !== "none") {
+    degraded = {
+      available: false,
+      reason: "NOT_FOUND",
+      message: availability.message,
+      suggestedFix: ["cargo install coding-agent-search", "cass index"],
     };
-  } catch (err: any) {
-    const degraded = classifyCassSearchError(err, query);
-    if (degraded.reason === "TIMEOUT") {
-      degraded.suggestedFix = [
-        `cass search "<query>" --robot --limit ${Math.max(1, Math.min(5, options.limit || 5))} --days ${Math.max(1, Math.min(30, options.days || 7))}`,
-        "cass health",
-      ];
-    }
-
-    // Still try to get remote results even if local fails
-    const remoteResults = await Promise.all(remoteSearchPromises);
-    const remoteHits = remoteResults.flatMap((r) => processRemoteHits(r.hits));
-    const remoteDegraded = remoteResults
-      .filter((r) => r.error)
-      .map((r) => ({
-        host: r.host,
-        ...classifyRemoteCassSearchFailure(r.error, r.host, r.label, query, remoteSearchOptions),
-      }));
-
-    // Best-effort fallback: if force flag set, attempt to parse whatever stdout we get.
-    if (force) {
-      try {
-        const alt = runner.spawnSync(resolvedCassPath, buildCassSearchArgs(query, options), {
-          encoding: "utf-8",
-          maxBuffer: 50 * 1024 * 1024,
-          timeout: (options.timeout || 30) * 1000,
-        });
-        if (alt.error) throw alt.error;
-        const rawStdout = alt.stdout ?? "";
-        const text = typeof rawStdout === "string" ? rawStdout : rawStdout.toString("utf-8");
-        if (text.trim()) {
-          const fallbackHits = processLocalHits(parseCassSearchHits(text));
-          return {
-            hits: [...fallbackHits, ...remoteHits],
-            degraded,
-            resolvedCassPath: resolvedCassPathForOutput,
-            remoteDegraded: remoteDegraded.length > 0 ? remoteDegraded : undefined,
-          };
+  } else {
+    try {
+      localHits = await cassSearch(query, options, resolvedCassPath, runner);
+    } catch (err) {
+      degraded = classifyCassSearchError(err, query);
+      if (degraded.reason === "TIMEOUT") {
+        degraded.suggestedFix = [
+          `cass search "<query>" --robot --limit ${Math.max(1, Math.min(5, options.limit || 5))} --days ${Math.max(1, Math.min(30, options.days || 7))}`,
+          "cass health",
+        ];
+      }
+      // Forced searches may recover usable stdout even after a non-zero exit.
+      if (force) {
+        try {
+          const alt = runner.spawnSync(resolvedCassPath, buildCassSearchArgs(query, options), {
+            encoding: "utf-8",
+            maxBuffer: 50 * 1024 * 1024,
+            timeout: (options.timeout || 30) * 1000,
+          });
+          if (alt.error) throw alt.error;
+          const output = alt.stdout?.toString("utf-8");
+          if (output?.trim()) localHits = parseCassSearchHits(output);
+        } catch (fallbackErr) {
+          log(`cass search force fallback failed: ${String(fallbackErr)}`, true);
         }
-      } catch (fallbackErr: any) {
-        // Keep degraded info; return empty hits.
-        log(
-          `cass search force fallback failed: ${fallbackErr?.message || String(fallbackErr)}`,
-          true,
-        );
       }
     }
-
-    return {
-      hits: remoteHits,
-      degraded,
-      resolvedCassPath: resolvedCassPathForOutput,
-      remoteDegraded: remoteDegraded.length > 0 ? remoteDegraded : undefined,
-    };
   }
+
+  const remoteResults = await Promise.all(remoteSearchPromises);
+  const remoteDegraded = remoteResults.filter((r) => r.error).map((r) => ({
+    host: r.host,
+    ...classifyRemoteCassSearchFailure(r.error, r.host, r.label, query, remoteSearchOptions),
+  }));
+  // Keep the whole merged page for callers that paginate each host. Context
+  // and MCP apply the display limit after ranking. Stable sort preserves
+  // local-first ties and each host's native order on equal scores.
+  const hits = [...localHits, ...remoteResults.flatMap((r) => r.hits)].map((hit) => ({
+    ...hit,
+    origin: hit.origin ?? { kind: "local" as const },
+    ...(hit.title !== undefined ? { title: sanitize(hit.title, compiledConfig) } : {}),
+    snippet: sanitize(hit.snippet, compiledConfig),
+  })).sort((a, b) => (b.score ?? 0) - (a.score ?? 0) ||
+    Number(a.origin.kind === "remote") - Number(b.origin.kind === "remote"));
+  return {
+    hits,
+    degraded,
+    resolvedCassPath: resolvedCassPath !== expandedCassPath ? resolvedCassPath : undefined,
+    remoteDegraded: remoteDegraded.length > 0 ? remoteDegraded : undefined,
+  };
 }
 
 export async function safeCassSearch(

@@ -740,7 +740,7 @@ export async function generateContextResult(
       config,
     );
     options.onProgress?.({ phase: "cass_search", kind: "done", message: "History search complete" });
-    cassHits = cassResult.hits;
+    cassHits = cassResult.hits.slice(0, historyLimit);
     if (cassResult.degraded || cassResult.remoteDegraded) {
       degraded = {
         cass: cassResult.degraded,

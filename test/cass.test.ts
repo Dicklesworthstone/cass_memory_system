@@ -159,6 +159,44 @@ describe("cass.ts core functions (runner stubbed)", () => {
     expect(hits[0].source_path).toBe("test.ts");
   });
 
+  for (const mode of ["normal", "missing", "failed", "recovered"] as const) {
+    it(`ranks all available hosts and redacts transcript titles and snippets with local search ${mode}`, async () => {
+      const config = createTestConfig();
+      config.remoteCass = { enabled: true, hosts: [{ host: "first" }, { host: "best" }, { host: "offline" }] };
+      config.sanitization.extraPatterns = ["private-ticket"];
+      const output = (name: string, score: number) => JSON.stringify([{
+        source_path: name, line_number: 1, agent: "codex", score,
+        title: "Discuss private-ticket", snippet: "Reviewed private-ticket",
+      }]);
+      const runner = createCassRunnerStub({
+        versionOk: mode !== "missing",
+        execStdout: { search: output("local", 1) },
+        execError: mode === "failed" || mode === "recovered"
+          ? { search: { code: CASS_EXIT_CODES.INDEX_MISSING } } : undefined,
+        searchFallbackStdout: output("local", 1),
+      });
+      const localExec = runner.execFile;
+      runner.execFile = async (file, args, opts) => {
+        if (file !== "ssh") return localExec(file, args, opts);
+        const host = args.at(-2)!;
+        if (host === "offline") throw new Error("connection refused");
+        return { stdout: output(host, host === "best" ? 2 : 1), stderr: "" };
+      };
+      const result = await safeCassSearchWithDegraded("ticket", { limit: 1, force: mode === "recovered" },
+        "cass", config, runner);
+      const hasLocal = mode === "normal" || mode === "recovered";
+      expect(result.hits.map(h => h.source_path)).toEqual(hasLocal ? ["best", "local", "first"] : ["best", "first"]);
+      expect(result.hits[0].origin).toEqual({ kind: "remote", host: "best" });
+      expect(result.remoteDegraded?.map(r => r.host)).toEqual(["offline"]);
+      expect(result.degraded?.reason).toBe(mode === "normal" ? undefined :
+        mode === "missing" ? "NOT_FOUND" : "INDEX_MISSING");
+      for (const hit of result.hits) {
+        expect(hit.title).toBe("Discuss [REDACTED]");
+        expect(hit.snippet).toBe("Reviewed [REDACTED]");
+      }
+    });
+  }
+
   it("safeCassSearch parses NDJSON (one JSON object per line)", async () => {
     const hit1 = { source_path: "a.ts", line_number: 1, snippet: "a", agent: "stub", score: 0.9 };
     const hit2 = { source_path: "b.ts", line_number: 2, snippet: "b", agent: "stub", score: 0.8 };

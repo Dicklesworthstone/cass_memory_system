@@ -21,7 +21,7 @@ import {
   serveCommand,
   setAdmissionController,
 } from "../src/commands/serve.js";
-import { withTempCassHome } from "./helpers/temp.js";
+import { makeCassStub, withTempCassHome } from "./helpers/temp.js";
 import { withTempGitRepo } from "./helpers/git.js";
 import { createTestBullet, createTestConfig, createTestPlaybook } from "./helpers/factories.js";
 
@@ -1472,6 +1472,36 @@ describe("successful tool calls", () => {
         expect(payload.playbook).toBeUndefined();
       }
     }, "serve-search-cass-scope");
+  });
+
+  it("caps context and memory_search history after ranking and returns its host", async () => {
+    await withTempCassHome(async env => {
+      const hit = (score: number) => JSON.stringify([{
+        source_path: "/sessions/same", agent: "codex", line_number: 1, snippet: "migration", score,
+      }]);
+      const cassPath = await makeCassStub(env.home, { search: hit(1) });
+      await makeCassStub(env.home, 0, hit(2), "ssh");
+      await writeFile(env.configPath, JSON.stringify({
+        cassPath, remoteCass: { enabled: true, hosts: [{ host: "build-box" }] },
+      }));
+      const originalPath = process.env.PATH;
+      process.env.PATH = env.home + path.delimiter + originalPath;
+      try {
+        for (const name of ["memory_search", "cm_context"]) {
+          const args = name === "cm_context" ? { task: "migration", limit: 0, history: 1 } :
+            { query: "migration", scope: "cass", limit: 1 };
+          const response = await routeRequest({ jsonrpc: "2.0", method: "tools/call", id: 1,
+            params: { name, arguments: args } });
+          if (!("result" in response)) throw new Error(JSON.stringify(response));
+          const payload = unwrapToolResult(response.result);
+          const hits = payload.historySnippets ?? payload.cass;
+          expect(hits).toHaveLength(1);
+          expect(hits[0].origin).toEqual({ kind: "remote", host: "build-box" });
+        }
+      } finally {
+        process.env.PATH = originalPath;
+      }
+    });
   });
 
   it("cm_feedback with helpful flag for non-existent bullet returns error", async () => {
