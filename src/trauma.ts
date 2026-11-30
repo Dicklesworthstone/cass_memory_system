@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { type CassRunner, cassExport, cassExportRecords, cassSearch } from "./cass.js";
 import { getSanitizeConfig } from "./config.js";
+import { CONFIG_INPUT_LIMITS, InputLimitError, readBoundedFile } from "./input-limits.js";
 import { withLock } from "./lock.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
 import { type Config, type TraumaEntry, TraumaEntrySchema } from "./types.js";
@@ -288,20 +289,20 @@ export async function scanForTraumas(
  * Load all trauma entries from global and project scopes.
  * Merges them into a single list.
  */
-export async function loadTraumas(): Promise<TraumaEntry[]> {
+export async function loadTraumas(workspace?: string, contextWarnings?: string[]): Promise<TraumaEntry[]> {
   const traumas: TraumaEntry[] = [];
 
   // 1. Load Global
   const globalDir = resolveGlobalDir();
   const globalPath = path.join(globalDir, GLOBAL_TRAUMA_FILE);
-  const globalTraumas = await loadTraumasFromFile(globalPath);
+  const globalTraumas = await loadTraumasFromFile(globalPath, contextWarnings);
   traumas.push(...globalTraumas);
 
-  // 2. Load Project (if in a repo)
-  const repoDir = await resolveRepoDir();
+  // Project warnings belong to the requested checkout, including in a long-lived server.
+  const repoDir = await resolveRepoDir(workspace);
   if (repoDir) {
     const repoPath = path.join(repoDir, REPO_TRAUMA_FILE);
-    const repoTraumas = await loadTraumasFromFile(repoPath);
+    const repoTraumas = await loadTraumasFromFile(repoPath, contextWarnings);
     traumas.push(...repoTraumas);
   }
 
@@ -472,14 +473,21 @@ export async function removeTraumaById(
  * Load traumas from a specific file path.
  * Returns empty array if file doesn't exist or is invalid.
  */
-async function loadTraumasFromFile(filePath: string): Promise<TraumaEntry[]> {
+async function loadTraumasFromFile(filePath: string, contextWarnings?: string[]): Promise<TraumaEntry[]> {
   if (!(await fileExists(filePath))) {
     return [];
   }
 
   try {
-    const content = await fs.readFile(expandPath(filePath), "utf-8");
+    // A context caller can select an untrusted checkout. Administration commands
+    // retain full access to existing stores so an oversized store can be repaired.
+    const content = contextWarnings
+      ? await readBoundedFile(expandPath(filePath), CONFIG_INPUT_LIMITS.maxBytes)
+      : await fs.readFile(expandPath(filePath), "utf-8");
     const lines = content.split(/\r?\n/).filter((line) => line.trim());
+    if (contextWarnings && lines.length > CONFIG_INPUT_LIMITS.maxArrayLength) {
+      throw new InputLimitError(filePath, `maximum warning count is ${CONFIG_INPUT_LIMITS.maxArrayLength}`);
+    }
 
     const entries: TraumaEntry[] = [];
     for (const line of lines) {
@@ -497,6 +505,7 @@ async function loadTraumasFromFile(filePath: string): Promise<TraumaEntry[]> {
     }
     return entries;
   } catch (e) {
+    if (contextWarnings) contextWarnings.push(`Could not check trauma warnings in ${filePath}: ${e instanceof Error ? e.message : "read failed"}`);
     logError(`[trauma] Failed to read trauma file ${filePath}: ${e}`);
     return [];
   }
@@ -597,4 +606,39 @@ export function findMatchingTrauma(command: string, traumas: TraumaEntry[]): Tra
   }
 
   return null;
+}
+
+/** Evaluate stored regexes away from the server event loop. Only the static
+ * worker program is executable; task text and patterns travel as message data. */
+export async function findContextTrauma(task: string, workspace: string | undefined, warnings: string[]): Promise<TraumaEntry | undefined> {
+  const active = (await loadTraumas(workspace, warnings)).filter(entry => entry.status === "active");
+  if (active.length === 0) return undefined;
+
+  const workerUrl = URL.createObjectURL(new Blob([`
+    self.onmessage = ({ data: { task, patterns } }) => {
+      const index = patterns.findIndex(pattern => {
+        try { return new RegExp(pattern, "i").test(task); }
+        catch { return false; }
+      });
+      self.postMessage(index);
+    };
+  `], { type: "text/javascript" }));
+  try {
+    const worker = new Worker(workerUrl);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const index = await new Promise<number>((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("Checking active trauma warnings timed out")), 1000);
+        worker.onmessage = event => resolve(event.data);
+        worker.onerror = () => reject(new Error("Could not check active trauma warnings"));
+        worker.postMessage({ task, patterns: active.map(entry => entry.pattern) });
+      });
+      return active[index];
+    } finally {
+      clearTimeout(timer);
+      worker.terminate();
+    }
+  } finally {
+    URL.revokeObjectURL(workerUrl);
+  }
 }

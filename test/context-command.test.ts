@@ -22,6 +22,7 @@ import {
 import { createTestBullet, createTestConfig, createTestPlaybook } from "./helpers/factories.js";
 import { withTempGitRepo } from "./helpers/git.js";
 import { withTempCassHome } from "./helpers/temp.js";
+import { CONFIG_INPUT_LIMITS } from "../src/input-limits.js";
 import { ContextResultSchema } from "../src/types.js";
 
 /**
@@ -200,6 +201,25 @@ describe("contextCommand input validation", () => {
       const offline = await contextWithoutCass(task, config, { workspace: env.home, minScore: 0 });
       for (const result of [override.result, offline]) {
         expect(result.relevantBullets.map((b) => b.id)).toEqual(["db"]);
+      }
+    });
+  });
+
+  test("a warning-store failure preserves matching rules in normal and playbook-only retrieval", async () => {
+    await withTempCassHome(async (env) => {
+      const config = createTestConfig({ playbookPath: env.playbookPath, semanticSearchEnabled: false });
+      writeFileSync(env.configPath, JSON.stringify(config));
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createTestBullet({ id: "ledger", content: "Reconcile ledger balances" }),
+      ])));
+      writeFileSync(path.join(env.cassMemoryDir, "traumas.jsonl"), " ".repeat(CONFIG_INPUT_LIMITS.maxBytes + 1));
+      const task = "ledger balances";
+      const normal = await generateContextResult(task, { workspace: env.home, history: 0 });
+      const fallback = await contextWithoutCass(task, config, { workspace: env.home });
+      for (const result of [normal.result, fallback]) {
+        expect(result.relevantBullets.map(b => b.id)).toEqual(["ledger"]);
+        expect(result.deprecatedWarnings.join(" ")).toContain("Could not check trauma warnings");
+        expect(result.traumaWarning).toBeUndefined();
       }
     });
   });

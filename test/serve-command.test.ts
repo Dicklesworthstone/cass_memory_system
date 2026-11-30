@@ -942,6 +942,48 @@ describe("tool call validation", () => {
     }, "serve-context-limit-validation");
   });
 
+  it("cm_context returns active warnings from the requested checkout and global store", async () => {
+    await withTempCassHome(async (env) => {
+      await withTempGitRepo(async repoDir => {
+        const timestamp = new Date().toISOString();
+        const warning = (pattern: string, scope: "global" | "project", status = "active") => ({
+          id: pattern, pattern, scope, status, severity: "CRITICAL", created_at: timestamp,
+          trigger_event: { timestamp, human_message: "Previously lost work", session_path: "prior-session" },
+        });
+        const globalPattern = "replace shared snapshots";
+        const projectPattern = "overwrite\\s+ledger";
+        await writeFile(path.join(env.cassMemoryDir, "traumas.jsonl"), JSON.stringify(warning(globalPattern, "global")));
+        const repoStore = path.join(repoDir, ".cass");
+        await mkdir(repoStore);
+        await writeFile(path.join(repoStore, "traumas.jsonl"), [
+          warning("old workflow", "project", "healed"), warning(projectPattern, "project"),
+        ].map(entry => JSON.stringify(entry)).join("\n"));
+
+        const context = async (workspace: string, task: string) => {
+          const response = await routeRequest({
+            jsonrpc: "2.0", id: 1, method: "tools/call",
+            params: { name: "cm_context", arguments: { workspace, task, limit: 0, history: 0 } },
+          });
+          if (!("result" in response)) throw new Error(JSON.stringify(response));
+          return unwrapToolResult(response.result);
+        };
+
+        expect((await context(repoDir, "Please overwrite ledger")).traumaWarning).toEqual({
+          pattern: projectPattern, reason: "Previously lost work", reference: "prior-session",
+        });
+        expect((await context(env.home, "Please overwrite ledger")).traumaWarning).toBeUndefined();
+        expect((await context(repoDir, "old workflow")).traumaWarning).toBeUndefined();
+        expect((await context(repoDir, globalPattern)).traumaWarning.pattern).toBe(globalPattern);
+
+        // A project store over the context read limit cannot silence global warnings.
+        await writeFile(path.join(repoStore, "traumas.jsonl"), " ".repeat(CONFIG_INPUT_LIMITS.maxBytes + 1));
+        const partial = await context(repoDir, globalPattern);
+        expect(partial.traumaWarning.pattern).toBe(globalPattern);
+        expect(partial.deprecatedWarnings.join(" ")).toContain("Could not check trauma warnings");
+      });
+    });
+  });
+
   it("cm_context validates logging options and only records opted-in requests", async () => {
     await withTempCassHome(async (env) => {
       const logPath = path.join(env.cassMemoryDir, "context-log.jsonl");

@@ -25,7 +25,7 @@ import {
   loadOrComputeEmbeddingsForBullets,
   resolveSemanticEnabled,
 } from "../semantic.js";
-import { findMatchingTrauma, loadTraumas } from "../trauma.js";
+import { findContextTrauma } from "../trauma.js";
 import { workspaceMatches } from "../workspace.js";
 import {
   type CassSearchHit,
@@ -656,13 +656,30 @@ function contextSelectionOptions(
   };
 }
 
+async function lookupTraumaWarning(task: string, workspace: string | undefined, warnings: string[]): Promise<ContextResult["traumaWarning"]> {
+  try {
+    const match = await findContextTrauma(task, workspace, warnings);
+    if (match) return {
+      pattern: match.pattern,
+      reason: match.trigger_event.human_message || "You previously caused a catastrophe with this pattern.",
+      reference: match.trigger_event.session_path,
+    };
+  } catch (error) {
+    warnings.push(`Could not check active trauma warnings: ${error instanceof Error ? error.message : "lookup failed"}`);
+  }
+  return undefined;
+}
+
 /**
  * Programmatic context builder (no console output).
  */
 export async function generateContextResult(
   task: string,
   flags: ContextFlags,
-  options: { onProgress?: (event: ContextProgressEvent) => void } = {},
+  options: {
+    onProgress?: (event: ContextProgressEvent) => void;
+    onTraumaWarning?: (warning: NonNullable<ContextResult["traumaWarning"]>) => void;
+  } = {},
 ): Promise<ContextComputation> {
   const filters = parseContextFilters(flags);
 
@@ -670,6 +687,9 @@ export async function generateContextResult(
   // rules surface automatically, and `--workspace .`/relative paths match the
   // absolute paths stored on bullets.
   const effectiveWorkspace = resolveWorkspaceFilter(flags.workspace);
+  const warnings: string[] = [];
+  const traumaWarning = await lookupTraumaWarning(task, effectiveWorkspace, warnings);
+  if (traumaWarning) options.onTraumaWarning?.(traumaWarning);
   const config = await loadConfig({}, { cwd: effectiveWorkspace });
 
   // The repo playbook comes from the workspace being asked about, not from
@@ -749,7 +769,6 @@ export async function generateContextResult(
     }
   }
 
-  const warnings: string[] = [];
   const historyWarnings = checkDeprecatedPatterns(cassHits, playbook.deprecatedPatterns);
   warnings.push(...historyWarnings);
   const conflicts = conflictsAmong(topBullets, sources);
@@ -794,6 +813,7 @@ export async function generateContextResult(
     result.degraded = degraded;
   }
   result.retrieval = selectionStats;
+  if (traumaWarning) result.traumaWarning = traumaWarning;
   if (conflicts.length > 0) result.conflicts = conflicts;
 
   // Surface which mode actually ran + why we degraded (if applicable).
@@ -877,14 +897,13 @@ export async function contextWithoutCass(
 ): Promise<ContextResult> {
   const { workspace, maxBullets, reason } = options;
   const filters = parseContextFilters(options);
+  const effectiveWorkspace = resolveWorkspaceFilter(workspace);
+  const warnings = ["Context generated without historical data (cass unavailable)"];
+  const traumaWarning = await lookupTraumaWarning(task, effectiveWorkspace, warnings);
 
   warn(`cass unavailable - showing playbook only${reason ? ` (${reason})` : ""}`);
 
   try {
-    // Mirror generateContextResult: default workspace to cwd and canonicalize
-    // so workspace-scoped rules surface in the cass-unavailable fallback too.
-    const effectiveWorkspace = resolveWorkspaceFilter(workspace);
-
     const sources = await loadMergedPlaybookWithSources(
       config,
       effectiveWorkspace ? { cwd: effectiveWorkspace } : {},
@@ -904,7 +923,6 @@ export async function contextWithoutCass(
 
     const { rules, antiPatterns } = groupRulesAndPitfalls(topBullets);
 
-    const warnings: string[] = ["Context generated without historical data (cass unavailable)"];
     const conflicts = conflictsAmong(topBullets, sources);
     warnings.push(...conflicts.map(conflictWarning));
     for (const pattern of playbook.deprecatedPatterns) {
@@ -928,6 +946,7 @@ export async function contextWithoutCass(
       suggestedCassQueries: [],
       retrieval: selectionStats,
       ...(conflicts.length > 0 ? { conflicts } : {}),
+      ...(traumaWarning ? { traumaWarning } : {}),
     };
   } catch (err) {
     warn(`Playbook also unavailable: ${err}`);
@@ -936,8 +955,9 @@ export async function contextWithoutCass(
       relevantBullets: [],
       antiPatterns: [],
       historySnippets: [],
-      deprecatedWarnings: ["Context unavailable - both cass and playbook failed to load"],
+      deprecatedWarnings: [...warnings, "Context unavailable - both cass and playbook failed to load"],
       suggestedCassQueries: [],
+      ...(traumaWarning ? { traumaWarning } : {}),
     };
   }
 }
@@ -979,43 +999,6 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
     return;
   }
   const normalizedTask = taskCheck.value;
-
-  // === TRAUMA CHECK (Pain Injection) ===
-  let traumaWarning: ContextResult["traumaWarning"] | undefined;
-  try {
-    const traumas = await loadTraumas();
-    const traumaMatch = findMatchingTrauma(normalizedTask, traumas);
-
-    if (traumaMatch) {
-      const msg =
-        traumaMatch.trigger_event.human_message ||
-        "You previously caused a catastrophe with this pattern.";
-      const ref = traumaMatch.trigger_event.session_path;
-
-      // VISCERAL SCREAM TO STDERR (Always visible)
-      const mark = iconPrefix("warning").trim();
-      const marks = mark ? mark.repeat(3) : "";
-      const banner = marks
-        ? `${marks} CRITICAL WARNING: VISCERAL SAFETY INTERVENTION ${marks}`
-        : "CRITICAL WARNING: VISCERAL SAFETY INTERVENTION";
-      console.error(chalk.bgRed.white.bold(`\n${banner}`));
-      console.error(
-        chalk.red.bold(`You are inquiring about a pattern that has previously caused TRAUMA.`),
-      );
-      console.error(chalk.red(`Pattern: ${traumaMatch.pattern}`));
-      console.error(chalk.red(`Reason:  ${msg}`));
-      console.error(chalk.red(`Ref:     ${ref}`));
-      console.error(chalk.bgRed.white.bold("DO NOT PROCEED WITHOUT EXTREME CAUTION.\n"));
-
-      traumaWarning = {
-        pattern: traumaMatch.pattern,
-        reason: msg,
-        reference: ref,
-      };
-    }
-  } catch (e) {
-    // Non-blocking
-  }
 
   const limitCheck = validatePositiveInt(flags.limit, "limit", { min: 0, allowUndefined: true });
   if (!limitCheck.ok) {
@@ -1186,6 +1169,22 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
   try {
     const { result, rules, antiPatterns, cassHits, warnings, suggestedQueries, historySkipped } =
       await generateContextResult(normalizedTask, normalizedFlags, {
+        onTraumaWarning: ({ pattern, reason, reference }) => {
+          // VISCERAL SCREAM TO STDERR (Always visible)
+          const mark = iconPrefix("warning").trim();
+          const marks = mark ? mark.repeat(3) : "";
+          const banner = marks
+            ? `${marks} CRITICAL WARNING: VISCERAL SAFETY INTERVENTION ${marks}`
+            : "CRITICAL WARNING: VISCERAL SAFETY INTERVENTION";
+          console.error(chalk.bgRed.white.bold(`\n${banner}`));
+          console.error(
+            chalk.red.bold(`You are inquiring about a pattern that has previously caused TRAUMA.`),
+          );
+          console.error(chalk.red(`Pattern: ${pattern}`));
+          console.error(chalk.red(`Reason:  ${reason}`));
+          console.error(chalk.red(`Ref:     ${reference}`));
+          console.error(chalk.bgRed.white.bold("DO NOT PROCEED WITHOUT EXTREME CAUTION.\n"));
+        },
         onProgress: (event) => {
           if (event.phase === "semantic_embeddings") {
             if (event.total <= 0) return;
@@ -1227,11 +1226,6 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
           }
         },
       });
-
-    // Merge trauma warning
-    if (traumaWarning) {
-      result.traumaWarning = traumaWarning;
-    }
 
     if (wantsJson || wantsToon) {
       printStructuredResult(command, result, normalizedFlags, { startedAtMs });
