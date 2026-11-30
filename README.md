@@ -1185,6 +1185,9 @@ cm playbook get b-8f3a2c
 
 # Add a new rule manually
 cm playbook add "Always run tests before committing"
+# Save a pitfall for later context and project instructions
+cm playbook add "Regenerating expected results inside the test" --anti-pattern
+# In batch JSON, each entry can set "antiPattern" to true or false.
 
 # Remove/deprecate a rule
 cm playbook remove b-xyz789 --reason "No longer applicable"

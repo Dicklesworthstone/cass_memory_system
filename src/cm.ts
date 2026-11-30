@@ -234,6 +234,7 @@ export function createProgram(argv: string[] = process.argv): Command {
   playbook
     .command("add")
     .description("Add a new rule (single or batch via --file)")
+    .option("--anti-pattern", "Record a pitfall to avoid (batch entries can override antiPattern)")
     .argument("[content]", "Rule content (required unless using --file)")
     .option("--category <cat>", "Category", "general")
     .option("--file <path>", "Batch add from JSON file (use '-' for stdin)")
@@ -422,6 +423,7 @@ export function createProgram(argv: string[] = process.argv): Command {
   program
     .command("add")
     .description("Alias for `cm playbook add`")
+    .option("--anti-pattern", "Record a pitfall to avoid (batch entries can override antiPattern)")
     .argument("[content]", "Rule content (required unless using --file)")
     .option("--category <cat>", "Category", "general")
     .option("--file <path>", "Batch add from JSON file (use '-' for stdin)")

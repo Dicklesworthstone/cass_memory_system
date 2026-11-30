@@ -278,6 +278,7 @@ function detectFormat(content: string, filePath?: string): "yaml" | "json" {
 const BatchRuleSchema = z.object({
   content: z.string().min(1),
   category: z.string().optional(),
+  antiPattern: z.boolean().optional(),
 });
 
 type BatchRule = z.infer<typeof BatchRuleSchema>;
@@ -294,8 +295,14 @@ interface BatchAddResult {
 // a session's pre-receipt count. Replaying those rules must not credit them again.
 const ONBOARD_ID_PREFIX = "b-onboard-";
 
-function extractionKey(category: string, content: string): string {
-  return JSON.stringify([category, content]);
+function extractionKey(category: string, content: string, antiPattern: boolean): string {
+  return JSON.stringify([category, content, antiPattern]);
+}
+
+function manualRuleKind(antiPattern: boolean) {
+  return antiPattern
+    ? { kind: "anti_pattern", type: "anti-pattern", isNegative: true } as const
+    : { kind: "workflow_rule", type: "rule", isNegative: false } as const;
 }
 
 function indexSessionExtractions(
@@ -304,10 +311,11 @@ function indexSessionExtractions(
   const existing = new Map<string, PlaybookBullet>();
   if (sourceSession === "manual-cli") return existing;
   for (const bullet of playbook.bullets) {
-    if (bullet.scope === scope && !bullet.scopeKey && !bullet.workspace &&
-        bullet.kind === "workflow_rule" && bullet.type === "rule" && !bullet.isNegative &&
-        bullet.sourceSessions.includes(sourceSession)) {
-      existing.set(extractionKey(bullet.category, bullet.content), bullet);
+    if (bullet.scope !== scope || bullet.scopeKey || bullet.workspace ||
+        !bullet.sourceSessions.includes(sourceSession)) continue;
+    const expected = manualRuleKind(bullet.isNegative);
+    if (bullet.kind === expected.kind && bullet.type === expected.type) {
+      existing.set(extractionKey(bullet.category, bullet.content, bullet.isNegative), bullet);
     }
   }
   return existing;
@@ -315,7 +323,7 @@ function indexSessionExtractions(
 
 async function handleBatchAdd(
   config: Awaited<ReturnType<typeof loadConfig>>,
-  flags: { file?: string; category?: string; check?: boolean; strict?: boolean; repo?: boolean },
+  flags: { file?: string; category?: string; antiPattern?: boolean; check?: boolean; strict?: boolean; repo?: boolean },
   targetPath: string,
   scope: "global" | "workspace",
   sourceSession: string,
@@ -409,7 +417,8 @@ async function handleBatchAdd(
 
       // Use per-rule category or fall back to flag category or "general"
       const category = rule.category || flags.category || "general";
-      const key = extractionKey(category, rule.content);
+      const antiPattern = rule.antiPattern ?? flags.antiPattern ?? false;
+      const key = extractionKey(category, rule.content, antiPattern);
       const previous = existing.get(key);
       if (previous) {
         result.skipped.push({
@@ -449,7 +458,7 @@ async function handleBatchAdd(
             content: rule.content,
             category,
             scope,
-            kind: "workflow_rule",
+            ...manualRuleKind(antiPattern),
           },
           sourceSession,
           config.scoring.decayHalfLifeDays,
@@ -494,6 +503,7 @@ export async function playbookCommand(
   args: string[],
   flags: {
     category?: string;
+    antiPattern?: boolean;
     json?: boolean;
     format?: "json" | "toon";
     stats?: boolean;
@@ -1194,7 +1204,7 @@ export async function playbookCommand(
       const playbook = await loadPlaybook(targetPath);
       const category = flags.category || "general";
       const previous = indexSessionExtractions(playbook, sourceSession, scope)
-        .get(extractionKey(category, content));
+        .get(extractionKey(category, content, flags.antiPattern ?? false));
       if (sessionPath && previous) {
         if (previous.id.startsWith(ONBOARD_ID_PREFIX)) {
           await markSessionProcessed(sessionPath, [previous.id]);
@@ -1247,7 +1257,7 @@ export async function playbookCommand(
           content,
           category,
           scope,
-          kind: "workflow_rule",
+          ...manualRuleKind(flags.antiPattern ?? false),
         },
         sourceSession,
         config.scoring.decayHalfLifeDays,

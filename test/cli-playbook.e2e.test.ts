@@ -99,6 +99,31 @@ function createTestBullet(
   };
 }
 
+describe("Manual session extraction", () => {
+  it("preserves pitfalls and distinguishes their session credits when retrying a mixed batch", async () => {
+    await withTempCassHome(async (env) => {
+      const session = path.join(env.home, "session.jsonl");
+      const content = "Regenerate the fixture during the test";
+      const file = path.join(env.home, "rules.json");
+      await writeFile(file, JSON.stringify([{ content }, { content, antiPattern: false }]));
+      const capture = captureConsole();
+      try {
+        await playbookCommand("add", [content], { session, antiPattern: true, json: true });
+        for (let i = 0; i < 2; i++) {
+          await playbookCommand("add", [], { session, file, antiPattern: true, json: true });
+        }
+        const bullets = yaml.parse(await readFile(env.playbookPath, "utf8")).bullets;
+        expect(bullets).toHaveLength(2);
+        expect(bullets[0]).toMatchObject({ content, kind: "anti_pattern", type: "anti-pattern", isNegative: true });
+        expect(bullets[1]).toMatchObject({ content, kind: "workflow_rule", type: "rule", isNegative: false });
+        expect(await getOnboardProgress()).toMatchObject({ sessionsProcessed: 1, rulesExtracted: 2 });
+      } finally {
+        capture.restore();
+      }
+    });
+  });
+});
+
 describe("E2E: cm playbook repair", () => {
   const cliPath = path.resolve(import.meta.dir, "../src/cm.ts");
 
