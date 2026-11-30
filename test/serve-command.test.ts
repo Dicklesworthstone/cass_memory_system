@@ -34,6 +34,8 @@ const {
   isNotification,
   wrapToolResult,
   MCP_PROTOCOL_VERSION,
+  buildHttpRequestPolicy,
+  validateHttpRequest,
 } = __test;
 
 /**
@@ -190,12 +192,17 @@ describe("serve.ts helper functions", () => {
 
     it("returns true for IPv6 loopback", () => {
       expect(isLoopbackHost("::1")).toBe(true);
+      expect(isLoopbackHost("0:0:0:0:0:0:0:1")).toBe(true);
+      expect(isLoopbackHost("::ffff:127.0.0.1")).toBe(true);
     });
 
     it("returns false for non-loopback addresses", () => {
       expect(isLoopbackHost("0.0.0.0")).toBe(false);
       expect(isLoopbackHost("192.168.1.1")).toBe(false);
       expect(isLoopbackHost("example.com")).toBe(false);
+      expect(isLoopbackHost("127.attacker.example")).toBe(false);
+      expect(isLoopbackHost("127.0.0.1.attacker.example")).toBe(false);
+      expect(isLoopbackHost("::ffff:192.168.1.1")).toBe(false);
     });
 
     it("returns false for empty string", () => {
@@ -270,6 +277,103 @@ describe("serve.ts helper functions", () => {
       const err = buildError(null, "No id error");
       expect(err.id).toBeNull();
     });
+  });
+});
+
+describe("MCP HTTP request boundary", () => {
+  const localPolicy = buildHttpRequestPolicy("127.0.0.1", 8765);
+  const validHeaders = { host: "127.0.0.1:8765", "content-type": "application/json" };
+  const check = (overrides: Record<string, string | string[] | undefined>) =>
+    validateHttpRequest({ ...validHeaders, ...overrides }, [], "127.0.0.1", localPolicy);
+
+  it("accepts native JSON clients and the listener's exact browser origins", () => {
+    expect(check({})).toBeNull();
+    expect(check({ origin: "http://127.0.0.1:8765" })).toBeNull();
+    expect(check({ host: "localhost:8765", origin: "http://localhost:8765" })).toBeNull();
+    expect(check({ host: "[::1]:8765", origin: "http://[::1]:8765" })).toBeNull();
+    expect(check({ "content-type": "Application/JSON; charset=utf-8" })).toBeNull();
+  });
+
+  it("rejects cross-origin, opaque, malformed, and wrong-port origins", () => {
+    for (const origin of [
+      "https://attacker.example", "null", "", "file://", "http://localhost:8766",
+      "https://localhost:8765", "http://127.0.0.1.attacker.example:8765",
+      "http://user@localhost:8765", "http://localhost:8765/path", "http://localhost:8765?query",
+      "http://localhost:8765#fragment", "http://localhost:8765 http://attacker.example",
+      "http://localhost:8765\\@attacker.example", "http://localhost:8765\n", "http://localhost:8765/\n",
+    ]) {
+      expect(check({ origin })).toEqual({ status: 403, message: "Forbidden Origin" });
+    }
+  });
+
+  it("rejects rebinding authorities even without Origin and ignores forwarded headers", () => {
+    for (const host of ["attacker.example:8765", "127.attacker.example:8765", "localhost:8766"]) {
+      expect(check({ host })).toEqual({ status: 403, message: "Forbidden Host" });
+      expect(check({ host, origin: `http://${host}`, "x-forwarded-host": "localhost:8765" }))
+        .toEqual({ status: 403, message: "Forbidden Host" });
+    }
+    expect(check({ origin: "https://attacker.example", "x-forwarded-host": "attacker.example" }))
+      .toEqual({ status: 403, message: "Forbidden Origin" });
+    for (const host of [undefined, "", "localhost:8765/path", "user@localhost:8765", "localhost:8765,attacker.example"]) {
+      expect(check({ host })).toEqual({ status: 400, message: "Invalid Host header" });
+    }
+  });
+
+  it("requires JSON instead of accepting browser-simple POST media types", () => {
+    for (const contentType of [undefined, "text/plain", "text/plain; charset=UTF-8", "application/x-www-form-urlencoded", "multipart/form-data; boundary=test"]) {
+      expect(check({ "content-type": contentType }))
+        .toEqual({ status: 415, message: "Content-Type must be application/json" });
+    }
+  });
+
+  it("rejects repeated boundary headers before normalized duplicates can be discarded", () => {
+    for (const name of ["host", "origin", "content-type"]) {
+      expect(validateHttpRequest(validHeaders, [name, "first", name.toUpperCase(), "second"], "127.0.0.1", localPolicy))
+        .toEqual({ status: 400, message: `Duplicate ${name} header` });
+      expect(check({ [name]: ["first", "second"] }))
+        .toEqual({ status: 400, message: `Duplicate ${name} header` });
+    }
+  });
+
+  it("allows the actual interface for wildcard binds without accepting arbitrary domains", () => {
+    for (const host of ["0.0.0.0", "::"]) {
+      const policy = buildHttpRequestPolicy(host, 8765);
+      expect(validateHttpRequest({ ...validHeaders, host: "10.42.0.8:8765", origin: "http://10.42.0.8:8765" }, [], "10.42.0.8", policy)).toBeNull();
+      expect(validateHttpRequest({ ...validHeaders, host: "attacker.example:8765" }, [], "10.42.0.8", policy))
+        .toEqual({ status: 403, message: "Forbidden Host" });
+      expect(validateHttpRequest({ ...validHeaders, host: "0.0.0.0:8765" }, [], "10.42.0.8", policy))
+        .toEqual({ status: 403, message: "Forbidden Host" });
+    }
+  });
+
+  it("accepts IPv4 authorities on dual-stack sockets without trusting another interface", () => {
+    const policy = buildHttpRequestPolicy("::", 8765);
+    for (const localAddress of ["::ffff:10.42.0.8", "::ffff:a2a:8"]) {
+      expect(validateHttpRequest({ ...validHeaders, host: "10.42.0.8:8765", origin: "http://10.42.0.8:8765" }, [], localAddress, policy)).toBeNull();
+      expect(validateHttpRequest({ ...validHeaders, host: "10.42.0.9:8765" }, [], localAddress, policy))
+        .toEqual({ status: 403, message: "Forbidden Host" });
+    }
+  });
+
+  it("supports explicitly configured HTTPS proxy authorities and exact ports", () => {
+    const policy = buildHttpRequestPolicy("127.0.0.1", 8765, "https://memory.example.test, https://memory.example.test:8443");
+    for (const host of ["memory.example.test", "memory.example.test:443", "memory.example.test:8443"]) {
+      expect(validateHttpRequest({ ...validHeaders, host }, [], "127.0.0.1", policy)).toBeNull();
+    }
+    // A proxy may preserve the public Host or rewrite it to the upstream.
+    for (const host of ["127.0.0.1:8765", "memory.example.test"]) {
+      expect(validateHttpRequest({ ...validHeaders, host, origin: "https://memory.example.test" }, [], "127.0.0.1", policy)).toBeNull();
+    }
+    expect(validateHttpRequest({ ...validHeaders, host: "memory.example.test:444" }, [], "127.0.0.1", policy))
+      .toEqual({ status: 403, message: "Forbidden Host" });
+    expect(validateHttpRequest({ ...validHeaders, origin: "http://memory.example.test" }, [], "127.0.0.1", policy))
+      .toEqual({ status: 403, message: "Forbidden Origin" });
+  });
+
+  it("rejects invalid configured origins rather than silently widening access", () => {
+    for (const value of ["*", "https://*.example.test", "null", "file:///tmp", "https://user:pass@example.test", "https://example.test/path", "https://example.test?query", "https://example.test#fragment"]) {
+      expect(() => buildHttpRequestPolicy("127.0.0.1", 8765, value)).toThrow("MCP_HTTP_ALLOWED_ORIGINS");
+    }
   });
 });
 
@@ -724,6 +828,32 @@ describe("serveCommand validation", () => {
       if (originalUnsafe === undefined) delete process.env.MCP_HTTP_UNSAFE_NO_TOKEN;
       else process.env.MCP_HTTP_UNSAFE_NO_TOKEN = originalUnsafe;
     }
+  });
+
+  it("requires auth for public proxy origins even with a loopback listener", async () => {
+    await withTempCassHome(async () => {
+      const previous = {
+        MCP_HTTP_TOKEN: process.env.MCP_HTTP_TOKEN,
+        MCP_HTTP_UNSAFE_NO_TOKEN: process.env.MCP_HTTP_UNSAFE_NO_TOKEN,
+        MCP_HTTP_ALLOWED_ORIGINS: process.env.MCP_HTTP_ALLOWED_ORIGINS,
+      };
+      process.env.MCP_HTTP_TOKEN = "";
+      process.env.MCP_HTTP_UNSAFE_NO_TOKEN = "";
+      process.env.MCP_HTTP_ALLOWED_ORIGINS = "https://memory.example.test";
+      const capture = captureConsole();
+      try {
+        await serveCommand({ host: "127.0.0.1", port: 8765 });
+        expect(process.exitCode).toBe(2);
+        expect(capture.errors.join("\n")).toContain("non-loopback allowed origins");
+      } finally {
+        capture.restore();
+        process.exitCode = 0;
+        for (const [key, value] of Object.entries(previous)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+    }, "serve-proxy-auth-required");
   });
 });
 

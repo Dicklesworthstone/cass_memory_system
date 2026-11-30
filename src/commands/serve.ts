@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import http from "node:http";
+import { isIP } from "node:net";
 import { performance } from "node:perf_hooks";
 import { safeCassSearch } from "../cass.js";
 import { loadConfig } from "../config.js";
@@ -517,13 +518,136 @@ const RESOURCE_DEFS = [
 const MAX_BODY_BYTES = 5 * 1024 * 1024; // 5MB guard to avoid runaway payloads
 const MCP_HTTP_TOKEN_ENV = "MCP_HTTP_TOKEN";
 const MCP_HTTP_UNSAFE_NO_TOKEN_ENV = "MCP_HTTP_UNSAFE_NO_TOKEN";
+const MCP_HTTP_ALLOWED_ORIGINS_ENV = "MCP_HTTP_ALLOWED_ORIGINS";
 
 function isLoopbackHost(host: string): boolean {
-  const normalized = host.trim().toLowerCase();
-  if (!normalized) return false;
-  if (normalized === "localhost" || normalized === "::1" || normalized === "127.0.0.1") return true;
-  if (normalized.startsWith("127.")) return true;
-  return false;
+  const normalized = host.trim().toLowerCase().replace(/^\[([^\]]+)\]$/, "$1");
+  if (normalized === "localhost") return true;
+  if (isIP(normalized) === 4) return normalized.startsWith("127.");
+  if (isIP(normalized) !== 6) return false;
+  const canonical = new URL(`http://[${normalized}]`).hostname;
+  return canonical === "[::1]" || /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(canonical);
+}
+
+interface HttpRequestPolicy {
+  host: string;
+  port: number;
+  origins: Set<string>;
+}
+
+/** Parse an authority without accepting URL credentials, paths, or forwarded lists. */
+function parseHttpAuthority(value: string): string | null {
+  if (/\s/.test(value)) return null;
+  const match = /^(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::([0-9]+))?$/i.exec(value);
+  if (!match) return null;
+  const port = match[2] === undefined ? undefined : Number(match[2]);
+  if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) return null;
+  try {
+    const parsed = new URL(`http://${value}`);
+    // Retain an explicit default port so Host checks can use the originating
+    // scheme, including HTTPS terminated by an explicitly trusted proxy.
+    return `${parsed.hostname}${port === undefined ? "" : `:${port}`}`;
+  } catch {
+    return null;
+  }
+}
+
+function parseHttpOrigin(value: string): URL | null {
+  if (/\s/.test(value)) return null;
+  const match = /^https?:\/\/([^/?#]+)\/?$/i.exec(value);
+  if (!match || !parseHttpAuthority(match[1])) return null;
+  try {
+    return new URL(value);
+  } catch {
+    return null;
+  }
+}
+
+function originForListener(host: string, port: number): string {
+  const hostname = isIP(host) === 6 ? `[${host}]` : host;
+  const origin = parseHttpOrigin(`http://${hostname}:${port}`);
+  if (!origin) throw new Error("MCP HTTP host must be a hostname or IP address without a port or path");
+  return origin.origin;
+}
+
+function addListenerOrigin(origins: Set<string>, host: string, port: number): void {
+  const origin = new URL(originForListener(host, port));
+  origins.add(origin.origin);
+  // A dual-stack IPv6 listener reports IPv4 connections as mapped addresses.
+  // The client's Host and Origin still use the ordinary dotted IPv4 address.
+  const mapped = /^\[::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/.exec(origin.hostname);
+  if (mapped) {
+    const high = parseInt(mapped[1], 16);
+    const low = parseInt(mapped[2], 16);
+    origins.add(originForListener(`${high >>> 8}.${high & 255}.${low >>> 8}.${low & 255}`, port));
+  }
+}
+
+function buildHttpRequestPolicy(host: string, port: number, allowedOrigins = ""): HttpRequestPolicy {
+  const origins = new Set<string>();
+  for (const value of allowedOrigins.split(",").map((v) => v.trim()).filter(Boolean)) {
+    const origin = parseHttpOrigin(value);
+    if (!origin) {
+      throw new Error(`${MCP_HTTP_ALLOWED_ORIGINS_ENV} must contain exact HTTP(S) origins, without wildcards, credentials, paths, or query strings`);
+    }
+    origins.add(origin.origin);
+  }
+  // A wildcard bind address is not an authority and does not trust every
+  // hostname. The socket's local IP below identifies the actual interface.
+  if (host !== "0.0.0.0" && host !== "::") addListenerOrigin(origins, host, port);
+  return { host, port, origins };
+}
+
+/** Reject browser-origin and DNS-rebinding requests before any tool can run. */
+function validateHttpRequest(
+  headers: http.IncomingHttpHeaders,
+  rawHeaders: string[],
+  localAddress: string | undefined,
+  policy: HttpRequestPolicy,
+): { status: number; message: string } | null {
+  const counts = new Map<string, number>();
+  for (let index = 0; index < rawHeaders.length; index += 2) {
+    const name = rawHeaders[index].toLowerCase();
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  for (const name of ["host", "origin", "content-type"]) {
+    if ((counts.get(name) ?? 0) > 1 || Array.isArray(headers[name])) {
+      return { status: 400, message: `Duplicate ${name} header` };
+    }
+  }
+
+  const host = typeof headers.host === "string" ? parseHttpAuthority(headers.host) : null;
+  if (!host) return { status: 400, message: "Invalid Host header" };
+
+  const origins = new Set(policy.origins);
+  if (localAddress && isIP(localAddress)) addListenerOrigin(origins, localAddress, policy.port);
+  if (isLoopbackHost(policy.host) || (localAddress && isLoopbackHost(localAddress))) {
+    for (const name of ["localhost", "127.0.0.1", "::1"]) {
+      origins.add(originForListener(name, policy.port));
+    }
+  }
+  const authorities = new Set<string>();
+  for (const value of origins) {
+    const origin = new URL(value);
+    authorities.add(origin.host);
+    authorities.add(`${origin.hostname}:${origin.port || (origin.protocol === "https:" ? "443" : "80")}`);
+  }
+  if (!authorities.has(host)) return { status: 403, message: "Forbidden Host" };
+
+  // Native MCP clients generally omit Origin. A present Origin must be a
+  // trusted listener/public origin, never an opaque origin or a domain merely
+  // copied from Host/X-Forwarded-Host (which would reintroduce DNS rebinding).
+  if (headers.origin !== undefined) {
+    const origin = typeof headers.origin === "string" ? parseHttpOrigin(headers.origin) : null;
+    if (!origin || !origins.has(origin.origin)) return { status: 403, message: "Forbidden Origin" };
+  }
+  // Browsers can send text/plain or form POSTs without a CORS preflight.
+  // Requiring JSON closes that path even if Origin is omitted by a client.
+  const contentType = headers["content-type"];
+  if (typeof contentType !== "string" || contentType.split(";", 1)[0].trim().toLowerCase() !== "application/json") {
+    return { status: 415, message: "Content-Type must be application/json" };
+  }
+  return null;
 }
 
 function getMcpHttpToken(): string | undefined {
@@ -1224,6 +1348,8 @@ export const __test = {
   resetAdmissionController,
   buildAdmissionController,
   MCP_BUSY_ERROR_CODE,
+  buildHttpRequestPolicy,
+  validateHttpRequest,
 };
 
 export async function serveCommand(options: { port?: number; host?: string } = {}): Promise<void> {
@@ -1299,9 +1425,23 @@ export async function serveCommand(options: { port?: number; host?: string } = {
   const allowInsecureNoToken = process.env[MCP_HTTP_UNSAFE_NO_TOKEN_ENV] === "1";
   const loopback = isLoopbackHost(host);
 
-  if (!loopback && !token && !allowInsecureNoToken) {
+  let httpPolicy: HttpRequestPolicy;
+  try {
+    httpPolicy = buildHttpRequestPolicy(host, port, process.env[MCP_HTTP_ALLOWED_ORIGINS_ENV]);
+  } catch (err) {
+    reportError(err instanceof Error ? err : String(err), {
+      code: ErrorCode.INVALID_INPUT,
+      hint: `For a reverse proxy, set ${MCP_HTTP_ALLOWED_ORIGINS_ENV}=https://memory.example.com and preserve its Host header.`,
+      command,
+      startedAtMs,
+    });
+    return;
+  }
+
+  const publicOrigins = [...httpPolicy.origins].some((origin) => !isLoopbackHost(new URL(origin).hostname));
+  if ((!loopback || publicOrigins) && !token && !allowInsecureNoToken) {
     reportError(
-      `Refusing to bind MCP HTTP server to '${host}' without auth. Set ${MCP_HTTP_TOKEN_ENV} or use --host 127.0.0.1.`,
+      `Refusing to bind MCP HTTP server ${publicOrigins ? "with non-loopback allowed origins" : `to '${host}'`} without auth. Set ${MCP_HTTP_TOKEN_ENV} or use a loopback-only listener and origins.`,
       {
         code: ErrorCode.INVALID_INPUT,
         details: { host, tokenEnv: MCP_HTTP_TOKEN_ENV, overrideEnv: MCP_HTTP_UNSAFE_NO_TOKEN_ENV },
@@ -1313,9 +1453,9 @@ export async function serveCommand(options: { port?: number; host?: string } = {
     return;
   }
 
-  if (!loopback && !token && allowInsecureNoToken) {
+  if ((!loopback || publicOrigins) && !token && allowInsecureNoToken) {
     warn(
-      `Warning: ${MCP_HTTP_UNSAFE_NO_TOKEN_ENV}=1 disables auth while binding to '${host}'. This exposes your playbook/diary/history to the network.`,
+      `Warning: ${MCP_HTTP_UNSAFE_NO_TOKEN_ENV}=1 disables auth for a non-loopback listener or origin. This exposes your playbook/diary/history to the network.`,
     );
   } else if (host === "0.0.0.0" && process.env.NODE_ENV !== "development") {
     warn("Warning: Binding to 0.0.0.0 exposes the server to the network. Ensure this is intended.");
@@ -1325,6 +1465,14 @@ export async function serveCommand(options: { port?: number; host?: string } = {
     if (req.method !== "POST") {
       res.statusCode = 405;
       res.end();
+      return;
+    }
+
+    const rejection = validateHttpRequest(req.headers, req.rawHeaders, req.socket.localAddress, httpPolicy);
+    if (rejection) {
+      res.statusCode = rejection.status;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(buildError(null, rejection.message, -32600)));
       return;
     }
 

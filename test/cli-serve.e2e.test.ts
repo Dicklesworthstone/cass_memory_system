@@ -8,6 +8,7 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import { spawn } from "node:child_process";
 import fs, { mkdir, open, readFile, rename, stat, writeFile } from "node:fs/promises";
+import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import yaml from "yaml";
@@ -99,6 +100,7 @@ async function startServeProcess(
     FORCE_COLOR: "0",
     MCP_HTTP_TOKEN: "",
     MCP_HTTP_UNSAFE_NO_TOKEN: "",
+    MCP_HTTP_ALLOWED_ORIGINS: "",
     ...extraEnv,
   };
 
@@ -157,7 +159,7 @@ describe("E2E: CLI serve command", () => {
   it("requires auth when MCP_HTTP_TOKEN is set", async () => {
     const log = createE2ELogger("serve: auth token");
     log.setRepro("bun test test/cli-serve.e2e.test.ts");
-    const token = "test-token-serve";
+    const token = crypto.randomUUID();
 
     await log.run(async () => {
       await withTempCassHome(async (env) => {
@@ -224,6 +226,100 @@ describe("E2E: CLI serve command", () => {
         await stopServeProcess(proc);
       }
     }, "serve-resource-contract");
+  });
+});
+
+describe("E2E: MCP HTTP browser and DNS-rebinding boundary", () => {
+  async function post(
+    baseUrl: string,
+    body: unknown,
+    headers: Record<string, string> = {},
+  ): Promise<{ status: number; payload: any }> {
+    return new Promise((resolve, reject) => {
+      const req = http.request(baseUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...headers },
+      }, (res) => {
+        let text = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => { text += chunk; });
+        res.on("error", reject);
+        res.on("end", () => {
+          try { resolve({ status: res.statusCode ?? 0, payload: text ? JSON.parse(text) : null }); }
+          catch (err) { reject(err); }
+        });
+      });
+      req.on("error", reject);
+      req.end(JSON.stringify(body));
+    });
+  }
+
+  it("rejects browser-simple and rebinding mutation requests without changing memory", async () => {
+    await withTempCassHome(async (env) => {
+      const bullet = createTestBullet({ id: "b-http-boundary", content: "Verify evidence before marking a rule helpful.", helpfulCount: 0, feedbackEvents: [] });
+      const initial = yaml.stringify(createTestPlaybook([bullet]));
+      await writeFile(env.playbookPath, initial);
+      const { proc, baseUrl } = await startServeProcess(env.home);
+      const mutation = {
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "cm_feedback", arguments: { bulletId: bullet.id, helpful: true } },
+      };
+      try {
+        await waitForServer(baseUrl);
+        const cases: Array<{ headers: Record<string, string>; status: number }> = [
+          { headers: { origin: "https://attacker.example", "content-type": "text/plain" }, status: 403 },
+          { headers: { origin: "https://attacker.example" }, status: 403 },
+          { headers: { origin: "null" }, status: 403 },
+          { headers: { "content-type": "text/plain" }, status: 415 },
+          { headers: { "content-type": "application/x-www-form-urlencoded" }, status: 415 },
+          { headers: { host: "attacker.example" }, status: 403 },
+          { headers: { host: "attacker.example", origin: "http://attacker.example" }, status: 403 },
+          { headers: { host: "attacker.example", "x-forwarded-host": new URL(baseUrl).host }, status: 403 },
+        ];
+        for (const entry of cases) {
+          const response = await post(baseUrl, mutation, entry.headers);
+          expect(response.status).toBe(entry.status);
+          expect(response.payload.error).toBeDefined();
+          expect(await readFile(env.playbookPath, "utf8")).toBe(initial);
+        }
+
+        const native = await post(baseUrl, mutation);
+        expect(native.status).toBe(200);
+        expect(native.payload.result.structuredContent.success).toBe(true);
+        const browser = await post(baseUrl, mutation, { origin: baseUrl, "content-type": "application/json; charset=UTF-8" });
+        expect(browser.status).toBe(200);
+        expect(browser.payload.result.structuredContent.success).toBe(true);
+        expect((await loadPlaybook(env.playbookPath)).bullets[0].helpfulCount).toBe(2);
+      } finally {
+        await stopServeProcess(proc);
+      }
+    }, "serve-http-boundary");
+  });
+
+  it("supports authenticated proxy origins and rejects foreign origins", async () => {
+    await withTempCassHome(async (env) => {
+      const token = crypto.randomUUID();
+      const publicOrigin = "https://memory.example.test";
+      const { proc, baseUrl } = await startServeProcess(env.home, {
+        MCP_HTTP_TOKEN: token,
+        MCP_HTTP_ALLOWED_ORIGINS: publicOrigin,
+      });
+      const body = { jsonrpc: "2.0", id: 1, method: "tools/list" };
+      try {
+        await waitForServer(baseUrl, token);
+        const publicHeaders = { host: "memory.example.test", origin: publicOrigin };
+        expect((await post(baseUrl, body, publicHeaders)).status).toBe(401);
+        const trusted = await post(baseUrl, body, { ...publicHeaders, authorization: `Bearer ${token}` });
+        expect(trusted.status).toBe(200);
+        expect(trusted.payload.result.tools.length).toBeGreaterThan(0);
+        expect((await post(baseUrl, body, { host: "memory.example.test:443", "x-mcp-token": token })).status).toBe(200);
+        expect((await post(baseUrl, body, { origin: publicOrigin, authorization: `Bearer ${token}` })).status).toBe(200);
+        expect((await post(baseUrl, body, { ...publicHeaders, origin: "https://attacker.example", authorization: `Bearer ${token}` })).status).toBe(403);
+        expect((await post(baseUrl, body, { host: "attacker.example", "x-forwarded-host": "memory.example.test", authorization: `Bearer ${token}` })).status).toBe(403);
+      } finally {
+        await stopServeProcess(proc);
+      }
+    }, "serve-proxy-origin");
   });
 });
 

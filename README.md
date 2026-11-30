@@ -2163,6 +2163,29 @@ MCP_HTTP_TOKEN="<random>" cm serve --host 0.0.0.0 --port 8765
 
 When `MCP_HTTP_TOKEN` is set, clients must send either `Authorization: Bearer <token>` or `X-MCP-Token: <token>`.
 
+POST requests must use `Content-Type: application/json` (an optional charset is accepted).
+Native MCP clients may omit `Origin`. When an `Origin` is present, it must match
+the listener's exact HTTP origin, including its port. Opaque origins (`null`),
+foreign origins, and unrecognized `Host` authorities are rejected before tools
+run. This prevents a web page from modifying local memory through a simple
+cross-origin POST or DNS rebinding. Binding to `0.0.0.0` or `::` trusts the
+socket's local interface address, not arbitrary domain names.
+
+For a reverse proxy or a public DNS name, explicitly allow its external origin:
+
+```bash
+MCP_HTTP_TOKEN="<random>" \
+MCP_HTTP_ALLOWED_ORIGINS="https://memory.example.com" \
+  cm serve --host 127.0.0.1 --port 8765
+```
+
+`MCP_HTTP_ALLOWED_ORIGINS` is a comma-separated list of exact HTTP(S) origins.
+It also permits their corresponding `Host` authorities, so a proxy can preserve
+the public Host or forward the upstream listener's Host. Non-loopback origins
+require authentication just like non-loopback listeners. Paths, wildcards, and
+credentials are not allowed. Forwarded headers do not grant trust, and the
+server does not enable cross-origin browser access with CORS headers.
+
 ### Tools Exposed
 
 | Tool | Purpose | Parameters |
