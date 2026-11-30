@@ -94,7 +94,33 @@ describe("Integration: context logging + outcome feedback", () => {
     });
   });
 
-  test("a linked-worktree outcome reads the main playbook's context log and updates its rule", async () => {
+  test("a global briefing credits its original rule after the project creates a shadowing playbook", async () => {
+    await withTempEnv(async ({ home, repo }) => {
+      const globalPath = path.join(home, ".cass-memory", "playbook.yaml");
+      const repoPath = path.join(repo, ".cass", "playbook.yaml");
+      const config = createTestConfig({ playbookPath: globalPath, semanticSearchEnabled: false });
+      const global = createEmptyPlaybook();
+      global.bullets.push(createTestBullet({ id: "shared-rule", content: "Test database migrations." }));
+      await savePlaybook(global, globalPath);
+      await fs.writeFile(path.join(home, ".cass-memory", "config.json"), JSON.stringify(config));
+      const { result } = await generateContextResult("Test database migrations", {
+        logContext: true, session: "global-briefing", history: 0,
+      });
+      expect(result.relevantBullets.map(rule => rule.content)).toEqual(["Test database migrations."]);
+
+      const local = createEmptyPlaybook();
+      local.bullets.push(createTestBullet({ id: "shared-rule", content: "Check service health." }));
+      await savePlaybook(local, repoPath);
+      const record = await recordOutcome({ sessionId: "global-briefing", outcome: "success" }, config);
+      expect(record.ruleTargets).toEqual([{ ruleId: "shared-rule", playbookPath: globalPath }]);
+      expect(await applyOutcomeFeedback(record, config)).toEqual({ applied: 1, missing: [] });
+      expect(await applyOutcomeFeedback(record, config)).toEqual({ applied: 0, missing: [] });
+      expect((await loadPlaybook(globalPath)).bullets[0].helpfulCount).toBe(1);
+      expect((await loadPlaybook(repoPath)).bullets[0].helpfulCount).toBe(0);
+    });
+  });
+
+  test("a linked-worktree outcome retains the main rule after acquiring its own playbook", async () => {
     await withTempEnv(async ({ home, repo }) => {
       const runGit = (...args: string[]) => {
         const result = Bun.spawnSync(["git", ...args], { stdout: "pipe", stderr: "pipe" });
@@ -124,12 +150,20 @@ describe("Integration: context logging + outcome feedback", () => {
       expect(result.relevantBullets.map(b => b.content)).toEqual(["Run migration checks before deployment"]);
       const log = await fs.readFile(path.join(repo, ".cass", "context-log.jsonl"), "utf8");
       expect(JSON.parse(log).session).toBe("worktree-session");
+      const shadow = createEmptyPlaybook();
+      shadow.bullets.push(createTestBullet({ id: "shared-rule", content: "Different worktree rule." }));
+      const linkedPlaybook = path.join(linked, ".cass", "playbook.yaml");
+      await savePlaybook(shadow, linkedPlaybook);
+      // Another checkout can reuse a session label while sharing the original log.
+      await generateContextResult("unrelated query", { logContext: true, history: 0, limit: 0,
+        workspace: repo, session: "worktree-session" });
       const outcome = await recordOutcome({ sessionId: "worktree-session", outcome: "success", rulesUsed: [] }, config);
       expect((await applyOutcomeFeedback(outcome, config)).applied).toBe(1);
       const updated = (await loadPlaybook(repoPlaybookPath)).bullets[0];
       expect(updated.helpfulCount).toBe(1);
       expect(updated.feedbackEvents[0].sessionPath).toBe("worktree-session");
       expect((await loadPlaybook(playbookPath)).bullets[0].helpfulCount).toBe(0);
+      expect((await loadPlaybook(linkedPlaybook)).bullets[0].helpfulCount).toBe(0);
       expect((await applyOutcomeFeedback(outcome, config)).applied).toBe(0);
     });
   });

@@ -191,6 +191,12 @@ export function resolveProjectRoot(workspace: string): string {
   return checkout ? checkout.mainRoot : normalized;
 }
 
+/** Physical checkout owning a session briefing, keeping linked worktrees distinct. */
+export function resolveCheckoutRoot(workspace: string): string {
+  const normalized = normalizeWorkspacePath(workspace);
+  return findGitCheckout(normalized)?.root ?? normalized;
+}
+
 /**
  * Does a rule scoped to `ruleWorkspace` apply when working in `currentWorkspace`?
  *

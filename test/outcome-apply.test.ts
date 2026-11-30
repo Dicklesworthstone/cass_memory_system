@@ -220,6 +220,26 @@ describe("durable outcome identity and ownership", () => {
     });
   });
 
+  test("an invalid briefing owner is never replaced with a same-ID rule from the current playbook", async () => {
+    await withTempCassHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      await savePlaybook(createTestPlaybook([createTestBullet({ id: "b-shown" })]), config.playbookPath);
+      const input = { sessionId: "briefing", outcome: "success" as const, workspace: env.home };
+      for (const ruleTargets of [
+        [],
+        [{ ruleId: "b-other", playbookPath: config.playbookPath }],
+        [{ ruleId: "b-shown", playbookPath: path.join(env.home, "other.yaml") }],
+      ]) {
+        await fs.writeFile(path.join(env.cassMemoryDir, "context-log.jsonl"), JSON.stringify({
+          session: input.sessionId, timestamp: "2025-01-01", workspace: env.home,
+          ruleIds: ["b-shown"], ruleTargets,
+        }) + "\n");
+        await expect(prepareOutcome(input, config)).rejects.toThrow("Context briefing");
+      }
+      expect((await loadPlaybook(config.playbookPath)).bullets[0].helpfulCount).toBe(0);
+    });
+  });
+
   test("prepared outcomes honor the caller's scoring and sanitization configuration", async () => {
     await withTempCassHome(async env => {
       const config = createTestConfig({ playbookPath: path.join(env.cassMemoryDir, "playbook.yaml") });

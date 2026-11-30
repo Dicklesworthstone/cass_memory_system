@@ -9,7 +9,7 @@ import { sanitize } from "./sanitize.js";
 import { updateFeedbackMaturity } from "./scoring.js";
 import { containsCmSubprocessPayload } from "./subprocess-tag.js";
 import { OutcomeInputSchema, OutcomeRecordSchema, type Config, type DiaryEntry, type FeedbackEvent, type Playbook, type PlaybookBullet, type TranscriptRuleEvidence } from "./types.js";
-import { normalizeWorkspacePath, resolveProjectRoot } from "./workspace.js";
+import { normalizeWorkspacePath, resolveCheckoutRoot, resolveProjectRoot } from "./workspace.js";
 import {
   canonicalStoragePath,
   ensureDir,
@@ -111,6 +111,7 @@ export interface OutcomeRecord extends OutcomeInput {
 export interface ContextLogEntry {
   task: string;
   ruleIds: string[];
+  ruleTargets?: OutcomeRecord["ruleTargets"];
   antiPatternIds: string[];
   workspace?: string;
   session?: string;
@@ -277,29 +278,16 @@ export async function resolveOutcomeLogPath(workspace?: string): Promise<string>
   return path.join(resolveGlobalDir(), "outcomes.jsonl");
 }
 
-async function resolveContextLogPath(workspace?: string): Promise<string> {
-  const repoPath = await resolveRepoPlaybookPath({ cwd: outcomeWorkspace(workspace) });
-  const repoDir = repoPath ? path.dirname(repoPath) : null;
-  const useRepoLog = repoDir ? await fileExists(repoDir) : false;
-  if (useRepoLog) return path.join(repoDir!, "context-log.jsonl");
-  return path.join(resolveGlobalDir(), "context-log.jsonl");
-}
-
 /** Locations a recorded workspace may own, including either worktree playbook. */
 async function outcomeLocations(workspace: string, config: Config) {
   const repoDir = await resolveRepoDir(workspace);
   const repoDirs = repoDir
     ? [repoDir, path.join(resolveProjectRoot(path.dirname(repoDir)), ".cass")]
     : [];
+  const logDirs = [resolveGlobalDir(), ...repoDirs];
   return {
-    playbooks: new Set([
-      normalizeWorkspacePath(config.playbookPath),
-      ...repoDirs.map(dir => normalizeWorkspacePath(path.join(dir, "playbook.yaml"))),
-    ]),
-    logs: new Set([
-      normalizeWorkspacePath(path.join(resolveGlobalDir(), "outcomes.jsonl")),
-      ...repoDirs.map(dir => normalizeWorkspacePath(path.join(dir, "outcomes.jsonl"))),
-    ]),
+    playbooks: [config.playbookPath, ...repoDirs.map(dir => path.join(dir, "playbook.yaml"))],
+    logDirs,
   };
 }
 
@@ -347,12 +335,14 @@ export async function prepareOutcome(input: OutcomeInput, config: Config): Promi
     recordedAt: new Date().toISOString(),
     path: await resolveOutcomeLogPath(workspace),
   };
-  await backfillOutcomeRules([record], workspace);
-  const targets = await targetLookup(workspace, config);
-  record.ruleTargets = [...new Set(record.rulesUsed ?? [])].map(ruleId => ({
-    ruleId,
-    playbookPath: targets.get(ruleId) ?? null,
-  }));
+  await backfillOutcomeRules([record], workspace, config);
+  if (!record.ruleTargets) {
+    const targets = await targetLookup(workspace, config);
+    record.ruleTargets = [...new Set(record.rulesUsed ?? [])].map(ruleId => ({
+      ruleId,
+      playbookPath: targets.get(ruleId) ?? null,
+    }));
+  }
   return sanitizeOutcome(record, config);
 }
 
@@ -373,7 +363,8 @@ export async function persistOutcomeRecord(record: OutcomeRecord, config: Config
   }
   const cleaned = sanitizeOutcome(parsed, config);
   const locations = await outcomeLocations(parsed.workspace, config);
-  if (!locations.logs.has(normalizeWorkspacePath(parsed.path))) {
+  const logPath = normalizeWorkspacePath(parsed.path);
+  if (!locations.logDirs.some(dir => normalizeWorkspacePath(path.join(dir, "outcomes.jsonl")) === logPath)) {
     throw new Error("Outcome log does not belong to its recorded workspace");
   }
   await ensureDurableDirectory(path.dirname(parsed.path));
@@ -491,8 +482,8 @@ export async function loadOutcomes(config: Config, limit = 100, workspace?: stri
 
 /** Fill only unknown citations on these caller-owned records. Keep one best
  * match per outcome; unrelated archive history never accumulates in memory. */
-async function backfillOutcomeRules(records: OutcomeRecord[], fallbackWorkspace: string): Promise<void> {
-  type Request = { record: OutcomeRecord; cutoff: number; bestTime: number };
+async function backfillOutcomeRules(records: OutcomeRecord[], fallbackWorkspace: string, config: Config): Promise<void> {
+  type Request = { record: OutcomeRecord; cutoff: number; bestTime: number; targets?: unknown };
   const workspaces = new Map<string, Map<string, Request[]>>();
   for (const record of records) {
     // A frozen empty target list and a transcript's explicit abstention are
@@ -513,28 +504,58 @@ async function backfillOutcomeRules(records: OutcomeRecord[], fallbackWorkspace:
   }
 
   for (const [owner, requests] of workspaces) {
-    const root = resolveProjectRoot(owner);
-    for await (const line of recentLogLines(await resolveContextLogPath(owner))) {
-      let entry;
-      try { entry = JSON.parse(line); } catch { continue; }
-      const group = requests.get(entry?.session);
-      if (!group || typeof entry.timestamp !== "string" || !Array.isArray(entry.ruleIds)
-        || !entry.ruleIds.every((id: unknown) => typeof id === "string" && id.trim().length > 0)) continue;
-      const time = Date.parse(entry.timestamp);
-      if (!Number.isFinite(time)) continue;
-      if (entry.workspace !== undefined && (typeof entry.workspace !== "string"
-        || !entry.workspace.trim() || resolveProjectRoot(entry.workspace) !== root)) continue;
+    const root = resolveCheckoutRoot(owner);
+    const locations = await outcomeLocations(owner, config);
+    const briefingOwners = new Set(locations.playbooks.map(canonicalStoragePath));
+    const preferredDir = path.dirname(await resolveOutcomeLogPath(owner));
+    const preferredLog = canonicalStoragePath(path.join(preferredDir, "context-log.jsonl"));
+    // A global-only briefing can predate project initialization. A linked
+    // worktree can acquire its own playbook after using the main checkout.
+    const logPaths = new Set([preferredLog, ...locations.logDirs.map(dir =>
+      canonicalStoragePath(path.join(dir, "context-log.jsonl")))]);
+    for (const logPath of logPaths) {
+      for await (const line of recentLogLines(logPath)) {
+        let entry;
+        try { entry = JSON.parse(line); } catch { continue; }
+        const group = requests.get(entry?.session);
+        if (!group || typeof entry.timestamp !== "string" || !Array.isArray(entry.ruleIds)
+          || !entry.ruleIds.every((id: unknown) => typeof id === "string" && id.trim().length > 0)) continue;
+        const time = Date.parse(entry.timestamp);
+        if (!Number.isFinite(time)) continue;
+        if (entry.workspace === undefined) {
+          // Unscoped legacy snapshots belong only to the original lookup path.
+          if (logPath !== preferredLog) continue;
+        } else if (typeof entry.workspace !== "string" || !entry.workspace.trim()
+          || resolveCheckoutRoot(entry.workspace) !== root) continue;
 
-      const ruleIds = [...new Set<string>(entry.ruleIds)];
+        const ruleIds = [...new Set<string>(entry.ruleIds)];
+        for (const request of group) {
+          // The reverse scan breaks equal-time ties within the same log. The
+          // current log wins a tie between logs with different destinations.
+          if (time > request.cutoff || time <= request.bestTime) continue;
+          request.bestTime = time;
+          request.record.rulesUsed = ruleIds;
+          request.targets = entry.ruleTargets;
+          // Logged rules were shown rather than explicitly cited (#56). An
+          // empty snapshot also wins, so earlier rules cannot inherit credit.
+          request.record.autoGraded = true;
+        }
+      }
+    }
+    for (const group of requests.values()) {
       for (const request of group) {
-        // Timestamps may be out of append order. The reverse scan breaks
-        // equal-time ties in favor of the last appended snapshot.
-        if (time > request.cutoff || time <= request.bestTime) continue;
-        request.bestTime = time;
-        request.record.rulesUsed = ruleIds;
-        // Logged rules were shown rather than explicitly cited (#56). An
-        // empty snapshot also wins, so earlier rules cannot inherit credit.
-        request.record.autoGraded = true;
+        if (request.targets === undefined) continue; // Older snapshots recorded only IDs.
+        const targets = OutcomeRecordSchema.shape.ruleTargets.unwrap().parse(request.targets);
+        const ids = new Set(request.record.rulesUsed);
+        if (targets.length !== ids.size || targets.some(target => !ids.delete(target.ruleId))) {
+          throw new Error("Context briefing ownership does not match its displayed rule IDs");
+        }
+        for (const target of targets) {
+          if (!target.playbookPath || !briefingOwners.has(canonicalStoragePath(target.playbookPath))) {
+            throw new Error("Context briefing target does not belong to the selected workspace and global playbook");
+          }
+        }
+        request.record.ruleTargets = targets;
       }
     }
   }
@@ -547,7 +568,7 @@ export async function applyOutcomeFeedback(
 ): Promise<{ applied: number; missing: string[] }> {
   const list = (Array.isArray(outcomes) ? outcomes : [outcomes]).map(raw => OutcomeRecordSchema.parse(raw));
   const fallbackWorkspace = outcomeWorkspace(workspace);
-  await backfillOutcomeRules(list, fallbackWorkspace);
+  await backfillOutcomeRules(list, fallbackWorkspace, config);
 
   let applied = 0;
   const missing: string[] = [];
@@ -568,7 +589,7 @@ export async function applyOutcomeFeedback(
 
     let lookup: Map<string, string | null>;
     if (enriched.ruleTargets) {
-      const allowed = (await outcomeLocations(owner, config)).playbooks;
+      const allowed = new Set((await outcomeLocations(owner, config)).playbooks.map(normalizeWorkspacePath));
       lookup = new Map(enriched.ruleTargets.map(target => {
         if (target.playbookPath && !allowed.has(normalizeWorkspacePath(target.playbookPath))) {
           throw new Error("Outcome feedback target does not belong to its recorded workspace");

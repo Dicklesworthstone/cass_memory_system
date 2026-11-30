@@ -810,9 +810,16 @@ export async function generateContextResult(
     (process.env.CASS_CONTEXT_LOG === "1" || process.env.CASS_CONTEXT_LOG === "true");
 
   if (shouldLog) {
+    const ruleIds = rules.map(rule => rule.id);
     await appendContextLog({
       task,
-      ruleIds: rules.map((r) => r.id),
+      ruleIds,
+      ruleTargets: ruleIds.map(ruleId => ({
+        ruleId,
+        playbookPath: sources.repoRoot && sources.repoBulletIds.has(ruleId)
+          ? path.join(sources.repoRoot, ".cass", "playbook.yaml")
+          : path.resolve(expandPath(config.playbookPath)),
+      })),
       antiPatternIds: antiPatterns.map((r) => r.id),
       workspace: effectiveWorkspace,
       session: flags.session,
@@ -825,6 +832,7 @@ export async function generateContextResult(
 async function appendContextLog(entry: {
   task: string;
   ruleIds: string[];
+  ruleTargets: Array<{ ruleId: string; playbookPath: string }>;
   antiPatternIds: string[];
   workspace?: string;
   session?: string;
