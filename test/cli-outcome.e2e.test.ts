@@ -773,6 +773,46 @@ describe("E2E: outcome workspace ownership", () => {
     });
   });
 
+  it("returns exact CLI recovery arguments after recording a blocked outcome", async () => {
+    await withOutcomeWorkspaces(async ({ launch, requested, requestedPlaybook, globalPlaybook }) => {
+      const original = await loadPlaybook(requestedPlaybook);
+      const conflictingRule = { ...original.bullets[0], content: "Use a distinct migration procedure" };
+      await savePlaybook({ ...original, bullets: [...original.bullets, conflictingRule] }, requestedPlaybook);
+      const sessionId = "retry-one-of-two";
+      const failed = runOutcomeCli(launch, "outcome", "success", SHARED_OUTCOME_RULE,
+        "--workspace", requested, "--session", sessionId);
+      expect(failed.result.exitCode).not.toBe(0);
+      expect(failed.payload.error.cause).toContain("Ambiguous bullet ID");
+      const logPath = path.join(requested, ".cass", "outcomes.jsonl");
+      const event = JSON.parse((await readFile(logPath, "utf8")).trim());
+      const args = ["outcome-apply", "--workspace", requested, "--outcome-id", event.id, "--playbook", globalPlaybook];
+      expect(failed.payload.error.details).toMatchObject({
+        recorded: true, outcomeId: event.id, path: logPath, feedback: { status: "pending" }, argv: args,
+      });
+      expect((await loadPlaybook(requestedPlaybook)).bullets.map(b => b.helpfulCount)).toEqual([0, 0]);
+
+      await savePlaybook(original, requestedPlaybook);
+      const other = await callOutcomeTool({ workspace: requested, sessionId, outcome: "success",
+        rulesUsed: [SHARED_OUTCOME_RULE], apply: false });
+      expect(other.id).not.toBe(event.id);
+      const logBefore = await readFile(logPath, "utf8");
+      for (const selectors of [["--outcome-id", event.id, "--session", "different-session"], ["--outcome-id", "missing-event"]]) {
+        const missing = runOutcomeCli(launch, "outcome-apply", "--workspace", requested, ...selectors);
+        expect(missing.result.exitCode).not.toBe(0);
+        expect(missing.payload.error.message).toContain("requested outcome was not found");
+      }
+      expect(await feedbackCount(requestedPlaybook)).toBe(0);
+      const retry = runOutcomeCli(launch, ...failed.payload.error.details.argv, "--limit", "1");
+      expect(retry.result.exitCode).toBe(0);
+      expect(retry.payload.data).toMatchObject({ applied: 1, outcomesSelected: 1, outcomeId: event.id });
+      expect(runOutcomeCli(launch, ...args).payload.data.applied).toBe(0);
+      expect(await feedbackCount(requestedPlaybook)).toBe(1);
+      expect(await feedbackCount(globalPlaybook)).toBe(0);
+      expect(await readFile(logPath, "utf8")).toBe(logBefore);
+      expect((await replayOutcomeTool({ workspace: requested, outcomeId: other.id })).applied).toBe(1);
+    });
+  });
+
   it("a failed outcome log append produces a JSON error and never applies transient feedback", async () => {
     await withOutcomeWorkspaces(async ({ requested, launchPlaybook, requestedPlaybook, globalPlaybook }) => {
       await mkdir(path.join(requested, ".cass", "outcomes.jsonl"));

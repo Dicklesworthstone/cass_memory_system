@@ -963,6 +963,7 @@ export function createProgram(argv: string[] = process.argv): Command {
     .command("outcome-apply")
     .description("Apply recorded outcomes to playbook feedback (implicit marks)")
     .option("--session <id>", "Apply only outcomes for this session id")
+    .option("--outcome-id <id>", "Apply only the recorded event with this ID")
     .option("--workspace <path>", "Workspace whose outcome log to apply (defaults to cwd)")
     .option("--playbook <path>", "Select the original global playbook for replay (defaults to configured playbook)")
     .option("--limit <n>", "Max outcomes to load (default 50)", toInt)

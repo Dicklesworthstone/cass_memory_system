@@ -390,6 +390,11 @@ can still replay events recorded for that checkout in its previous shared log.
 It fills `--limit` from the current log first, then looks in the main
 worktree and global logs for records carrying the checkout's workspace.
 Use `--session` to recover a specific session even behind newer events.
+Use `--outcome-id <id>` to replay one event from a session. When feedback
+application fails after an outcome has been recorded, the CLI reports its ID
+and the exact replay command. In JSON mode, `error.details.argv` contains
+the arguments for that command. Replaying the event preserves feedback already
+saved before the interruption.
 
 Omitting the rule list requires `--session`. The CLI uses the latest logged
 briefing for that session and checkout. These inferred citations use the

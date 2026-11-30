@@ -2581,7 +2581,7 @@ export function formatLastHelpful(bullet: {
  */
 const PROBLEM_TERMS = ["error", "fix", "bug", "issue", "problem", "fail", "debug"];
 
-function shellEscapeForUserCommand(text: string): string {
+export function shellEscapeForUserCommand(text: string): string {
   // These suggestions are meant to be copy/pasted. Never embed untrusted text
   // in double quotes where shells would interpret `$()` / backticks / `$var`.
   if (process.platform === "win32") {

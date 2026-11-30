@@ -23,6 +23,7 @@ import {
   printJson,
   printJsonResult,
   reportError,
+  shellEscapeForUserCommand,
   validateNonEmptyString,
   validateOneOf,
   validatePositiveInt,
@@ -257,7 +258,25 @@ export async function outcomeCommand(flags: {
 
   // 4. Apply Feedback (Learn)
   // The persisted record supplies stable ownership and replay identity.
-  const result = await applyOutcomeFeedback([recordedOutcome], config, workspace);
+  let result: Awaited<ReturnType<typeof applyOutcomeFeedback>>;
+  try {
+    result = await applyOutcomeFeedback([recordedOutcome], config, workspace);
+  } catch (err) {
+    // A batch spanning playbooks may already have saved some marks. Replaying
+    // the original durable event resumes without counting those marks twice.
+    const outcomeId = recordedOutcome.id!;
+    const playbook = recordedOutcome.globalPlaybookPath ?? canonicalStoragePath(config.playbookPath);
+    const argv = ["outcome-apply", "--workspace", workspace, "--outcome-id", outcomeId, "--playbook", playbook];
+    const replay = `${cli} outcome-apply --workspace ${shellEscapeForUserCommand(workspace)}`
+      + ` --outcome-id ${shellEscapeForUserCommand(outcomeId)} --playbook ${shellEscapeForUserCommand(playbook)}`;
+    reportError("Outcome recorded, but feedback application did not complete.", {
+      code: ErrorCode.FILE_WRITE_FAILED, cause: err instanceof Error ? err.message : String(err),
+      details: { recorded: true, outcomeId, path: recordedOutcome.path, feedback: { status: "pending" }, argv },
+      recovery: ["Resolve the reported cause, then replay the stored event:", replay],
+      json: flags.json, command, startedAtMs,
+    });
+    return;
+  }
 
   // 5. Report
   if (flags.json) {
@@ -291,6 +310,7 @@ export async function outcomeCommand(flags: {
 
 export async function applyOutcomeLogCommand(flags: {
   session?: string;
+  outcomeId?: string;
   limit?: number;
   workspace?: string;
   playbook?: string;
@@ -309,6 +329,14 @@ export async function applyOutcomeLogCommand(flags: {
       json: flags.json,
       command,
       startedAtMs,
+    });
+    return;
+  }
+
+  const outcomeCheck = validateNonEmptyString(flags.outcomeId, "outcomeId", { allowUndefined: true });
+  if (!outcomeCheck.ok) {
+    reportError(outcomeCheck.message, {
+      code: ErrorCode.INVALID_INPUT, details: outcomeCheck.details, json: flags.json, command, startedAtMs,
     });
     return;
   }
@@ -357,8 +385,17 @@ export async function applyOutcomeLogCommand(flags: {
   );
   config.playbookPath = canonicalStoragePath(config.playbookPath);
   const result = await replayOutcomeLog(config, {
-    workspace, sessionId: sessionCheck.value, limit: limitCheck.value,
+    workspace, sessionId: sessionCheck.value, outcomeId: outcomeCheck.value, limit: limitCheck.value,
   });
+
+  if (outcomeCheck.value !== undefined && result.totalOutcomes === 0) {
+    reportError("The requested outcome was not found in this workspace's log.", {
+      code: ErrorCode.VALIDATION_FAILED,
+      details: { outcomeId: outcomeCheck.value, workspace, session: sessionCheck.value },
+      json: flags.json, command, startedAtMs,
+    });
+    return;
+  }
 
   if (sessionCheck.value !== undefined && result.totalOutcomes === 0) {
     if (flags.json) {
@@ -380,6 +417,7 @@ export async function applyOutcomeLogCommand(flags: {
   const { skippedOwners, outcomesSkipped, outcomesSelected, totalOutcomes, ...replayed } = result;
   const data = {
     ...replayed,
+    ...(outcomeCheck.value === undefined ? {} : { outcomeId: outcomeCheck.value }),
     ...(sessionCheck.value === undefined ? { totalOutcomes } : { session: sessionCheck.value }),
     playbookPath: config.playbookPath,
     outcomesSelected,
@@ -414,9 +452,8 @@ export async function applyOutcomeLogCommand(flags: {
     else printJsonResult(command, data, { startedAtMs, warnings });
     return;
   }
-  const description = sessionCheck.value === undefined
-    ? `${outcomesSelected} outcomes`
-    : `session ${sessionCheck.value}`;
+  const description = outcomeCheck.value !== undefined ? `event ${outcomeCheck.value}`
+    : sessionCheck.value !== undefined ? `session ${sessionCheck.value}` : `${outcomesSelected} outcomes`;
   console.log(
     chalk.green(
       `Applied outcome feedback for ${description}: ${result.applied} updates`,
