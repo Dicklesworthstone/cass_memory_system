@@ -2200,14 +2200,15 @@ server does not enable cross-origin browser access with CORS headers.
 |------|---------|------------|
 | `cm_context` | Get relevant rules + history for a task | `task: string, limit?: number, top?: number (deprecated), minScore?: number (0–10 relevance), history?: number, days?: number, workspace?: string, language?: string, framework?: string, taskType?: string, maxTokens?: number, sessionId?: string, logContext?: boolean` |
 | `cm_feedback` | Record helpful/harmful feedback | `bulletId: string, helpful?: boolean, harmful?: boolean, reason?: string, session?: string, workspace?: string` |
-| `cm_outcome` | Record a session outcome with rules used | `sessionId: string, outcome: "success" \| "failure" \| "mixed" \| "partial", rulesUsed?: string[], workspace?: string` |
+| `cm_outcome` | Record a session outcome and apply implicit feedback | `sessionId: string, outcome: "success" \| "failure" \| "mixed" \| "partial", rulesUsed?: string[], workspace?: string, apply?: boolean (default true)` |
+| `cm_outcome_apply` | Replay stored outcomes without counting feedback twice | `workspace?: string, sessionId?: string, outcomeId?: string, limit?: number (1–1000, default 50), playbook?: string` |
 | `memory_search` | Search playbook bullets and/or cass history | `query: string, scope?: "playbook" \| "cass" \| "both", limit?: number, days?: number, workspace?: string, language?: string, framework?: string, taskType?: string` |
 | `memory_reflect` | Trigger reflection on recent sessions | `days?: number, maxSessions?: number, dryRun?: boolean, workspace?: string, agent?: string, session?: string` |
 | `cm_why` | Explain a rule using its recorded sources, feedback and matching cass history | `bulletId: string, workspace?: string, history?: boolean, verbose?: boolean` |
 | `cm_conflicts` | List directly opposing instructions with clause evidence for scope review | `category?: string, workspace?: string` |
 
 For a server serving several projects, pass the same `workspace` to `cm_context`,
-`memory_search`, `cm_why`, `cm_feedback`, and `cm_outcome`. These tools resolve that project's playbook
+`memory_search`, `cm_why`, `cm_feedback`, `cm_outcome`, and `cm_outcome_apply`. These tools resolve that project's playbook
 and configuration without changing the server's working directory. Feedback
 prefers the selected repository rule, then a global rule with the requested ID;
 it does not fall back to another project's rule. An unreadable repository
@@ -2233,10 +2234,34 @@ outcome still credits the original playbook. The lookup uses the latest briefing
 for that session in the same checkout at or before the outcome. Older briefings
 that contain only IDs use the playbooks available at grading time.
 
-`cm_outcome` records the event without applying feedback immediately. Apply these
-records with `cm outcome-apply --workspace <project>`; each record uses its stored
-owner and that workspace's scoring policy. If the user-configured global playbook
-has changed, select the original one with `--playbook <path>` when replaying.
+`cm_outcome` durably records the event, then applies feedback using its stored
+rule owners and the selected workspace's scoring policy. Its result separates
+`recorded` from `feedback.status`, including `applied`, `partial` (missing rules),
+and `not_applicable` (no rules or insufficient evidence). Learning from these
+outcomes does not require an LLM. Set `apply: false` to record an event for later
+application; the result reports `feedback.status: "deferred"` and a replay call.
+
+If feedback cannot be applied, the MCP result has `isError: true`,
+`recorded: true`, `feedback.status: "pending"`, and a `recovery` object containing
+the exact `cm_outcome_apply` arguments. After resolving the error, replay that
+stored event instead of creating a fresh outcome:
+
+```json
+{
+  "name": "cm_outcome_apply",
+  "arguments": {
+    "workspace": "/path/to/project",
+    "outcomeId": "<id returned by cm_outcome>"
+  }
+}
+```
+
+Omit `outcomeId` to replay recent outcomes, optionally filtered by `sessionId`.
+Already applied events do not count twice. The CLI equivalent remains
+`cm outcome-apply --workspace <project>`. If the configured global playbook has
+changed, inspect `skippedOwners` and explicitly select the known original file
+with the MCP `playbook` argument or CLI `--playbook <path>`. Recorded paths alone
+never grant authority to modify another playbook.
 
 ### Resources Exposed
 

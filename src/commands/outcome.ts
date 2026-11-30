@@ -3,17 +3,17 @@ import { loadConfig } from "../config.js";
 import {
   applyOutcomeFeedback,
   detectSentiment,
-  loadOutcomes,
   type OutcomeInput,
   type OutcomeRecord,
   type OutcomeStatus,
   prepareOutcome,
   persistOutcomeRecord,
+  replayOutcomeLog,
   type Sentiment,
   scoreImplicitFeedback,
 } from "../outcome.js";
 import { icon } from "../output.js";
-import { type Config, ErrorCode } from "../types.js";
+import { ErrorCode } from "../types.js";
 import {
   buildJsonErrorPayload,
   canonicalStoragePath,
@@ -283,27 +283,6 @@ export async function outcomeCommand(flags: {
   }
 }
 
-async function applyWorkspaceOutcomes(outcomes: OutcomeRecord[], config: Config, workspace: string) {
-  const groups = new Map<string, OutcomeRecord[]>();
-  for (const outcome of outcomes) {
-    const owner = normalizeWorkspacePath(outcome.workspace ?? workspace);
-    const group = groups.get(owner);
-    if (group) group.push(outcome);
-    else groups.set(owner, [outcome]);
-  }
-
-  const result = { applied: 0, missing: [] as string[] };
-  for (const [owner, records] of groups) {
-    // A shared log may contain outcomes from worktrees with different policy.
-    // Keep the caller's designated global playbook while loading that policy.
-    const scopedConfig = await loadConfig({ playbookPath: config.playbookPath }, { cwd: owner });
-    const applied = await applyOutcomeFeedback(records, scopedConfig, owner);
-    result.applied += applied.applied;
-    result.missing.push(...applied.missing);
-  }
-  return result;
-}
-
 export async function applyOutcomeLogCommand(flags: {
   session?: string;
   limit?: number;
@@ -371,9 +350,11 @@ export async function applyOutcomeLogCommand(flags: {
     { cwd: workspace },
   );
   config.playbookPath = canonicalStoragePath(config.playbookPath);
-  const candidates = await loadOutcomes(config, limitCheck.value ?? 50, workspace, sessionCheck.value);
+  const result = await replayOutcomeLog(config, {
+    workspace, sessionId: sessionCheck.value, limit: limitCheck.value,
+  });
 
-  if (sessionCheck.value !== undefined && candidates.length === 0) {
+  if (sessionCheck.value !== undefined && result.totalOutcomes === 0) {
     if (flags.json) {
       printJsonResult(
         command,
@@ -390,36 +371,12 @@ export async function applyOutcomeLogCommand(flags: {
     return;
   }
 
-  const selected: OutcomeRecord[] = [];
-  const skipped = new Map<string, {
-    playbookPath: string; outcomes: number; outcomeIds: string[]; sessions: string[];
-  }>();
-  for (const outcome of candidates) {
-    if (!outcome.globalPlaybookPath
-      || canonicalStoragePath(outcome.globalPlaybookPath) === config.playbookPath) {
-      // Legacy records retain the existing target validation and workspace
-      // fallback. Explicit provenance can only narrow the selected authority.
-      selected.push(outcome);
-      continue;
-    }
-    let group = skipped.get(outcome.globalPlaybookPath);
-    if (!group) {
-      group = { playbookPath: outcome.globalPlaybookPath, outcomes: 0, outcomeIds: [], sessions: [] };
-      skipped.set(outcome.globalPlaybookPath, group);
-    }
-    group.outcomes++;
-    if (outcome.id) group.outcomeIds.push(outcome.id);
-    if (!group.sessions.includes(outcome.sessionId)) group.sessions.push(outcome.sessionId);
-  }
-
-  const result = await applyWorkspaceOutcomes(selected, config, workspace);
-  const skippedOwners = [...skipped.values()];
-  const outcomesSkipped = candidates.length - selected.length;
+  const { skippedOwners, outcomesSkipped, outcomesSelected, totalOutcomes, ...replayed } = result;
   const data = {
-    ...result,
-    ...(sessionCheck.value === undefined ? { totalOutcomes: candidates.length } : { session: sessionCheck.value }),
+    ...replayed,
+    ...(sessionCheck.value === undefined ? { totalOutcomes } : { session: sessionCheck.value }),
     playbookPath: config.playbookPath,
-    outcomesSelected: selected.length,
+    outcomesSelected,
     outcomesSkipped,
     skippedOwners,
   };
@@ -427,9 +384,9 @@ export async function applyOutcomeLogCommand(flags: {
     `Skipped ${group.outcomes} outcome(s) recorded for global playbook ${group.playbookPath}`);
   // An explicit selection deliberately leaves other owners for a separate
   // replay. Default replay must not silently claim that all work succeeded.
-  const failure = outcomesSkipped > 0 && (selected.length === 0 || playbookCheck.value === undefined)
+  const failure = outcomesSkipped > 0 && (outcomesSelected === 0 || playbookCheck.value === undefined)
     ? buildJsonErrorPayload(
-        selected.length === 0
+        outcomesSelected === 0
           ? "No recorded outcomes belong to the selected global playbook."
           : "Outcome replay left records for other global playbooks unapplied.",
         {
@@ -452,7 +409,7 @@ export async function applyOutcomeLogCommand(flags: {
     return;
   }
   const description = sessionCheck.value === undefined
-    ? `${selected.length} outcomes`
+    ? `${outcomesSelected} outcomes`
     : `session ${sessionCheck.value}`;
   console.log(
     chalk.green(

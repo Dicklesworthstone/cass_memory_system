@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { formatSessionRecords } from "./cass.js";
-import { getSanitizeConfig, resolvePlaybookStoragePath } from "./config.js";
+import { getSanitizeConfig, loadConfig, resolvePlaybookStoragePath } from "./config.js";
 import { withLock } from "./lock.js";
 import { createFeedbackAppender, loadPlaybook, resolveRepoPlaybookPath, savePlaybook } from "./playbook.js";
 import { sanitize } from "./sanitize.js";
@@ -463,7 +463,7 @@ async function* recentLogLines(filePath: string): AsyncGenerator<string> {
   }
 }
 
-export async function loadOutcomes(config: Config, limit = 100, workspace?: string, sessionId?: string): Promise<OutcomeRecord[]> {
+export async function loadOutcomes(config: Config, limit = 100, workspace?: string, sessionId?: string, outcomeId?: string): Promise<OutcomeRecord[]> {
   const owner = outcomeWorkspace(workspace);
   const root = resolveCheckoutRoot(owner);
   const preferredLog = normalizeWorkspacePath(await resolveOutcomeLogPath(owner));
@@ -479,6 +479,7 @@ export async function loadOutcomes(config: Config, limit = 100, workspace?: stri
       let value;
       try { value = JSON.parse(line); } catch { continue; }
       if (sessionId !== undefined && value?.sessionId !== sessionId) continue;
+      if (outcomeId !== undefined && value?.id !== outcomeId) continue;
       const parsed = OutcomeRecordSchema.safeParse(value);
       if (!parsed.success) continue;
       // Only the active ledger can supply legacy rows without workspace
@@ -491,6 +492,72 @@ export async function loadOutcomes(config: Config, limit = 100, workspace?: stri
     }
   }
   return matches.reverse();
+}
+
+/**
+ * Replay a workspace's durable outcomes using only the caller-selected global
+ * playbook authority. The CLI and MCP share this path so changing transports
+ * cannot redirect feedback or silently apply a different workspace's policy.
+ */
+export async function replayOutcomeLog(
+  config: Config,
+  options: { workspace?: string; sessionId?: string; outcomeId?: string; limit?: number } = {},
+): Promise<{
+  applied: number;
+  missing: string[];
+  totalOutcomes: number;
+  playbookPath: string;
+  outcomesSelected: number;
+  outcomesSkipped: number;
+  skippedOwners: Array<{ playbookPath: string; outcomes: number; outcomeIds: string[]; sessions: string[] }>;
+}> {
+  const workspace = outcomeWorkspace(options.workspace);
+  const playbookPath = canonicalStoragePath(config.playbookPath);
+  const candidates = await loadOutcomes(config, options.limit ?? 50, workspace, options.sessionId, options.outcomeId);
+  const groups = new Map<string, OutcomeRecord[]>();
+  const skipped = new Map<string, {
+    playbookPath: string; outcomes: number; outcomeIds: string[]; sessions: string[];
+  }>();
+  let outcomesSelected = 0;
+  for (const outcome of candidates) {
+    if (outcome.globalPlaybookPath
+      && canonicalStoragePath(outcome.globalPlaybookPath) !== playbookPath) {
+      let group = skipped.get(outcome.globalPlaybookPath);
+      if (!group) {
+        group = { playbookPath: outcome.globalPlaybookPath, outcomes: 0, outcomeIds: [], sessions: [] };
+        skipped.set(outcome.globalPlaybookPath, group);
+      }
+      group.outcomes++;
+      if (outcome.id) group.outcomeIds.push(outcome.id);
+      if (!group.sessions.includes(outcome.sessionId)) group.sessions.push(outcome.sessionId);
+      continue;
+    }
+    // Legacy records retain target validation and the selected workspace
+    // fallback. Recorded provenance only narrows write authority.
+    outcomesSelected++;
+    const owner = outcomeWorkspace(outcome.workspace ?? workspace);
+    const group = groups.get(owner);
+    if (group) group.push(outcome);
+    else groups.set(owner, [outcome]);
+  }
+
+  const result = { applied: 0, missing: [] as string[] };
+  for (const [owner, records] of groups) {
+    // Shared worktree logs can contain multiple policies. Only the trusted
+    // caller can choose the global playbook; a recorded owner cannot do so.
+    const scopedConfig = await loadConfig({ playbookPath }, { cwd: owner });
+    const applied = await applyOutcomeFeedback(records, scopedConfig, owner);
+    result.applied += applied.applied;
+    result.missing.push(...applied.missing);
+  }
+  return {
+    ...result,
+    totalOutcomes: candidates.length,
+    playbookPath,
+    outcomesSelected,
+    outcomesSkipped: candidates.length - outcomesSelected,
+    skippedOwners: [...skipped.values()],
+  };
 }
 
 // --- Feedback Application (Safe) ---

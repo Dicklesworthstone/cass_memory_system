@@ -7,7 +7,8 @@
  * - outcome-apply soft success when session not found
  * - outcome-apply applying a logged outcome
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
+import fs from "node:fs/promises";
 import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { generateContextResult } from "../src/commands/context.js";
@@ -108,13 +109,28 @@ async function withOutcomeWorkspaces(run: (env: {
   }, "outcome-workspaces");
 }
 
-async function callOutcomeTool(args: Record<string, unknown>): Promise<OutcomeRecord> {
+async function callOutcomeTool(args: Record<string, unknown>): Promise<OutcomeRecord & {
+  feedback: { status: string; applied?: number; missing?: string[] };
+}> {
   const response = await serveTest.routeRequest({
     jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "cm_outcome", arguments: args },
   });
   expect("error" in response).toBe(false);
   if ("error" in response) throw new Error(response.error.message);
+  expect(response.result.isError).not.toBe(true);
   return JSON.parse((response.result as any).content[0].text);
+}
+
+async function replayOutcomeTool(args: Record<string, unknown>, expectError = false): Promise<any> {
+  const response = await serveTest.routeRequest({
+    jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "cm_outcome_apply", arguments: args },
+  });
+  expect("error" in response).toBe(false);
+  if ("error" in response) throw new Error(response.error.message);
+  expect(response.result.isError === true).toBe(expectError);
+  const payload = JSON.parse(response.result.content[0].text);
+  expect(response.result.structuredContent).toEqual(payload);
+  return payload;
 }
 
 async function withChangedGlobalOutcome(run: (fixture: {
@@ -125,7 +141,7 @@ async function withChangedGlobalOutcome(run: (fixture: {
     const workspace = path.join(home, "plain-owner-workspace");
     await mkdir(workspace);
     const record = await callOutcomeTool({
-      sessionId: "recorded-global-owner", outcome: "success", rulesUsed: [SHARED_OUTCOME_RULE], workspace,
+      sessionId: "recorded-global-owner", outcome: "success", rulesUsed: [SHARED_OUTCOME_RULE], workspace, apply: false,
     });
     expect(record.globalPlaybookPath).toBe(globalPlaybook);
     const replacement = path.join(home, "other global playbook.yaml");
@@ -310,7 +326,7 @@ describe("E2E: CLI outcome commands", () => {
 });
 
 describe("E2E: outcome workspace ownership", () => {
-  it("MCP records the requested workspace without learning, and CLI replay updates only its rule", async () => {
+  it("MCP learns in the requested workspace immediately, and CLI replay does not count it twice", async () => {
     await withOutcomeWorkspaces(async ({ launch, requested, launchPlaybook, requestedPlaybook, globalPlaybook }) => {
       await writeFile(path.join(requested, ".cass", "config.json"), JSON.stringify({
         scoring: { minFeedbackForActive: 1, minHelpfulForProven: 1 },
@@ -327,11 +343,12 @@ describe("E2E: outcome workspace ownership", () => {
       expect(record.notes).not.toContain("WORKSPACE_B_SECRET");
       expect(await Bun.file(path.join(launch, ".cass", "outcomes.jsonl")).exists()).toBe(false);
       expect(await feedbackCount(launchPlaybook)).toBe(0);
-      expect(await feedbackCount(requestedPlaybook)).toBe(0);
+      expect(await feedbackCount(requestedPlaybook)).toBe(1);
+      expect(record.feedback).toMatchObject({ status: "applied", applied: 1, missing: [] });
 
       const { result, payload } = runOutcomeCli(launch, "outcome-apply", "--workspace", requested, "--session", "requested-session");
       expect(result.exitCode).toBe(0);
-      expect(payload.data.applied).toBe(1);
+      expect(payload.data.applied).toBe(0);
       expect(await feedbackCount(launchPlaybook)).toBe(0);
       expect(await feedbackCount(globalPlaybook)).toBe(0);
       const learned = (await loadPlaybook(requestedPlaybook)).bullets[0];
@@ -444,10 +461,10 @@ describe("E2E: outcome workspace ownership", () => {
       const outcome = await callOutcomeTool({ sessionId, outcome: "success", workspace: requested });
       expect(outcome.rulesUsed).toEqual([SHARED_OUTCOME_RULE]);
       expect(outcome.autoGraded).toBe(true);
-      expect(await feedbackCount(requestedPlaybook)).toBe(0);
+      expect(await feedbackCount(requestedPlaybook)).toBe(1);
       const { result, payload } = runOutcomeCli(launch, "outcome-apply", "--workspace", requested);
       expect(result.exitCode).toBe(0);
-      expect(payload.data.applied).toBe(1);
+      expect(payload.data.applied).toBe(0);
       expect(await feedbackCount(requestedPlaybook)).toBe(1);
       expect(await feedbackCount(launchPlaybook)).toBe(0);
       expect(await feedbackCount(globalPlaybook)).toBe(0);
@@ -462,12 +479,12 @@ describe("E2E: outcome workspace ownership", () => {
       const linked = path.join(home, "linked-worktree");
       runGit("-C", requested, "worktree", "add", "--detach", "--quiet", linked);
       const record = await callOutcomeTool({
-        sessionId: "linked-session", outcome: "success", rulesUsed: [SHARED_OUTCOME_RULE], workspace: linked,
+        sessionId: "linked-session", outcome: "success", rulesUsed: [SHARED_OUTCOME_RULE], workspace: linked, apply: false,
       });
       expect(record.path).toBe(path.join(requested, ".cass", "outcomes.jsonl"));
       // Same session ID, but this record belongs only to the main checkout.
       await callOutcomeTool({
-        sessionId: "linked-session", outcome: "failure", rulesUsed: [SHARED_OUTCOME_RULE], workspace: requested,
+        sessionId: "linked-session", outcome: "failure", rulesUsed: [SHARED_OUTCOME_RULE], workspace: requested, apply: false,
       });
       const linkedPlaybook = path.join(linked, ".cass", "playbook.yaml");
       await savePlaybook(createTestPlaybook([createTestBullet({
@@ -492,13 +509,13 @@ describe("E2E: outcome workspace ownership", () => {
       await mkdir(unrelated);
       const sessionId = "bootstrap-session";
       const rulesUsed = [SHARED_OUTCOME_RULE];
-      const earlier = await callOutcomeTool({ sessionId, outcome: "success", workspace: project, rulesUsed });
-      await callOutcomeTool({ sessionId, outcome: "failure", workspace: unrelated, rulesUsed });
+      const earlier = await callOutcomeTool({ sessionId, outcome: "success", workspace: project, rulesUsed, apply: false });
+      await callOutcomeTool({ sessionId, outcome: "failure", workspace: unrelated, rulesUsed, apply: false });
       // Unscoped historical rows have no evidence of which checkout owns them.
       await appendFile(earlier.path, JSON.stringify({ ...earlier, id: "unscoped", workspace: undefined }) + "\n");
       const local = path.join(project, ".cass", "playbook.yaml");
       await savePlaybook(createTestPlaybook([createTestBullet({ id: SHARED_OUTCOME_RULE })]), local);
-      await callOutcomeTool({ sessionId, outcome: "success", workspace: project, rulesUsed });
+      await callOutcomeTool({ sessionId, outcome: "success", workspace: project, rulesUsed, apply: false });
 
       const args = ["--workspace", project, "--session", sessionId];
       const bounded = runOutcomeCli(launch, "outcome-apply", ...args, "--limit", "1");
@@ -521,7 +538,7 @@ describe("E2E: outcome workspace ownership", () => {
       const plainWorkspace = path.join(home, "plain-workspace");
       await mkdir(plainWorkspace);
       const record = await callOutcomeTool({
-        sessionId: "global-session", outcome: "success", rulesUsed: [SHARED_OUTCOME_RULE], workspace: plainWorkspace,
+        sessionId: "global-session", outcome: "success", rulesUsed: [SHARED_OUTCOME_RULE], workspace: plainWorkspace, apply: false,
       });
       expect(record.workspace).toBe(plainWorkspace);
       const { result, payload } = runOutcomeCli(launch, "outcome-apply", "--workspace", plainWorkspace);
@@ -569,7 +586,7 @@ describe("E2E: outcome workspace ownership", () => {
   it("mixed-owner replay preserves useful work and reports default partial failure", async () => {
     await withChangedGlobalOutcome(async ({ home, launch, workspace, globalPlaybook, replacement }) => {
       const second = await callOutcomeTool({
-        sessionId: "replacement-owner", outcome: "success", rulesUsed: [SHARED_OUTCOME_RULE], workspace,
+        sessionId: "replacement-owner", outcome: "success", rulesUsed: [SHARED_OUTCOME_RULE], workspace, apply: false,
       });
       expect(second.globalPlaybookPath).toBe(replacement);
       const partial = runOutcomeCli(launch, "outcome-apply", "--workspace", workspace);
@@ -603,7 +620,7 @@ describe("E2E: outcome workspace ownership", () => {
   it("a repository outcome's forged global owner cannot authorize writes to another playbook", async () => {
     await withOutcomeWorkspaces(async ({ home, launch, requested, requestedPlaybook, globalPlaybook }) => {
       const legitimate = await callOutcomeTool({
-        sessionId: "legitimate-repo-outcome", outcome: "success", rulesUsed: [SHARED_OUTCOME_RULE], workspace: requested,
+        sessionId: "legitimate-repo-outcome", outcome: "success", rulesUsed: [SHARED_OUTCOME_RULE], workspace: requested, apply: false,
       });
       const foreign = path.join(home, "unselected-playbook.yaml");
       await savePlaybook(createTestPlaybook([createTestBullet({ id: SHARED_OUTCOME_RULE })]), foreign);
@@ -735,10 +752,10 @@ describe("E2E: outcome workspace ownership", () => {
         scoring: { minFeedbackForActive: 1, minHelpfulForProven: 1 },
       }));
       const mainRecord = await callOutcomeTool({
-        sessionId: "shared-policy-session", outcome: "success", rulesUsed: ["b-main-policy"], workspace: requested,
+        sessionId: "shared-policy-session", outcome: "success", rulesUsed: ["b-main-policy"], workspace: requested, apply: false,
       });
       const linkedRecord = await callOutcomeTool({
-        sessionId: "shared-policy-session", outcome: "success", rulesUsed: ["b-linked-policy"], workspace: linked,
+        sessionId: "shared-policy-session", outcome: "success", rulesUsed: ["b-linked-policy"], workspace: linked, apply: false,
       });
       expect(linkedRecord.path).toBe(mainRecord.path);
       const { result, payload } = runOutcomeCli(launch, "outcome-apply", "--workspace", requested,
@@ -775,5 +792,170 @@ describe("E2E: outcome workspace ownership", () => {
     if ("error" in response) throw new Error(response.error.message);
     const tool = (response.result as any).tools.find((entry: any) => entry.name === "cm_outcome");
     expect(tool.inputSchema.properties.workspace.type).toBe("string");
+  });
+});
+
+describe("E2E: MCP outcome learning and recovery", () => {
+  it("recovers an exact event from the earlier global ledger after the checkout acquires a colliding local rule", async () => {
+    await withOutcomeWorkspaces(async ({ home, globalPlaybook }) => {
+      const workspace = path.join(home, "new-mcp-project");
+      runGit("init", "--quiet", workspace);
+      const original = await callOutcomeTool({ sessionId: "before-project-init", outcome: "success",
+        rulesUsed: [SHARED_OUTCOME_RULE], workspace, apply: false });
+      const local = path.join(workspace, ".cass", "playbook.yaml");
+      await savePlaybook(createTestPlaybook([createTestBullet({ id: SHARED_OUTCOME_RULE,
+        content: "Apply this checkout's distinct migration procedure", scope: "workspace" })]), local);
+      await callOutcomeTool({ sessionId: original.sessionId, outcome: "failure",
+        rulesUsed: [SHARED_OUTCOME_RULE], workspace, apply: false });
+      const recovered = await replayOutcomeTool({ workspace, outcomeId: original.id, limit: 1 });
+      expect(recovered).toMatchObject({ success: true, applied: 1, totalOutcomes: 1 });
+      expect(await feedbackCount(globalPlaybook)).toBe(1);
+      expect((await loadPlaybook(local)).bullets[0].feedbackEvents).toHaveLength(0);
+      expect((await replayOutcomeTool({ workspace, outcomeId: original.id, limit: 1 })).applied).toBe(0);
+    });
+  });
+
+  it("defers explicitly and replays an exact older event without counting another event from the same session", async () => {
+    await withOutcomeWorkspaces(async ({ requested, requestedPlaybook, launchPlaybook, globalPlaybook }) => {
+      const argumentsFor = { sessionId: "two-independent-events", outcome: "success",
+        rulesUsed: [SHARED_OUTCOME_RULE], workspace: requested, apply: false };
+      const first = await callOutcomeTool(argumentsFor);
+      const second = await callOutcomeTool(argumentsFor);
+      expect(first.feedback.status).toBe("deferred");
+      expect(first.id).not.toBe(second.id);
+      expect(await feedbackCount(requestedPlaybook)).toBe(0);
+
+      const replay = await replayOutcomeTool({ workspace: requested, outcomeId: first.id, limit: 1 });
+      expect(replay).toMatchObject({ success: true, totalOutcomes: 1, outcomesSelected: 1, applied: 1, missing: [] });
+      expect((await replayOutcomeTool({ workspace: requested, outcomeId: first.id })).applied).toBe(0);
+      let learned = (await loadPlaybook(requestedPlaybook)).bullets[0];
+      expect(learned.feedbackEvents.map(event => event.outcomeId)).toEqual([first.id!]);
+      expect((await replayOutcomeTool({ workspace: requested, outcomeId: second.id })).applied).toBe(1);
+      learned = (await loadPlaybook(requestedPlaybook)).bullets[0];
+      expect(learned.helpfulCount).toBe(2);
+      expect(learned.feedbackEvents.map(event => event.outcomeId)).toEqual([first.id!, second.id!]);
+      expect((await replayOutcomeTool({ workspace: requested, sessionId: first.sessionId })).applied).toBe(0);
+      expect((await readFile(first.path, "utf8")).trim().split("\n")).toHaveLength(2);
+      expect(await feedbackCount(launchPlaybook)).toBe(0);
+      expect(await feedbackCount(globalPlaybook)).toBe(0);
+    });
+  });
+
+  it("keeps a partially applied event recoverable and does not duplicate its already saved global feedback", async () => {
+    await withOutcomeWorkspaces(async ({ requested, requestedPlaybook, globalPlaybook, launchPlaybook }) => {
+      const globalId = "b-global-outcome-recovery";
+      const global = await loadPlaybook(globalPlaybook);
+      global.bullets.push(createTestBullet({ id: globalId, content: "Check shared dependencies before migrating" }));
+      await savePlaybook(global, globalPlaybook);
+      const originalRename = fs.rename.bind(fs);
+      const interrupted = spyOn(fs, "rename").mockImplementation(async (source, destination) => {
+        if (String(destination) === requestedPlaybook) throw new Error("injected repository outcome save interruption");
+        await originalRename(source, destination);
+      });
+      let response: Awaited<ReturnType<typeof serveTest.routeRequest>>;
+      try {
+        response = await serveTest.routeRequest({
+          jsonrpc: "2.0", id: 7, method: "tools/call", params: {
+            name: "cm_outcome", arguments: { sessionId: "interrupted-learning", outcome: "success",
+              rulesUsed: [globalId, SHARED_OUTCOME_RULE], workspace: requested },
+          },
+        });
+      } finally {
+        interrupted.mockRestore();
+      }
+      expect("error" in response).toBe(false);
+      if ("error" in response) throw new Error(response.error.message);
+      expect(response.result.isError).toBe(true);
+      const failed = JSON.parse(response.result.content[0].text);
+      expect(response.result.structuredContent).toEqual(failed);
+      expect(failed).toMatchObject({ success: false, recorded: true, feedback: { status: "pending" } });
+      expect(failed.feedback.applied).toBeUndefined();
+      expect(failed.error.message).toContain("injected repository outcome save interruption");
+      expect(failed.recovery).toEqual({ tool: "cm_outcome_apply",
+        arguments: { workspace: requested, outcomeId: failed.id, playbook: globalPlaybook } });
+      const logBefore = await readFile(failed.path, "utf8");
+      const stored = JSON.parse(logBefore.trim());
+      expect(stored.id).toBe(failed.id);
+      expect(stored.ruleTargets).toEqual([
+        { ruleId: globalId, playbookPath: globalPlaybook },
+        { ruleId: SHARED_OUTCOME_RULE, playbookPath: requestedPlaybook },
+      ]);
+      expect(findBullet(await loadPlaybook(globalPlaybook), globalId)?.helpfulCount).toBe(1);
+      expect(await feedbackCount(requestedPlaybook)).toBe(0);
+
+      const recovered = await replayOutcomeTool(failed.recovery.arguments);
+      expect(recovered).toMatchObject({ success: true, applied: 1, missing: [], totalOutcomes: 1 });
+      expect((await replayOutcomeTool(failed.recovery.arguments)).applied).toBe(0);
+      expect(findBullet(await loadPlaybook(globalPlaybook), globalId)?.helpfulCount).toBe(1);
+      expect(await feedbackCount(requestedPlaybook)).toBe(1);
+      expect(await feedbackCount(launchPlaybook)).toBe(0);
+      expect(await readFile(failed.path, "utf8")).toBe(logBefore);
+    });
+  });
+
+  it("reports partial owner replay and requires explicit selection before recovering a former global playbook", async () => {
+    await withChangedGlobalOutcome(async ({ workspace, globalPlaybook, replacement, record }) => {
+      const current = await callOutcomeTool({ sessionId: "current-owner", outcome: "success",
+        rulesUsed: [SHARED_OUTCOME_RULE], workspace, apply: false });
+      const partial = await replayOutcomeTool({ workspace }, true);
+      expect(partial).toMatchObject({ success: false, applied: 1, outcomesSelected: 1, outcomesSkipped: 1 });
+      expect(partial.skippedOwners).toEqual([{ playbookPath: globalPlaybook, outcomes: 1,
+        outcomeIds: [record.id], sessions: [record.sessionId] }]);
+      expect(await feedbackCount(globalPlaybook)).toBe(0);
+      expect(await feedbackCount(replacement)).toBe(1);
+      const refused = await replayOutcomeTool({ workspace, outcomeId: record.id }, true);
+      expect(refused).toMatchObject({ applied: 0, outcomesSelected: 0, outcomesSkipped: 1 });
+      const recovered = await replayOutcomeTool({ workspace, outcomeId: record.id, playbook: globalPlaybook });
+      expect(recovered).toMatchObject({ success: true, applied: 1, outcomesSelected: 1, outcomesSkipped: 0 });
+      expect((await replayOutcomeTool({ workspace, outcomeId: record.id, playbook: globalPlaybook })).applied).toBe(0);
+      expect((await replayOutcomeTool({ workspace, outcomeId: current.id })).applied).toBe(0);
+      expect(await feedbackCount(globalPlaybook)).toBe(1);
+      expect(await feedbackCount(replacement)).toBe(1);
+    });
+  });
+
+  it("records outcomes without inventing feedback for absent briefings or broad inferred harm", async () => {
+    await withOutcomeWorkspaces(async ({ requested, requestedPlaybook }) => {
+      const absent = await callOutcomeTool({ sessionId: "missing-briefing", outcome: "success", workspace: requested });
+      expect(absent.feedback).toMatchObject({ status: "not_applicable", applied: 0, missing: [] });
+      const ruleIds = [SHARED_OUTCOME_RULE, ...Array.from({ length: 9 }, (_, index) => `b-shown-only-${index}`)];
+      await writeFile(path.join(requested, ".cass", "context-log.jsonl"), JSON.stringify({
+        session: "broad-briefing", timestamp: new Date().toISOString(), workspace: requested, ruleIds,
+      }) + "\n");
+      const broad = await callOutcomeTool({ sessionId: "broad-briefing", outcome: "failure", workspace: requested });
+      expect(broad.autoGraded).toBe(true);
+      expect(broad.feedback).toMatchObject({ status: "not_applicable", applied: 0, missing: [] });
+      expect((await replayOutcomeTool({ workspace: requested })).applied).toBe(0);
+      expect((await loadPlaybook(requestedPlaybook)).bullets[0].feedbackEvents).toHaveLength(0);
+    });
+  });
+
+  it("applies an explicit harmful outcome once and reports missing rule IDs separately", async () => {
+    await withOutcomeWorkspaces(async ({ requested, requestedPlaybook }) => {
+      const record = await callOutcomeTool({ sessionId: "rule-contributed-to-failure", outcome: "failure",
+        rulesUsed: [SHARED_OUTCOME_RULE, "b-missing-rule"], workspace: requested });
+      expect(record.feedback).toMatchObject({ status: "partial", applied: 1, missing: ["b-missing-rule"] });
+      const learned = (await loadPlaybook(requestedPlaybook)).bullets[0];
+      expect(learned.helpfulCount).toBe(0);
+      expect(learned.harmfulCount).toBe(1);
+      expect(learned.feedbackEvents[0]).toMatchObject({ type: "harmful", outcomeId: record.id });
+      const replayed = await replayOutcomeTool({ workspace: requested, outcomeId: record.id });
+      expect(replayed).toMatchObject({ applied: 0, missing: ["b-missing-rule"] });
+      expect((await loadPlaybook(requestedPlaybook)).bullets[0].harmfulCount).toBe(1);
+    });
+  });
+
+  it("fails an exact replay when the requested event is absent instead of acknowledging unrelated outcomes", async () => {
+    await withOutcomeWorkspaces(async ({ requested, requestedPlaybook }) => {
+      const record = await callOutcomeTool({ sessionId: "existing", outcome: "success",
+        rulesUsed: [SHARED_OUTCOME_RULE], workspace: requested, apply: false });
+      const missing = await replayOutcomeTool({ workspace: requested, outcomeId: "absent-event" }, true);
+      expect(missing).toMatchObject({ success: false, totalOutcomes: 0, applied: 0 });
+      expect(missing.error.message).toContain("not found");
+      const otherSession = await replayOutcomeTool({ workspace: requested, outcomeId: record.id,
+        sessionId: "another-session" }, true);
+      expect(otherSession.totalOutcomes).toBe(0);
+      expect(await feedbackCount(requestedPlaybook)).toBe(0);
+    });
   });
 });

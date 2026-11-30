@@ -399,6 +399,15 @@ describe("routeRequest JSON-RPC routing", () => {
         expect(contextFields.logContext.type).toBe("boolean");
         expect(toolNames).toContain("cm_feedback");
         expect(toolNames).toContain("cm_outcome");
+        const outcomeFields = response.result.tools.find((t: any) => t.name === "cm_outcome").inputSchema.properties;
+        expect(outcomeFields.apply).toMatchObject({ type: "boolean", default: true });
+        expect(toolNames).toContain("cm_outcome_apply");
+        const replayFields = response.result.tools.find((t: any) => t.name === "cm_outcome_apply").inputSchema.properties;
+        expect(replayFields.workspace.type).toBe("string");
+        expect(replayFields.sessionId.type).toBe("string");
+        expect(replayFields.outcomeId.type).toBe("string");
+        expect(replayFields.playbook.type).toBe("string");
+        expect(replayFields.limit).toMatchObject({ type: "integer", minimum: 1, maximum: 1000, default: 50 });
         expect(toolNames).toContain("memory_search");
         expect(toolNames).toContain("memory_reflect");
       }
@@ -1749,6 +1758,38 @@ describe("successful tool calls", () => {
         expect(response.result).toBeDefined();
       }
     }, "serve-outcome-success");
+  });
+
+  it("rejects invalid outcome apply modes before recording an event", async () => {
+    await withTempCassHome(async env => {
+      for (const apply of ["false", 0, null, {}]) {
+        const response = await routeRequest({
+          jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+            name: "cm_outcome", arguments: { sessionId: "invalid-apply", outcome: "success", workspace: env.home, apply },
+          },
+        });
+        expect("error" in response).toBe(true);
+        if ("error" in response) expect(response.error.message).toContain("apply must be a boolean");
+      }
+      expect(await Bun.file(path.join(env.cassMemoryDir, "outcomes.jsonl")).exists()).toBe(false);
+    }, "serve-outcome-apply-mode");
+  });
+
+  it("validates replay selectors and bounds before loading an outcome log", async () => {
+    await withTempCassHome(async env => {
+      for (const [field, value] of [
+        ["workspace", ""], ["sessionId", "   "], ["outcomeId", 5], ["playbook", null],
+        ["limit", 0], ["limit", 1001], ["limit", 1.5],
+      ] as const) {
+        const response = await routeRequest({
+          jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+            name: "cm_outcome_apply", arguments: { workspace: env.home, [field]: value },
+          },
+        });
+        expect("error" in response).toBe(true);
+        if ("error" in response) expect(response.error.message).toContain(field);
+      }
+    }, "serve-outcome-replay-validation");
   });
 
   it("cm_outcome with partial outcome", async () => {

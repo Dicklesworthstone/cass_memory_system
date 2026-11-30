@@ -5,7 +5,7 @@ import { performance } from "node:perf_hooks";
 import { safeCassSearch } from "../cass.js";
 import { loadConfig } from "../config.js";
 import { loadAllDiaries } from "../diary.js";
-import { loadOutcomes, recordOutcome } from "../outcome.js";
+import { applyOutcomeFeedback, loadOutcomes, recordOutcome, replayOutcomeLog, scoreImplicitFeedback } from "../outcome.js";
 import { findBulletConflicts } from "../curate.js";
 import {
   getActiveBullets,
@@ -368,7 +368,7 @@ const TOOL_DEFS = [
   },
   {
     name: "cm_outcome",
-    description: "Record a session outcome with rules used",
+    description: "Record a session outcome and apply implicit feedback to its rules. Set apply to false to defer learning.",
     inputSchema: {
       type: "object",
       properties: {
@@ -379,8 +379,23 @@ const TOOL_DEFS = [
         task: { type: "string" },
         durationSec: { type: "integer", minimum: 0 },
         workspace: { type: "string", description: "Workspace used to retrieve the rules; defaults to the server's working directory" },
+        apply: { type: "boolean", default: true, description: "Apply feedback after durably recording the outcome; false records only for later cm_outcome_apply" },
       },
       required: ["sessionId", "outcome"],
+    },
+  },
+  {
+    name: "cm_outcome_apply",
+    description: "Apply recorded session outcomes, including deferred or interrupted learning. Replaying the same event never counts feedback twice.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspace: { type: "string", description: "Workspace whose outcome log to replay" },
+        sessionId: { type: "string", description: "Replay only this session's outcomes" },
+        outcomeId: { type: "string", description: "Replay one durable event returned by cm_outcome; use this after an interrupted application instead of recording it again" },
+        limit: { type: "integer", minimum: 1, maximum: 1000, default: 50, description: "Maximum matching outcomes to replay" },
+        playbook: { type: "string", description: "Explicitly select the known original global playbook if its configured path has changed; recorded paths never grant write authority themselves" },
+      },
     },
   },
   {
@@ -878,6 +893,9 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       if (!["success", "failure", "mixed", "partial"].includes(args.outcome)) {
         throw new Error("outcome must be success | failure | mixed | partial");
       }
+      if (args.apply !== undefined && typeof args.apply !== "boolean") {
+        throw new Error("apply must be a boolean");
+      }
       const rulesUsed = Array.isArray(args?.rulesUsed)
         ? args.rulesUsed
             .filter((r: unknown): r is string => typeof r === "string" && r.trim().length > 0)
@@ -892,7 +910,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       if (!workspaceCheck.ok) throw new Error(workspaceCheck.message);
       const workspace = resolveWorkspaceFilter(workspaceCheck.value);
       const config = await loadConfig({}, { cwd: workspace });
-      return recordOutcome(
+      const record = await recordOutcome(
         {
           sessionId: args?.sessionId,
           outcome: args.outcome,
@@ -904,6 +922,98 @@ async function handleToolCall(name: string, args: any): Promise<any> {
         },
         config,
       );
+      const recovery = {
+        tool: "cm_outcome_apply",
+        arguments: { workspace, outcomeId: record.id, playbook: record.globalPlaybookPath },
+      };
+      if (args.apply === false) {
+        return { ...record, success: true, recorded: true, feedback: { status: "deferred" }, recovery };
+      }
+      try {
+        const scored = scoreImplicitFeedback(record);
+        const feedback = await applyOutcomeFeedback(record, config, workspace);
+        return {
+          ...record,
+          success: true,
+          recorded: true,
+          feedback: {
+            status: feedback.missing.length ? "partial"
+              : !scored || !record.rulesUsed?.length ? "not_applicable" : "applied",
+            ...feedback,
+            ...(scored ? { type: scored.type, weight: scored.decayedValue } : {}),
+          },
+        };
+      } catch (err) {
+        // Persistence precedes learning: a write barrier or interrupted save
+        // must leave the original event available for idempotent replay. Do
+        // not suggest a fresh cm_outcome call, which would create a new event.
+        const message = err instanceof Error ? err.message : String(err);
+        throw new ToolExecutionError({
+          ...record,
+          success: false,
+          recorded: true,
+          feedback: { status: "pending" },
+          error: { code: ErrorCode.FILE_WRITE_FAILED, message },
+          message: "Outcome recorded, but feedback application did not complete. Replay this stored event with cm_outcome_apply; do not record it again.",
+          recovery,
+        });
+      }
+    }
+    case "cm_outcome_apply": {
+      const workspaceCheck = validateNonEmptyString(args?.workspace, "workspace", { allowUndefined: true });
+      if (!workspaceCheck.ok) throw new Error(workspaceCheck.message);
+      const sessionCheck = validateNonEmptyString(args?.sessionId, "sessionId", { allowUndefined: true });
+      if (!sessionCheck.ok) throw new Error(sessionCheck.message);
+      const outcomeCheck = validateNonEmptyString(args?.outcomeId, "outcomeId", { allowUndefined: true });
+      if (!outcomeCheck.ok) throw new Error(outcomeCheck.message);
+      const playbookCheck = validateNonEmptyString(args?.playbook, "playbook", { allowUndefined: true });
+      if (!playbookCheck.ok) throw new Error(playbookCheck.message);
+      const limitCheck = validatePositiveInt(args?.limit, "limit", { min: 1, max: 1000, allowUndefined: true });
+      if (!limitCheck.ok) throw new Error(limitCheck.message);
+      const workspace = resolveWorkspaceFilter(workspaceCheck.value);
+      // Explicit caller selection grants authority; an outcome log cannot
+      // select the global file merely by storing a path in its own records.
+      const config = await loadConfig(
+        playbookCheck.value === undefined ? {} : { playbookPath: playbookCheck.value },
+        { cwd: workspace },
+      );
+      let result: Awaited<ReturnType<typeof replayOutcomeLog>>;
+      try {
+        result = await replayOutcomeLog(config, {
+          workspace, sessionId: sessionCheck.value, outcomeId: outcomeCheck.value, limit: limitCheck.value,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        throw new ToolExecutionError({
+          success: false,
+          error: { code: ErrorCode.FILE_WRITE_FAILED, message },
+          message: "Outcome replay did not complete. Stored events remain available; retry this replay after resolving the error. Already applied feedback will not be counted twice.",
+          workspace,
+        });
+      }
+      const selectedMissing = outcomeCheck.value !== undefined && result.totalOutcomes === 0;
+      const failed = selectedMissing || result.outcomesSkipped > 0
+        && (result.outcomesSelected === 0 || playbookCheck.value === undefined);
+      const warnings = result.skippedOwners.map(group =>
+        `Skipped ${group.outcomes} outcome(s) recorded for global playbook ${group.playbookPath}`);
+      const payload = {
+        ...result,
+        success: !failed,
+        workspace,
+        ...(sessionCheck.value ? { sessionId: sessionCheck.value } : {}),
+        ...(outcomeCheck.value ? { outcomeId: outcomeCheck.value } : {}),
+        warnings,
+        ...(failed ? {
+          error: {
+            code: ErrorCode.VALIDATION_FAILED,
+            message: selectedMissing
+              ? "The requested outcome was not found in this workspace's log."
+              : "Outcome replay left records for other global playbooks unapplied. Review skippedOwners and explicitly select a known original playbook to recover them.",
+          },
+        } : {}),
+      };
+      if (failed) throw new ToolExecutionError({ ...payload, message: payload.error!.message });
+      return payload;
     }
     case "memory_search": {
       assertArgs(args, { query: "string" });
