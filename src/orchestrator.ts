@@ -1122,31 +1122,49 @@ export async function orchestrateReflection(
     const findDestructiveConflicts = async (): Promise<Map<string, string>> => {
       const conflicts = new Map<string, string>();
       const captured = new Map<string, Playbook>();
-      for (const [context, deltas] of batches) {
-        for (const delta of deltas) {
-          const ids = delta.type === "merge" ? delta.bulletIds
-            : delta.type === "replace" || delta.type === "deprecate" ? [delta.bulletId] : [];
-          if (ids.length === 0) continue;
-          const sessionPath = deltaProvenance.get(delta)!.sessionPath;
-          if (conflicts.has(sessionPath)) continue;
-          for (const id of ids) {
-            const owner = context.ruleOwners.get(id);
-            const original = context.snapshot.bullets.find(bullet => bullet.id === id);
-            // Unknown model IDs keep their ordinary curation rejection; only
-            // rules actually shown to the reflector can have become stale.
-            if (!owner || !original) continue;
-            let currentPlaybook = captured.get(owner);
-            if (!currentPlaybook) {
-              currentPlaybook = await transaction.loadPlaybook(owner);
-              captured.set(owner, currentPlaybook);
-            }
-            const current = findBullet(currentPlaybook, id);
-            if (!current || destructiveRuleDefinition(current) !== destructiveRuleDefinition(original)) {
-              conflicts.set(sessionPath,
-                `Rule ${id} ${current ? "changed" : "was removed"} in ${owner} while reflection was running; retry the session against the current rules before applying ${delta.type}`);
-              break;
-            }
+      // Sessions propose edits independently. Reserve each rule for the
+      // earliest eligible session in discovery order, even across project
+      // contexts that share a global playbook. A rejected session reserves
+      // nothing, including any other rules mentioned by its merge.
+      type EditTarget = { owner: string; original: PlaybookBullet; operation: "replace" | "deprecate" | "merge" };
+      const edits = new Map<string, Map<string, EditTarget>>();
+      for (const delta of allDeltas) {
+        if (delta.type !== "replace" && delta.type !== "deprecate" && delta.type !== "merge") continue;
+        const { sessionPath, context } = deltaProvenance.get(delta)!;
+        const targets = edits.get(sessionPath) ?? new Map<string, EditTarget>();
+        edits.set(sessionPath, targets);
+        for (const id of delta.type === "merge" ? delta.bulletIds : [delta.bulletId]) {
+          const owner = context.ruleOwners.get(id);
+          const original = context.snapshot.bullets.find(bullet => bullet.id === id);
+          // Unknown model IDs keep their ordinary curation rejection.
+          if (!owner || !original) continue;
+          const file = canonicalStoragePath(owner);
+          targets.set(JSON.stringify([file, id]), { owner: file, original, operation: delta.type });
+        }
+      }
+      const claimed = new Map<string, string>();
+      for (const [sessionPath, targets] of edits) {
+        for (const [key, { owner, original, operation }] of targets) {
+          const priorSession = claimed.get(key);
+          if (priorSession) {
+            conflicts.set(sessionPath,
+              `Rule ${original.id} in ${owner} is also being edited by session ${priorSession}; retry against the committed rules before applying ${operation}`);
+            break;
           }
+          let currentPlaybook = captured.get(owner);
+          if (!currentPlaybook) {
+            currentPlaybook = await transaction.loadPlaybook(owner);
+            captured.set(owner, currentPlaybook);
+          }
+          const current = findBullet(currentPlaybook, original.id);
+          if (!current || destructiveRuleDefinition(current) !== destructiveRuleDefinition(original)) {
+            conflicts.set(sessionPath,
+              `Rule ${original.id} ${current ? "changed" : "was removed"} in ${owner} while reflection was running; retry the session against the current rules before applying ${operation}`);
+            break;
+          }
+        }
+        if (!conflicts.has(sessionPath)) {
+          for (const key of targets.keys()) claimed.set(key, sessionPath);
         }
       }
       return conflicts;

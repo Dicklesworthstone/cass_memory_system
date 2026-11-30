@@ -3021,6 +3021,62 @@ describe("orchestrateReflection session workspace ownership", () => {
     });
   });
 
+  test("competing project sessions cannot overwrite a shared rule from the same snapshot", async () => {
+    await withWorkspaceReflection(async f => {
+      const shared = createBullet({ id: "b-ccc333", content: "Verify release archives before publishing." });
+      writeFileSync(f.env.playbookPath, yaml.stringify(createTestPlaybook([shared])));
+      // A repository can contribute a global rule. This makes the proposed
+      // cross-layer merge individually valid, with one source in each file.
+      const betaRules = readPlaybook(f.betaPath);
+      betaRules.bullets[0].scope = shared.scope;
+      writeFileSync(f.betaPath, yaml.stringify(betaRules));
+      const first = f.session("01-alpha", f.alpha, "Update the signature verification command.");
+      const second = f.session("02-beta", f.beta, "// [cass: helpful b-bbb222] - beta release review succeeded",
+        "Consolidate the archive verification instructions for this project.");
+      const third = f.session("03-beta", f.beta, "Update the integration test command separately.");
+      f.discover([{ path: first }, { path: second }, { path: third }]);
+      const revised = "Verify every archive signature before promoting release artifacts.";
+      const result = await f.run(prompt => {
+        if (prompt.includes("ALPHA_ONLY")) return { deltas: [
+          { type: "replace", bulletId: shared.id, newContent: revised },
+          { type: "replace", bulletId: "b-aaa111", newContent: "Run the alpha integration target." },
+        ] };
+        if (prompt.includes("Consolidate the archive")) return { deltas: [
+          { type: "merge", bulletIds: ["b-aaa111", shared.id], mergedContent: "Use the beta archive checks." },
+        ] };
+        return { deltas: [
+          { type: "replace", bulletId: "b-aaa111", newContent: "Run the beta integration target." },
+        ] };
+      });
+      expect(result.errors).toHaveLength(1);
+      expect(result.errors[0]).toContain(shared.id);
+      expect(result.failedSessions).toEqual([{
+        sessionPath: second, error: expect.stringContaining(first),
+        proposedDeltas: [expect.objectContaining({ type: "merge" })],
+      }]);
+      expect(result.sessionsProcessed).toBe(2);
+      expect(result.deltasGenerated).toBe(3);
+      expect(readPlaybook(f.env.playbookPath).bullets[0]).toMatchObject({ content: revised, deprecated: false });
+      expect(readPlaybook(f.alphaPath).bullets[0].content).toBe("Run the alpha integration target.");
+      const beta = readPlaybook(f.betaPath);
+      expect(beta.bullets[0].content).toBe("Run the beta integration target.");
+      expect(beta.bullets[1].helpfulCount).toBe(0);
+      const ledger = new ProcessedLog(expandPath(getProcessedLogPath()));
+      await ledger.load();
+      expect(ledger.get(first)?.recordCount).toBe(2);
+      expect(ledger.get(second)).toMatchObject({ status: "failed", failures: 1 });
+      expect(ledger.get(second)?.recordCount).toBeUndefined();
+      expect(ledger.get(third)?.recordCount).toBe(2);
+      const retried = await f.run(prompt => {
+        expect(prompt).toContain(revised);
+        return { deltas: [] };
+      }, { session: second });
+      expect(retried.errors).toEqual([]);
+      expect(retried.sessionsProcessed).toBe(1);
+      expect(readPlaybook(f.betaPath).bullets[1].helpfulCount).toBe(1);
+    });
+  });
+
   test("automatic sessions with no workspace cannot borrow the launch repository", async () => {
     await withWorkspaceReflection(async f => {
       const before = readFileSync(f.alphaPath, "utf-8");
