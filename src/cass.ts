@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { getSanitizeConfig, loadConfig } from "./config.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
 import { isCmSubprocessTranscriptPath } from "./subprocess-tag.js";
-import { workspaceMatches } from "./workspace.js";
+import { normalizeWorkspacePath, workspaceMatches } from "./workspace.js";
 import {
   type CassHit,
   CassHitSchema,
@@ -397,6 +397,13 @@ export async function cassIndex(
 }
 
 // --- Search ---
+
+/** A remote transcript path belongs to its host. Resolve local aliases only for local hits. */
+export function cassSessionKey(hit: CassHit): string {
+  return hit.origin?.kind === "remote"
+    ? JSON.stringify(["remote", hit.origin.host, hit.source_path])
+    : normalizeWorkspacePath(hit.source_path);
+}
 
 export interface CassSearchOptions {
   limit?: number;

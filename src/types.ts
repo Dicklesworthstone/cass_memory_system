@@ -272,9 +272,16 @@ export type EmbeddingCache = z.infer<typeof EmbeddingCacheSchema>;
 // RELATED SESSION
 // ============================================================================
 
+export const CassHitOriginSchema = z.object({
+  kind: z.enum(["local", "remote"]),
+  host: z.string().min(1).optional(),
+});
+export type CassHitOrigin = z.infer<typeof CassHitOriginSchema>;
+
 export const RelatedSessionSchema = z.object({
   sessionPath: z.string(),
   agent: z.string(),
+  origin: CassHitOriginSchema.optional(),
   relevanceScore: z.number(),
   snippet: z.string(),
 });
@@ -549,9 +556,9 @@ export const ConfigSchema = z.object({
   // for "has anyone solved this before" (#89).
   historyLookbackDays: z.number().int().min(1).default(90),
   validationLookbackDays: z.number().default(90),
-  relatedSessionsDays: z.number().default(30),
+  relatedSessionsDays: z.number().int().min(1).default(30),
   minRelevanceScore: z.number().default(0.1),
-  maxRelatedSessions: z.number().default(5),
+  maxRelatedSessions: z.number().int().min(0).default(5),
   validationEnabled: z.boolean().default(true),
   crossAgent: CrossAgentConfigSchema.prefault({}),
   // Tri-state on purpose (#75): `true`/`false` are explicit and always win;
@@ -610,12 +617,6 @@ export type Config = z.infer<typeof ConfigSchema>;
 // ============================================================================
 // CASS INTEGRATION TYPES
 // ============================================================================
-
-export const CassHitOriginSchema = z.object({
-  kind: z.enum(["local", "remote"]),
-  host: z.string().min(1).optional(),
-});
-export type CassHitOrigin = z.infer<typeof CassHitOriginSchema>;
 
 export const CassSearchHitSchema = z
   .object({

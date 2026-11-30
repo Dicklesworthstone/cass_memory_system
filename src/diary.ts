@@ -1,10 +1,12 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { cassExport, cassSearch, safeCassSearch } from "./cass.js";
+import { cassExport, cassSessionKey, safeCassSearch } from "./cass.js";
 import { extractDiary, generateSearchQueries, resolveEffectiveLLMConfig } from "./llm.js";
 import { withLock } from "./lock.js";
 import { compileExtraPatterns, sanitize, verifySanitization } from "./sanitize.js";
+import { containsCmSubprocessPayload, isCmSubprocessTranscriptPath } from "./subprocess-tag.js";
+import { normalizeWorkspacePath } from "./workspace.js";
 import {
   CassHit,
   type Config,
@@ -225,23 +227,44 @@ export function selectCrossAgentRelated(
   hits: CassHit[],
   diaryAgent: string | undefined,
   allowlistAgents: string[] | undefined,
+  options: { sessionPath?: string; maxSessions?: number; cliSubprocessCwd?: string } = {},
 ): RelatedSession[] {
-  const allowlist = (allowlistAgents || []).map(normalizeAgentName).filter(Boolean);
+  const allowlist = new Set((allowlistAgents || []).map(normalizeAgentName).filter(Boolean));
   const own = normalizeAgentName(diaryAgent);
-  return hits
-    .filter((h) => normalizeAgentName(h.agent) !== own) // Cross-agent only
-    .filter((h) => allowlist.length === 0 || allowlist.includes(normalizeAgentName(h.agent)))
-    .map((h) => ({
-      sessionPath: h.source_path,
-      agent: h.agent,
-      relevanceScore: h.score || 0,
-      snippet: h.snippet,
+  const excluded = new Set<string>();
+  if (options.sessionPath) excluded.add(normalizeWorkspacePath(options.sessionPath));
+  const best = new Map<string, CassHit>();
+  for (const hit of hits) {
+    if (!hit.source_path.trim()) continue;
+    const key = cassSessionKey(hit);
+    if (containsCmSubprocessPayload(hit.snippet) || containsCmSubprocessPayload(hit.title ?? "") ||
+        isCmSubprocessTranscriptPath(hit.source_path, options.cliSubprocessCwd)) {
+      excluded.add(key);
+      best.delete(key);
+      continue;
+    }
+    const agent = normalizeAgentName(hit.agent);
+    if (excluded.has(key) || !agent || agent === "unknown" || agent === own ||
+        (allowlist.size > 0 && !allowlist.has(agent))) continue;
+    const previous = best.get(key);
+    if (!previous || (hit.score ?? 0) > (previous.score ?? 0)) best.set(key, hit);
+  }
+  return [...best.values()]
+    .sort((a, b) => (b.score ?? 0) - (a.score ?? 0) ||
+      Number(a.origin?.kind === "remote") - Number(b.origin?.kind === "remote"))
+    .slice(0, options.maxSessions)
+    .map(hit => ({
+      sessionPath: hit.source_path,
+      agent: hit.agent,
+      relevanceScore: hit.score ?? 0,
+      snippet: hit.snippet,
+      ...(hit.origin ? { origin: hit.origin } : {}),
     }));
 }
 
 async function enrichWithRelatedSessions(diary: DiaryEntry, config: Config): Promise<DiaryEntry> {
   const cross = config.crossAgent;
-  if (!cross?.enabled || !cross.consentGiven) return diary;
+  if (!cross?.enabled || !cross.consentGiven || config.maxRelatedSessions === 0) return diary;
 
   // 1. Build keyword set from diary content
   const textContent = [...diary.keyLearnings, ...diary.challenges, ...diary.accomplishments].join(
@@ -251,20 +274,29 @@ async function enrichWithRelatedSessions(diary: DiaryEntry, config: Config): Pro
   const keywords = extractKeywords(textContent);
   if (keywords.length === 0) return diary;
 
-  // 2. Query cass
+  // Each cass hit is a message. Page past same-agent hits and duplicates to
+  // fill a diary with distinct sessions. SSH caps each host at five per page.
   const query = keywords.slice(0, 5).join(" "); // Top 5 keywords
-  const hits = await safeCassSearch(
-    query,
-    {
-      limit: 5,
-      days: config.sessionLookbackDays,
-    },
-    config.cassPath,
-    config,
-  );
-
-  // 3. Filter and Format
-  const related = selectCrossAgentRelated(hits, diary.agent, cross.agents);
+  const pageSize = config.remoteCass?.enabled ? 5 : Math.min(50, Math.max(10, config.maxRelatedSessions));
+  const pages = Math.min(10, Math.ceil(config.maxRelatedSessions / pageSize) + 2);
+  const hits: CassHit[] = [];
+  const seenPages = new Set<string>();
+  let related: RelatedSession[] = [];
+  for (let page = 0; page < pages; page++) {
+    const batch = await safeCassSearch(query, {
+      limit: pageSize, offset: page * pageSize, days: config.relatedSessionsDays,
+    }, config.cassPath, config);
+    if (!batch.length) break;
+    const fingerprint = JSON.stringify(batch.map(hit => [hit.origin, hit.source_path, hit.line_number]));
+    if (seenPages.has(fingerprint)) break;
+    seenPages.add(fingerprint);
+    hits.push(...batch);
+    related = selectCrossAgentRelated(hits, diary.agent, cross.agents, {
+      sessionPath: diary.sessionPath, cliSubprocessCwd: config.cliSubprocessCwd,
+      maxSessions: config.maxRelatedSessions,
+    });
+    if (related.length >= config.maxRelatedSessions || batch.length < pageSize) break;
+  }
 
   // 4. Attach to diary
   await appendCrossAgentAuditLog(diary, related, config);

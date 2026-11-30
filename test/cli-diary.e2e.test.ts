@@ -104,6 +104,58 @@ async function diaryJson(session: string, options: Parameters<typeof diaryComman
 }
 
 describe("diary project policy and provenance", () => {
+  it("fills a diary with distinct allowed sessions from its configured history window", async () => {
+    await withProjectDiaries(async ({ env, session }) => {
+      delete process.env.CASS_MEMORY_LLM;
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0,
+        fetch: () => Response.json({
+          id: "diary", object: "chat.completion", created: 1, model: "test",
+          choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content:
+            JSON.stringify({ status: "success", accomplishments: ["Restored authentication."],
+              keyLearnings: [], preferences: [], decisions: [], challenges: [], tags: [] }) } }],
+          usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+        }),
+      });
+      const calls = path.join(env.home, "search-calls");
+      const hit = (source_path: string, line_number: number, agent: string) => ({
+        source_path, line_number, agent, snippet: "Reviewed GLOBAL_CANARY", score: 1 / line_number,
+      });
+      const first = Array.from({ length: 10 }, (_, n) => hit("/sessions/own", n + 1, "codex"));
+      const second = [hit("/a", 1, "claude_code"), hit("/a", 2, "claude_code"),
+        hit("/b", 3, "aider"), hit("/c", 4, "claude_code"), hit("/d", 5, "claude_code")];
+      await writeFile(process.env.CASS_PATH!, [
+        "#!/bin/sh", '[ "$1" = search ] || exit 0',
+        `echo "$*" >> "${calls}"`,
+        `case " $* " in *" --offset 10 "*) echo '${JSON.stringify(second)}';; *) echo '${JSON.stringify(first)}';; esac`,
+      ].join("\n"));
+      try {
+        for (const [consent, maxSessions] of [[false, 2], [true, 0], [true, 2]] as const) {
+          await writeFile(env.configPath, JSON.stringify({
+            provider: "openai", apiKey: "local-test-key", baseUrl: `http://127.0.0.1:${server.port}/v1`,
+            relatedSessionsDays: 43, maxRelatedSessions: maxSessions,
+            crossAgent: { enabled: true, consentGiven: consent, agents: ["claude"], auditLog: false },
+            sanitization: { extraPatterns: ["GLOBAL_CANARY"] },
+          }));
+          const result = await diaryJson(session, { raw: true });
+          expect(result.success).toBe(true);
+          const saved = JSON.parse(await readFile(result.data.savedTo, "utf8"));
+          if (!consent || maxSessions === 0) {
+            expect(saved.relatedSessions).toEqual([]);
+            expect(await Bun.file(calls).exists()).toBe(false);
+          } else {
+            expect(saved.relatedSessions.map((r: any) => r.sessionPath)).toEqual(["/a", "/c"]);
+            expect(saved.relatedSessions[0]).toMatchObject({ origin: { kind: "local" }, snippet: "Reviewed [REDACTED]" });
+            const queries = (await readFile(calls, "utf8")).trim().split("\n");
+            expect(queries).toHaveLength(2);
+            expect(queries.every(q => q.includes("--days 43"))).toBe(true);
+          }
+        }
+      } finally {
+        server.stop(true);
+      }
+    });
+  });
+
   for (const raw of [true, false]) {
     it(`uses recorded project metadata and redactions for ${raw ? "raw" : "exported"} sessions`, async () => {
       await withProjectDiaries(async ({ env, caller, source, session }) => {

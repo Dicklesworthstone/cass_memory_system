@@ -9,6 +9,7 @@ import {
   selectCrossAgentRelated,
 } from "../src/diary.js";
 import type { CassHit } from "../src/types.js";
+import { CM_SUBPROCESS_PAYLOAD_BEGIN } from "../src/subprocess-tag.js";
 import { DEFAULT_CROSS_AGENT_ALLOWLIST } from "../src/utils.js";
 import { createTestConfig, withTempCassHome, withTempDir } from "./helpers/index.js";
 
@@ -359,6 +360,19 @@ describe("selectCrossAgentRelated (cross-agent enrichment allowlist)", () => {
     timestamp: undefined,
   });
   const hits = [hit("codebuff", 1), hit("claude_code", 2), hit("codex", 3)];
+
+  test("keeps the best snippet per host and path while excluding the source and cm-generated sessions", () => {
+    const local = hit("claude_code", 1);
+    const remote: CassHit = { ...local, origin: { kind: "remote", host: "work" } };
+    const tagged = { ...local, source_path: "/sessions/cm" };
+    const selected = selectCrossAgentRelated([local, remote, { ...remote, score: 0.9, snippet: "best" },
+      tagged, { ...tagged, snippet: CM_SUBPROCESS_PAYLOAD_BEGIN }], "codex", ["claude"],
+      { sessionPath: local.source_path });
+    expect(selected).toEqual([{
+      sessionPath: local.source_path, agent: local.agent, relevanceScore: 0.9, snippet: "best",
+      origin: { kind: "remote", host: "work" },
+    }]);
+  });
 
   test("the default opt-in allowlist admits codebuff sessions (#69)", () => {
     const related = selectCrossAgentRelated(hits, "codex", [...DEFAULT_CROSS_AGENT_ALLOWLIST]);

@@ -121,7 +121,7 @@ async function getCassHistoryForDiary(diary: DiaryEntry, config: Config): Promis
     .slice(0, 3)
     .map(
       (s) => `
-Session: ${s.sessionPath}
+Session: ${s.sessionPath}${s.origin?.kind === "remote" ? ` (remote host: ${s.origin.host ?? "unknown"})` : ""}
 Agent: ${s.agent}
 Snippet: ${s.snippet}
 ---`,

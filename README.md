@@ -1934,7 +1934,9 @@ forward that option, or use `"model": "default"` to manage selection themselves.
 | `minRelativeRelevance` | `0.2` | Drop rules whose relevance is below this fraction of the best match for the same task; `0` disables |
 | `feedbackWeight` | `0.1` | How far helpful/harmful marks can move a rule's rank: a bounded multiplier in `[1 - w, 1 + w]`, damped while a rule has few marks. Relevance decides what is retrieved; feedback only reorders it. `0` ignores feedback for ranking |
 | `maxHistoryInContext` | `10` | Max history snippets to return |
-| `sessionLookbackDays` | `7` | Days of sessions `cm reflect` discovers and diaries enrich from |
+| `sessionLookbackDays` | `7` | Days of sessions `cm reflect` discovers |
+| `relatedSessionsDays` | `30` | Days of history searched for cross-agent diary enrichment |
+| `maxRelatedSessions` | `5` | Maximum distinct related sessions per enriched diary. Zero skips the search. Remote citations carry their host. |
 | `historyLookbackDays` | `90` | Days of cass history `cm context` searches for history snippets (`--days` overrides) |
 | `minRelevanceScore` | `0.1` | Min relevance to include a bullet |
 | `cassHistoryTimeoutSeconds` | `20` | Budget for the `cass search` behind `cm context` history snippets; raise it on large archives (env: `CM_CASS_HISTORY_TIMEOUT_SECONDS`) |

@@ -1,4 +1,4 @@
-import { type CassRunner, safeCassSearch } from "./cass.js";
+import { type CassRunner, cassSessionKey, safeCassSearch } from "./cass.js";
 import { type LLMIO, runValidator, type ValidatorResult } from "./llm.js";
 import { containsCmSubprocessPayload, isCmSubprocessTranscriptPath } from "./subprocess-tag.js";
 import {
@@ -69,13 +69,6 @@ function matchesPatterns(text: string, patterns: RegExp[]): boolean {
   return patterns.some((pattern) => pattern.test(text));
 }
 
-/** Use a remote host's own path namespace; only local evidence can resolve local aliases. */
-function sessionKey(hit: CassHit): string {
-  return hit.origin?.kind === "remote"
-    ? JSON.stringify(["remote", hit.origin.host, hit.source_path])
-    : normalizeWorkspacePath(hit.source_path);
-}
-
 export async function collectValidationEvidence(
   content: string,
   config: Config,
@@ -109,11 +102,11 @@ export async function collectValidationEvidence(
   for (const hit of hits) {
     if (hit.source_path.trim() && (containsCmSubprocessPayload(hit.snippet) ||
         isCmSubprocessTranscriptPath(hit.source_path, config.cliSubprocessCwd))) {
-      excluded.add(sessionKey(hit));
+      excluded.add(cassSessionKey(hit));
     }
   }
   const evidence = hits.filter(hit =>
-    hit.source_path.trim() && !excluded.has(sessionKey(hit)) &&
+    hit.source_path.trim() && !excluded.has(cassSessionKey(hit)) &&
     (!workspace || (hit.origin?.kind !== "remote" && !!hit.workspace && workspaceMatches(workspace, hit.workspace))),
   ).slice(0, 20);
   return { gate: assessEvidence(evidence), hits: evidence };
@@ -129,7 +122,7 @@ function assessEvidence(hits: CassHit[], emptyReason = "No historical evidence f
   const failureSessions = new Set<string>();
 
   for (const hit of hits) {
-    const sessionPath = sessionKey(hit);
+    const sessionPath = cassSessionKey(hit);
     sessions.add(sessionPath);
 
     const snippet = hit.snippet;
