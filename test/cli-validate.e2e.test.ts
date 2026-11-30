@@ -181,7 +181,7 @@ describe("E2E: CLI validate command", () => {
           const cassRunner = createMockCassRunner([
             {
               source_path: "/sessions/s1.jsonl",
-              snippet: "failed to compile with error",
+              snippet: "After skipping the tests, the release failed to compile with error E001.",
               score: 0.9,
             },
             { source_path: "/sessions/s2.jsonl", snippet: "error: broken build", score: 0.85 },
@@ -203,6 +203,7 @@ describe("E2E: CLI validate command", () => {
             verdict: "REJECT",
             confidence: 0.9,
             reason: "Evidence shows consistent failures",
+            evidence: { supporting: [], contradicting: ["[1] After skipping the tests, the release failed to compile with error E001."] },
           });
 
           log.step("Execute: Run validate with rule");
@@ -421,6 +422,7 @@ describe("E2E: CLI validate command", () => {
             verdict: "REJECT",
             confidence: 0.9,
             reason: "This rule contradicts established patterns",
+            evidence: { supporting: [], contradicting: ["[1] Committing without testing caused a bug in production"] },
           });
 
           log.step("Execute: Run validate");

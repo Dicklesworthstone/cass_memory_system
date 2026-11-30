@@ -524,7 +524,7 @@ describe("validateCommand with dependency injection", () => {
       });
     });
 
-    it("returns REJECT verdict from LLM", async () => {
+    it("reports an uncited rejection as a draft for review", async () => {
       await withTempCassHome(async () => {
         await withTempGitRepo(async (repoDir) => {
           const originalCwd = process.cwd();
@@ -556,7 +556,9 @@ describe("validateCommand with dependency injection", () => {
 
             const output = capture.getOutput();
             const parsed = JSON.parse(output);
-            expect(parsed.data?.verdict).toBe("REJECT");
+            expect(parsed.data?.verdict).toBe("ACCEPT_WITH_CAUTION");
+            expect(parsed.data?.suggestedState).toBe("draft");
+            expect(parsed.data?.reason).toContain("no verifiable contradiction");
           } finally {
             process.chdir(originalCwd);
           }

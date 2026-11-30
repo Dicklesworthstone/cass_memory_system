@@ -655,6 +655,20 @@ describe("groundValidatorVerdict", () => {
     expect(groundValidatorVerdict(raw, hits).suggestedState).toBe("draft");
   });
 
+  it("keeps the original candidate when a rejection lacks a grounded contradiction", () => {
+    for (const evidence of [
+      [], verdict(["[1] invented failure"], false).evidence,
+      verdict([snippet], false).evidence, verdict([`[1] ${snippet}`]).evidence,
+    ]) {
+      const raw = { ...verdict([]), verdict: "REJECT" as const, valid: false, evidence,
+        suggestedRefinement: "An unsupported alternative instruction" };
+      const grounded = groundValidatorVerdict(raw, hits);
+      expect(grounded.result).toMatchObject({ verdict: "ACCEPT_WITH_CAUTION", valid: true, confidence: 0.6 });
+      expect(grounded.result.suggestedRefinement).toBeUndefined();
+      expect(grounded.suggestedState).toBe("draft");
+    }
+  });
+
   it("retains zero confidence and normalizes caution consistently", () => {
     const result = groundValidatorVerdict({ ...verdict([]), verdict: "ACCEPT_WITH_CAUTION", confidence: 0 }, hits);
     expect(result.result.confidence).toBe(0);

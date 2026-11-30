@@ -243,17 +243,24 @@ export function groundValidatorVerdict(
     contradicting.size === 0 && ungrounded === 0 && !result.suggestedRefinement;
   const unsupportedAccept = result.verdict === "ACCEPT" &&
     (supporting.size === 0 || contradicting.size > 0 || ungrounded > 0);
+  // A rejection discards the lesson before it can collect feedback. Require
+  // at least one actual contradiction, just as promotion requires support.
+  const unsupportedReject = result.verdict === "REJECT" && contradicting.size === 0;
+  const cautious = unsupportedAccept || unsupportedReject;
   const citationNote = ungrounded > 0
     ? `Ignored ${ungrounded} citation(s) that do not quote the supplied history.`
     : "";
-  const draftNote = result.valid && !active
-    ? "Retained as a draft until independent evidence supports the exact instruction."
-    : "";
+  const draftNote = unsupportedReject
+    ? "Retained the original rule as a draft because the rejection cites no verifiable contradiction."
+    : result.valid && !active
+      ? "Retained as a draft until independent evidence supports the exact instruction."
+      : "";
   return {
     result: {
       ...result,
-      ...(unsupportedAccept ? { verdict: "ACCEPT_WITH_CAUTION" as const,
+      ...(cautious ? { valid: true, verdict: "ACCEPT_WITH_CAUTION" as const,
         confidence: Math.min(result.confidence, 0.6) } : {}),
+      ...(unsupportedReject ? { suggestedRefinement: undefined } : {}),
       evidence,
       reason: [result.reason, citationNote, draftNote].filter(Boolean).join(" "),
     },
