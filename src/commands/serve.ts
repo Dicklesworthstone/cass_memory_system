@@ -750,7 +750,7 @@ function searchPlaybookRules(bullets: PlaybookBullet[], query: string, limit: nu
     content: b.content,
     tags: [...b.tags, b.category, b.scope, ...(b.scopeKey ? [b.scopeKey] : [])],
   }));
-  const scores = scoreLexicalRelevance(documents, extractKeywords(query));
+  const scores = scoreLexicalRelevance(documents, extractKeywords(query, Infinity));
   return bullets.map((bullet, index) => {
     const { content, tags } = documents[index];
     const fields = [content, ...tags].map((field) => field.toLowerCase());

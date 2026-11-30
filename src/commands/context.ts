@@ -714,7 +714,7 @@ export async function generateContextResult(
   );
   const playbook = sources.playbook;
 
-  const keywords = extractKeywords(task);
+  const keywords = extractKeywords(task, Infinity);
   const cassQuery = buildCassHistoryQuery(task);
 
   const activeBullets = getActiveBullets(playbook).filter((b) =>
@@ -926,7 +926,7 @@ export async function contextWithoutCass(
       effectiveWorkspace ? { cwd: effectiveWorkspace } : {},
     );
     const playbook = sources.playbook;
-    const keywords = extractKeywords(task);
+    const keywords = extractKeywords(task, Infinity);
 
     const activeBullets = getActiveBullets(playbook).filter((b) =>
       bulletAppliesToWorkspace(b, effectiveWorkspace, sources) && bulletAppliesToNamedScopes(b, filters),

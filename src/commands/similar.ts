@@ -170,11 +170,7 @@ export async function generateSimilarResults(
     // query could never clear 0.7 against a twelve-word rule. Use the same
     // query-normalized lexical relevance as context, on a 0..1 scale here.
     // Only the applicable corpus participates in document-frequency scoring.
-    const scores = scoreLexicalRelevance(bullets.map((bullet) => ({
-      id: bullet.id,
-      content: bullet.content,
-      tags: [...bullet.tags, bullet.category, ...(bullet.scopeKey ? [bullet.scopeKey] : [])],
-    })), extractKeywords(cleaned));
+    const scores = scoreLexicalRelevance(bullets, extractKeywords(cleaned, Infinity));
     matches = bullets
       .map((bullet) => ({
         bullet,

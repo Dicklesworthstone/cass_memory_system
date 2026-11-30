@@ -1186,7 +1186,7 @@ export async function onboardCommand(
         // The zero-setup workflow still needs to show existing rules so an
         // agent does not relearn them merely because embeddings are absent.
         // The playbook was already filtered for the selected workspace.
-        relatedRules = scoreBulletsKeyword(activeBullets, extractKeywords(contentSnippet), config)
+        relatedRules = scoreBulletsKeyword(activeBullets, extractKeywords(contentSnippet, Infinity), config)
           .filter((bullet) => bullet.relevanceScore > 0 && bullet.relevanceScore >= config.minRelevanceScore)
           .slice(0, 5)
           .map((bullet) => ({

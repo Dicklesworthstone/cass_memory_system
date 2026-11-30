@@ -1675,16 +1675,16 @@ export const STOP_WORDS: ReadonlySet<string> = new Set([
   "new",
 ]);
 
-export function extractKeywords(text: string): string[] {
+export function extractKeywords(text: string, limit = 10): string[] {
   const tokens = tokenize(text);
   const keywords = tokens.filter((t) => !STOP_WORDS.has(t));
 
-  const counts: Record<string, number> = {};
-  keywords.forEach((k) => (counts[k] = (counts[k] || 0) + 1));
+  const counts = new Map<string, number>();
+  keywords.forEach((k) => counts.set(k, (counts.get(k) ?? 0) + 1));
 
-  return Object.entries(counts)
+  return [...counts]
     .sort((a, b) => b[1] - a[1])
-    .slice(0, 10)
+    .slice(0, limit)
     .map(([k]) => k);
 }
 
@@ -2186,11 +2186,11 @@ const BM25_B = 0.75;
  * can be blended linearly in `cm context`.
  */
 export function scoreLexicalRelevance(
-  docs: ReadonlyArray<{ id: string; content: string; tags?: string[] }>,
+  docs: ReadonlyArray<{ id: string; content: string; tags?: string[]; category?: string; scopeKey?: string }>,
   keywords: string[],
 ): Map<string, number> {
   const scores = new Map<string, number>();
-  const terms = Array.from(
+  const candidates = Array.from(
     new Set(
       keywords
         .flatMap((k) => tokenize(String(k)))
@@ -2199,7 +2199,7 @@ export function scoreLexicalRelevance(
     ),
   );
   if (docs.length === 0) return scores;
-  if (terms.length === 0) {
+  if (candidates.length === 0) {
     for (const d of docs) scores.set(d.id, 0);
     return scores;
   }
@@ -2207,13 +2207,34 @@ export function scoreLexicalRelevance(
   const indexed = docs.map((d) => {
     const tf = new Map<string, number>();
     const contentTokens = tokenize(d.content || "").map(stemToken);
-    const tagTokens = (d.tags || []).flatMap((t) => tokenize(String(t))).map(stemToken);
+    const labels = new Set([...(d.tags ?? []), d.category, d.scopeKey]);
+    const tagTokens = [...labels].flatMap((t) => tokenize(t ?? "")).map(stemToken);
     for (const t of contentTokens) tf.set(t, (tf.get(t) ?? 0) + 1);
     for (const t of tagTokens) tf.set(t, (tf.get(t) ?? 0) + LEXICAL_TAG_WEIGHT);
     return { id: d.id, tf, len: contentTokens.length + tagTokens.length * LEXICAL_TAG_WEIGHT };
   });
   const n = indexed.length;
   const avgLen = Math.max(1, indexed.reduce((sum, d) => sum + d.len, 0) / n);
+
+  // A task often begins with generic instructions and names the actual
+  // component near the end. Choose the ten scoring terms *after* looking at
+  // the applicable playbook, so a late, distinctive match can participate.
+  // Keep the original frequency/order for ties and fill any remaining slots
+  // with unmatched terms (which still penalize incomplete query coverage).
+  const maxTerms = 10;
+  let terms = candidates;
+  if (candidates.length > maxTerms) {
+    const frequencies = new Map(candidates.map(term => [term, 0]));
+    for (const { tf } of indexed) {
+      for (const term of tf.keys()) {
+        const df = frequencies.get(term);
+        if (df !== undefined) frequencies.set(term, df + 1);
+      }
+    }
+    terms = candidates.sort((a, b) =>
+      (frequencies.get(a) || n + 1) - (frequencies.get(b) || n + 1),
+    ).slice(0, maxTerms);
+  }
 
   // Per-term match weight per document: exact occurrences, else prefix matches at a discount.
   const termMatches = terms.map((term) =>

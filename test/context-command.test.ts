@@ -206,6 +206,27 @@ describe("contextCommand input validation", () => {
     });
   });
 
+  test("keeps distinctive category and scope terms late in a task when ranking eligible rules", async () => {
+    await withTempCassHome(async (env) => {
+      const config = createTestConfig({ playbookPath: env.playbookPath, semanticSearchEnabled: false });
+      writeFileSync(env.configPath, JSON.stringify(config));
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createTestBullet({ id: "ledger", category: "reconciliation", content: "Balance both sides before posting" }),
+        createTestBullet({ id: "renderer", scope: "framework", scopeKey: "svelte", content: "Dispose subscriptions on unmount" }),
+        createTestBullet({ id: "neither", content: "Set a timeout for transient errors" }),
+      ])));
+      const preamble = "Please investigate carefully review prior discussions explore alternatives compare approaches double check assumptions then explain";
+      for (const [subject, expected] of [["reconciliation", "ledger"], ["svelte", "renderer"]]) {
+        const task = preamble + " " + subject;
+        const normal = await generateContextResult(task, { workspace: env.home, history: 0 });
+        const offline = await contextWithoutCass(task, config, { workspace: env.home });
+        for (const result of [normal.result, offline]) {
+          expect(result.relevantBullets.map(b => b.id)).toEqual([expected]);
+        }
+      }
+    });
+  });
+
   test("a warning-store failure preserves matching rules in normal and playbook-only retrieval", async () => {
     await withTempCassHome(async (env) => {
       const config = createTestConfig({ playbookPath: env.playbookPath, semanticSearchEnabled: false });
