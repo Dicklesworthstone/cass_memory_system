@@ -415,6 +415,63 @@ describe("E2E: CLI similar command", () => {
     });
   });
 
+  it("ranks missing embeddings lexically alongside indexed rules before applying the limit", async () => {
+    await withTempCassHome(async (env) => {
+      const query = "Rotate authentication credentials";
+      const near = "Renew expired access tokens";
+      const synonym = "Cycle the signing keys";
+      const orthogonal = "Rotate authentication credentials before each deployment";
+      const exact = query.toUpperCase();
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: async (request) => {
+          const { input } = await request.json() as { input: string | string[] };
+          if (input === query) return Response.json({ embeddings: [[1, 0]] });
+          if (!Array.isArray(input)) return new Response("provider offline", { status: 503 });
+          return Response.json({
+            embeddings: input.map((text) => {
+              if (text === synonym) return [1, 0];
+              if (text === near) return [4, 3];
+              if (text === orthogonal) return [0, 1];
+              return [];
+            }),
+          });
+        },
+      });
+      try {
+        await writeFile(env.configPath, JSON.stringify({
+          semanticSearchEnabled: true,
+          embeddingBackend: "ollama",
+          ollamaBaseUrl: `http://127.0.0.1:${server.port}`,
+        }));
+        await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+          createBullet({ id: "b-a", content: synonym }),
+          createBullet({ id: "b-b", content: near }),
+          createBullet({ id: "b-c", content: orthogonal }),
+          createBullet({ id: "b-z", content: exact }),
+          createBullet({ id: "b-keyword", content: "Cache application sessions after credentials expire" }),
+          createBullet({ id: "b-unrelated", content: "Print a receipt for each invoice" }),
+        ])));
+
+        const partial = await generateSimilarResults(query);
+        expect(partial.results.map((r) => r.id)).toEqual(["b-z", "b-a", "b-b"]);
+        expect(partial.mode).toBe("hybrid");
+        expect(partial.results[0].similarity).toBe(1);
+        expect(partial.results[2].similarity).toBeCloseTo(0.8);
+
+        const limited = await generateSimilarResults(query, { threshold: 1, limit: 1 });
+        expect(limited.results.map((r) => r.id)).toEqual(["b-z"]);
+        const all = await generateSimilarResults(query, { threshold: 0 });
+        expect(all.results.map((r) => r.id)).toEqual(["b-z", "b-a", "b-b", "b-keyword", "b-c"]);
+        expect(all.results[3].similarity).toBeGreaterThan(0);
+        expect(all.results[4].similarity).toBe(0);
+      } finally {
+        server.stop(true);
+      }
+    });
+  });
+
   it("keeps valid semantic results below the threshold empty instead of using keyword matches", async () => {
     await withTempCassHome(async (env) => {
       const query = "handle jwt authentication errors";

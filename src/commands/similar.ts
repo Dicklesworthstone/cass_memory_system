@@ -58,7 +58,7 @@ export interface SimilarResultItem {
 
 export interface SimilarResult {
   query: string;
-  mode: "semantic" | "keyword";
+  mode: "semantic" | "keyword" | "hybrid";
   results: SimilarResultItem[];
 }
 
@@ -131,10 +131,12 @@ export async function generateSimilarResults(
   // particular, a repo's portable rules belong to that repo, while a global
   // playbook can also contain workspace rules learned in unrelated projects.
   const sources = await loadMergedPlaybookWithSources(config, { cwd: workspace });
-  const bullets = filterBulletsByScope(getActiveBullets(sources.playbook), scope).filter((b) =>
+  const applicable = filterBulletsByScope(getActiveBullets(sources.playbook), scope).filter((b) =>
     bulletAppliesToWorkspace(b, workspace, sources) && bulletAppliesToNamedScopes(b, namedScopes),
   );
+  const bullets = Array.from(new Map(applicable.map((bullet) => [bullet.id, bullet])).values());
 
+  let keywordCandidates = bullets;
   let mode: SimilarResult["mode"] = "keyword";
   let matches: Array<{ bullet: PlaybookBullet; similarity: number }> = [];
 
@@ -148,13 +150,15 @@ export async function generateSimilarResults(
 
   if (semanticEnabled && bullets.length > 0) {
     try {
-      const semanticMatches = await findSimilarBulletsSemantic(cleaned, bullets, limit, {
+      matches = await findSimilarBulletsSemantic(cleaned, bullets, bullets.length, {
         threshold,
         model: embeddingModel,
         config,
       });
-      matches = semanticMatches.map((m) => ({ bullet: m.bullet, similarity: m.similarity }));
-      mode = "semantic";
+      // Hydration clears stale vectors and only attaches vectors compatible with
+      // this query. Indexed rules keep their cosine score, even below threshold.
+      keywordCandidates = bullets.filter((bullet) => !bullet.embedding);
+      mode = keywordCandidates.length ? "hybrid" : "semantic";
     } catch (err: any) {
       // Caller decides whether to display warnings; we fall back silently here.
       warn(
@@ -165,25 +169,26 @@ export async function generateSimilarResults(
     }
   }
 
-  if (mode === "keyword") {
+  if (keywordCandidates.length > 0) {
     // Set overlap (Jaccard) measures duplicate wording, so a useful two-word
     // query could never clear 0.7 against a twelve-word rule. Use the same
     // query-normalized lexical relevance as context, on a 0..1 scale here.
     // Only the applicable corpus participates in document-frequency scoring.
     const scores = scoreLexicalRelevance(bullets, extractKeywords(cleaned, Infinity));
-    matches = bullets
-      .map((bullet) => ({
-        bullet,
-        similarity: bullet.content.trim().toLowerCase() === cleaned.toLowerCase()
-          ? 1
-          : (scores.get(bullet.id) ?? 0) / 10,
-      }))
-      .filter((m) => m.similarity > 0 && m.similarity >= threshold)
-      .sort((a, b) => b.similarity - a.similarity || a.bullet.id.localeCompare(b.bullet.id))
-      .slice(0, limit);
+    const normalizedQuery = cleaned.toLowerCase();
+    const isExact = (bullet: PlaybookBullet) => bullet.content.trim().toLowerCase() === normalizedQuery;
+    for (const bullet of keywordCandidates) {
+      const similarity = isExact(bullet) ? 1 : (scores.get(bullet.id) ?? 0) / 10;
+      if (similarity > 0 && similarity >= threshold) matches.push({ bullet, similarity });
+    }
+    matches.sort((a, b) =>
+      b.similarity - a.similarity ||
+      Number(isExact(b.bullet)) - Number(isExact(a.bullet)) ||
+      a.bullet.id.localeCompare(b.bullet.id),
+    );
   }
 
-  const results: SimilarResultItem[] = matches.map(({ bullet, similarity }) => {
+  const results: SimilarResultItem[] = matches.slice(0, limit).map(({ bullet, similarity }) => {
     const effectiveScore = getEffectiveScore(bullet, config);
     return {
       id: bullet.id,
@@ -243,7 +248,9 @@ export async function similarCommand(query: string, flags: SimilarFlags): Promis
     // generateSimilarResults rather than repeating it.
     const semanticStatus = await resolveSemanticEnabled(config);
     const style = getOutputStyle();
-    const modeMessage = formatSemanticModeMessage(result.mode, semanticStatus);
+    const modeMessage = result.mode === "hybrid"
+      ? `Using semantic search (${semanticStatus.model}) and keyword search for rules without embeddings`
+      : formatSemanticModeMessage(result.mode, semanticStatus);
 
     const maxWidth = Math.min(style.width, 84);
     const divider = chalk.dim(formatRule("─", { maxWidth }));
