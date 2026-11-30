@@ -3,8 +3,8 @@
  *
  * Tests the `cm validate` command which:
  * - Validates proposed rules against historical session evidence
- * - Uses evidence-count gate for quick accept/reject decisions
- * - Falls back to LLM validation for ambiguous cases
+ * - Retains novel lessons as drafts when history has no outcome signal
+ * - Uses LLM validation to assess support from independent historical outcomes
  * - Supports JSON output format
  */
 import { describe, expect, it } from "bun:test";
@@ -94,17 +94,16 @@ function createMockLLMIO(result: {
   confidence: number;
   reason: string;
   suggestedRefinement?: string;
-  evidence?: Array<{ sessionPath: string; snippet: string; supports: boolean }>;
+  evidence?: { supporting: string[]; contradicting: string[] };
 }): LLMIO {
   return {
     generateObject: async <T>() => ({
       object: {
         verdict: result.verdict,
-        valid: result.verdict !== "REJECT",
         confidence: result.confidence,
         reason: result.reason,
-        suggestedRefinement: result.suggestedRefinement,
-        evidence: result.evidence ?? [], // LLM validator returns evidence array
+        suggestedRefinement: result.suggestedRefinement ?? null,
+        evidence: result.evidence ?? { supporting: [], contradicting: [] },
       } as unknown as T,
       usage: { inputTokens: 100, outputTokens: 50 },
     }),
@@ -114,7 +113,7 @@ function createMockLLMIO(result: {
 // --- Test Suites ---
 
 describe("E2E: CLI validate command", () => {
-  describe("evidence gate - auto decisions", () => {
+  describe("independent evidence and draft decisions", () => {
     it("ACCEPT verdict with supporting evidence", async () => {
       const log = createE2ELogger("validate: accept verdict");
       await log.run(async () => {
@@ -166,8 +165,8 @@ describe("E2E: CLI validate command", () => {
       });
     });
 
-    it("auto-REJECT when strong failure evidence exists", async () => {
-      const log = createE2ELogger("validate: auto-reject");
+    it("returns the validator's rejection when failure history contradicts the rule", async () => {
+      const log = createE2ELogger("validate: rejected by validator");
       await log.run(async () => {
         await withTempCassHome(async (env) => {
           log.step("Setup: Create config and mock with failure evidence");
@@ -199,7 +198,7 @@ describe("E2E: CLI validate command", () => {
             },
           ]);
 
-          // Mock LLM fallback to REJECT
+          // Only the validator can decide whether the failures contradict the rule.
           const io = createMockLLMIO({
             verdict: "REJECT",
             confidence: 0.9,
@@ -218,7 +217,7 @@ describe("E2E: CLI validate command", () => {
             capture.restore();
           }
 
-          log.step("Verify: Should auto-REJECT");
+          log.step("Verify: Should return the validator's REJECT");
           const output = capture.all();
           log.snapshot("output", output);
 
@@ -328,7 +327,7 @@ describe("E2E: CLI validate command", () => {
 
           // Mock cass with mixed/neutral evidence
           const cassRunner = createMockCassRunner([
-            { source_path: "/sessions/s1.jsonl", snippet: "applied the change", score: 0.9 },
+            { source_path: "/sessions/s1.jsonl", snippet: "successfully applied the change", score: 0.9 },
             { source_path: "/sessions/s2.jsonl", snippet: "updated the config", score: 0.85 },
           ]);
 
@@ -374,7 +373,7 @@ describe("E2E: CLI validate command", () => {
           await writeFile(env.configPath, JSON.stringify(config));
 
           const cassRunner = createMockCassRunner([
-            { source_path: "/sessions/s1.jsonl", snippet: "mixed results", score: 0.8 },
+            { source_path: "/sessions/s1.jsonl", snippet: "mixed results: failed to handle legacy code", score: 0.8 },
           ]);
 
           const io = createMockLLMIO({
@@ -415,7 +414,7 @@ describe("E2E: CLI validate command", () => {
           await writeFile(env.configPath, JSON.stringify(config));
 
           const cassRunner = createMockCassRunner([
-            { source_path: "/sessions/s1.jsonl", snippet: "some context", score: 0.8 },
+            { source_path: "/sessions/s1.jsonl", snippet: "Committing without testing caused a bug in production", score: 0.8 },
           ]);
 
           const io = createMockLLMIO({
@@ -635,7 +634,7 @@ describe("E2E: CLI validate command", () => {
           // Evidence should be present and have outcome classification
           expect(parsed.data.evidence).toBeDefined();
           expect(Array.isArray(parsed.data.evidence)).toBe(true);
-          // Evidence array should exist (may be empty if gate auto-accepts)
+          // Retrieved evidence remains visible alongside the verdict.
           if (parsed.data.evidence.length > 0) {
             const outcomes = parsed.data.evidence.map((e: any) => e.outcome);
             // At least one should be classified as success based on our mock data
@@ -688,7 +687,7 @@ describe("E2E: CLI validate command", () => {
           // Evidence should be present
           expect(parsed.data.evidence).toBeDefined();
           expect(Array.isArray(parsed.data.evidence)).toBe(true);
-          // Evidence array should exist (may be empty if gate auto-rejects)
+          // Retrieved evidence remains visible alongside the verdict.
           if (parsed.data.evidence.length > 0) {
             const outcomes = parsed.data.evidence.map((e: any) => e.outcome);
             // At least one should be classified as failure based on our mock data
@@ -801,7 +800,6 @@ describe("E2E: CLI validate command", () => {
           expect(output).toContain("Verdict:");
 
           // Evidence section shown when evidence available
-          // Note: Evidence may not appear if gate auto-accepts/rejects
           if (output.includes("Evidence (cass)")) {
             expect(output).toContain("evidence");
           }

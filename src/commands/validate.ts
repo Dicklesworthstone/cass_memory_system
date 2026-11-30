@@ -3,7 +3,7 @@ import type { CassRunner } from "../cass.js";
 import { loadConfig } from "../config.js";
 import { type LLMIO, runValidator } from "../llm.js";
 import { printJsonResult } from "../utils.js";
-import { collectValidationEvidence, formatValidationEvidence } from "../validate.js";
+import { collectValidationEvidence, formatValidationEvidence, groundValidatorVerdict, hasValidationOutcomeSignal } from "../validate.js";
 
 type ValidateOptions = {
   json?: boolean;
@@ -19,6 +19,7 @@ interface ValidationOutput {
   verdict: "ACCEPT" | "REJECT" | "ACCEPT_WITH_CAUTION";
   confidence: number;
   reason: string;
+  suggestedState: "draft" | "active";
   refinedRule?: string | null;
   evidence: Array<{ session: string; snippet: string; outcome?: string; host?: string }>;
 }
@@ -36,7 +37,8 @@ export async function validateCommand(
 
   const config = await loadConfig();
 
-  // Step 1: evidence-count gate (cheap heuristic)
+  // Step 1: collect independent history and observed outcomes. Outcome counts
+  // do not tell us whether the proposed instruction was followed or correct.
   const { gate, hits } = await collectValidationEvidence(proposedRule, config, deps.cassRunner);
 
   const evidence = hits.map((h) => ({
@@ -46,38 +48,16 @@ export async function validateCommand(
     ...(h.origin?.kind === "remote" ? { host: h.origin.host } : {}),
   }));
 
-  // Strong failure -> auto reject
-  if (!gate.passed && gate.failureCount !== undefined) {
-    const output: ValidationOutput = {
-      proposedRule,
-      verdict: "REJECT",
-      confidence: 0.9,
-      reason: gate.reason,
-      evidence,
-    };
-    return printResult(output, options, { command, startedAtMs });
-  }
-
-  // Strong success -> auto accept
-  if (gate.suggestedState === "active" && gate.successCount !== undefined) {
-    const output: ValidationOutput = {
-      proposedRule,
-      verdict: "ACCEPT",
-      confidence: 0.95,
-      reason: gate.reason,
-      evidence,
-    };
-    return printResult(output, options, { command, startedAtMs });
-  }
-
-  // No evidence -> accept as draft without LLM (avoid unnecessary calls/rejections)
-  if (gate.suggestedState === "draft" && gate.sessionCount === 0) {
+  // Keep novel lessons as candidates when history is absent or uninformative,
+  // consistently with reflection. Failure-only history still needs judgment.
+  if (!hasValidationOutcomeSignal(gate)) {
     const output: ValidationOutput = {
       proposedRule,
       verdict: "ACCEPT_WITH_CAUTION",
       confidence: 0.6,
       reason: gate.reason,
-      evidence: [],
+      suggestedState: "draft",
+      evidence,
     };
     return printResult(output, options, { command, startedAtMs });
   }
@@ -85,20 +65,15 @@ export async function validateCommand(
   // Judge the same bounded evidence that produced the gate decision.
   const formattedEvidence = formatValidationEvidence(hits);
 
-  const llmResult = await runValidator(proposedRule, formattedEvidence, config, deps.io);
-
-  const verdict = llmResult.verdict === "REFINE" ? "ACCEPT_WITH_CAUTION" : llmResult.verdict;
-
-  const confidence =
-    verdict === "ACCEPT_WITH_CAUTION"
-      ? Math.max(0, Math.min(1, (llmResult.confidence || 0.7) * 0.8))
-      : llmResult.confidence || 0.7;
+  const rawResult = await runValidator(proposedRule, formattedEvidence, config, deps.io);
+  const { result: llmResult, suggestedState } = groundValidatorVerdict(rawResult, hits);
 
   const output: ValidationOutput = {
     proposedRule,
-    verdict: verdict === "REJECT" ? "REJECT" : (verdict as ValidationOutput["verdict"]),
-    confidence,
+    verdict: llmResult.verdict as ValidationOutput["verdict"],
+    confidence: llmResult.confidence,
     reason: llmResult.reason,
+    suggestedState,
     refinedRule: llmResult.suggestedRefinement,
     evidence,
   };
@@ -151,6 +126,7 @@ function printResult(
     `Verdict: ${verdictColor(result.verdict)} (confidence ${result.confidence.toFixed(2)})`,
   );
   console.log(`Reason: ${result.reason}`);
+  if (result.verdict !== "REJECT") console.log(`Suggested state: ${result.suggestedState}`);
 
   if (result.refinedRule) {
     console.log(chalk.bold("\nRefined Rule:"));

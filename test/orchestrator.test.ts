@@ -2222,7 +2222,8 @@ describe("orchestrateReflection project-scoped rules (#81)", () => {
       ]);
       const foreignFailures = Array.from({ length: 3 }, (_, i) => ({
         source_path: path.join(env.home, `other-${i}.jsonl`), workspace: other,
-        agent: "stub", line_number: 1, snippet: "failed to refresh the fixtures",
+        agent: "stub", line_number: 1,
+        snippet: "Refreshing every archived fixture corrupted unrelated records and the migration failed with invalid archived references.",
       }));
       const cassPath = await makeCassStub(env.home, { search: JSON.stringify(foreignFailures) });
       const config = createTestConfig({
@@ -2237,9 +2238,29 @@ describe("orchestrateReflection project-scoped rules (#81)", () => {
           { type: "add", bullet: { content: "Refresh every archived fixture before any database migration.",
             category: "workflow", scope: "global" } },
         ] } }, async (io) => {
-          const result = await orchestrateReflection(config, { session, io });
+          const validatorCalls: string[] = [];
+          const validatingIO: LLMIO = {
+            ...io,
+            generateObject: async <T>(request: any) => {
+              if (!request.prompt.includes("<proposed_rule>")) return io.generateObject<T>(request);
+              validatorCalls.push(request.prompt);
+              return { object: {
+                verdict: "REJECT", confidence: 0.95,
+                reason: "Refreshing unrelated archived fixtures broke migrations in the other project.",
+                evidence: {
+                  supporting: [],
+                  contradicting: foreignFailures.map((hit, index) => `[${index + 1}] ${hit.snippet}`),
+                },
+                suggestedRefinement: null,
+              } as T };
+            },
+          };
+          const result = await orchestrateReflection(config, { session, io: validatingIO });
           expect(result.errors).toEqual([]);
           expect(result.deltasGenerated).toBe(1);
+          expect(validatorCalls).toHaveLength(1);
+          expect(validatorCalls[0]).toContain("<proposed_rule>\nRefresh every archived fixture before any database migration.");
+          expect(validatorCalls[0]).toContain(foreignFailures[0].snippet);
         });
       });
       expect(readPlaybook(env.playbookPath).bullets).toMatchObject([
@@ -2264,7 +2285,8 @@ describe("orchestrateReflection project-scoped rules (#81)", () => {
       ]);
       const hits = Array.from({ length: 5 }, (_, index) => ({
         source_path: path.join(env.home, `prior-${index}.jsonl`), workspace: project,
-        line_number: 1, agent: "stub", snippet: "The proposed change fixed the problem.",
+        line_number: 1, agent: "stub",
+        snippet: `Migration ${index + 1}: verified transaction boundaries before retrying database writes, ran the invoice fixture checker before migration, and used the legacy archival command for stale rows. All checks completed successfully.`,
       }));
       const cassPath = await makeCassStub(env.home, { search: JSON.stringify(hits) });
       const config = createTestConfig({
@@ -2280,8 +2302,28 @@ describe("orchestrateReflection project-scoped rules (#81)", () => {
           { type: "add", bullet: { content: projectText, category: "testing", scope: "workspace" } },
           { type: "add", bullet: { content: retiredText, category: "testing" } },
         ] } }, async (io) => {
-          const outcome = await orchestrateReflection(config, { session, io });
+          const validatorRules: string[] = [];
+          const validatingIO: LLMIO = {
+            ...io,
+            generateObject: async <T>(request: any) => {
+              if (!request.prompt.includes("<proposed_rule>")) return io.generateObject<T>(request);
+              const proposedRule = request.prompt.match(/<proposed_rule>\s*([\s\S]*?)\s*<\/proposed_rule>/)?.[1];
+              expect([globalText, projectText, retiredText]).toContain(proposedRule);
+              validatorRules.push(proposedRule);
+              return { object: {
+                verdict: "ACCEPT", confidence: 0.95,
+                reason: "Five independent migrations explicitly followed this instruction and passed their checks.",
+                evidence: {
+                  supporting: hits.map((hit, index) => `[${index + 1}] ${hit.snippet}`),
+                  contradicting: [],
+                },
+                suggestedRefinement: null,
+              } as T };
+            },
+          };
+          const outcome = await orchestrateReflection(config, { session, io: validatingIO });
           expect(outcome.errors).toEqual([]);
+          expect(validatorRules).toEqual([globalText, projectText, retiredText]);
         });
       });
       const global: PlaybookBullet[] = readPlaybook(env.playbookPath).bullets;

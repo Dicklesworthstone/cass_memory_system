@@ -9,7 +9,7 @@ import {
   type PlaybookDelta,
   type ValidationResult,
 } from "./types.js";
-import { extractKeywords, log, now } from "./utils.js";
+import { extractKeywords, now } from "./utils.js";
 import { normalizeWorkspacePath, workspaceMatches } from "./workspace.js";
 
 // --- Verdict Normalization ---
@@ -147,31 +147,15 @@ function assessEvidence(hits: CassHit[], emptyReason = "No historical evidence f
     };
   }
 
-  if (successCount >= 5 && failureCount === 0) {
-    return {
-      passed: true,
-      reason: `Strong success signal (${successCount} sessions). Auto-accepting.`,
-      suggestedState: "active",
-      sessionCount,
-      successCount,
-      failureCount,
-    };
-  }
-
-  if (failureCount >= 3 && successCount === 0) {
-    return {
-      passed: false,
-      reason: `Strong failure signal (${failureCount} sessions). Auto-rejecting.`,
-      suggestedState: "draft",
-      sessionCount,
-      successCount,
-      failureCount,
-    };
-  }
-
+  // Search matches are not evidence that the proposed instruction was followed.
+  // A successful session can support the opposite advice; a failure can be the
+  // very reason a correct prohibition exists. Sentiment counts select whether
+  // there is an outcome to investigate, never whether a rule is true or false.
   return {
     passed: true,
-    reason: "Evidence found but ambiguous. Proceeding to LLM validation.",
+    reason: successCount === 0 && failureCount === 0
+      ? "Historical matches have no outcome signal. Proposing as draft."
+      : `Historical outcomes are ambiguous about the proposed rule (${successCount} successful, ${failureCount} failed sessions). Proceeding to LLM validation.`,
     suggestedState: "draft",
     sessionCount,
     successCount,
@@ -179,18 +163,102 @@ function assessEvidence(hits: CassHit[], emptyReason = "No historical evidence f
   };
 }
 
+/** Neither success nor failure language proves support, but either warrants judgment. */
+export function hasValidationOutcomeSignal(gate: EvidenceGateResult): boolean {
+  return (gate.successCount ?? 0) > 0 || (gate.failureCount ?? 0) > 0;
+}
+
 // --- Format Evidence for LLM ---
 
 export function formatValidationEvidence(hits: CassHit[]): string {
-  return hits
+  return `These are search matches, not proof that the proposed rule was followed.
+Judge whether the actual instruction is supported or contradicted, including its
+negation, conditions, and exceptions. A failed session can support a prohibition;
+a successful session can support the opposite of the proposed rule.
+For each supporting or contradicting evidence entry, cite its evidence number
+followed by the complete Snippet, for example "[1] exact snippet text".
+Copy the Snippet exactly; do not invent citations or paraphrase them.
+
+` + hits
     .map(
-      (h) => `
+      (h, index) => `
+Evidence [${index + 1}]
 Session: ${h.source_path}${h.origin?.kind === "remote" ? ` [${h.origin.host}]` : ""}
 Snippet: "${h.snippet}"
 Relevance: ${h.score}
 `,
     )
     .join("\n---\n");
+}
+
+/** Bind model citations to the evidence actually supplied, before granting trust. */
+export function groundValidatorVerdict(
+  rawResult: ValidatorResult,
+  hits: CassHit[],
+): { result: ValidatorResult; suggestedState: "draft" | "active" } {
+  const result = normalizeValidatorVerdict(rawResult);
+  const normalized = (text: string): string => text.trim().replace(/\s+/g, " ");
+  const bySnippet = new Map<string, CassHit[]>();
+  for (const hit of hits) {
+    const snippet = normalized(hit.snippet);
+    if (!snippet) continue;
+    const matches = bySnippet.get(snippet) ?? [];
+    matches.push(hit);
+    bySnippet.set(snippet, matches);
+  }
+
+  const evidence: ValidatorResult["evidence"] = [];
+  const seen = new Set<string>();
+  const supporting = new Set<string>();
+  const contradicting = new Set<string>();
+  let ungrounded = 0;
+  for (const citation of result.evidence) {
+    const text = normalized(citation.snippet);
+    const numbered = /^\[(\d+)\]\s+([\s\S]+)$/.exec(text);
+    const quote = numbered ? numbered[2] : text;
+    const unquoted = quote.startsWith('"') && quote.endsWith('"') ? quote.slice(1, -1) : quote;
+    const candidates = bySnippet.get(quote) ?? bySnippet.get(unquoted) ?? [];
+    const cited = numbered ? hits[Number(numbered[1]) - 1] : undefined;
+    const matches = numbered ? candidates.filter(hit => hit === cited) : candidates;
+    // Identical snippets in several sessions are ambiguous without an explicit
+    // evidence number. One generic quote cannot become five independent votes.
+    if (matches.length === 0 || (!numbered && new Set(matches.map(cassSessionKey)).size !== 1)) {
+      ungrounded++;
+      continue;
+    }
+    for (const hit of matches) {
+      const session = cassSessionKey(hit);
+      (citation.supports ? supporting : contradicting).add(session);
+      const key = JSON.stringify([session, hit.snippet, citation.supports]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      evidence.push({ sessionPath: hit.source_path, snippet: hit.snippet, supports: citation.supports });
+    }
+  }
+
+  // Keep the original five-independent-session bar, now based on citations
+  // that the validator explicitly judged to support this instruction. A
+  // proposed refinement was not the original search target and stays a draft.
+  const active = result.verdict === "ACCEPT" && supporting.size >= 5 &&
+    contradicting.size === 0 && ungrounded === 0 && !result.suggestedRefinement;
+  const unsupportedAccept = result.verdict === "ACCEPT" &&
+    (supporting.size === 0 || contradicting.size > 0 || ungrounded > 0);
+  const citationNote = ungrounded > 0
+    ? `Ignored ${ungrounded} citation(s) that do not quote the supplied history.`
+    : "";
+  const draftNote = result.valid && !active
+    ? "Retained as a draft until independent evidence supports the exact instruction."
+    : "";
+  return {
+    result: {
+      ...result,
+      ...(unsupportedAccept ? { verdict: "ACCEPT_WITH_CAUTION" as const,
+        confidence: Math.min(result.confidence, 0.6) } : {}),
+      evidence,
+      reason: [result.reason, citationNote, draftNote].filter(Boolean).join(" "),
+    },
+    suggestedState: active ? "active" : "draft",
+  };
 }
 
 // --- Main Validator ---
@@ -242,76 +310,20 @@ export async function validateDelta(
     return { valid: true, decisionLog };
   }
 
-  // 1. Run Gate
+  // 1. Gather independent history. The gate never infers rule support from
+  // session-level success/failure counts.
   const { gate, hits } = await collectValidationEvidence(content, config, runner, delta);
 
-  if (!gate.passed) {
-    log(`Rule rejected by evidence gate: ${gate.reason}`);
-    decisionLog.push({
-      timestamp: now(),
-      phase: "add",
-      action: "rejected",
-      reason: gate.reason,
-      content: content.slice(0, 100),
-      details: {
-        sessionCount: gate.sessionCount,
-        successCount: gate.successCount,
-        failureCount: gate.failureCount,
-      },
-    });
-    return { valid: false, gate, decisionLog };
-  }
-
-  if (gate.suggestedState === "active") {
+  // Novel lessons and uninformative search matches remain usable candidates
+  // without paying an LLM to reject them for lack of corroboration (#54).
+  // Failure-only history is informative too: the model must determine whether
+  // it contradicts the proposed rule or supports a corrective prohibition.
+  if (!hasValidationOutcomeSignal(gate)) {
     decisionLog.push({
       timestamp: now(),
       phase: "add",
       action: "accepted",
-      reason: `Auto-accepted by evidence gate: ${gate.reason}`,
-      content: content.slice(0, 100),
-      details: {
-        sessionCount: gate.sessionCount,
-        successCount: gate.successCount,
-        failureCount: gate.failureCount,
-      },
-    });
-    return {
-      valid: true,
-      gate,
-      result: {
-        valid: true,
-        verdict: "ACCEPT",
-        confidence: 1.0,
-        reason: gate.reason,
-        evidence: [],
-        approved: true,
-        supportingEvidence: [],
-        contradictingEvidence: [],
-      },
-      decisionLog,
-    };
-  }
-
-  // Optimize: If gate suggests "draft" but found no corroborating success
-  // signal (successCount === 0), skip LLM validation and accept as a draft
-  // immediately. The LLM validator judges a rule purely on historical
-  // corroboration, so an uncorroborated novel lesson would be REJECTED rather
-  // than drafted — contradicting the documented "candidates until proven"
-  // design. This covers both "no history" (sessionCount === 0) AND the common
-  // "near-noise hits with no success language" case (sessionCount > 0 &&
-  // successCount === 0); a plain sessionCount === 0 check missed the latter,
-  // since a cass keyword search almost always returns *some* sessions (#54,
-  // finding A). The strong-failure case (failureCount >= 3 && successCount ===
-  // 0) is already rejected upstream by the gate (!gate.passed), so this only
-  // widens the *draft* path — a bullet that DID accumulate successes
-  // (successCount > 0) still flows through to LLM validation as before. This
-  // is provider-independent (it changes validation for all providers).
-  if (gate.suggestedState === "draft" && gate.successCount === 0) {
-    decisionLog.push({
-      timestamp: now(),
-      phase: "add",
-      action: "accepted",
-      reason: `Accepted as draft (novel/uncorroborated, no success signal): ${gate.reason}`,
+      reason: `Accepted as draft (novel/uncorroborated, no outcome signal): ${gate.reason}`,
       content: content.slice(0, 100),
     });
     return {
@@ -325,7 +337,9 @@ export async function validateDelta(
   const formattedEvidence = formatValidationEvidence(hits);
 
   const rawResult = await runValidator(content, formattedEvidence, config, io);
-  const result = normalizeValidatorVerdict(rawResult);
+  const grounded = groundValidatorVerdict(rawResult, hits);
+  const result = grounded.result;
+  gate.suggestedState = grounded.suggestedState;
 
   const finalVerdict = result.verdict as "ACCEPT" | "REJECT" | "ACCEPT_WITH_CAUTION" | "REFINE";
 

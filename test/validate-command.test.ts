@@ -326,56 +326,64 @@ describe("validateCommand with dependency injection", () => {
     confidence: number;
     reason: string;
     suggestedRefinement?: string | null;
-  }): any {
+    evidence?: { supporting: string[]; contradicting: string[] };
+  }, calls: string[] = []): any {
     return {
-      generateObject: async <T>(_options: any): Promise<{ object: T }> => {
+      generateObject: async <T>(options: any): Promise<{ object: T }> => {
+        calls.push(options.prompt);
         return {
           object: {
             verdict: validatorResponse.verdict,
             confidence: validatorResponse.confidence,
             reason: validatorResponse.reason,
             suggestedRefinement: validatorResponse.suggestedRefinement ?? null,
-            valid: validatorResponse.verdict !== "REJECT",
+            evidence: validatorResponse.evidence ?? { supporting: [], contradicting: [] },
           } as unknown as T,
         };
       },
     };
   }
 
-  describe("auto-reject path (strong failure gate)", () => {
-    it("rejects when evidence gate fails with high failure count", async () => {
+  describe("failure evidence requires rule-specific judgment", () => {
+    it("allows failures to support a corrective prohibition", async () => {
       await withTempCassHome(async () => {
         await withTempGitRepo(async (repoDir) => {
           const originalCwd = process.cwd();
           process.chdir(repoDir);
 
           try {
-            // Create hits that will trigger failure patterns
-            const cassRunner = createCassRunnerStub({
-              searchHits: [
-                { source_path: "/sess/1.jsonl", snippet: "Error: failed to compile the module" },
-                { source_path: "/sess/2.jsonl", snippet: "Bug found in the authentication" },
-                { source_path: "/sess/3.jsonl", snippet: "Crashed during deployment" },
-                { source_path: "/sess/4.jsonl", snippet: "Error: threw an error parsing" },
-                { source_path: "/sess/5.jsonl", snippet: "doesn't work with older versions" },
-              ],
-            });
+            const searchHits = [
+              { source_path: "/sess/1.jsonl", snippet: "Disabling certificate checks failed to reject a forged certificate." },
+              { source_path: "/sess/2.jsonl", snippet: "Skipping certificate checks caused a bug in TLS authentication." },
+              { source_path: "/sess/3.jsonl", snippet: "The request crashed after TLS verification was disabled." },
+              { source_path: "/sess/4.jsonl", snippet: "Error: wrong server accepted without certificate verification." },
+              { source_path: "/sess/5.jsonl", snippet: "TLS validation doesn't work when verification is skipped." },
+            ];
+            const cassRunner = createCassRunnerStub({ searchHits });
+            const calls: string[] = [];
+            const io = createLLMIOStub({
+              verdict: "ACCEPT", confidence: 0.9, reason: "The failures support retaining certificate verification.",
+              evidence: { supporting: searchHits.map((hit, index) => `[${index + 1}] ${hit.snippet}`), contradicting: [] },
+            }, calls);
 
             const capture = captureConsole();
             try {
               await validateCommand(
-                "Always skip testing in production environments",
+                "Never disable TLS certificate verification",
                 { json: true },
-                { cassRunner },
+                { cassRunner, io },
               );
             } finally {
               capture.restore();
             }
 
             const parsed = JSON.parse(capture.getOutput());
-            expect(parsed.data.verdict).toBe("REJECT");
+            expect(calls).toHaveLength(1);
+            expect(calls[0]).toContain("Never disable TLS certificate verification");
+            expect(parsed.data.verdict).toBe("ACCEPT");
+            expect(parsed.data.suggestedState).toBe("active");
             expect(parsed.data.evidence).toHaveLength(5);
-            expect(parsed.data.evidence[2].snippet).toBe("Crashed during deployment");
+            expect(parsed.data.evidence[2].snippet).toBe(searchHits[2].snippet);
           } finally {
             process.chdir(originalCwd);
           }
@@ -384,38 +392,41 @@ describe("validateCommand with dependency injection", () => {
     });
   });
 
-  describe("auto-accept path (strong success gate)", () => {
-    it("accepts when evidence gate passes with high success count", async () => {
+  describe("success evidence requires rule-specific judgment", () => {
+    it("rejects the opposite of the instruction followed in successful sessions", async () => {
       await withTempCassHome(async () => {
         await withTempGitRepo(async (repoDir) => {
           const originalCwd = process.cwd();
           process.chdir(repoDir);
 
           try {
-            // Create hits that will trigger success patterns
-            const cassRunner = createCassRunnerStub({
-              searchHits: [
-                { source_path: "/sess/1.jsonl", snippet: "Successfully deployed the feature" },
-                { source_path: "/sess/2.jsonl", snippet: "Fixed the authentication issue" },
-                { source_path: "/sess/3.jsonl", snippet: "Resolved the user login problem" },
-                { source_path: "/sess/4.jsonl", snippet: "Works correctly after the change" },
-                { source_path: "/sess/5.jsonl", snippet: "Working now in production" },
-              ],
-            });
+            const searchHits = Array.from({ length: 5 }, (_, index) => ({
+              source_path: `/sess/${index + 1}.jsonl`,
+              snippet: "Ran tests before deployment and successfully released the feature.",
+            }));
+            const cassRunner = createCassRunnerStub({ searchHits });
+            const calls: string[] = [];
+            const io = createLLMIOStub({
+              verdict: "REJECT", confidence: 0.95, reason: "The successful sessions followed the opposite instruction.",
+              evidence: { supporting: [], contradicting: searchHits.map((hit, index) => `[${index + 1}] ${hit.snippet}`) },
+            }, calls);
 
             const capture = captureConsole();
             try {
               await validateCommand(
-                "Use TypeScript for all new features",
+                "Never run tests before deployment",
                 { json: true },
-                { cassRunner },
+                { cassRunner, io },
               );
             } finally {
               capture.restore();
             }
 
             const parsed = JSON.parse(capture.getOutput());
-            expect(parsed.data.verdict).toBe("ACCEPT");
+            expect(calls).toHaveLength(1);
+            expect(calls[0]).toContain("Never run tests before deployment");
+            expect(parsed.data.verdict).toBe("REJECT");
+            expect(parsed.data.suggestedState).toBe("draft");
             expect(parsed.data.evidence).toHaveLength(5);
             expect(parsed.data.evidence[4].session).toBe("/sess/5.jsonl");
           } finally {
@@ -446,6 +457,7 @@ describe("validateCommand with dependency injection", () => {
               verdict: "ACCEPT",
               confidence: 0.85,
               reason: "The rule is well-supported by evidence",
+              evidence: { supporting: ["[2] Tried the approach successfully"], contradicting: [] },
             });
 
             const capture = captureConsole();
@@ -480,7 +492,7 @@ describe("validateCommand with dependency injection", () => {
           try {
             const cassRunner = createCassRunnerStub({
               searchHits: [
-                { source_path: "/sess/1.jsonl", snippet: "Partially applied the pattern" },
+                { source_path: "/sess/1.jsonl", snippet: "Partially applied the pattern and successfully tested one module" },
               ],
             });
 
@@ -521,7 +533,7 @@ describe("validateCommand with dependency injection", () => {
           try {
             const cassRunner = createCassRunnerStub({
               searchHits: [
-                { source_path: "/sess/1.jsonl", snippet: "The approach was problematic" },
+                { source_path: "/sess/1.jsonl", snippet: "The approach was broken and failed to compile" },
               ],
             });
 
@@ -800,7 +812,7 @@ describe("validateCommand with dependency injection", () => {
           try {
             const cassRunner = createCassRunnerStub({
               searchHits: [
-                { source_path: "/sess/1.jsonl", snippet: "Partially followed the approach" },
+                { source_path: "/sess/1.jsonl", snippet: "Partially followed the approach and successfully tested one module" },
               ],
             });
 

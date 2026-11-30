@@ -3,8 +3,8 @@ import { symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { CassRunner } from "../src/cass.js";
 import { CM_SUBPROCESS_PAYLOAD_BEGIN } from "../src/subprocess-tag.js";
-import type { NewBulletData, PlaybookDelta } from "../src/types.js";
-import { evidenceCountGate, normalizeValidatorVerdict, validateDelta } from "../src/validate.js";
+import type { CassHit, NewBulletData, PlaybookDelta } from "../src/types.js";
+import { evidenceCountGate, groundValidatorVerdict, normalizeValidatorVerdict, validateDelta } from "../src/validate.js";
 import { createTestConfig } from "./helpers/factories.js";
 import { withTempDir } from "./helpers/temp.js";
 
@@ -113,7 +113,7 @@ describe("validate.ts evidence gate", () => {
     });
   });
 
-  it("auto-rejects on failure signals across unique sessions", async () => {
+  it("reports failure signals without treating them as contradiction of the rule", async () => {
     await withTempDir("validate-gate-failure-sessions", async (dir) => {
       const hits = [
         {
@@ -158,12 +158,13 @@ describe("validate.ts evidence gate", () => {
       expect(result.sessionCount).toBe(3);
       expect(result.successCount).toBe(0);
       expect(result.failureCount).toBe(3);
-      expect(result.passed).toBe(false);
-      expect(result.reason).toContain("Strong failure signal");
+      expect(result.passed).toBe(true);
+      expect(result.suggestedState).toBe("draft");
+      expect(result.reason).toContain("Proceeding to LLM validation");
     });
   });
 
-  it("auto-accepts on strong success signals across unique sessions", async () => {
+  it("reports success signals without treating them as support for the rule", async () => {
     await withTempDir("validate-gate-success-sessions", async () => {
       const hits = [
         {
@@ -210,8 +211,8 @@ describe("validate.ts evidence gate", () => {
       expect(result.successCount).toBe(5);
       expect(result.failureCount).toBe(0);
       expect(result.passed).toBe(true);
-      expect(result.suggestedState).toBe("active");
-      expect(result.reason).toContain("Auto-accepting");
+      expect(result.suggestedState).toBe("draft");
+      expect(result.reason).toContain("Proceeding to LLM validation");
     });
   });
 
@@ -237,7 +238,7 @@ describe("validate.ts evidence gate", () => {
       expect(result.failureCount).toBe(0);
       expect(result.passed).toBe(true);
       expect(result.suggestedState).toBe("draft");
-      expect(result.reason).toContain("ambiguous");
+      expect(result.reason).toContain("no outcome signal");
     });
   });
 });
@@ -348,14 +349,14 @@ describe("validateDelta", () => {
   });
 });
 
-// --- Finding A (#54): auto-draft bypass keyed on successCount, not sessionCount ---
+// --- Novel lessons stay drafts when retrieved history has no outcome signal. ---
 //
 // The reflection→validation gate must follow the documented "candidates until
-// proven" design: a novel rule with NO corroborating success signal should be
+// proven" design: a novel rule with NO historical outcome signal should be
 // accepted as a *draft* rather than handed to the historical-corroboration LLM
 // validator (which REJECTS uncorroborated rules). Before the fix the bypass was
 // keyed on `sessionCount === 0`, so the common "near-noise hits" case
-// (sessionCount > 0 && successCount === 0) fell through to the rejecting LLM.
+// with neither success nor failure language fell through to the rejecting LLM.
 describe("validateDelta — auto-draft bypass (Finding A, #54)", () => {
   function createAddDelta(content: string): Extract<PlaybookDelta, { type: "add" }> {
     const bullet: NewBulletData = { content, category: "testing" };
@@ -364,7 +365,10 @@ describe("validateDelta — auto-draft bypass (Finding A, #54)", () => {
 
   // An LLMIO stub that records whether it was called. The bypass must NOT reach
   // the LLM; the non-bypass path must.
-  function createRecordingLLMIO(verdict: "ACCEPT" | "REJECT" | "ACCEPT_WITH_CAUTION" | "REFINE") {
+  function createRecordingLLMIO(
+    verdict: "ACCEPT" | "REJECT" | "ACCEPT_WITH_CAUTION" | "REFINE",
+    evidence: { supporting: string[]; contradicting: string[] } = { supporting: [], contradicting: [] },
+  ) {
     const calls = { called: false, prompt: "" };
     const io: any = {
       generateObject: async <T>(options: any): Promise<{ object: T }> => {
@@ -375,7 +379,7 @@ describe("validateDelta — auto-draft bypass (Finding A, #54)", () => {
             verdict,
             confidence: 0.9,
             reason: `stub ${verdict}`,
-            evidence: { supporting: [], contradicting: [] },
+            evidence,
             suggestedRefinement: null,
           } as unknown as T,
         };
@@ -445,9 +449,9 @@ describe("validateDelta — auto-draft bypass (Finding A, #54)", () => {
     });
   });
 
-  it("bypasses LLM and accepts as draft when sessions exist but successCount === 0 (near-noise hits)", async () => {
+  it("bypasses LLM and accepts as draft when sessions have no outcome signal (near-noise hits)", async () => {
     // Two on-topic-but-non-corroborating hits: no SUCCESS/FAILURE language, and
-    // too few to be a strong-failure signal. sessionCount=2, successCount=0.
+    // no outcomes for the validator to assess. sessionCount=2, successCount=0.
     const hits = [
       {
         source_path: "s1.jsonl",
@@ -487,8 +491,7 @@ describe("validateDelta — auto-draft bypass (Finding A, #54)", () => {
   });
 
   it("does NOT bypass (normal gate → LLM) when successCount > 0", async () => {
-    // One success-language hit but not enough for the strong-success auto-accept
-    // (needs >= 5). sessionCount=2, successCount=1 → ambiguous → must reach LLM.
+    // An observed outcome must be assessed for support of the actual instruction.
     const hits = [
       {
         source_path: "s1.jsonl",
@@ -524,51 +527,138 @@ describe("validateDelta — auto-draft bypass (Finding A, #54)", () => {
     expect(log.some((e) => e.reason?.startsWith("LLM validation:"))).toBe(true);
   });
 
-  it("still rejects on a strong-failure signal (failureCount >= 3 && successCount === 0)", async () => {
-    // The widened draft path must not rescue strong failures: the gate rejects
-    // these upstream (!gate.passed) before the bypass is ever considered.
+  it("lets failure history support a correct prohibition instead of rejecting it by sentiment", async () => {
     const hits = [
       {
         source_path: "s1.jsonl",
         line_number: 1,
-        snippet: "failed to compile",
+        snippet: "Disabling certificate checks failed to reject a forged server certificate.",
         agent: "stub",
         score: 0.0164,
       },
       {
         source_path: "s2.jsonl",
         line_number: 1,
-        snippet: "crashed with error",
+        snippet: "The TLS check was disabled and a bug in certificate validation exposed requests.",
         agent: "stub",
         score: 0.0161,
       },
       {
         source_path: "s3.jsonl",
         line_number: 1,
-        snippet: "doesn't work",
+        snippet: "Skipping TLS certificate verification is broken for untrusted endpoints.",
         agent: "stub",
         score: 0.0159,
       },
     ];
     const runner = createCassRunnerForSearch(JSON.stringify(hits));
-    const { io, calls } = createRecordingLLMIO("ACCEPT");
+    const { io, calls } = createRecordingLLMIO("ACCEPT", {
+      supporting: hits.map((hit, index) => `[${index + 1}] ${hit.snippet}`), contradicting: [],
+    });
     const config = createTestConfig({ validationEnabled: true, cassPath: "cass" });
 
     const result = await validateDelta(
-      createAddDelta("Always use var for everything in TypeScript code"),
+      createAddDelta("Never disable TLS certificate verification"),
       config,
       runner,
       io,
     );
 
-    expect(result.valid).toBe(false);
-    expect(calls.called).toBe(false); // rejected by gate before any LLM call
-    expect(result.gate?.passed).toBe(false);
+    expect(result.valid).toBe(true);
+    expect(calls.called).toBe(true);
+    expect(calls.prompt).toContain("Never disable TLS certificate verification");
+    expect(result.gate?.passed).toBe(true);
     expect(result.gate?.failureCount).toBe(3);
     expect(result.gate?.successCount).toBe(0);
-    const log = result.decisionLog ?? [];
-    expect(
-      log.some((e) => e.action === "rejected" && e.reason.includes("Strong failure signal")),
-    ).toBe(true);
+    expect(result.gate?.suggestedState).toBe("draft");
+    expect(result.result?.supportingEvidence.map(item => item.sessionPath)).toEqual(["s1.jsonl", "s2.jsonl", "s3.jsonl"]);
+    expect(result.decisionLog?.some(entry => entry.reason.startsWith("LLM validation:"))).toBe(true);
+  });
+
+  it("rejects advice that contradicts five successful sessions instead of auto-accepting it", async () => {
+    const hits = Array.from({ length: 5 }, (_, index) => ({
+      source_path: `success-${index}.jsonl`, line_number: 1, agent: "stub",
+      snippet: "Always run tests before deployment; successfully deployed after tests passed.",
+    }));
+    const { io, calls } = createRecordingLLMIO("REJECT", {
+      supporting: [], contradicting: hits.map((hit, index) => `[${index + 1}] ${hit.snippet}`),
+    });
+    const result = await validateDelta(createAddDelta("Never run tests before deployment"),
+      createTestConfig({ validationEnabled: true }), createCassRunnerForSearch(JSON.stringify(hits)), io);
+
+    expect(calls.called).toBe(true);
+    expect(calls.prompt).toContain("Never run tests before deployment");
+    expect(result.gate).toMatchObject({ sessionCount: 5, successCount: 5, suggestedState: "draft" });
+    expect(result.valid).toBe(false);
+    expect(result.result?.contradictingEvidence).toHaveLength(5);
+  });
+
+  it("activates a rule only after the model cites five independent supporting sessions", async () => {
+    const hits = Array.from({ length: 5 }, (_, index) => ({
+      source_path: `success-${index}.jsonl`, line_number: 1, agent: "stub",
+      snippet: "Always run tests before deployment; successfully deployed after tests passed.",
+    }));
+    const { io, calls } = createRecordingLLMIO("ACCEPT", {
+      supporting: hits.map((hit, index) => `[${index + 1}] ${hit.snippet}`), contradicting: [],
+    });
+    const result = await validateDelta(createAddDelta("Always run tests before deployment"),
+      createTestConfig({ validationEnabled: true }), createCassRunnerForSearch(JSON.stringify(hits)), io);
+
+    expect(calls.called).toBe(true);
+    expect(result.valid).toBe(true);
+    expect(result.gate?.suggestedState).toBe("active");
+    expect(result.result?.supportingEvidence.map(item => item.sessionPath)).toEqual(hits.map(hit => hit.source_path));
+    expect(result.result?.confidence).toBe(0.9);
+  });
+});
+
+describe("groundValidatorVerdict", () => {
+  const snippet = "Tests caught the regression before deployment; the release works correctly.";
+  const hits: CassHit[] = Array.from({ length: 5 }, (_, index) => ({
+    source_path: `/sessions/${index}.jsonl`, sessionPath: `/sessions/${index}.jsonl`,
+    timestamp: undefined, line_number: 1, agent: "stub", snippet,
+  }));
+  const verdict = (quotes: string[], supports = true) => ({
+    valid: true, verdict: "ACCEPT" as const, confidence: 0.95, reason: "Rule is supported",
+    evidence: quotes.map(quote => ({ sessionPath: "unknown", snippet: quote, supports })),
+  });
+
+  it("cannot turn one repeated phrase into independent corroboration", () => {
+    const result = groundValidatorVerdict(verdict([snippet]), hits);
+    expect(result.suggestedState).toBe("draft");
+    expect(result.result.verdict).toBe("ACCEPT_WITH_CAUTION");
+    expect(result.result.evidence).toEqual([]);
+  });
+
+  it("counts multiple hits and repeated citations from one session only once", () => {
+    const sameSession = hits.map(hit => ({ ...hit, source_path: "/sessions/only.jsonl" }));
+    const quotes = sameSession.map((hit, index) => `[${index + 1}] ${hit.snippet}`);
+    const result = groundValidatorVerdict(verdict([...quotes, ...quotes]), sameSession);
+    expect(result.suggestedState).toBe("draft");
+    expect(result.result.evidence).toHaveLength(1);
+  });
+
+  it("does not promote fabricated, mismatched, or out-of-range citations", () => {
+    for (const invalid of ["[1] A fabricated successful result", `[6] ${snippet}`, "Tests caught"]) {
+      const quotes = hits.map((hit, index) => `[${index + 1}] ${hit.snippet}`);
+      const result = groundValidatorVerdict(verdict([...quotes, invalid]), hits);
+      expect(result.suggestedState).toBe("draft");
+      expect(result.result.verdict).toBe("ACCEPT_WITH_CAUTION");
+      expect(result.result.evidence).toHaveLength(5);
+      expect(result.result.reason).toContain("Ignored 1 citation");
+    }
+  });
+
+  it("keeps an accepted refinement as draft because the exact new text was not searched", () => {
+    const raw = { ...verdict(hits.map((hit, index) => `[${index + 1}] ${hit.snippet}`)),
+      suggestedRefinement: "Run deployment tests only for production releases" };
+    expect(groundValidatorVerdict(raw, hits).suggestedState).toBe("draft");
+  });
+
+  it("retains zero confidence and normalizes caution consistently", () => {
+    const result = groundValidatorVerdict({ ...verdict([]), verdict: "ACCEPT_WITH_CAUTION", confidence: 0 }, hits);
+    expect(result.result.confidence).toBe(0);
+    expect(result.result.valid).toBe(true);
+    expect(result.suggestedState).toBe("draft");
   });
 });
