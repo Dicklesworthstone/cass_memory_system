@@ -7,7 +7,7 @@ import {
   extractSessionWorkspace,
   findUnprocessedSessions,
   formatSessionRecords,
-  readSessionWorkspace,
+  readSessionMetadata,
 } from "./cass.js";
 import { HOOK_ACTIVE_ENV } from "./commands/hook.js";
 import { getSanitizeConfig, loadConfig } from "./config.js";
@@ -58,6 +58,7 @@ import {
   type ProcessedEntry,
 } from "./types.js";
 import {
+  canonicalAgentName,
   canonicalStoragePath,
   ensureDir,
   expandPath,
@@ -536,9 +537,9 @@ export async function orchestrateReflection(
     // 2. Discovery Phase. Each session gets its own applicable snapshot after
     // its workspace is known; the launch repository is not a batch-wide owner.
     let sessions: string[] = [];
-    // Agent attribution cass reported per session; the diary uses it as the
-    // authoritative provenance instead of re-inferring from the path (#73).
-    const agentHints = new Map<string, string>();
+    // The diary resolves agent identity once; curation keeps that attribution
+    // even when an archived session path has no recognizable agent directory.
+    const sourceAgentsBySession = new Map<string, string>();
     // Everything discovery learned per session (growth signals, workspace).
     const discoveryInfo = new Map<string, DiscoveredSession>();
 
@@ -590,7 +591,6 @@ export async function orchestrateReflection(
           // Keep its first metadata record and process the transcript once.
           if (discoveryInfo.has(sessionPath)) continue;
           sessions.push(sessionPath);
-          if (s.agent) agentHints.set(sessionPath, s.agent);
           discoveryInfo.set(sessionPath, s);
         }
       } catch (err: any) {
@@ -696,7 +696,8 @@ export async function orchestrateReflection(
           content = exported;
         }
         const records = await cassExportRecords(sessionPath, config.cassPath);
-        const fileWorkspace = readSessionWorkspace(sessionPath);
+        const fileMetadata = readSessionMetadata(sessionPath);
+        const fileWorkspace = fileMetadata.workspace;
         const exportedWorkspace = records ? extractSessionWorkspace(records) : undefined;
         const sessionWorkspace = fileWorkspace ?? exportedWorkspace ?? discovered?.workspace;
         // Discovery can be stale. Check again before refreshing an old
@@ -854,12 +855,14 @@ export async function orchestrateReflection(
           continue;
         }
 
+        const indexedAgent = canonicalAgentName(discovered?.agent);
         const diary = await generateDiaryFromContent(sessionPath, sliceNote + content, sessionConfig, {
-          agent: agentHints.get(sessionPath),
+          agent: indexedAgent && indexedAgent !== "unknown" ? indexedAgent : fileMetadata.agent,
           ...(context.workspace ? { workspace: context.workspace } : {}),
           persist: !options.dryRun,
         });
 
+        sourceAgentsBySession.set(sessionPath, diary.agent);
         const reflectResult = await reflectOnSession(diary, context.snapshot, sessionConfig, options.io);
         proposedDeltas = reflectResult.deltas;
         if (reflectResult.failure !== undefined) {
@@ -1249,6 +1252,7 @@ export async function orchestrateReflection(
         recordResult(globalPlaybook, curatePlaybook(globalPlaybook, globalDeltas, config, freshMerged, {
           semanticIndex,
           feedbackAttribution,
+          sourceAgentsBySession,
           useValidatedState: true,
         }));
       }
@@ -1257,6 +1261,7 @@ export async function orchestrateReflection(
         recordResult(repoPlaybook, curatePlaybook(repoPlaybook, repoDeltas, config, freshMerged, {
           semanticIndex,
           feedbackAttribution,
+          sourceAgentsBySession,
           useValidatedState: true,
           allowImplicitWorkspace: true,
         }));

@@ -1398,8 +1398,8 @@ export function addBullet(
   data: PartialBulletData,
   sourceSession: string,
   defaultDecayHalfLifeDays: number = 90,
+  sourceAgent: string = extractAgentFromPath(sourceSession),
 ): PlaybookBullet {
-  const agent = extractAgentFromPath(sourceSession);
   const requestedId =
     typeof data.id === "string" && data.id.trim() !== "" ? data.id.trim() : undefined;
   if (requestedId && playbook.bullets.some((b) => b.id === requestedId)) {
@@ -1424,7 +1424,7 @@ export function addBullet(
     createdAt: now(),
     updatedAt: now(),
     sourceSessions: [sourceSession],
-    sourceAgents: [agent],
+    sourceAgents: [sourceAgent],
     helpfulCount: 0,
     harmfulCount: 0,
     feedbackEvents: [],

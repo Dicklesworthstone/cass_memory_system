@@ -2535,6 +2535,41 @@ else process.exit(1);
 }
 
 describe("orchestrateReflection session workspace ownership", () => {
+  test("carries recorded and indexed agent identity through diaries, new rules and reinforcement", async () => {
+    await withWorkspaceReflection(async f => {
+      const explicit = f.session("archived-rollout", f.beta, "Validated the release binaries and the migration suite.");
+      const indexed = f.session("indexed-archive", f.beta, "Independently verified both release requirements.");
+      for (const file of [explicit, indexed]) {
+        const envelope = JSON.stringify({ type: "session_meta", payload: { agent: "codex_cli", cwd: f.beta } });
+        writeFileSync(file, envelope + "\n" + readFileSync(file, "utf8"));
+      }
+      const globalRule = "Compare checksums for every binary before publishing release artifacts.";
+      const repoRule = "Invoke the beta migration harness to test production upgrades.";
+      const reflector: LlmShimConfig["reflector"] = { deltas: [
+        { type: "add", bullet: { content: globalRule, category: "release", scope: "global" } },
+        { type: "add", bullet: { content: repoRule, category: "testing", scope: "workspace" } },
+      ] };
+      expect((await f.run(reflector, { session: explicit })).errors).toEqual([]);
+      for (const [file, content] of [[f.env.playbookPath, globalRule], [f.betaPath, repoRule]] as const) {
+        expect(readPlaybook(file).bullets.find((b: PlaybookBullet) => b.content === content)).toMatchObject({
+          sourceSessions: [explicit], sourceAgents: ["codex"],
+        });
+      }
+      // cass's parser reports claude_code for this file; discovery attribution
+      // takes precedence over local heuristics and conflicting metadata.
+      f.discover([{ path: indexed }]);
+      expect((await f.run(reflector)).errors).toEqual([]);
+      for (const [file, content] of [[f.env.playbookPath, globalRule], [f.betaPath, repoRule]] as const) {
+        expect(readPlaybook(file).bullets.find((b: PlaybookBullet) => b.content === content)).toMatchObject({
+          sourceSessions: [explicit, indexed], sourceAgents: ["codex", "claude"], helpfulCount: 1,
+        });
+      }
+      const diaries = readdirSync(f.env.diaryDir).filter(name => name.endsWith(".json")).map(name =>
+        JSON.parse(readFileSync(path.join(f.env.diaryDir, name), "utf8")));
+      expect(diaries.map(d => [d.sessionPath, d.agent]).sort()).toEqual([[explicit, "codex"], [indexed, "claude"]].sort());
+    });
+  });
+
   for (const status of ["processed", "failed"] as const) {
     test.skipIf(process.platform === "win32")(`canonical-first discovery honors a ${status} historical alias record`, async () => {
       await withWorkspaceReflection(async f => {

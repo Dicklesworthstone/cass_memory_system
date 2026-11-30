@@ -822,6 +822,8 @@ export function curatePlaybook(
     /** Only reflection batches whose additions passed the system validator set this. */
     useValidatedState?: boolean;
     feedbackAttribution?: FeedbackAttribution;
+    /** Agent identity from each source diary, independent of the model's proposed rule. */
+    sourceAgentsBySession?: ReadonlyMap<string, string>;
   } = {},
 ): CurationResult {
   // Use context playbook (merged) for dedup checks if available, otherwise target
@@ -950,7 +952,7 @@ export function curatePlaybook(
     const addedProvenance = sourceSession !== undefined && !sourceAlreadyKnown;
     if (addedProvenance) {
       bullet.sourceSessions.push(sourceSession);
-      const agent = extractAgentFromPath(sourceSession);
+      const agent = options.sourceAgentsBySession?.get(sourceSession) ?? extractAgentFromPath(sourceSession);
       if (!bullet.sourceAgents.includes(agent)) bullet.sourceAgents.push(agent);
     }
 
@@ -1170,6 +1172,7 @@ export function curatePlaybook(
           },
           delta.sourceSession,
           config.scoring.decayHalfLifeDays,
+          options.sourceAgentsBySession?.get(delta.sourceSession),
         );
         if (options.useValidatedState && delta.bullet.state === "active") {
           newBullet.state = "active";
