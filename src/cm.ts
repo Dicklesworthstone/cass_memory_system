@@ -927,8 +927,8 @@ export function createProgram(argv: string[] = process.argv): Command {
     .command("outcome")
     .description("Record implicit feedback from a session outcome for shown rules")
     .argument("<status>", "Outcome status: success|failure|mixed|partial")
-    .argument("<rules>", "Comma-separated rule ids that were shown")
-    .option("--session <path>", "Session path for provenance")
+    .argument("[rules]", "Comma-separated rule IDs used (omit to use the session's logged briefing)")
+    .option("--session <path>", "Session identifier for provenance and briefing lookup")
     .option("--workspace <path>", "Workspace used to retrieve the rules (defaults to cwd)")
     .option("--duration <seconds>", "Task duration in seconds", toInt)
     .option("--errors <count>", "Number of errors encountered", toInt)
@@ -941,10 +941,11 @@ export function createProgram(argv: string[] = process.argv): Command {
         "outcome success b-abc123,b-def456 --session /path/to/session.jsonl --duration 600 --json",
         'outcome failure b-abc123 --errors 3 --text "kept timing out" --json',
         "outcome mixed b-abc123,b-def456 --json",
+        "outcome success --session my-session --json",
       ]),
     )
     .action(
-      async (status: string, rules: string, opts: any) =>
+      async (status: string, rules: string | undefined, opts: any) =>
         await outcomeCommand({ ...opts, status, rules }),
     );
 

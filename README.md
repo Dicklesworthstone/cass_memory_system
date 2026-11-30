@@ -360,6 +360,10 @@ cm outcome failure b-x7k9p1 --summary "Rule led to wrong approach"
 # Apply recorded outcomes to playbook
 cm outcome-apply
 
+# Grade the rules shown in this session's logged briefing
+cm context "Test database migrations" --session migration-check --log-context
+cm outcome success --session migration-check
+
 # Use the same workspace that supplied the rules
 cm outcome success b-8f3a2c --workspace ~/code/api --summary "Fixed auth bug"
 cm outcome-apply --workspace ~/code/api
@@ -371,6 +375,12 @@ record retains its workspace, event ID, and the playbook owning each rule, so
 replaying the log from another directory cannot redirect feedback. Replaying an
 event applies it at most once per rule. An ID that was unknown when recorded does
 not later credit an unrelated rule created with that ID.
+
+Omitting the rule list requires `--session`. The CLI uses the latest logged
+briefing for that session and checkout. These inferred citations use the
+automatic grading policy, including its guard against assigning a failure to
+a large set of displayed rules. An empty or missing briefing produces a
+no-effect result.
 
 Recovered legacy files may contain distinct rules sharing an ID. `mark` and
 outcome application reject feedback for an ambiguous ID within its owning
@@ -1924,9 +1934,7 @@ forward that option, or use `"model": "default"` to manage selection themselves.
 | `minRelativeRelevance` | `0.2` | Drop rules whose relevance is below this fraction of the best match for the same task; `0` disables |
 | `feedbackWeight` | `0.1` | How far helpful/harmful marks can move a rule's rank: a bounded multiplier in `[1 - w, 1 + w]`, damped while a rule has few marks. Relevance decides what is retrieved; feedback only reorders it. `0` ignores feedback for ranking |
 | `maxHistoryInContext` | `10` | Max history snippets to return |
-| `sessionLookbackDays` | `7` | Days of sessions `cm reflect` discovers |
-| `relatedSessionsDays` | `30` | Days of history searched for cross-agent diary enrichment |
-| `maxRelatedSessions` | `5` | Maximum distinct related sessions per enriched diary. Zero skips the search. Remote citations carry their host. |
+| `sessionLookbackDays` | `7` | Days of sessions `cm reflect` discovers and diaries enrich from |
 | `historyLookbackDays` | `90` | Days of cass history `cm context` searches for history snippets (`--days` overrides) |
 | `minRelevanceScore` | `0.1` | Min relevance to include a bullet |
 | `cassHistoryTimeoutSeconds` | `20` | Budget for the `cass search` behind `cm context` history snippets; raise it on large archives (env: `CM_CASS_HISTORY_TIMEOUT_SECONDS`) |

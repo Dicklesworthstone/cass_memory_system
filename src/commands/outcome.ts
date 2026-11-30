@@ -7,7 +7,8 @@ import {
   type OutcomeInput,
   type OutcomeRecord,
   type OutcomeStatus,
-  recordOutcome,
+  prepareOutcome,
+  persistOutcomeRecord,
   type Sentiment,
   scoreImplicitFeedback,
 } from "../outcome.js";
@@ -66,7 +67,7 @@ export async function outcomeCommand(flags: {
     return;
   }
 
-  const rulesCheck = validateNonEmptyString(flags.rules, "rules", { trim: true });
+  const rulesCheck = validateNonEmptyString(flags.rules, "rules", { trim: true, allowUndefined: true });
   if (!rulesCheck.ok) {
     reportError(rulesCheck.message, {
       code: ErrorCode.MISSING_REQUIRED,
@@ -176,12 +177,11 @@ export async function outcomeCommand(flags: {
       : detectSentiment(textCheck.value);
 
   // 1. Construct OutcomeInput
-  const ruleIds = rulesCheck.value
-    .split(",")
+  const ruleIds = rulesCheck.value?.split(",")
     .map((r) => r.trim())
     .filter(Boolean);
-  if (ruleIds.length === 0) {
-    reportError("At least one rule id is required.", {
+  if (ruleIds?.length === 0 || (!ruleIds && !sessionCheck.value)) {
+    reportError("Provide rules or a --session with a logged briefing.", {
       code: ErrorCode.MISSING_REQUIRED,
       details: { field: "rules", received: rulesCheck.value },
       hint: `Example: ${cli} outcome success b-abc123,b-def456 --json`,
@@ -204,31 +204,42 @@ export async function outcomeCommand(flags: {
     workspace,
   };
 
-  // 2. Preview Score (User Feedback)
-  const scored = scoreImplicitFeedback(input);
-  if (!scored) {
+  const config = await loadConfig({}, { cwd: workspace });
+  let prepared: OutcomeRecord;
+  try {
+    prepared = await prepareOutcome(input, config);
+  } catch (err) {
+    reportError(err instanceof Error ? err : String(err), {
+      code: ErrorCode.VALIDATION_FAILED, json: flags.json, command, startedAtMs,
+    });
+    return;
+  }
+  // Grade the frozen briefing so shown-only rules receive the stricter automatic attribution policy.
+  const scored = scoreImplicitFeedback(prepared);
+  if (!scored || !prepared.rulesUsed?.length) {
+    const reason = prepared.rulesUsed?.length
+      ? "No implicit signal strong enough to record feedback"
+      : "No rules in a logged briefing for this session and workspace";
     if (flags.json) {
       printJsonResult(
         command,
-        { feedbackRecorded: false, rulesProvided: ruleIds },
+        { feedbackRecorded: false, rulesProvided: prepared.rulesUsed ?? [] },
         {
           effect: false,
-          reason: "No implicit signal strong enough to record feedback",
+          reason,
           startedAtMs,
         },
       );
       return;
     }
-    console.error(chalk.yellow("No implicit signal strong enough to record feedback."));
+    console.error(chalk.yellow(reason));
     return;
   }
 
-  const config = await loadConfig({}, { cwd: workspace });
-
   // 3. Record (Log)
-  let recordedOutcome: Awaited<ReturnType<typeof recordOutcome>>;
+  let recordedOutcome: OutcomeRecord;
   try {
-    recordedOutcome = await recordOutcome(input, config);
+    recordedOutcome = await persistOutcomeRecord(prepared, config);
   } catch (err) {
     reportError(err instanceof Error ? err : String(err), {
       code: ErrorCode.FILE_WRITE_FAILED,

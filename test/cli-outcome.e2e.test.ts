@@ -361,6 +361,44 @@ describe("E2E: outcome workspace ownership", () => {
     });
   });
 
+  it("the CLI grades a session's logged briefing without a manual list of rule IDs", async () => {
+    await withOutcomeWorkspaces(async ({ launch, requested, launchPlaybook, requestedPlaybook }) => {
+      const sessionArgs = ["--workspace", requested, "--session", "logged-cli-session"];
+      const briefing = runOutcomeCli(launch, "context", "Run beta migration checks", "--no-history",
+        "--log-context", ...sessionArgs);
+      expect(briefing.result.exitCode).toBe(0);
+      const { result, payload } = runOutcomeCli(launch, "outcome", "success", ...sessionArgs);
+      expect(result.exitCode).toBe(0);
+      expect(payload.data).toMatchObject({ applied: 1, type: "helpful", missing: [] });
+      const record = JSON.parse(await readFile(path.join(requested, ".cass", "outcomes.jsonl"), "utf8"));
+      expect(record).toMatchObject({ autoGraded: true, rulesUsed: [SHARED_OUTCOME_RULE],
+        ruleTargets: [{ ruleId: SHARED_OUTCOME_RULE, playbookPath: requestedPlaybook }] });
+      expect(await feedbackCount(requestedPlaybook)).toBe(1);
+      expect(await feedbackCount(launchPlaybook)).toBe(0);
+      const replay = runOutcomeCli(launch, "outcome-apply", ...sessionArgs);
+      expect(replay.payload.data.applied).toBe(0);
+    });
+  });
+
+  it("session-only CLI grading abstains for absent briefings and broad inferred harm", async () => {
+    await withOutcomeWorkspaces(async ({ launch, requested, requestedPlaybook }) => {
+      const grade = (session: string) => runOutcomeCli(launch, "outcome", "failure",
+        "--session", session, "--workspace", requested);
+      const absent = grade("unseen-session");
+      expect(absent.result.exitCode).toBe(0);
+      expect(absent.payload).toMatchObject({ effect: false, data: { feedbackRecorded: false, rulesProvided: [] } });
+      const ruleIds = [SHARED_OUTCOME_RULE, ...Array.from({ length: 9 }, (_, i) => `b-other-${i}`)];
+      await writeFile(path.join(requested, ".cass", "context-log.jsonl"), JSON.stringify({
+        session: "broad-briefing", timestamp: new Date().toISOString(), workspace: requested, ruleIds,
+      }) + "\n");
+      const broad = grade("broad-briefing");
+      expect(broad.result.exitCode).toBe(0);
+      expect(broad.payload).toMatchObject({ effect: false, data: { feedbackRecorded: false, rulesProvided: ruleIds } });
+      expect((await loadPlaybook(requestedPlaybook)).bullets[0].feedbackEvents).toHaveLength(0);
+      expect(await Bun.file(path.join(requested, ".cass", "outcomes.jsonl")).exists()).toBe(false);
+    });
+  });
+
   it("legacy outcome logs use the requested workspace as their ownership fallback", async () => {
     await withOutcomeWorkspaces(async ({ launch, requested, launchPlaybook, requestedPlaybook, globalPlaybook }) => {
       const logPath = path.join(requested, ".cass", "outcomes.jsonl");
