@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { type LLMIO, REFLECTOR_PLAYBOOK_CHARS, resolveEffectiveLLMConfig, runReflector, usesJsonModeFallback } from "./llm.js";
 import { extractRuleIdsFromTranscript } from "./outcome.js";
+import { getActiveBullets, isAntiPattern } from "./playbook.js";
 import {
   BulletKindEnum,
   BulletScopeEnum,
@@ -15,19 +16,22 @@ import {
   type PlaybookDelta,
 } from "./types.js";
 import { extractKeywords, hashContent, log, now, scoreLexicalRelevance } from "./utils.js";
-import { ruleScopeKey } from "./workspace.js";
+import { ruleInterpretationKey, ruleScopeKey } from "./workspace.js";
 
 // --- Helper: Summarize Playbook for Prompt ---
 
 export function formatBulletsForPrompt(bullets: PlaybookBullet[], diary?: DiaryEntry): string {
   if (bullets.length === 0) return "(Playbook is empty)";
+  const active = getActiveBullets({ bullets });
+  if (active.length === 0) return "(Playbook contains no current rules)";
 
-  const rows = bullets.map((bullet, index) => {
+  const rows = active.map((bullet, index) => {
     const icon = bullet.maturity === "proven" ? "★" : bullet.maturity === "established" ? "●" : "○";
     const selector = bullet.scope === "workspace" ? bullet.workspace : bullet.scopeKey;
     const scope = `${bullet.scope}${selector ? `:${selector}` : ""}`;
     const header = `### ${bullet.category || "uncategorized"}\n`;
-    const line = `- [${bullet.id}] ${icon} ${bullet.content} (${bullet.helpfulCount}+ / ${bullet.harmfulCount}-; scope=${scope})\n`;
+    const role = isAntiPattern(bullet) ? "Pitfall to avoid: " : "";
+    const line = `- [${bullet.id}] ${icon} ${role}${bullet.content} (${bullet.helpfulCount}+ / ${bullet.harmfulCount}-; scope=${scope})\n`;
     return { bullet, index, header, line };
   });
   const headers = new Set(rows.map(row => row.header));
@@ -158,7 +162,7 @@ export function hashDelta(delta: PlaybookDelta): string {
     // Applicability is part of identity: identical advice learned for two
     // projects must survive until each project receives its own rule.
     const scope = ruleScopeKey(delta.bullet) ?? JSON.stringify(["workspace", "unresolved", delta.sourceSession]);
-    const interpretation = JSON.stringify([delta.bullet.type ?? "rule", Boolean(delta.bullet.isNegative)]);
+    const interpretation = ruleInterpretationKey(delta.bullet);
     return `add:${scope}:${interpretation}:${hashContent(delta.bullet.content)}`;
   }
   if (delta.type === "replace") {

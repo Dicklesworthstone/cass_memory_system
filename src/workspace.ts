@@ -23,11 +23,22 @@ import type { PlaybookBullet } from "./types.js";
 import { expandPath } from "./utils.js";
 
 export type RuleScope = Partial<Pick<PlaybookBullet, "scope" | "scopeKey" | "workspace">>;
-type RuleInterpretation = Partial<Pick<PlaybookBullet, "type" | "isNegative">>;
+type RuleInterpretation = Partial<Pick<PlaybookBullet, "type" | "kind" | "isNegative">>;
 
-/** The same words can be an instruction or a recorded anti-pattern. */
+/** Keep independently meaningful type and polarity markers in learned-rule identity. */
+export function ruleInterpretationKey(rule: RuleInterpretation): string {
+  if (rule.type === "anti-pattern") return rule.isNegative ? "negative-anti-pattern" : "anti-pattern";
+  if (rule.isNegative) return "negative-rule";
+  return rule.kind === "anti_pattern" ? "kind-only-anti-pattern" : "rule";
+}
+
+/** All three markers occur independently in saved and imported playbooks. */
+export function isAntiPattern(rule: RuleInterpretation): boolean {
+  return ruleInterpretationKey(rule) !== "rule";
+}
+
 export function sameRuleInterpretation(a: RuleInterpretation, b: RuleInterpretation): boolean {
-  return (a.type ?? "rule") === (b.type ?? "rule") && Boolean(a.isNegative) === Boolean(b.isNegative);
+  return ruleInterpretationKey(a) === ruleInterpretationKey(b);
 }
 
 /**

@@ -73,7 +73,7 @@ import {
   warn,
 } from "./utils.js";
 import { validateDelta } from "./validate.js";
-import { normalizeWorkspacePath, resolveProjectRoot, sameRuleScope, workspaceMatches } from "./workspace.js";
+import { normalizeWorkspacePath, resolveProjectRoot, sameRuleInterpretation, sameRuleScope, workspaceMatches } from "./workspace.js";
 
 /** Hook-mode wait for the reflection lock: up to 30 minutes, polled every second. */
 export const HOOK_REFLECTION_LOCK_WAIT = { retries: 1800, delay: 1000 };
@@ -1339,7 +1339,7 @@ export async function orchestrateReflection(
           // has not been saved yet. Cross-layer replacements stay global so
           // the global-before-repo write order always persists them first.
           (target !== globalPlaybook || owner(bullet.id) === globalPlaybook) &&
-          bullet.type === first.type && bullet.isNegative === first.isNegative &&
+          sameRuleInterpretation(bullet, first) &&
           sameRuleScope(firstScope, effectiveScope(bullet), {
             allowImplicitWorkspace: allowImplicitWorkspace && owner(bullet.id) === target,
           });

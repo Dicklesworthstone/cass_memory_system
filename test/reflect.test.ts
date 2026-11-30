@@ -543,7 +543,8 @@ describe("deduplicateDeltas", () => {
     expect(deduplicateDeltas([
       { ...positive, bullet: { ...positive.bullet, type: "anti-pattern", isNegative: true } },
       { ...positive, bullet: { ...positive.bullet, type: "rule", isNegative: true } },
-    ], [positive])).toHaveLength(2);
+      { ...positive, bullet: { ...positive.bullet, kind: "anti_pattern" } },
+    ], [positive])).toHaveLength(3);
   });
 });
 
@@ -682,6 +683,25 @@ describe("reflect command helpers (unit)", () => {
 describe("reflect module helpers (unit)", () => {
   test("formatBulletsForPrompt handles empty playbook", () => {
     expect(formatBulletsForPrompt([])).toBe("(Playbook is empty)");
+  });
+
+  test("retired instructions never take prompt space from current guidance", () => {
+    const retired = [
+      createTestBullet({ deprecated: true, content: "OBSOLETE ".repeat(4000) }),
+      createTestBullet({ state: "retired", content: "Removed instruction" }),
+      createTestBullet({ maturity: "deprecated", content: "Blocked instruction" }),
+    ];
+    const live = createTestBullet({ content: "Verify the artifact digest" });
+    expect(formatBulletsForPrompt([...retired, live])).toBe(formatBulletsForPrompt([live]));
+    expect(formatBulletsForPrompt(retired)).toBe("(Playbook contains no current rules)");
+  });
+
+  test("labels each supported anti-pattern representation as a pitfall", () => {
+    for (const marker of [{ type: "anti-pattern" as const }, { kind: "anti_pattern" as const }, { isNegative: true }]) {
+      const bullet = createTestBullet({ ...marker, content: "Publishing before review" });
+      expect(formatBulletsForPrompt([bullet])).toContain("Pitfall to avoid: Publishing before review");
+    }
+    expect(formatBulletsForPrompt([createTestBullet()])).not.toContain("Pitfall to avoid:");
   });
 
   test("shows applicability alongside otherwise identical prompt rules", () => {

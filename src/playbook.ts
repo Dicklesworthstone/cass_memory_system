@@ -17,7 +17,7 @@ import {
   readBoundedFile,
 } from "./input-limits.js";
 import { withLock } from "./lock.js";
-import { normalizeWorkspacePath, resolveProjectRoot } from "./workspace.js";
+import { isAntiPattern, normalizeWorkspacePath, resolveProjectRoot } from "./workspace.js";
 import { formatMaturityIcon, iconPrefix } from "./output.js";
 import { calculateMaturityState, getEffectiveScore, isStale, updateFeedbackMaturity } from "./scoring.js";
 import {
@@ -1692,7 +1692,7 @@ export function scrubFeedbackFromSessions(
   return result;
 }
 
-export function getActiveBullets(playbook: Playbook): PlaybookBullet[] {
+export function getActiveBullets(playbook: Pick<Playbook, "bullets">): PlaybookBullet[] {
   return playbook.bullets.filter(
     (b) => b.state !== "retired" && b.maturity !== "deprecated" && !b.deprecated,
   );
@@ -1703,10 +1703,7 @@ export function getBulletsByCategory(playbook: Playbook, category: string): Play
   return active.filter((b) => b.category.toLowerCase() === category.toLowerCase());
 }
 
-/** All three markers occur independently in saved and imported playbooks. */
-export function isAntiPattern(bullet: PlaybookBullet): boolean {
-  return bullet.type === "anti-pattern" || bullet.kind === "anti_pattern" || bullet.isNegative;
-}
+export { isAntiPattern };
 
 export function groupRulesAndPitfalls<T extends PlaybookBullet>(bullets: T[]): { rules: T[]; antiPatterns: T[] } {
   const rules: T[] = [];

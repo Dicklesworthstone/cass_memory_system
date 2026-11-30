@@ -158,6 +158,14 @@ describe("issue #95 regression cases", () => {
     });
   }
 
+  it("rejects merging instructions with pitfalls encoded only by kind", () => {
+    const positive = bullet("Cache tokens in the deployment worker.");
+    const pitfall: PlaybookBullet = { ...positive, id: "legacy", kind: "anti_pattern" };
+    expect(validateMergeSources([positive, pitfall], positive.content))
+      .toBe("A merge cannot combine rules and anti-patterns");
+    expect(validateMergeSources([pitfall, { ...pitfall, id: "copy" }], pitfall.content)).toBeNull();
+  });
+
   it("still keeps opposing contextual objects apart in deduplication and merges", () => {
     // Both rules have a negative clause, so only the clause-level guard can
     // tell them apart; the pronoun clause has too few topic words to compare.
