@@ -1,5 +1,5 @@
 import chalk from "chalk";
-import { scanSessionsForViolations } from "../audit.js";
+import { auditSessions } from "../audit.js";
 import { type CassRunner, cassTimeline } from "../cass.js";
 import { loadConfig } from "../config.js";
 import { getAvailableProviders, type LLMIO } from "../llm.js";
@@ -96,30 +96,12 @@ export async function auditCommand(
       ? await cassTimeline(days, config.cassPath, cassRunner)
       : await cassTimeline(days, config.cassPath);
 
-    // Safety check: timeline might be empty or malformed
-    if (!timeline || !timeline.groups) {
-      if (flags.json) {
-        printJsonResult(
-          command,
-          {
-            violations: [],
-            stats: {
-              sessionsScanned: 0,
-              rulesChecked: 0,
-              violationsFound: 0,
-              bySeverity: { high: 0, medium: 0, low: 0 },
-            },
-            scannedAt: new Date().toISOString(),
-          },
-          { startedAtMs },
-        );
-      } else {
-        console.log(chalk.yellow("No session history found."));
-      }
-      return;
+    if (timeline.error !== undefined) {
+      throw new Error(timeline.timedOut ? "Session discovery timed out." : "Could not read the session timeline.");
     }
-
-    const sessions = timeline.groups.flatMap((g: any) => g.sessions.map((s: any) => s.path));
+    const sessions = [...new Set(timeline.groups.flatMap((group) =>
+      group.sessions.map((session) => session.path).filter((p) => typeof p === "string" && p.trim()),
+    ))];
 
     if (sessions.length === 0) {
       if (flags.json) {
@@ -128,7 +110,9 @@ export async function auditCommand(
           {
             violations: [],
             stats: {
+              sessionsDiscovered: 0,
               sessionsScanned: 0,
+              sessionsFailed: 0,
               rulesChecked: 0,
               violationsFound: 0,
               bySeverity: { high: 0, medium: 0, low: 0 },
@@ -144,7 +128,7 @@ export async function auditCommand(
     }
 
     // Scan
-    const violations = await scanSessionsForViolations(
+    const { violations, failures, sessionsScanned } = await auditSessions(
       sessions,
       playbook,
       config,
@@ -154,8 +138,10 @@ export async function auditCommand(
 
     // Stats
     const stats = {
-      sessionsScanned: sessions.length,
-      rulesChecked: getActiveBullets(playbook).length,
+      sessionsDiscovered: sessions.length,
+      sessionsScanned,
+      sessionsFailed: failures.length,
+      rulesChecked: sessionsScanned ? getActiveBullets(playbook).length : 0,
       violationsFound: violations.length,
       bySeverity: {
         high: violations.filter((v) => v.severity === "high").length,
@@ -170,6 +156,17 @@ export async function auditCommand(
       scannedAt: new Date().toISOString(),
     };
 
+    if (failures.length) {
+      const message = `Audit incomplete: scanned ${sessionsScanned} of ${sessions.length} sessions.`;
+      if (!flags.json) {
+        for (const failure of failures) console.error(`  ${failure.stage} failed: ${failure.sessionPath}`);
+      }
+      reportError(message, {
+        code: ErrorCode.AUDIT_FAILED, json: flags.json, command, startedAtMs,
+        details: { ...result, failures },
+      });
+      if (flags.json) return;
+    }
     if (flags.json) {
       printJsonResult(command, result, { startedAtMs });
     } else {

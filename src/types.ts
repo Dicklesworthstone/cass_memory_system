@@ -1232,6 +1232,8 @@ export type AuditViolation = z.infer<typeof AuditViolationSchema>;
 export const AuditResultSchema = z.object({
   violations: z.array(AuditViolationSchema),
   stats: z.object({
+    sessionsDiscovered: z.number().optional(),
+    sessionsFailed: z.number().optional(),
     sessionsScanned: z.number(),
     rulesChecked: z.number(),
     violationsFound: z.number(),

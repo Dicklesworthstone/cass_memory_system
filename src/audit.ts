@@ -12,7 +12,19 @@ export async function scanSessionsForViolations(
   io?: LLMIO,
   cassRunner?: CassRunner,
 ): Promise<AuditViolation[]> {
+  return (await auditSessions(sessions, playbook, config, io, cassRunner)).violations;
+}
+
+export async function auditSessions(
+  sessions: string[],
+  playbook: Playbook,
+  config: Config,
+  io?: LLMIO,
+  cassRunner?: CassRunner,
+) {
   const violations: AuditViolation[] = [];
+  const failures: Array<{ sessionPath: string; stage: "export" | "evaluation" }> = [];
+  let sessionsScanned = 0;
   // Use getActiveBullets for consistent filtering (includes maturity !== "deprecated")
   const activeBullets = getActiveBullets(playbook);
 
@@ -52,14 +64,16 @@ export async function scanSessionsForViolations(
   for (let i = 0; i < sessions.length; i += CONCURRENCY) {
     const chunk = sessions.slice(i, i + CONCURRENCY);
 
-    await Promise.all(
+    const results = await Promise.all(
       chunk.map(async (sessionPath) => {
+        let stage: "export" | "evaluation" = "export";
         try {
           // Pass config to ensure sanitization overrides are respected
           const content = cassRunner
             ? await cassExport(sessionPath, "text", config.cassPath, config, cassRunner)
             : await cassExport(sessionPath, "text", config.cassPath, config);
-          if (!content) return;
+          if (!content?.trim()) return { sessionPath, stage } as const;
+          stage = "evaluation";
 
           // Truncate session content to ensure rules fit
           // Reserve 10k chars for rules + overhead if possible
@@ -74,11 +88,12 @@ export async function scanSessionsForViolations(
           // Use fallback for resilience
           const result = await llmWithFallback(AuditOutputSchema, prompt, config, io);
 
+          const findings: AuditViolation[] = [];
           for (const res of result.results) {
             if (res.status === "violated") {
               const bullet = activeBullets.find((b) => b.id === res.ruleId);
               if (bullet) {
-                violations.push({
+                findings.push({
                   bulletId: bullet.id,
                   bulletContent: bullet.content,
                   sessionPath,
@@ -89,12 +104,23 @@ export async function scanSessionsForViolations(
               }
             }
           }
-        } catch (e: any) {
-          warn(`Audit failed for ${sessionPath}: ${e.message}`);
+          return { findings };
+        } catch {
+          // Provider errors may contain request text. Report the failed
+          // stage and source without copying transcript content to output.
+          return { sessionPath, stage };
         }
       }),
     );
+    for (const result of results) {
+      if (result.findings) {
+        sessionsScanned++;
+        violations.push(...result.findings);
+      } else {
+        failures.push({ sessionPath: result.sessionPath, stage: result.stage });
+      }
+    }
   }
 
-  return violations;
+  return { violations, failures, sessionsScanned };
 }

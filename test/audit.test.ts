@@ -109,6 +109,60 @@ type AuditJson = {
 };
 
 describe("audit command - Unit Tests", () => {
+  test("distinguishes failed discovery, partial scan and total evaluation failure", async () => {
+    await withTempCassHome(async (env) => withCwd(env.home, async () => {
+      writeFileSync(env.configPath, JSON.stringify({ apiKey: "audit-fixture-key" }));
+      const bullet = createTestBullet({ id: "b-audit-coverage", content: "Review changes before deployment." });
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([bullet])));
+      const paths = ["/sessions/readable", "/sessions/unavailable", "/sessions/readable"];
+      const runner = createCassRunnerStub({ timeline: "", exportText: "" });
+      let discoveryFailed = true;
+      let gradingFailed = false;
+      let modelCalls = 0;
+      runner.execFile = async (_, args) => {
+        if (args[0] === "timeline") {
+          if (discoveryFailed) throw new Error("timeline unavailable");
+          return { stdout: JSON.stringify({ groups: [{ sessions: paths.map(path => ({ path })) }] }), stderr: "" };
+        }
+        return { stdout: args.at(-1) === paths[0] ? "review skipped" : " ", stderr: "" };
+      };
+      const io: LLMIO = {
+        generateObject: async <T>() => {
+          modelCalls++;
+          if (gradingFailed) throw new Error("invalid credential SECRET_PROVIDER_DETAIL");
+          return { object: { results: [{ ruleId: bullet.id, status: "violated", evidence: "review skipped" }], summary: null } as T };
+        },
+      };
+      const previousExitCode = process.exitCode;
+      try {
+        async function run() {
+          process.exitCode = 0;
+          const { output } = await captureConsoleLog(() => auditCommand({ json: true }, { io, cassRunner: runner }));
+          const payload = JSON.parse(output);
+          expect(payload.success).toBe(false);
+          expect(payload.error.code).toBe("AUDIT_FAILED");
+          expect(Number(process.exitCode)).toBeGreaterThan(0);
+          return payload.error;
+        }
+        expect((await run()).message).toContain("timeline");
+        expect(modelCalls).toBe(0);
+        discoveryFailed = false;
+        const partial = (await run()).details;
+        expect(modelCalls).toBe(1);
+        expect(partial.stats).toMatchObject({ sessionsDiscovered: 2, sessionsScanned: 1, sessionsFailed: 1, violationsFound: 1 });
+        expect(partial.violations[0].bulletId).toBe(bullet.id);
+        expect(partial.failures).toEqual([{ sessionPath: paths[1], stage: "export" }]);
+        gradingFailed = true;
+        const failed = (await run()).details;
+        expect(failed.stats).toMatchObject({ sessionsScanned: 0, sessionsFailed: 2, rulesChecked: 0 });
+        expect(failed.failures[0]).toEqual({ sessionPath: paths[0], stage: "evaluation" });
+        expect(JSON.stringify(failed)).not.toContain("SECRET_PROVIDER_DETAIL");
+      } finally {
+        process.exitCode = previousExitCode;
+      }
+    }));
+  });
+
   test("scans recent sessions, reports violations, and sanitizes secrets before LLM audit (JSON mode)", async () => {
     await withEnvAsync(
       {
