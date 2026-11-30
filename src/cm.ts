@@ -770,12 +770,14 @@ export function createProgram(argv: string[] = process.argv): Command {
     .option("--format <fmt>", "Output format: agents.md, claude.md, raw, yaml, json", "agents.md")
     .option("--output <path>", "Write to file instead of stdout")
     .option("--force", "Overwrite existing output file")
+    .option("--section", "Refresh the generated playbook section in an agent instruction file")
     .option("--per-category <n>", "Limit rules per category", toInt)
     .option("--top <n>", "DEPRECATED: use --per-category", toInt)
     .option("--no-show-counts", "Omit helpful/harmful counts in output")
     .option("-j, --json", "Output JSON")
     .addHelpText("after", () =>
       formatCommandExamples([
+        "project --section --output AGENTS.md",
         "project --format agents.md --output AGENTS.md",
         "project --format claude.md --output CLAUDE.md",
         "project --format raw > playbook.json",

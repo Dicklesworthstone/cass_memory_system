@@ -1,4 +1,6 @@
 import chalk from "chalk";
+import { lstat, readFile } from "node:fs/promises";
+import { withLock } from "../lock.js";
 import { loadConfig } from "../config.js";
 import { icon } from "../output.js";
 import { exportToAgentsMd, exportToClaudeMd, loadMergedPlaybookWithSources } from "../playbook.js";
@@ -6,6 +8,7 @@ import { bulletAppliesToWorkspace, resolveWorkspaceFilter } from "./context.js";
 import { ErrorCode } from "../types.js";
 import {
   atomicWrite,
+  expandPath,
   fileExists,
   getCliName,
   printJsonResult,
@@ -16,9 +19,80 @@ import {
   warn,
 } from "../utils.js";
 
+const sectionStart = "<!-- BEGIN cass-memory playbook -->";
+const sectionEnd = "<!-- END cass-memory playbook -->";
+
+class ProjectSectionError extends Error {}
+
+/** A marker in a fenced example is documentation, not a section boundary. */
+function insideFence(text: string): boolean {
+  let fence = "";
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!match) continue;
+    const [, run, rest] = match;
+    if (!fence) {
+      if (run[0] !== "`" || !rest.includes("`")) fence = run;
+    } else if (run.startsWith(fence) && !rest.trim()) {
+      fence = "";
+    }
+  }
+  return Boolean(fence);
+}
+
+function updateSection(existing: string, generated: string): string {
+  if (generated.includes(sectionStart) || generated.includes(sectionEnd)) {
+    throw new ProjectSectionError("Generated instructions contain a reserved cass-memory section marker.");
+  }
+  const eol = existing.match(/\r?\n/)?.[0] ?? "\n";
+  const block = [sectionStart, generated.trimEnd(), sectionEnd].join("\n").replace(/\r?\n/g, eol);
+  const bom = existing.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const document = existing.slice(bom.length);
+  const start = document.indexOf(sectionStart);
+  const end = document.indexOf(sectionEnd);
+  if (start === -1 && end === -1) {
+    if (insideFence(document)) throw new ProjectSectionError("Cannot append a section inside an open Markdown fence.");
+    const separator = !document ? "" : document.endsWith("\n") ? eol : eol + eol;
+    return existing + separator + block + eol;
+  }
+  const standalone = (offset: number, marker: string) => {
+    const after = document.slice(offset + marker.length);
+    return (offset === 0 || document[offset - 1] === "\n") && (!after || /^\r?\n/.test(after));
+  };
+  if (start < 0 || end < start || document.lastIndexOf(sectionStart) !== start
+    || document.lastIndexOf(sectionEnd) !== end || !standalone(start, sectionStart)
+    || !standalone(end, sectionEnd) || insideFence(document.slice(0, start))) {
+    throw new ProjectSectionError("Expected one ordered pair of standalone cass-memory section markers outside fenced examples.");
+  }
+  return bom + document.slice(0, start) + block + document.slice(end + sectionEnd.length);
+}
+
+async function writeSection(file: string, generated: string): Promise<number> {
+  const target = expandPath(file);
+  return withLock(target, async () => {
+    const stat = await lstat(target).catch((err: NodeJS.ErrnoException) => {
+      if (err.code !== "ENOENT") throw err;
+      return undefined;
+    });
+    if (stat && !stat.isFile()) throw new ProjectSectionError("Section output must be a regular file.");
+    const data = stat ? await readFile(target) : Buffer.alloc(0);
+    let existing: string;
+    try {
+      existing = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
+    } catch {
+      throw new ProjectSectionError("Section output must contain valid UTF-8 text.");
+    }
+    const updated = updateSection(existing, generated);
+    if (updated === existing) return 0;
+    await atomicWrite(target, updated, stat && (stat.mode & 0o777));
+    return Buffer.byteLength(updated);
+  });
+}
+
 export async function projectCommand(flags: {
   output?: string;
   force?: boolean;
+  section?: boolean;
   format?: string;
   perCategory?: number;
   top?: number;
@@ -104,6 +178,13 @@ export async function projectCommand(flags: {
     return;
   }
 
+  if (flags.section && (!outputCheck.value || flags.force || ["raw", "json", "yaml"].includes(formatCheck.value ?? ""))) {
+    reportError("--section requires --output and an agent instruction format, and cannot be combined with --force.", {
+      code: ErrorCode.INVALID_INPUT, json: flags.json, command, startedAtMs,
+    });
+    return;
+  }
+
   try {
     const config = await loadConfig();
     const sources = await loadMergedPlaybookWithSources(config);
@@ -144,6 +225,7 @@ export async function projectCommand(flags: {
       case "agents":
       default:
         output = exportToAgentsMd(playbook, config, {
+          section: flags.section,
           topN,
           showCounts,
         });
@@ -153,7 +235,7 @@ export async function projectCommand(flags: {
     if (outputCheck.value) {
       const outputPath = outputCheck.value;
 
-      if (!flags.force && (await fileExists(outputPath))) {
+      if (!flags.section && !flags.force && (await fileExists(outputPath))) {
         const quotedPath = JSON.stringify(outputPath);
         reportError(`Refusing to overwrite existing file: ${outputPath}`, {
           code: ErrorCode.ALREADY_EXISTS,
@@ -166,14 +248,20 @@ export async function projectCommand(flags: {
         return;
       }
 
-      await atomicWrite(outputPath, output);
+      let bytesWritten: number;
+      if (flags.section) {
+        bytesWritten = await writeSection(outputPath, output);
+      } else {
+        await atomicWrite(outputPath, output);
+        bytesWritten = Buffer.byteLength(output);
+      }
       if (flags.json) {
         printJsonResult(
           command,
           {
             outputPath,
             format: format ?? "agents.md",
-            bytesWritten: Buffer.byteLength(output, "utf-8"),
+            bytesWritten,
           },
           { startedAtMs },
         );
@@ -190,7 +278,7 @@ export async function projectCommand(flags: {
     }
   } catch (err: any) {
     reportError(err instanceof Error ? err : String(err), {
-      code: ErrorCode.INTERNAL_ERROR,
+      code: err instanceof ProjectSectionError ? ErrorCode.INVALID_INPUT : ErrorCode.INTERNAL_ERROR,
       json: flags.json,
       command,
       startedAtMs,

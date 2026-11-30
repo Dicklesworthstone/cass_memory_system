@@ -1767,7 +1767,7 @@ export function exportToMarkdown(
 export function exportToAgentsMd(
   playbook: Playbook,
   config: Config,
-  options: { topN?: number; showCounts?: boolean } = {},
+  options: { topN?: number; showCounts?: boolean; section?: boolean } = {},
 ): string {
   const active = getActiveBullets(playbook);
   const { rules, antiPatterns } = groupRulesAndPitfalls(active);
@@ -1787,21 +1787,22 @@ export function exportToAgentsMd(
     categories[b.category].push(b);
   }
 
-  let md = `# AGENTS.md\n\n`;
+  const nested = options.section ? "#" : "";
+  let md = options.section ? "## Agent Playbook\n\n" : "# AGENTS.md\n\n";
   md += `> Auto-generated playbook for AI coding assistants.\n`;
   md += `> Last updated: ${new Date().toISOString().split("T")[0]}\n\n`;
 
   // Stats summary
   const stats = computeFullStats(playbook, config);
-  md += `## Summary\n\n`;
+  md += `${nested}## Summary\n\n`;
   md += `- **Total rules**: ${stats.total}\n`;
   md += `- **Proven**: ${stats.byMaturity.proven} | **Established**: ${stats.byMaturity.established} | **Candidate**: ${stats.byMaturity.candidate}\n`;
   md += `- **Score distribution**: ${stats.scoreDistribution.excellent} excellent, ${stats.scoreDistribution.good} good, ${stats.scoreDistribution.neutral} neutral, ${stats.scoreDistribution.atRisk} at-risk\n\n`;
 
-  md += `## Rules\n\n`;
+  md += `${nested}## Rules\n\n`;
 
   for (const [cat, bullets] of Object.entries(categories)) {
-    md += `### ${cat}\n\n`;
+    md += `${nested}### ${cat}\n\n`;
     const slice = options.topN ? bullets.slice(0, options.topN) : bullets;
     for (const b of slice) {
       const icon = formatMaturityIcon(b.maturity);
@@ -1814,7 +1815,7 @@ export function exportToAgentsMd(
   }
 
   if (sortedAntiPatterns.length > 0) {
-    md += `## Anti-Patterns (AVOID)\n\n`;
+    md += `${nested}## Anti-Patterns (AVOID)\n\n`;
     const slice = options.topN ? sortedAntiPatterns.slice(0, options.topN) : sortedAntiPatterns;
     for (const b of slice) {
       const counts = options.showCounts ? ` [${b.helpfulCount ?? 0}+/${b.harmfulCount ?? 0}-]` : "";

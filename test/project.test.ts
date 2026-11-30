@@ -7,7 +7,7 @@
  * - Safe overwrite guard for --output
  */
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import yaml from "yaml";
 
@@ -80,6 +80,63 @@ type JsonEnvelope<T> = {
 };
 
 describe("project command - Unit Tests", () => {
+  test("refreshes one marked section and preserves surrounding instructions, mode and CRLF", async () => {
+    await withTempCassHome(async (env) => {
+      await withCwd(env.home, async () => {
+        const file = path.join(env.home, "AGENTS.md");
+        const prefix = "\uFEFF# Team rules\r\n\r\nKeep these instructions.";
+        writeFileSync(file, prefix, { mode: 0o640 });
+        const mode = statSync(file).mode;
+        const render = async () => {
+          const { output } = await captureConsoleLog(() => projectCommand({ section: true, output: file, json: true }));
+          return JSON.parse(output);
+        };
+        const saveRule = (content: string) => writeFileSync(env.playbookPath,
+          yaml.stringify(createTestPlaybook([createTestBullet({ content })])));
+        saveRule("Old guidance");
+        expect((await render()).success).toBe(true);
+        const first = readFileSync(file, "utf8");
+        expect(first.startsWith(prefix + "\r\n\r\n")).toBe(true);
+        expect(first).toContain("## Agent Playbook");
+        expect(first).toContain("Old guidance");
+        expect(first.replaceAll("\r\n", "")).not.toContain("\n");
+        const suffix = "\r\nKeep this footer too.  ";
+        writeFileSync(file, first + suffix);
+        saveRule("Updated guidance");
+        expect((await render()).success).toBe(true);
+        const refreshed = readFileSync(file, "utf8");
+        expect(refreshed.startsWith(prefix + "\r\n\r\n")).toBe(true);
+        expect(refreshed.endsWith(suffix)).toBe(true);
+        expect(refreshed).toContain("Updated guidance");
+        expect(refreshed).not.toContain("Old guidance");
+        expect(refreshed.split("BEGIN cass-memory playbook")).toHaveLength(2);
+        expect((await render()).data.bytesWritten).toBe(0);
+        expect(statSync(file).mode).toBe(mode);
+      });
+    });
+  });
+
+  test("aborts a section refresh when the boundaries are ambiguous", async () => {
+    await withTempCassHome(async (env) => {
+      await withCwd(env.home, async () => {
+        writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+        const file = path.join(env.home, "CLAUDE.md");
+        const begin = "<!-- BEGIN cass-memory playbook -->";
+        const end = "<!-- END cass-memory playbook -->";
+        for (const original of [begin, end, [end, begin].join("\n"), [begin, begin, end].join("\n"),
+          ["~~~", begin, "example", end, "~~~"].join("\n")]) {
+          writeFileSync(file, original);
+          const { output } = await captureConsoleLog(() => projectCommand({
+            section: true, format: "claude", output: file, json: true,
+          }));
+          expect(JSON.parse(output).error.code).toBe("INVALID_INPUT");
+          expect(readFileSync(file, "utf8")).toBe(original);
+        }
+        process.exitCode = 0;
+      });
+    });
+  });
+
   test("projects only applicable rules and preserves pitfalls in both agent instruction formats", async () => {
     await withTempCassHome(async (env) => {
       await withTempGitRepo(async (repo) => {

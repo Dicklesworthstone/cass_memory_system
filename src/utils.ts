@@ -1371,7 +1371,7 @@ export async function ensureDurableDirectory(directory: string): Promise<void> {
   }
 }
 
-export async function atomicWrite(filePath: string, content: string): Promise<void> {
+export async function atomicWrite(filePath: string, content: string, mode?: number): Promise<void> {
   const expanded = typeof expandPath === "function" ? expandPath(filePath) : path.resolve(filePath);
   await ensureDurableDirectory(path.dirname(expanded));
 
@@ -1382,6 +1382,7 @@ export async function atomicWrite(filePath: string, content: string): Promise<vo
     const temporary = await fs.open(tempPath, "wx", 0o600);
     try {
       await temporary.writeFile(content, "utf-8");
+      if (mode !== undefined) await temporary.chmod(mode);
       await temporary.sync();
     } finally {
       await temporary.close();

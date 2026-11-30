@@ -1271,8 +1271,11 @@ cm doctor --fix               # Auto-fix issues
 cm update --check             # Exit code 0 = up to date, 1 = update available
 cm update                     # Re-runs the documented install script (interactive only)
 
-# Export rules for AGENTS.md
+# Preview rules for AGENTS.md
 cm project --format agents.md
+# Append or refresh the generated section while preserving hand-written instructions
+cm project --section --output AGENTS.md
+cm project --format claude.md --section --output CLAUDE.md
 
 # Show LLM cost and usage statistics
 cm usage
