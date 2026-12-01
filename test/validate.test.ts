@@ -770,6 +770,28 @@ describe("groundValidatorVerdict", () => {
     }
   });
 
+  it("retains the original draft for refinements and rejections backed by fabricated citations", () => {
+    const replacement = "Exclude release branches from deployment tests.";
+    const original = { ...verdict([]), suggestedRefinement: replacement };
+    const mixed = verdict([`[1] ${snippet}`, "[2] invented deployment failure"], false).evidence;
+    for (const operation of ["ACCEPT", "ACCEPT_WITH_CAUTION", "REFINE", "REJECT"] as const) {
+      for (const evidence of [[], mixed]) {
+        const grounded = groundValidatorVerdict({ ...original, verdict: operation,
+          valid: operation === "ACCEPT", evidence }, hits);
+        expect(grounded.suggestedState).toBe("draft");
+        expect(grounded.result).toMatchObject({ valid: true, verdict: "ACCEPT_WITH_CAUTION" });
+        expect(grounded.result.suggestedRefinement).toBeUndefined();
+      }
+    }
+
+    // A complete, verifiable counterexample can refine the original, while
+    // the newly proposed wording has yet to earn its own promotion.
+    const clean = groundValidatorVerdict({ ...original, verdict: "REFINE",
+      evidence: verdict([`[1] ${snippet}`], false).evidence }, hits);
+    expect(clean.result.suggestedRefinement).toBe(replacement);
+    expect(clean.suggestedState).toBe("draft");
+  });
+
   it("retains zero confidence and normalizes caution consistently", () => {
     const result = groundValidatorVerdict({ ...verdict([]), verdict: "ACCEPT_WITH_CAUTION", confidence: 0 }, hits);
     expect(result.result.confidence).toBe(0);

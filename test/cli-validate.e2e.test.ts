@@ -383,6 +383,7 @@ describe("E2E: CLI validate command", () => {
             confidence: 0.7,
             reason: "Rule needs refinement",
             suggestedRefinement: "Consider adding exception for legacy code",
+            evidence: { supporting: [], contradicting: ["[1] mixed results: failed to handle legacy code"] },
           });
 
           log.step("Execute: Run validate");
