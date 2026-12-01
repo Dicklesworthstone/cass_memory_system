@@ -18,6 +18,7 @@ import {
   hashContent,
   jaccardSimilarity,
   jaccardSimilaritySets,
+  ruleTextKey,
   log,
   STOP_WORDS,
   stemToken,
@@ -151,6 +152,7 @@ type ClausePolarity = "negative" | "positive" | "neutral";
 
 interface DirectiveClause {
   text: string;
+  literals: string[];
   polarity: ClausePolarity;
   exception: boolean;
   topic: Set<string>;
@@ -403,13 +405,24 @@ export function splitDirectiveClauses(content: string): DirectiveClause[] {
       }
       return {
         text: clause,
+        literals: directiveLiterals(clause),
         polarity: negative ? "negative" : positive ? "positive" : "neutral",
         exception: hasMarker(clause, EXCEPTION_MARKERS),
         topic,
         directive,
       } as DirectiveClause;
     })
-    .filter((c) => c.topic.size > 0 || c.directive !== null);
+    .filter((c) => c.topic.size > 0 || c.directive !== null || c.literals.length > 0);
+}
+
+// Lexical overlap loses single digits and embeddings can place different
+// commands, thresholds, or versions arbitrarily close together. Preserve
+// these values in order, including code case and significant whitespace.
+function directiveLiterals(text: string): string[] {
+  const pattern = /`[^`]*(?:`|$)|(?:(?:at least|at most|less than|more than|greater than|fewer than|up to|[<>]=?)\s*)?[+-]?\d+(?:\.\d+)*(?:[a-zA-Z]+|%|\s+(?:milliseconds?|seconds?|minutes?|hours?|days?|weeks?|months?|bytes?|[kmgt]i?b|ms)\b)?/gi;
+  return Array.from(text.matchAll(pattern), ([value]) =>
+    value.startsWith("`") ? value : value.toLowerCase().replace(/\s+/g, " "),
+  );
 }
 
 function sameTopic(a: Set<string>, b: Set<string>): boolean {
@@ -425,6 +438,11 @@ function sameTopic(a: Set<string>, b: Set<string>): boolean {
  * cosine on all-MiniLM-L6-v2).
  */
 export function directivesDisagree(a: DirectiveClause[], b: DirectiveClause[]): boolean {
+  if (a.some(c => c.literals.length) || b.some(c => c.literals.length)) {
+    const left = a.flatMap(c => c.literals);
+    const right = b.flatMap(c => c.literals);
+    if (left.length !== right.length || left.some((literal, i) => literal !== right[i])) return true;
+  }
   const aNeg = a.some((c) => c.polarity === "negative");
   const bNeg = b.some((c) => c.polarity === "negative");
   if (aNeg !== bNeg || clauseConflict(a, b, { guard: true }) !== null) return true;
@@ -858,7 +876,7 @@ export function curatePlaybook(
       if (remaining.length > 0) bulletContentMap.set(oldHash, remaining);
       else bulletContentMap.delete(oldHash);
     }
-    const hash = hashContent(bullet.content);
+    const hash = ruleTextKey(bullet.content);
     const bucket = bulletContentMap.get(hash) ?? [];
     bucket.push(bullet);
     bulletContentMap.set(hash, bucket);
@@ -996,7 +1014,7 @@ export function curatePlaybook(
         }
 
         const content = delta.bullet.content;
-        const hash = hashContent(content);
+        const hash = ruleTextKey(content);
         const incomingScope = ruleScopeKey(delta.bullet);
         const matchesIncoming = (bullet: PlaybookBullet): boolean => inScope(bullet, incomingScope)
           && sameRuleInterpretation(bullet, delta.bullet);
@@ -1410,7 +1428,7 @@ export function curatePlaybook(
         const compatible = (bullet: PlaybookBullet): boolean => inScope(bullet, mergeScope)
           && sameRuleInterpretation(bullet, source);
         const candidates = conflictMeta.filter((meta) => compatible(meta.bullet));
-        const exact = (bulletContentMap.get(hashContent(delta.mergedContent)) ?? [])
+        const exact = (bulletContentMap.get(ruleTextKey(delta.mergedContent)) ?? [])
           .filter(compatible);
         const existing = exact.find((b) => !b.deprecated && b.maturity !== "deprecated" && b.state !== "retired")
           ?? exact[0]

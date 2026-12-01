@@ -579,6 +579,15 @@ describe("proposedRuleTexts", () => {
 });
 
 describe("deduplicateDeltas", () => {
+  test("retains proposals that differ inside inline code across reflection passes", () => {
+    const add = (flag: string): PlaybookDelta => ({
+      type: "add", bullet: { content: `Use \`${flag}\` for the release job`, category: "release" },
+      reason: "observed", sourceSession: "s1",
+    });
+    const incoming = add("-X");
+    expect(deduplicateDeltas([incoming], [add("-x")])).toEqual([incoming]);
+  });
+
   test.serial("should filter exact duplicates", () => {
     const delta: PlaybookDelta = {
       type: "add",

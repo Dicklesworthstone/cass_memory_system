@@ -67,6 +67,7 @@ import {
   fileExists,
   generateBulletId,
   hashContent,
+  ruleTextKey,
   jaccardSimilarity,
   log,
   now,
@@ -258,8 +259,8 @@ function findFirstHashMatch(
   content: string,
   eligible: (bullet: PlaybookBullet) => boolean,
 ): PlaybookBullet | undefined {
-  const h = hashContent(content);
-  return playbook.bullets.find((b) => eligible(b) && hashContent(b.content) === h);
+  const key = ruleTextKey(content);
+  return playbook.bullets.find((b) => eligible(b) && ruleTextKey(b.content) === key);
 }
 
 function findBestActiveSimilarBullet(

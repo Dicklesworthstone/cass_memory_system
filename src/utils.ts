@@ -1456,6 +1456,13 @@ export async function atomicWrite(filePath: string, content: string, mode?: numb
 
 // --- Content & Hashing ---
 
+/** Fold prose case and whitespace for rule matching, preserving literal inline code. */
+export function ruleTextKey(content: string): string {
+  return content.replace(/`[^`]*(?:`|$)|[^`]+/g, part =>
+    part.startsWith("`") ? part : part.toLowerCase().replace(/\s+/g, " "),
+  ).trim();
+}
+
 export function hashContent(content: string): string {
   if (!content) return crypto.createHash("sha256").update("").digest("hex").substring(0, 16);
 

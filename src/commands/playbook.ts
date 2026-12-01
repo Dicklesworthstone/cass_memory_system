@@ -70,7 +70,7 @@ import {
   expandPath,
   fileExists,
   getCliName,
-  hashContent,
+  ruleTextKey,
   isJsonOutput,
   jaccardSimilarity,
   tokenize,
@@ -791,7 +791,7 @@ export async function playbookCommand(
       const byHash = new Map<string, PlaybookBullet[]>();
       const indexBullet = (bullet: PlaybookBullet): void => {
         if (!isActive(bullet)) return;
-        const hash = hashContent(bullet.content);
+        const hash = ruleTextKey(bullet.content);
         const bucket = byHash.get(hash) ?? [];
         bucket.push(bullet);
         byHash.set(hash, bucket);
@@ -827,7 +827,7 @@ export async function playbookCommand(
         if (sameId) {
           if (flags.replace) {
             const idx = existingPlaybook.bullets.indexOf(sameId);
-            const oldHash = hashContent(sameId.content);
+            const oldHash = ruleTextKey(sameId.content);
             const remaining = (byHash.get(oldHash) ?? []).filter((b) => b.id !== sameId.id);
             if (remaining.length > 0) byHash.set(oldHash, remaining);
             else byHash.delete(oldHash);
@@ -835,7 +835,7 @@ export async function playbookCommand(
             indexBullet(bullet);
             newlyAdded.push(bullet);
             updated++;
-          } else if (hashContent(sameId.content) === hashContent(bullet.content) && compatibleRule(sameId, bullet)) {
+          } else if (ruleTextKey(sameId.content) === ruleTextKey(bullet.content) && compatibleRule(sameId, bullet)) {
             feedbackMerged += mergeImportedBullet(sameId, bullet, config);
             merged++;
           } else {
@@ -846,7 +846,7 @@ export async function playbookCommand(
           existingIds.add(bullet.id);
           added++;
         } else {
-          const exact = byHash.get(hashContent(bullet.content))?.find((b) => compatibleRule(b, bullet));
+          const exact = byHash.get(ruleTextKey(bullet.content))?.find((b) => compatibleRule(b, bullet));
           const similar =
             exact ??
             (tokenize(bullet.content).length >= MIN_TOKENS_FOR_SIMILAR_MERGE

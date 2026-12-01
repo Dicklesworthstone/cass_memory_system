@@ -15,7 +15,7 @@ import {
   type PlaybookBullet,
   type PlaybookDelta,
 } from "./types.js";
-import { extractKeywords, hashContent, log, now, scoreLexicalRelevance } from "./utils.js";
+import { extractKeywords, log, now, ruleTextKey, scoreLexicalRelevance } from "./utils.js";
 import { ruleInterpretationKey, ruleScopeKey } from "./workspace.js";
 
 // --- Helper: Summarize Playbook for Prompt ---
@@ -154,19 +154,16 @@ Snippet: "${h.snippet}"
 // --- Helper: Deduplication ---
 
 export function hashDelta(delta: PlaybookDelta): string {
-  // Normalize content for hashing to prevent duplicates differing only by case/whitespace
-  const normalize = (s: string) => s.trim().toLowerCase().replace(/\s+/g, " ");
-
   if (delta.type === "add") {
     // Category differences shouldn't allow duplicate rule content to re-enter the system.
     // Applicability is part of identity: identical advice learned for two
     // projects must survive until each project receives its own rule.
     const scope = ruleScopeKey(delta.bullet) ?? JSON.stringify(["workspace", "unresolved", delta.sourceSession]);
     const interpretation = ruleInterpretationKey(delta.bullet);
-    return `add:${scope}:${interpretation}:${hashContent(delta.bullet.content)}`;
+    return `add:${scope}:${interpretation}:${ruleTextKey(delta.bullet.content)}`;
   }
   if (delta.type === "replace") {
-    return `replace:${delta.bulletId}:${normalize(delta.newContent)}`;
+    return `replace:${delta.bulletId}:${ruleTextKey(delta.newContent)}`;
   }
 
   // Only types with bulletId fall through here

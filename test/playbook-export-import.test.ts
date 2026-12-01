@@ -532,6 +532,35 @@ describe("playbook import command", () => {
     });
   });
 
+  it("keeps imported feedback on the rule with the matching flag and retry limit", async () => {
+    await withTempCassHome(async env => {
+      const content = "Use `-s` to retry failed release requests 3 times";
+      const original = createTestBullet({ id: "local", content });
+      await savePlaybookToPath(createTestPlaybook([original]), env.playbookPath);
+      const vote = { type: "helpful" as const, timestamp: new Date().toISOString() };
+      const incoming = (id: string, content: string) =>
+        createTestBullet({ id, content, feedbackEvents: [vote], helpfulCount: 1 });
+      const input = path.join(env.home, "rules.json");
+      await writeFile(input, JSON.stringify({ bullets: [
+        incoming("local", content.replace("-s", "-S")),
+        incoming("different-flag", content.replace("-s", "-S")),
+        incoming("different-limit", content.replace("3", "5")),
+        incoming("copy", content.toUpperCase().replace("-S", "-s")),
+      ] }));
+      const capture = captureConsole();
+      try {
+        await playbookCommand("import", [input], { json: true });
+        expect(JSON.parse(capture.logs.join("\n")).data).toMatchObject({ added: 2, skipped: 1, merged: 1 });
+      } finally {
+        capture.restore();
+      }
+      const saved = yaml.parse(await readFile(env.playbookPath, "utf8"));
+      expect(saved.bullets.map((b: typeof original) => [b.id, b.helpfulCount])).toEqual([
+        ["local", 1], ["different-flag", 1], ["different-limit", 1],
+      ]);
+    });
+  });
+
   it("imports independent outcomes at the same time and counts shared transcript evidence once", async () => {
     await withTempCassHome(async (env) => {
       const timestamp = new Date().toISOString();

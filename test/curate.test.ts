@@ -1712,6 +1712,31 @@ describe("curatePlaybook semantic dedup", () => {
     expect(b.feedbackEvents.at(-1)?.sessionPath).toBe("/session/2.jsonl");
   });
 
+  it.each([
+    ["Retry failed worker requests 3 times", "Retry failed worker requests 5 times"],
+    ["Set the retry interval to 5 seconds", "Set the retry interval to 5 minutes"],
+    ["Keep at least 3 backups", "Keep at most 3 backups"],
+    ["Pin the runtime to version 3.12", "Pin the runtime to version 3.13"],
+    ["Use the `-s` option during integration tests", "Use the `-S` option during integration tests"],
+    ["Preserve `a  b` in the configuration fixture", "Preserve `a b` in the configuration fixture"],
+  ])("keeps independent evidence when a literal changes in %s", (stored, proposed) => {
+    const original = createTestBullet({ content: stored });
+    const result = curatePlaybook(createTestPlaybook([original]), [addDelta(proposed)], createTestConfig(), undefined, {
+      semanticIndex: {
+        threshold: 0.9, embeddings: new Map([[hashContent(stored), [1, 0]], [hashContent(proposed), [1, 0]]]),
+      },
+    });
+    expect(result.playbook.bullets.map(b => b.content)).toEqual([stored, proposed]);
+    expect(original.feedbackEvents).toEqual([]);
+  });
+
+  it("reinforces matching code and limits when only the surrounding prose changes", () => {
+    const original = createTestBullet({ content: "Retry the `parseID` call 3 times" });
+    const result = curatePlaybook(createTestPlaybook([original]), [addDelta("RETRY  the `parseID` call 3 times")], createTestConfig());
+    expect(result.playbook.bullets).toHaveLength(1);
+    expect(original.helpfulCount).toBe(1);
+  });
+
   it("adds rules below the threshold, and everything when no index is given", () => {
     const config = createTestConfig();
     const p1 = createTestPlaybook([createTestBullet({ content: existingContent })]);
