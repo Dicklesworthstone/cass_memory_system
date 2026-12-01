@@ -11,7 +11,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import yaml from "yaml";
-import { scanSessionsForViolations } from "../src/audit.js";
+import { auditSessions, scanSessionsForViolations } from "../src/audit.js";
 import type { CassRunner } from "../src/cass.js";
 import { auditCommand } from "../src/commands/audit.js";
 import type { LLMIO } from "../src/llm.js";
@@ -111,6 +111,50 @@ type AuditJson = {
 };
 
 describe("audit command - Unit Tests", () => {
+  test("batches a large playbook, keeps completed findings and reports an incomplete evaluation", async () => {
+    await withTempCassHome(async () => {
+      const rules = Array.from({ length: 65 }, (_, i) => createTestBullet({
+        id: `audit-${i}`, scope: "global", content: `Review change ${i} before release.`,
+      }));
+      const config = createTestConfig({ apiKey: "audit-fixture-key" });
+      const runner = createCassRunnerStub({ timeline: "", exportText: "Published without review." });
+      let response: "complete" | "missing" | "duplicate" | "null" = "complete";
+      const batches: string[][] = [];
+      const io: LLMIO = {
+        generateObject: async <T>(opts: any) => {
+          const ids = Array.from(String(opts.prompt).matchAll(/^- \[(audit-\d+)\]/gm), m => m[1]!);
+          batches.push(ids);
+          const results = ids.map(ruleId => ({
+            ruleId, status: ruleId === "audit-0" ? "violated" : "not_applicable",
+            evidence: ruleId === "audit-0" ? "Published without review." : "",
+          }));
+          if (batches.length === 2) {
+            if (response === "missing") results.pop();
+            if (response === "duplicate") results.push(results[0]!);
+            if (response === "null") return { object: { results: results.map(r => ({ ...r, status: null })), summary: null } as T };
+          }
+          return { object: { results, summary: null } as T };
+        },
+      };
+      const run = () => auditSessions([{ path: "/sessions/release" }], createTestPlaybook(rules), config, io, runner);
+      const complete = await run();
+      expect(batches.flat()).toEqual(rules.map(b => b.id));
+      expect(batches.map(batch => batch.length)).toEqual([32, 32, 1]);
+      expect(complete).toMatchObject({ sessionsScanned: 1, rulesChecked: 65, failures: [] });
+      expect(complete.violations.map(v => v.bulletId)).toEqual(["audit-0"]);
+
+      for (response of ["missing", "duplicate", "null"] as const) {
+        batches.length = 0;
+        const partial = await run();
+        expect(batches).toHaveLength(2);
+        expect(partial).toMatchObject({
+          sessionsScanned: 0, rulesChecked: 32, failures: [{ sessionPath: "/sessions/release", stage: "evaluation" }],
+        });
+        expect(partial.violations.map(v => v.bulletId)).toEqual(["audit-0"]);
+      }
+    });
+  });
+
   test("audits workspace rules only in their source project and redacts both sides of the provider call", async () => {
     await withTempCassHome(async (env) => {
       const caller = path.join(env.home, "caller");

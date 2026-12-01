@@ -1039,14 +1039,14 @@ For each rule, determine if the session:
 - VIOLATED the rule (with evidence)
 - Rule was NOT APPLICABLE to this session
 
-IMPORTANT: To save space, ONLY return results for rules that were explicitly FOLLOWED or VIOLATED. Omit rules that were NOT APPLICABLE.
+Return exactly one result per listed rule ID. Use not_applicable when the transcript has no relevant evidence. Keep evidence concise, and use an empty string for not_applicable.
 
 Respond with:
 {
   "results": [
     {
       "ruleId": string,
-      "status": "followed" | "violated",
+      "status": "followed" | "violated" | "not_applicable",
       "evidence": string
     }
   ],

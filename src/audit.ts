@@ -4,9 +4,28 @@ import { loadConfig } from "./config.js";
 import { fillPrompt, type LLMIO, llmWithFallback, PROMPTS } from "./llm.js";
 import { getActiveBullets, type MergedPlaybookWithSources, ruleWorkspace } from "./playbook.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
-import type { AuditViolation, Config, Playbook } from "./types.js";
-import { truncateForContext, warn } from "./utils.js";
+import type { AuditViolation, Config, Playbook, PlaybookBullet } from "./types.js";
+import { truncateForContext } from "./utils.js";
 import { normalizeWorkspacePath, workspaceMatches } from "./workspace.js";
+
+// Bound both prompt size and the number of verdicts a provider has to return.
+function* auditRuleBatches(bullets: PlaybookBullet[], render: (bullet: PlaybookBullet) => string) {
+  let batch: Array<{ bullet: PlaybookBullet; line: string }> = [];
+  let chars = 0;
+  for (const bullet of bullets) {
+    const line = render(bullet);
+    if (batch.length && (batch.length >= 32 || chars + line.length + 1 > 12_000)) {
+      yield batch;
+      batch = [];
+      chars = 0;
+    }
+    // Keep a long rule intact, leaving at least 5k characters for the session.
+    if (line.length > 25_000) throw new Error("Audit rule exceeds prompt limit");
+    batch.push({ bullet, line });
+    chars += line.length + 1;
+  }
+  if (batch.length) yield batch;
+}
 
 export async function scanSessionsForViolations(
   sessions: string[],
@@ -57,13 +76,6 @@ export async function auditSessions(
     })
     .strict();
 
-  // Warn if rule count is high
-  if (activeBullets.length > 100) {
-    warn(
-      `Audit running with ${activeBullets.length} rules. This may exceed context limits or degrade performance.`,
-    );
-  }
-
   const callerWorkspace = normalizeWorkspacePath(process.cwd());
   const policies = new Map<string, Promise<Config>>();
   function sourcePolicy(workspace?: string): Promise<Config> {
@@ -89,6 +101,8 @@ export async function auditSessions(
     const results = await Promise.all(
       chunk.map(async (session) => {
         const sessionPath = session.path;
+        const findings: AuditViolation[] = [];
+        const checked: string[] = [];
         let stage: Stage = "policy";
         try {
           const recordedWorkspace = readSessionMetadata(sessionPath).workspace || session.workspace;
@@ -101,31 +115,32 @@ export async function auditSessions(
           if (applicable.length === 0) return { skipped: true } as const;
           const policy = await sourcePolicy(workspace);
           const redaction = { ...policy.sanitization, extraPatterns: compileExtraPatterns(policy.sanitization.extraPatterns) };
-          const rulesList = applicable.map(b => `- [${b.id}] ${sanitize(b.content, redaction)}`).join("\n");
           stage = "export";
           const content = await cassExport(sessionPath, "text", config.cassPath, policy, cassRunner);
-          if (!content?.trim()) return { sessionPath, stage } as const;
+          if (!content?.trim()) return { sessionPath, stage, checked, findings };
           stage = "evaluation";
 
-          // Truncate session content to ensure rules fit
-          // Reserve 10k chars for rules + overhead if possible
-          const maxContentChars = Math.max(5000, 30000 - rulesList.length);
-          const safeContent = truncateForContext(content, { maxChars: maxContentChars });
-
-          const prompt = fillPrompt(PROMPTS.audit, {
-            sessionContent: safeContent,
-            rulesToCheck: rulesList,
-          });
-
-          // Use fallback for resilience
-          const result = await llmWithFallback(AuditOutputSchema, prompt, policy, io);
-
-          const findings: AuditViolation[] = [];
-          for (const res of result.results) {
-            if (res.status === "violated") {
-              const bullet = applicable.find((b) => b.id === res.ruleId);
-              if (bullet) {
-                findings.push({
+          const batches = auditRuleBatches(applicable, b => `- [${b.id}] ${sanitize(b.content, redaction)}`);
+          for (const batch of batches) {
+            const rulesList = batch.map(item => item.line).join("\n");
+            const prompt = fillPrompt(PROMPTS.audit, {
+              sessionContent: truncateForContext(content, { maxChars: 30_000 - rulesList.length }),
+              rulesToCheck: rulesList,
+            });
+            const result = await llmWithFallback(AuditOutputSchema, prompt, policy, io);
+            const remaining = new Map(batch.map(({ bullet }) => [bullet.id, bullet] as const));
+            const requested = new Set(remaining.keys());
+            if (requested.size !== batch.length) throw new Error("Ambiguous audit rule ID");
+            const batchFindings: AuditViolation[] = [];
+            for (const res of result.results) {
+              // Stray IDs are never evidence for a rule outside this batch.
+              if (!requested.has(res.ruleId)) continue;
+              const bullet = remaining.get(res.ruleId);
+              if (!bullet || !res.status) throw new Error("Ambiguous audit verdict");
+              remaining.delete(res.ruleId);
+              if (res.status === "violated") {
+                if (!res.evidence.trim()) throw new Error("Missing audit evidence");
+                batchFindings.push({
                   bulletId: bullet.id,
                   bulletContent: sanitize(bullet.content, redaction),
                   sessionPath,
@@ -135,25 +150,27 @@ export async function auditSessions(
                 });
               }
             }
+            if (remaining.size) throw new Error("Missing audit verdicts");
+            checked.push(...requested);
+            findings.push(...batchFindings);
           }
-          return { findings, applicable };
+          return { checked, findings };
         } catch {
           // Provider errors may contain request text. Report the failed
           // stage and source without copying transcript content to output.
-          return { sessionPath, stage };
+          return { sessionPath, stage, checked, findings };
         }
       }),
     );
     for (const result of results) {
       if (result.skipped) {
         sessionsSkipped++;
-      } else if (result.findings) {
-        sessionsScanned++;
-        for (const bullet of result.applicable) rulesChecked.add(bullet.id);
-        violations.push(...result.findings);
-      } else {
-        failures.push({ sessionPath: result.sessionPath, stage: result.stage });
+        continue;
       }
+      for (const id of result.checked) rulesChecked.add(id);
+      violations.push(...result.findings);
+      if (result.stage) failures.push({ sessionPath: result.sessionPath, stage: result.stage });
+      else sessionsScanned++;
     }
   }
 
