@@ -491,6 +491,60 @@ describe("durable outcome identity and ownership", () => {
     });
   });
 
+  test("replaying a project's outcomes cannot retire globally shared rules that project has forgotten", async () => {
+    await withTempCassHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      const alpha = path.join(env.home, "alpha");
+      const beta = path.join(env.home, "beta");
+      for (const project of [alpha, beta]) {
+        expect(Bun.spawnSync(["git", "init", "--quiet", project]).exitCode).toBe(0);
+        await fs.mkdir(path.join(project, ".cass"), { recursive: true });
+      }
+      const shared = createTestBullet({ id: "b-shared", content: "Always run the isolated release integration suite before publishing a binary." });
+      const retired = createTestBullet({ id: "b-retired", content: "Use the old release harness.", state: "retired" });
+      const alphaOnly = createTestBullet({ id: "b-alpha", content: "Run the alpha project checks.", scope: "workspace", workspace: alpha });
+      await savePlaybook(createTestPlaybook([shared, retired, alphaOnly]), config.playbookPath);
+      const rulesUsed = [shared.id, retired.id, alphaOnly.id];
+      const beforeForget = await Promise.all(Array.from({ length: 5 }, (_, i) =>
+        prepareOutcome({ sessionId: `alpha-failure-${i}`, workspace: alpha, outcome: "failure", rulesUsed: [shared.id] }, config)));
+      const betaSuccess = await prepareOutcome({ sessionId: "beta-success", workspace: beta, outcome: "success", rulesUsed }, config);
+      // The prepared targets continue to own these events even after a newer
+      // repository override is created. The local block only governs alpha.
+      const overridePath = path.join(alpha, ".cass", "playbook.yaml");
+      await savePlaybook(createTestPlaybook([createTestBullet({ id: shared.id, content: "Run the alpha release simulation." })]), overridePath);
+      await fs.writeFile(path.join(alpha, ".cass", "blocked.log"), JSON.stringify({
+        id: shared.id, content: shared.content + " Nightly.", reason: "obsolete here", forgottenAt: new Date().toISOString(),
+      }));
+      expect(await applyOutcomeFeedback([...beforeForget, betaSuccess], config)).toEqual({ applied: 1, missing: [] });
+      expect(await applyOutcomeFeedback([...beforeForget, betaSuccess], config)).toEqual({ applied: 0, missing: [] });
+      const after = (await loadPlaybook(config.playbookPath)).bullets;
+      expect(after[0]).toMatchObject({ helpfulCount: 1, harmfulCount: 0, deprecated: false });
+      expect(after[1].feedbackEvents).toEqual([]);
+      expect(after[2].feedbackEvents).toEqual([]);
+      expect((await loadPlaybook(overridePath)).bullets[0].feedbackEvents).toEqual([]);
+    });
+  });
+
+  test("an unreadable project block file leaves every outcome destination retryable", async () => {
+    await withTempCassHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      const workspace = path.join(env.home, "project");
+      expect(Bun.spawnSync(["git", "init", "--quiet", workspace]).exitCode).toBe(0);
+      const repoPath = path.join(workspace, ".cass", "playbook.yaml");
+      await savePlaybook(createTestPlaybook([createTestBullet({ id: "b-global" })]), config.playbookPath);
+      await savePlaybook(createTestPlaybook([createTestBullet({ id: "b-repo" })]), repoPath);
+      const first = await prepareOutcome({ sessionId: "global", outcome: "success", workspace: env.home, rulesUsed: ["b-global"] }, config);
+      const second = await prepareOutcome({ sessionId: "repo", outcome: "success", workspace, rulesUsed: ["b-repo"] }, config);
+      const blockPath = path.join(workspace, ".cass", "blocked.log");
+      await fs.mkdir(blockPath);
+      await expect(applyOutcomeFeedback([first, second], config)).rejects.toThrow();
+      expect((await loadPlaybook(config.playbookPath)).bullets[0].feedbackEvents).toEqual([]);
+      expect((await loadPlaybook(repoPath)).bullets[0].feedbackEvents).toEqual([]);
+      await fs.rmdir(blockPath);
+      expect(await applyOutcomeFeedback([first, second], config)).toEqual({ applied: 2, missing: [] });
+    });
+  });
+
   test("a temporarily unavailable recorded owner rejects and can be retried", async () => {
     await withTempCassHome(async env => {
       const config = createTestConfig({ playbookPath: path.join(env.cassMemoryDir, "playbook.yaml") });

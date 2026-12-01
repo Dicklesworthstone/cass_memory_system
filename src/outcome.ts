@@ -4,12 +4,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { formatSessionRecords } from "./cass.js";
 import { getSanitizeConfig, loadConfig, resolvePlaybookStoragePath } from "./config.js";
 import { withLock } from "./lock.js";
-import { createFeedbackAppender, loadPlaybook, resolveRepoPlaybookPath, savePlaybook } from "./playbook.js";
+import { createFeedbackAppender, loadPlaybook, loadRuleBlockFilter, resolveRepoPlaybookPath, savePlaybook } from "./playbook.js";
 import { sanitize } from "./sanitize.js";
 import { updateFeedbackMaturity } from "./scoring.js";
 import { containsCmSubprocessPayload } from "./subprocess-tag.js";
 import { OutcomeInputSchema, OutcomeRecordSchema, type Config, type DiaryEntry, type FeedbackEvent, type Playbook, type PlaybookBullet, type TranscriptRuleEvidence } from "./types.js";
-import { normalizeWorkspacePath, resolveCheckoutRoot, resolveProjectRoot } from "./workspace.js";
+import { normalizeWorkspacePath, resolveCheckoutRoot, resolveProjectRoot, workspaceMatches } from "./workspace.js";
 import {
   canonicalStoragePath,
   ensureDir,
@@ -696,8 +696,14 @@ export async function applyOutcomeFeedback(
   let applied = 0;
   const missing: string[] = [];
 
-  // Pre-calculate updates: Map<PlaybookPath, Array<{ bulletId, feedback }>>
-  const updates = new Map<string, Array<{ bulletId: string; feedback: FeedbackEvent }>>();
+  // An event may credit a global rule shared with projects that have different forget decisions.
+  const updates = new Map<string, Array<{
+    workspace: string;
+    projectDir: string | null;
+    bulletId: string;
+    feedback: FeedbackEvent;
+  }>>();
+  const projectDirs = new Map<string, string | null>();
   const targets = new Map<string, Map<string, string>>();
 
   for (const enriched of list) {
@@ -740,7 +746,13 @@ export async function applyOutcomeFeedback(
         continue;
       }
 
+      if (!projectDirs.has(owner)) {
+        const repoPath = await resolveRepoPlaybookPath({ cwd: owner });
+        projectDirs.set(owner, repoPath ? path.dirname(canonicalStoragePath(repoPath)) : null);
+      }
       const updateItem = {
+        workspace: owner,
+        projectDir: projectDirs.get(owner) ?? null,
         bulletId: ruleId,
         feedback: {
           type: scored.type,
@@ -784,6 +796,14 @@ export async function applyOutcomeFeedback(
     if (index < destinations.length) {
       return withLock(destinations[index], () => applyLocked(index + 1));
     }
+    // Read every applicable block file before writing any destination. Frozen
+    // worktree targets can differ from today's effective repository playbook.
+    const blockDirs = new Set(projectDirs.values());
+    for (const target of destinations) {
+      if (target !== globalPath) blockDirs.add(path.dirname(target));
+    }
+    const blockFilters = new Map<string | null, Awaited<ReturnType<typeof loadRuleBlockFilter>>>();
+    for (const dir of blockDirs) blockFilters.set(dir, await loadRuleBlockFilter(dir));
     const snapshots = new Map<string, { playbook: Playbook; bullets: Map<string, PlaybookBullet> }>();
     for (const targetPath of destinations) {
       if (!(await fileExists(targetPath))) {
@@ -807,6 +827,7 @@ export async function applyOutcomeFeedback(
 
     for (const [targetPath, items] of updates.entries()) {
       const { playbook, bullets } = snapshots.get(targetPath)!;
+      const repoDir = targetPath === globalPath ? null : path.dirname(targetPath);
       const appenders = new Map<string, ReturnType<typeof createFeedbackAppender>>();
       let modified = false;
       let reusedFeedback = false;
@@ -816,6 +837,18 @@ export async function applyOutcomeFeedback(
         if (!bullet) {
           // Could happen if deleted between check and lock
           missing.push(item.bulletId);
+          continue;
+        }
+
+        const wrongWorkspace = bullet.scope === "workspace" &&
+          (bullet.workspace?.trim() ? !workspaceMatches(bullet.workspace, item.workspace) : !repoDir);
+        if (bullet.deprecated || bullet.maturity === "deprecated" || bullet.state === "retired" || wrongWorkspace
+          || blockFilters.get(item.projectDir)!(bullet, repoDir !== null && repoDir === item.projectDir)
+          || (repoDir !== null && repoDir !== item.projectDir && blockFilters.get(repoDir)!(bullet, true))) {
+          // Abstain without reporting a present rule as missing or redirecting
+          // to a shadowed rule. A previous write may have retired this rule
+          // before its final directory flush, so preserve retry durability.
+          if (bullet.feedbackEvents.length) reusedFeedback = true;
           continue;
         }
 
