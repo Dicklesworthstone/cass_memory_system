@@ -1,6 +1,8 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { formatSessionRecords } from "./cass.js";
 import { getSanitizeConfig, loadConfig, resolvePlaybookStoragePath } from "./config.js";
 import { withLock } from "./lock.js";
@@ -504,7 +506,11 @@ async function* recentLogLines(filePath: string): AsyncGenerator<string> {
 export async function loadOutcomes(config: Config, limit = 100, workspace?: string, sessionId?: string, outcomeId?: string): Promise<OutcomeRecord[]> {
   const owner = outcomeWorkspace(workspace);
   const root = resolveCheckoutRoot(owner);
-  const preferredLog = normalizeWorkspacePath(await resolveOutcomeLogPath(owner));
+  const activeLogPath = await resolveOutcomeLogPath(owner);
+  const preferredLog = normalizeWorkspacePath(activeLogPath);
+  const activeIsGlobal = path.resolve(activeLogPath) === path.resolve(resolveGlobalDir(), "outcomes.jsonl");
+  const activeIsMainWorktree = path.resolve(activeLogPath) === path.join(resolveProjectRoot(owner), ".cass", "outcomes.jsonl");
+  let registeredCheckouts: Set<string> | undefined;
   const { logDirs } = await outcomeLocations(owner, config);
   // If a checkout gains its own playbook, its existing events stay in the
   // shared worktree or global log. Prefer the active ledger for bounded reads,
@@ -527,6 +533,24 @@ export async function loadOutcomes(config: Config, limit = 100, workspace?: stri
         (!parsed.data.workspace || resolveCheckoutRoot(parsed.data.workspace) !== root)) continue;
       if (parsed.data.requestDigest && normalizeWorkspacePath(parsed.data.path) !== logPath) {
         throw new Error("Stored outcome request does not belong to this ledger");
+      }
+      // A repository ledger can carry work for its own checkout. Only the
+      // main worktree's shared ledger can also carry events from registered
+      // linked checkouts. Verify those against the selected repository before
+      // replay loads configuration or resolves write targets in the other tree.
+      if (logPath === preferredLog && !activeIsGlobal && parsed.data.workspace) {
+        const recordedRoot = resolveCheckoutRoot(parsed.data.workspace);
+        if (recordedRoot !== root) {
+          if (activeIsMainWorktree && !registeredCheckouts) {
+            const { stdout } = await promisify(execFile)("git", ["-C", root, "worktree", "list", "--porcelain", "-z"]);
+            registeredCheckouts = new Set(stdout.split("\0")
+              .filter(field => field.startsWith("worktree "))
+              .map(field => normalizeWorkspacePath(field.slice("worktree ".length))));
+          }
+          if (!registeredCheckouts?.has(recordedRoot)) {
+            throw new Error("Recorded outcome workspace does not belong to the checkout(s) served by this repository log");
+          }
+        }
       }
       matches.push(sanitizeOutcome(parsed.data, config));
       if (limit > 0 && matches.length >= limit) return matches.reverse();
@@ -718,9 +742,11 @@ export async function applyOutcomeFeedback(
 
     let lookup: Map<string, string | null>;
     if (enriched.ruleTargets) {
-      const allowed = new Set((await outcomeLocations(owner, config)).playbooks.map(normalizeWorkspacePath));
+      // savePlaybook replaces the final path component. The address that
+      // owns the rule and a file it currently links to are distinct writers.
+      const allowed = new Set((await outcomeLocations(owner, config)).playbooks.map(canonicalStoragePath));
       lookup = new Map(enriched.ruleTargets.map(target => {
-        if (target.playbookPath && !allowed.has(normalizeWorkspacePath(target.playbookPath))) {
+        if (target.playbookPath && !allowed.has(canonicalStoragePath(target.playbookPath))) {
           throw new Error("Outcome feedback target does not belong to its recorded workspace");
         }
         return [target.ruleId, target.playbookPath];

@@ -278,6 +278,10 @@ describe("durable outcome identity and ownership", () => {
           sessionId: "linked", outcome: "success", rulesUsed: ["b-linked"], workspace,
         }, config);
         expect(record.ruleTargets).toEqual([{ ruleId: "b-linked", playbookPath: logicalPath }]);
+        await expect(applyOutcomeFeedback({
+          ...record, ruleTargets: [{ ruleId: "b-linked", playbookPath: originalPath }],
+        }, config)).rejects.toThrow("does not belong");
+        expect((await fs.lstat(logicalPath)).isSymbolicLink()).toBe(true);
         // Normal curation saves atomically at the configured address, replacing
         // the final symlink. The old target must not receive later feedback.
         await savePlaybook(await loadPlaybook(logicalPath), logicalPath);

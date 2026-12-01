@@ -647,6 +647,25 @@ describe("E2E: outcome workspace ownership", () => {
     });
   });
 
+  it("rejects a repository log containing another project's event before applying any feedback", async () => {
+    await withOutcomeWorkspaces(async ({ launch, requested, launchPlaybook, requestedPlaybook, globalPlaybook }) => {
+      const own = await callOutcomeTool({
+        sessionId: "local-work", outcome: "success", rulesUsed: [SHARED_OUTCOME_RULE], workspace: requested, apply: false,
+      });
+      const other = await callOutcomeTool({
+        sessionId: "other-work", outcome: "success", rulesUsed: [SHARED_OUTCOME_RULE], workspace: launch, apply: false,
+      });
+      await appendFile(own.path, JSON.stringify(other) + "\n");
+      const replay = runOutcomeCli(launch, "outcome-apply", "--workspace", requested);
+      expect(replay.result.exitCode).not.toBe(0);
+      expect(replay.payload.success).toBe(false);
+      expect(replay.payload.error.message).toContain("repository log");
+      expect(await feedbackCount(requestedPlaybook)).toBe(0);
+      expect(await feedbackCount(launchPlaybook)).toBe(0);
+      expect(await feedbackCount(globalPlaybook)).toBe(0);
+    });
+  });
+
   for (const unavailable of ["missing", "corrupt"] as const) {
     it(`explicit replay never redirects feedback when the original playbook is ${unavailable}`, async () => {
       await withChangedGlobalOutcome(async ({ launch, workspace, globalPlaybook, replacement, record }) => {
