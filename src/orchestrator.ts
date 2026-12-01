@@ -719,6 +719,13 @@ export async function orchestrateReflection(
         if (malformedLines > 0) {
           throw new Error(`Incomplete JSONL transcript: ${malformedLines} malformed record(s); retry after the transcript is repaired`);
         }
+        const structuredTranscript = [".json", ".jsonl"].includes(path.extname(sessionPath).toLowerCase());
+        if (records === null && (watermark !== undefined || structuredTranscript)) {
+          // Neither a partial first pass nor --force may replace resumable
+          // progress with a legacy marker that hides later continuations.
+          // Genuinely text-only archives can still use their ordinary export.
+          throw new Error(`Failed to export session records: ${sessionPath}; structured evidence is required before advancing reflection progress`);
+        }
         if (incremental) {
           if (records === null) {
             throw new Error(`Failed to export session: ${sessionPath}`);

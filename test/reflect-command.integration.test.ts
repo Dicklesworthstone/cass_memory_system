@@ -5,7 +5,7 @@ import yaml from "yaml";
 
 import { reflectCommand } from "../src/commands/reflect.js";
 import { createEmptyPlaybook } from "../src/playbook.js";
-import { getProcessedLogPath } from "../src/tracking.js";
+import { getProcessedLogPath, ProcessedLog } from "../src/tracking.js";
 import { withTempCassHome, writeFileInDir } from "./helpers/temp.js";
 
 describe("reflectCommand integration (real modules, stubbed via env)", () => {
@@ -39,13 +39,13 @@ describe("reflectCommand integration (real modules, stubbed via env)", () => {
       };
       await fs.writeFile(env.configPath, JSON.stringify(testConfig, null, 2));
 
-      // Create a fake session file with enough content for reflection
+      // Create a valid JSONL session with enough content for reflection.
       const sessionContent =
         "coding session content with plenty of detail to exceed the 50 character threshold used by the reflector";
       const sessionPath = await writeFileInDir(
         env.home,
         "sessions/session-1.jsonl",
-        sessionContent,
+        JSON.stringify({ role: "user", content: sessionContent }) + "\n",
       );
 
       // Stub reflector output so no LLM call occurs
@@ -74,6 +74,9 @@ describe("reflectCommand integration (real modules, stubbed via env)", () => {
       const logPath = getProcessedLogPath();
       const logContent = await fs.readFile(logPath, "utf-8");
       expect(logContent).toContain(sessionPath);
+      const processed = new ProcessedLog(logPath);
+      await processed.load();
+      expect(processed.get(sessionPath)?.recordCount).toBe(1);
     });
   });
 });

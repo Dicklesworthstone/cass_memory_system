@@ -1814,6 +1814,102 @@ describe("orchestrateReflection incomplete session safety (#99)", () => {
     },
   );
 
+  test.each(["invalid JSON first read", "invalid JSON forced reread", "missing JSONL forced reread"])(
+    "defers %s when only the text export is available and resumes after recovery",
+    async scenario => {
+      await withIsolatedHome(async env => {
+        const force = scenario !== "invalid JSON first read";
+        const extension = scenario === "missing JSONL forced reread" ? ".jsonl" : ".json";
+        const sessionPath = path.join(env.home, "sessions", `structured-recovery${extension}`);
+        const unavailablePath = `${sessionPath}.temporarily-unavailable`;
+        const first = { role: "user", content: "PREFIX: inspect whether the shipping worker preserves its committed delivery progress." };
+        const next = { role: "assistant", content: "RECOVERED: the shipping worker now retains its delivery progress across interrupted exports." };
+        const later = { role: "user", content: "CONTINUATION: verify the next delivery uses the repaired exporter and retains the original evidence." };
+        mkdirSync(path.dirname(sessionPath), { recursive: true });
+        const writeSession = (records: Array<{ role: string; content: string }>) => {
+          writeFileSync(sessionPath, extension === ".json"
+            ? JSON.stringify({ messages: records })
+            : records.map(record => JSON.stringify(record)).join("\n") + "\n");
+        };
+        writeSession([first]);
+        writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+        // A text-capable exporter must not hide unavailable structured evidence.
+        const cassPath = await makeCassStub(env.home, {
+          export: "TEXT_ONLY_EXPORT: the delivery investigation produced readable prose but its complete records are temporarily unavailable.",
+        });
+        const config = createTestConfig({
+          playbookPath: env.playbookPath, diaryDir: env.diaryDir, cassPath,
+          validationEnabled: false, semanticSearchEnabled: false, maxReflectorIterations: 1,
+        });
+        const readEntry = async () => {
+          const log = new ProcessedLog(expandPath(getProcessedLogPath()));
+          await log.load();
+          return log.get(sessionPath);
+        };
+        const prompts: string[] = [];
+        await withEnv({ CASS_MEMORY_LLM: "none" }, () => withLlmShim({
+          reflector: prompt => { prompts.push(prompt); return { deltas: [] }; },
+        }, async io => {
+          const run = (force = false) => orchestrateReflection(config, { session: sessionPath, force, io });
+          if (force) expect((await run()).errors).toEqual([]);
+          const prior = await readEntry();
+          if (force) expect(prior?.recordCount).toBe(1);
+          const beforePlaybook = readFileSync(env.playbookPath, "utf8");
+          prompts.length = 0;
+
+          if (extension === ".jsonl") renameSync(sessionPath, unavailablePath);
+          else writeFileSync(sessionPath, '{"messages":[{"role":"user","content":"A truncated JSON archive with enough text for reflection');
+          const failed = await run(force);
+          expect(failed.errors).toHaveLength(1);
+          expect(failed.errors[0]).toContain("Failed to export session records");
+          expect(failed.sessionsProcessed).toBe(0);
+          expect(prompts).toEqual([]);
+          expect(readFileSync(env.playbookPath, "utf8")).toBe(beforePlaybook);
+          const saved = await readEntry();
+          expect(saved?.status).toBe("failed");
+          expect(saved?.recordCount).toBe(prior?.recordCount);
+          expect(saved?.lastRecordHash).toBe(prior?.lastRecordHash);
+
+          if (extension === ".jsonl") renameSync(unavailablePath, sessionPath);
+          writeSession([first, next]);
+          const recovered = await run();
+          expect(recovered.errors).toEqual([]);
+          expect(recovered.sessionsProcessed).toBe(1);
+          expect(prompts.join("\n")).toContain("RECOVERED:");
+          if (force) expect(prompts.join("\n")).not.toContain("PREFIX:");
+          else expect(prompts.join("\n")).toContain("PREFIX:");
+          expect((await readEntry())?.recordCount).toBe(2);
+
+          prompts.length = 0;
+          writeSession([first, next, later]);
+          const continued = await run();
+          expect(continued.errors).toEqual([]);
+          expect(continued.sessionsProcessed).toBe(1);
+          expect(prompts.join("\n")).toContain("CONTINUATION:");
+          expect(prompts.join("\n")).not.toContain("RECOVERED:");
+          expect((await readEntry())?.recordCount).toBe(3);
+        }));
+      });
+    },
+  );
+
+  test("genuinely text-only transcripts remain reflectable without structured records", async () => {
+    await withIsolatedHome(async env => {
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+      const sessionPath = path.join(env.home, "session.md");
+      writeFileSync(sessionPath, "# Debugging session\nThe integration build passed after regenerating the schema before compilation.\n");
+      const config = createTestConfig({
+        playbookPath: env.playbookPath, diaryDir: env.diaryDir, cassPath: "/__missing__/cass",
+        validationEnabled: false, semanticSearchEnabled: false, maxReflectorIterations: 1,
+      });
+      await withEnv({ CASS_MEMORY_LLM: "none" }, () => withLlmShim({ reflector: { deltas: [] } }, async io => {
+        const result = await orchestrateReflection(config, { session: sessionPath, io });
+        expect(result.errors).toEqual([]);
+        expect(result.sessionsProcessed).toBe(1);
+      }));
+    });
+  });
+
   test("a failed continuation retains its watermark and retries without double feedback or counters", async () => {
     await withIsolatedHome(async env => {
       const oldRule = createBullet({ id: "b-old111", content: "Check parser diagnostics before rewriting token handling." });
