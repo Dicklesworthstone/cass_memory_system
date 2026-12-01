@@ -717,12 +717,14 @@ describe("ambiguous outcome rule IDs", () => {
       const records: OutcomeRecord[] = [];
       const targets: string[] = [];
       for (let index = 0; index < 65; index++) {
-        // Final symlinks are distinct atomic replacement destinations even
-        // though their current content belongs to the same allowed owner.
-        const target = path.join(env.home, `linked-book-${index}.yaml`);
-        await fs.symlink(config.playbookPath, target);
+        const workspace = path.join(env.home, `project-${index}`);
+        expect(Bun.spawnSync(["git", "init", "--quiet", workspace]).exitCode).toBe(0);
+        const dir = path.join(workspace, ".cass");
+        await fs.mkdir(dir);
+        const target = path.join(dir, "playbook.yaml");
+        await fs.writeFile(target, original);
         targets.push(target);
-        records.push({ ...prepared, id: `${prepared.id}-${index}`,
+        records.push({ ...prepared, id: `${prepared.id}-${index}`, workspace, path: path.join(dir, "outcomes.jsonl"),
           ruleTargets: [{ ruleId: "b-bounded", playbookPath: target }] });
       }
       let lockAttempts = 0;
@@ -738,8 +740,7 @@ describe("ambiguous outcome rule IDs", () => {
       }
       expect(lockAttempts).toBe(0);
       expect(await fs.readFile(config.playbookPath)).toEqual(original);
-      expect(await Promise.all(targets.map(async target => (await fs.lstat(target)).isSymbolicLink())))
-        .toEqual(targets.map(() => true));
+      for (const target of targets) expect(await fs.readFile(target)).toEqual(original);
     });
   });
 });
