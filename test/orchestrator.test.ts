@@ -1751,6 +1751,69 @@ describe("orchestrateReflection incomplete session safety (#99)", () => {
     });
   });
 
+  test.each(["first read", "unreadable first read", "continuation"])(
+    "defers a malformed JSONL %s and reflects the repaired transcript from its saved boundary",
+    async (scenario) => {
+      await withIsolatedHome(async env => {
+        const sessionPath = path.join(env.home, "sessions", "torn.jsonl");
+        const first = { role: "user", content: "PREFIX: inspect how the delivery worker records its progress during a restart." };
+        const boundary = { role: "assistant", content: "BOUNDARY: the delivery worker writes an acknowledgment after the job succeeds." };
+        const recovered = { role: "user", content: "RECOVERED: investigate whether an interrupted job can lose the acknowledgment." };
+        const tail = { role: "assistant", content: "TAIL: the worker now replays the interrupted job before accepting new deliveries." };
+        const full = [first, boundary, recovered, tail];
+        writeJsonlSession(sessionPath, full.slice(0, 2));
+        writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+        const config = createTestConfig({
+          playbookPath: env.playbookPath, diaryDir: env.diaryDir, cassPath: "/__missing__/cass",
+          validationEnabled: false, semanticSearchEnabled: false,
+        });
+        const readEntry = async () => {
+          const log = new ProcessedLog(expandPath(getProcessedLogPath()));
+          await log.load();
+          return log.get(sessionPath);
+        };
+        const prompts: string[] = [];
+        await withEnv({ CASS_MEMORY_LLM: "none" }, () => withLlmShim({
+          reflector: prompt => { prompts.push(prompt); return { deltas: [] }; },
+        }, async io => {
+          const run = () => orchestrateReflection(config, { session: sessionPath, io });
+          if (scenario === "continuation") expect((await run()).errors).toEqual([]);
+          const prior = await readEntry();
+          prompts.length = 0;
+
+          const broken = '{"role":"assistant","content":"A truncated JSONL line long enough to be read as plain text';
+          // Damage the old boundary on the continuation and a new turn on the first read.
+          const brokenIndex = scenario === "continuation" ? 1 : 2;
+          writeFileSync(sessionPath, scenario === "unreadable first read" ? broken :
+            full.map((record, i) => i === brokenIndex ? broken : JSON.stringify(record)).join("\n"));
+          const failed = await run();
+          expect(failed.errors).toHaveLength(1);
+          expect(failed.errors[0]).toContain("Incomplete JSONL transcript");
+          expect(failed.sessionsProcessed).toBe(0);
+          expect(prompts).toEqual([]);
+          const saved = await readEntry();
+          expect(saved?.status).toBe("failed");
+          expect(saved?.recordCount).toBe(prior?.recordCount);
+          expect(saved?.lastRecordHash).toBe(prior?.lastRecordHash);
+
+          writeJsonlSession(sessionPath, full);
+          const retry = await run();
+          expect(retry.errors).toEqual([]);
+          expect(retry.sessionsProcessed).toBe(1);
+          expect(prompts.join("\n")).toContain("RECOVERED:");
+          expect(prompts.join("\n")).toContain("TAIL:");
+          if (scenario === "continuation") expect(prompts.join("\n")).not.toContain("PREFIX:");
+          else expect(prompts.join("\n")).toContain("PREFIX:");
+          expect((await readEntry())?.recordCount).toBe(4);
+
+          prompts.length = 0;
+          expect((await run()).sessionsProcessed).toBe(0);
+          expect(prompts).toEqual([]);
+        }));
+      });
+    },
+  );
+
   test("a failed continuation retains its watermark and retries without double feedback or counters", async () => {
     await withIsolatedHome(async env => {
       const oldRule = createBullet({ id: "b-old111", content: "Check parser diagnostics before rewriting token handling." });

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   cassExport,
-  cassExportRecords,
+  cassExportRecordSnapshot,
   type DiscoveredSession,
   extractSessionWorkspace,
   findUnprocessedSessions,
@@ -693,7 +693,9 @@ export async function orchestrateReflection(
       try {
         let content = "";
         let sliceNote = "";
-        const records = await cassExportRecords(sessionPath, config.cassPath, undefined, config.cassExportTimeoutSeconds);
+        const { records, malformedLines } = await cassExportRecordSnapshot(
+          sessionPath, config.cassPath, undefined, config.cassExportTimeoutSeconds,
+        );
         const fileMetadata = readSessionMetadata(sessionPath);
         const fileWorkspace = fileMetadata.workspace;
         const exportedWorkspace = records ? extractSessionWorkspace(records) : undefined;
@@ -713,6 +715,9 @@ export async function orchestrateReflection(
         if (fileWorkspace && exportedWorkspace && !workspaceMatches(fileWorkspace, exportedWorkspace)
             && !workspaceMatches(exportedWorkspace, fileWorkspace)) {
           throw new Error(`Original transcript workspace ${fileWorkspace} disagrees with exported workspace ${exportedWorkspace}`);
+        }
+        if (malformedLines > 0) {
+          throw new Error(`Incomplete JSONL transcript: ${malformedLines} malformed record(s); retry after the transcript is repaired`);
         }
         if (incremental) {
           if (records === null) {

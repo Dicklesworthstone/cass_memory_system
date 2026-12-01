@@ -1116,6 +1116,17 @@ export async function cassExportRecords(
   runner: CassRunner = DEFAULT_CASS_RUNNER,
   timeoutSeconds = DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS,
 ): Promise<unknown[] | null> {
+  const { records } = await cassExportRecordSnapshot(sessionPath, cassPath, runner, timeoutSeconds);
+  return records;
+}
+
+/** Record offsets are trustworthy only when every nonblank JSONL line parsed. */
+export async function cassExportRecordSnapshot(
+  sessionPath: string,
+  cassPath = "cass",
+  runner: CassRunner = DEFAULT_CASS_RUNNER,
+  timeoutSeconds = DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS,
+): Promise<{ records: unknown[] | null; malformedLines: number }> {
   try {
     const { stdout } = await runner.execFile(
       expandPath(cassPath),
@@ -1123,10 +1134,10 @@ export async function cassExportRecords(
       { ...transcriptExecOptions(timeoutSeconds), maxBuffer: 50 * 1024 * 1024 },
     );
     const parsed = parseCassJsonOutput(stdout);
-    if (Array.isArray(parsed)) return parsed;
+    if (Array.isArray(parsed)) return { records: parsed, malformedLines: 0 };
     if (parsed && typeof parsed === "object") {
       const messages = (parsed as { messages?: unknown }).messages;
-      return Array.isArray(messages) ? messages : [parsed];
+      return { records: Array.isArray(messages) ? messages : [parsed], malformedLines: 0 };
     }
   } catch {
     // Fall through to reading the file directly.
@@ -1138,28 +1149,28 @@ export async function cassExportRecords(
     const ext = path.extname(resolvedPath).toLowerCase();
     if (ext === ".jsonl") {
       const records: unknown[] = [];
+      let malformedLines = 0;
       for (const line of fileContent.split(/\r?\n/)) {
         const trimmed = line.trim();
         if (!trimmed) continue;
         try {
           records.push(JSON.parse(trimmed));
         } catch {
-          // Skip a torn or non-JSON line.
+          malformedLines++;
         }
       }
-      // An unreadable nonempty transcript must not reset the reflection watermark.
-      return records.length === 0 && fileContent.trim() ? null : records;
+      return { records: malformedLines > 0 && records.length === 0 ? null : records, malformedLines };
     }
     if (ext === ".json") {
       const parsed = JSON.parse(fileContent);
-      if (Array.isArray(parsed)) return parsed;
+      if (Array.isArray(parsed)) return { records: parsed, malformedLines: 0 };
       const messages = parsed?.messages;
-      return Array.isArray(messages) ? messages : [parsed];
+      return { records: Array.isArray(messages) ? messages : [parsed], malformedLines: 0 };
     }
   } catch {
     // Unreadable or unparseable: no records.
   }
-  return null;
+  return { records: null, malformedLines: 0 };
 }
 
 // --- Expand ---

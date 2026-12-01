@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { type CassRunner, cassExpand, cassExport, cassExportRecords, formatSessionRecords, handleSessionExportFailure, isCmSubprocessSession } from "../src/cass.js";
+import { type CassRunner, cassExpand, cassExport, cassExportRecords, cassExportRecordSnapshot, formatSessionRecords, handleSessionExportFailure, isCmSubprocessSession } from "../src/cass.js";
 import { tagCmSubprocessPrompt } from "../src/subprocess-tag.js";
 import { createTestConfig } from "./helpers/factories.js";
 
@@ -88,6 +88,14 @@ describe("cassExport fallback integration", () => {
     execFileSync("mkfifo", [file]);
     expect(await cassExportRecords(file, "/nonexistent/cass")).toBeNull();
     expect(await handleSessionExportFailure(file, new Error("unavailable"))).toBeNull();
+  });
+
+  it("retains good JSONL records for best-effort consumers and reports malformed lines from the same read", async () => {
+    const first = { role: "user", content: "Inspect the incident." };
+    const last = { role: "assistant", content: "Reviewed the event log." };
+    const file = await writeTempSession(".jsonl", [JSON.stringify(first), "", '{"content":', "broken", JSON.stringify(last)].join("\r\n"));
+    expect(await cassExportRecordSnapshot(file, "/nonexistent/cass")).toEqual({ records: [first, last], malformedLines: 2 });
+    expect(await cassExportRecords(file, "/nonexistent/cass")).toEqual([first, last]);
   });
 
   it("distinguishes an unreadable JSONL transcript from a genuinely empty one", async () => {
