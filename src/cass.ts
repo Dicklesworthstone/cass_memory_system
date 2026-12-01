@@ -280,7 +280,7 @@ function joinMessages(entries: any[], options: SessionRenderOptions = {}): strin
 /** The request can precede a processed watermark or match a project's redactions. */
 export function isCmSubprocessSession(records: unknown[], sessionPath: string, configuredCwd?: string): boolean {
   return isCmSubprocessTranscriptPath(sessionPath, configuredCwd) ||
-    records.some(record => containsCmSubprocessPayload(formatSessionEntry(record) ?? ""));
+    records.some(record => containsCmSubprocessPayload(formatSessionEntry(record, {}) ?? ""));
 }
 
 function parseCassJsonOutput(stdout: string): unknown {

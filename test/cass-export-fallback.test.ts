@@ -3,7 +3,8 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { type CassRunner, cassExpand, cassExport, cassExportRecords, formatSessionRecords, handleSessionExportFailure } from "../src/cass.js";
+import { type CassRunner, cassExpand, cassExport, cassExportRecords, formatSessionRecords, handleSessionExportFailure, isCmSubprocessSession } from "../src/cass.js";
+import { tagCmSubprocessPrompt } from "../src/subprocess-tag.js";
 import { createTestConfig } from "./helpers/factories.js";
 
 async function writeTempSession(ext: string, content: string): Promise<string> {
@@ -111,6 +112,14 @@ describe("cassExport fallback integration", () => {
 describe("session tool evidence", () => {
   const config = createTestConfig();
   const evidence = { includeToolEvidence: true };
+
+  it("recognizes a tagged conversation on resume while accepting ordinary session records", () => {
+    const finalTurn = { role: "assistant", content: "The checks passed." };
+    const sessionPath = "/example/ordinary-session.jsonl";
+    expect(isCmSubprocessSession([finalTurn], sessionPath)).toBeFalse();
+    const prompt = { role: "user", content: tagCmSubprocessPrompt("Build the session diary.") };
+    expect(isCmSubprocessSession([prompt, finalTurn], sessionPath)).toBeTrue();
+  });
 
   it("retains Codex commands, patches and textual results with call identities", () => {
     const records = [
