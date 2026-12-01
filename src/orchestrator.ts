@@ -200,6 +200,8 @@ interface ReflectionContext {
   repoExists: boolean;
   snapshot: Playbook;
   ruleOwners: Map<string, string>;
+  /** Includes retained historical rules with original transcript evidence. */
+  outcomeOwners: Map<string, string>;
 }
 
 function acceptsRepositoryAdds(context: ReflectionContext): boolean {
@@ -357,20 +359,21 @@ export async function orchestrateReflection(
         const repoPath = resolved ? path.resolve(expandPath(resolved)) : null;
         const repoExists = !!repoPath && await fileExists(repoPath);
         const loaded = await loadMergedPlaybookWithSources(scopedConfig, { cwd: owner, globalOnly: !owner });
+        const applicable = loaded.playbook.bullets.filter(bullet =>
+          !loaded.blockedBulletIds.has(bullet.id) && appliesInContext(bullet, owner, loaded.repoBulletIds.has(bullet.id)));
         const snapshot = {
           ...loaded.playbook,
-          // Transcript citations and model edits may target only rules that
-          // were eligible for this session, including its block decisions.
-          bullets: getActiveBullets(loaded.playbook).filter(bullet =>
-            appliesInContext(bullet, owner, loaded.repoBulletIds.has(bullet.id))),
+          bullets: getActiveBullets({ bullets: applicable }),
         };
+        const owners = (bullets: PlaybookBullet[]) => new Map(bullets.map(bullet => [
+          bullet.id, repoPath && loaded.repoBulletIds.has(bullet.id) ? repoPath : globalPath,
+        ] as const));
         return {
           workspace: owner,
           projectRoot: owner && (projectKnown || repoPath) ? resolveProjectRoot(owner) : undefined,
           config: scopedConfig, repoPath, repoExists, snapshot,
-          ruleOwners: new Map(snapshot.bullets.map(bullet => [
-            bullet.id, repoPath && loaded.repoBulletIds.has(bullet.id) ? repoPath : globalPath,
-          ])),
+          ruleOwners: owners(snapshot.bullets),
+          outcomeOwners: owners(applicable),
         };
       })();
       contexts.set(key, pending);
@@ -953,7 +956,7 @@ export async function orchestrateReflection(
           if (records) {
             sessionEvidence = new Map();
             for (const entry of buildTranscriptRecordEvidence(sessionPath, records, sessionConfig, {
-              startRecord: gradingStartRecord, ruleIds: [...context.ruleOwners.keys()],
+              startRecord: gradingStartRecord, ruleIds: [...context.outcomeOwners.keys()],
             })) {
               for (const ruleId of entry.ruleIds) {
                 const keys = sessionEvidence.get(ruleId) ?? [];
@@ -978,7 +981,7 @@ export async function orchestrateReflection(
             ]);
             const conversationalIds = cited(gradableContent);
             const sourceIds = cited(content);
-            for (const ruleId of context.ruleOwners.keys()) {
+            for (const ruleId of context.outcomeOwners.keys()) {
               if (sourceIds.has(ruleId.toLowerCase()) && !conversationalIds.has(ruleId.toLowerCase())) {
                 sessionEvidence.set(ruleId, []);
               }
@@ -1003,7 +1006,8 @@ export async function orchestrateReflection(
           const judgedRuleIds = new Set(sessionDeltas.flatMap(delta =>
             delta.type === "helpful" || delta.type === "harmful" ? [delta.bulletId.toLowerCase()] : []));
           const ruleIds = extractRuleIdsFromTranscript(gradableContent).filter(
-            (id) => !judgedRuleIds.has(id) && context.ruleOwners.has(id),
+            (id) => !judgedRuleIds.has(id) && context.outcomeOwners.has(id)
+              && (context.ruleOwners.has(id) || !!sessionEvidence?.get(id)?.length),
           );
           if (ruleIds.length > 0) {
             const outcomeInput = classifySessionOutcome(gradableContent, diary, ruleIds);
@@ -1092,7 +1096,7 @@ export async function orchestrateReflection(
           // saw. A new same-ID repository rule created during the LLM call
           // must not steal a global rule's feedback at preparation time.
           record.ruleTargets = (record.rulesUsed ?? []).map(ruleId => {
-            const owner = context.ruleOwners.get(ruleId);
+            const owner = context.outcomeOwners.get(ruleId);
             return { ruleId, playbookPath: owner ? path.resolve(expandPath(owner)) : null };
           });
           prepared.push(record);

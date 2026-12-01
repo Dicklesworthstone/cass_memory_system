@@ -1288,7 +1288,7 @@ export async function resolveRepoPlaybookPath(
 export async function loadMergedPlaybookWithSources(
   config: Config,
   options: { cwd?: string; globalOnly?: boolean } = {},
-): Promise<MergedPlaybookWithSources> {
+): Promise<MergedPlaybookWithSources & { blockedBulletIds: Set<string> }> {
   const globalPlaybook = await loadPlaybook(config.playbookPath);
 
   let repoPlaybook: Playbook | null = null;
@@ -1305,13 +1305,14 @@ export async function loadMergedPlaybookWithSources(
   const merged = mergePlaybooks(globalPlaybook, repoPlaybook);
 
   const isBlocked = await loadRuleBlockFilter(repoDir);
+  const blockedBulletIds = new Set<string>();
   for (const bullet of merged.bullets) {
-    if (!bullet.deprecated && isBlocked(bullet, repoBulletIds.has(bullet.id))) {
-      // A legacy file may contain two occurrences with the same ID.
-      retireBullet(bullet, "BLOCKED_CONTENT");
-    }
+    if (!isBlocked(bullet, repoBulletIds.has(bullet.id))) continue;
+    blockedBulletIds.add(bullet.id);
+    // A legacy file may contain two occurrences with the same ID.
+    if (!bullet.deprecated) retireBullet(bullet, "BLOCKED_CONTENT");
   }
-  return { playbook: merged, repoRoot, repoBulletIds };
+  return { playbook: merged, repoRoot, repoBulletIds, blockedBulletIds };
 }
 
 type BlockCandidate = Pick<PlaybookBullet, "content"> & Partial<Pick<PlaybookBullet, "type" | "id" | "isNegative">>;

@@ -868,7 +868,10 @@ export async function applyOutcomeFeedback(
 
         const wrongWorkspace = bullet.scope === "workspace" &&
           (bullet.workspace?.trim() ? !workspaceMatches(bullet.workspace, item.workspace) : !repoDir);
-        if (bullet.deprecated || bullet.maturity === "deprecated" || bullet.state === "retired" || wrongWorkspace
+        const retired = bullet.deprecated || bullet.maturity === "deprecated" || bullet.state === "retired";
+        // Original transcript evidence for a retained historical rule survives
+        // retirement and archive recovery, without changing its lifecycle.
+        if ((retired && !item.feedback.transcriptEvidenceKeys?.length) || wrongWorkspace
           || blockFilters.get(item.projectDir)!(bullet, repoDir !== null && repoDir === item.projectDir)
           || (repoDir !== null && repoDir !== item.projectDir && blockFilters.get(repoDir)!(bullet, true))) {
           // Abstain without reporting a present rule as missing or redirecting
@@ -896,7 +899,7 @@ export async function applyOutcomeFeedback(
         }
 
         bullet.updatedAt = now();
-        updateFeedbackMaturity(bullet, config);
+        if (!retired) updateFeedbackMaturity(bullet, config);
         modified = true;
         applied++;
       }

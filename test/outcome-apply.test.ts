@@ -512,15 +512,20 @@ describe("durable outcome identity and ownership", () => {
       const beforeForget = await Promise.all(Array.from({ length: 5 }, (_, i) =>
         prepareOutcome({ sessionId: `alpha-failure-${i}`, workspace: alpha, outcome: "failure", rulesUsed: [shared.id] }, config)));
       const betaSuccess = await prepareOutcome({ sessionId: "beta-success", workspace: beta, outcome: "success", rulesUsed }, config);
+      const historical = await prepareOutcome({
+        sessionId: "alpha-historical", workspace: alpha, outcome: "success", autoGraded: true,
+        rulesUsed: [retired.id], transcriptEvidence: [{ ruleId: retired.id, recordKeys: [`te1:${"a".repeat(64)}`] }],
+      }, config);
       // The prepared targets continue to own these events even after a newer
       // repository override is created. The local block only governs alpha.
       const overridePath = path.join(alpha, ".cass", "playbook.yaml");
       await savePlaybook(createTestPlaybook([createTestBullet({ id: shared.id, content: "Run the alpha release simulation." })]), overridePath);
-      await fs.writeFile(path.join(alpha, ".cass", "blocked.log"), JSON.stringify({
-        id: shared.id, content: shared.content + " Nightly.", reason: "obsolete here", forgottenAt: new Date().toISOString(),
-      }));
-      expect(await applyOutcomeFeedback([...beforeForget, betaSuccess], config)).toEqual({ applied: 1, missing: [] });
-      expect(await applyOutcomeFeedback([...beforeForget, betaSuccess], config)).toEqual({ applied: 0, missing: [] });
+      await fs.writeFile(path.join(alpha, ".cass", "blocked.log"), [
+        { id: shared.id, content: shared.content + " Nightly." }, { id: retired.id, content: retired.content },
+      ].map(entry => JSON.stringify({ ...entry, reason: "obsolete here", forgottenAt: new Date().toISOString() })).join("\n"));
+      const records = [...beforeForget, historical, betaSuccess];
+      expect(await applyOutcomeFeedback(records, config)).toEqual({ applied: 1, missing: [] });
+      expect(await applyOutcomeFeedback(records, config)).toEqual({ applied: 0, missing: [] });
       const after = (await loadPlaybook(config.playbookPath)).bullets;
       expect(after[0]).toMatchObject({ helpfulCount: 1, harmfulCount: 0, deprecated: false });
       expect(after[1].feedbackEvents).toEqual([]);
