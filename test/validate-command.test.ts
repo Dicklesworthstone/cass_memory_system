@@ -492,7 +492,7 @@ describe("validateCommand with dependency injection", () => {
           try {
             const cassRunner = createCassRunnerStub({
               searchHits: [
-                { source_path: "/sess/1.jsonl", snippet: "Partially applied the pattern and successfully tested one module" },
+                { source_path: "/sess/1.jsonl", snippet: "Injected dependencies in the unit test and successfully isolated the database." },
               ],
             });
 
@@ -501,6 +501,7 @@ describe("validateCommand with dependency injection", () => {
               confidence: 0.7,
               reason: "The rule needs refinement",
               suggestedRefinement: "Use dependency injection for unit testing",
+              evidence: { supporting: ["[1] Injected dependencies in the unit test and successfully isolated the database."], contradicting: [] },
             });
 
             const capture = captureConsole();
@@ -814,7 +815,7 @@ describe("validateCommand with dependency injection", () => {
           try {
             const cassRunner = createCassRunnerStub({
               searchHits: [
-                { source_path: "/sess/1.jsonl", snippet: "Partially followed the approach and successfully tested one module" },
+                { source_path: "/sess/1.jsonl", snippet: "We successfully type-checked the production service while keeping the build scripts in JavaScript." },
               ],
             });
 
@@ -823,6 +824,7 @@ describe("validateCommand with dependency injection", () => {
               confidence: 0.6,
               reason: "Rule needs refinement",
               suggestedRefinement: "Use TypeScript for all production code",
+              evidence: { supporting: ["[1] We successfully type-checked the production service while keeping the build scripts in JavaScript."], contradicting: [] },
             });
 
             const capture = captureConsole();

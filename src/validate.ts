@@ -309,7 +309,9 @@ export function groundValidatorVerdict(
     ? `Ignored ${ungrounded} citation(s) that do not quote the supplied history.`
     : "";
   let draftNote = "";
-  if (unsupportedReject || unsupportedRefinement) {
+  if (unsupportedReject && contradicting.size === 0) {
+    draftNote = "Retained the original rule as a draft because the rejection cites no verifiable contradiction.";
+  } else if (unsupportedReject || unsupportedRefinement) {
     draftNote = "Retained the original rule as a draft because the proposed change lacks fully grounded citations.";
   } else if (result.valid && !active) {
     draftNote = "Retained as a draft until independent evidence supports the exact instruction.";
