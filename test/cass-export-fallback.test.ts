@@ -1,8 +1,9 @@
 import { describe, expect, it } from "bun:test";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { cassExport, formatSessionRecords, handleSessionExportFailure } from "../src/cass.js";
+import { type CassRunner, cassExpand, cassExport, cassExportRecords, formatSessionRecords, handleSessionExportFailure } from "../src/cass.js";
 import { createTestConfig } from "./helpers/factories.js";
 
 async function writeTempSession(ext: string, content: string): Promise<string> {
@@ -53,6 +54,48 @@ describe("handleSessionExportFailure", () => {
 });
 
 describe("cassExport fallback integration", () => {
+  it.skipIf(process.platform === "win32")("reaps an uncooperative exporter and reads the local transcript", async () => {
+    const record = { role: "user", content: "Read the local copy." };
+    const file = await writeTempSession(".jsonl", JSON.stringify(record));
+    const bin = path.join(path.dirname(file), "hanging-cass");
+    await fs.writeFile(bin, "#!/bin/sh\ntrap '' TERM\nprintf '%s\\n' \"$$\" > \"$0.pid\"\nexec sleep 30\n", { mode: 0o700 });
+    expect(await cassExportRecords(file, bin, undefined, 1)).toEqual([record]);
+    const pid = Number((await fs.readFile(bin + ".pid", "utf8")).trim());
+    expect(pid).toBeGreaterThan(1);
+    let probeError: unknown;
+    try { process.kill(pid, 0); } catch (err) { probeError = err; }
+    expect(probeError).toMatchObject({ code: "ESRCH" });
+  });
+
+  it("uses the configured deadline for text, record and expanded views", async () => {
+    const options: unknown[] = [];
+    const runner = { execFile: async (_file, _args, opts) => {
+      options.push(opts);
+      return { stdout: "[]", stderr: "" };
+    } } as CassRunner;
+    const config = createTestConfig({ cassExportTimeoutSeconds: 7 });
+    await cassExport("session", "text", "cass", config, runner);
+    await cassExpand("session", 1, 3, "cass", config, runner);
+    await cassExportRecords("session", "cass", runner, config.cassExportTimeoutSeconds);
+    expect(options).toHaveLength(3);
+    for (const option of options) expect(option).toMatchObject({ timeout: 7000, killSignal: "SIGKILL" });
+  });
+
+  it.skipIf(process.platform === "win32")("rejects a FIFO without waiting for a writer", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cass-export-pipe-"));
+    const file = path.join(dir, "session.jsonl");
+    execFileSync("mkfifo", [file]);
+    expect(await cassExportRecords(file, "/nonexistent/cass")).toBeNull();
+    expect(await handleSessionExportFailure(file, new Error("unavailable"))).toBeNull();
+  });
+
+  it("distinguishes an unreadable JSONL transcript from a genuinely empty one", async () => {
+    const file = await writeTempSession(".jsonl", '{"incomplete":');
+    expect(await cassExportRecords(file, "/nonexistent/cass")).toBeNull();
+    await fs.writeFile(file, "\n ");
+    expect(await cassExportRecords(file, "/nonexistent/cass")).toEqual([]);
+  });
+
   it("falls back to direct parsing when cass binary is missing", async () => {
     const file = await writeTempSession(
       ".jsonl",

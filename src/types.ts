@@ -6,6 +6,8 @@ import { DEFAULT_CLI_SUBPROCESS_CWD, isValidCliSubprocessCwd } from "./subproces
 // ENUMS & CONSTANTS
 // ============================================================================
 
+export const DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS = 30;
+
 export const HarmfulReasonEnum = z.enum([
   "caused_bug",
   "wasted_time",
@@ -463,6 +465,8 @@ export const ConfigSchema = z.object({
   // Wall-clock budget (seconds) for the `cass search` that fills `cm context`
   // history snippets. Env override: CM_CASS_HISTORY_TIMEOUT_SECONDS (#78).
   cassHistoryTimeoutSeconds: z.number().int().positive().default(20),
+  // Maximum duration of each transcript export or expansion before local fallback.
+  cassExportTimeoutSeconds: z.number().int().positive().max(2147483).default(DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS),
   // Wall-clock budget (seconds) for `cass timeline` session discovery in
   // `cm reflect`. Env override: CM_CASS_TIMELINE_TIMEOUT_SECONDS (#78).
   cassTimelineTimeoutSeconds: z.number().int().positive().default(120),

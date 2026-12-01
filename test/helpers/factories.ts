@@ -25,6 +25,7 @@ export function createTestConfig(overrides: Partial<Config> = {}): Config {
     model: "claude-3-5-sonnet-20241022",
     cassPath: "cass",
     cassHistoryTimeoutSeconds: 20,
+    cassExportTimeoutSeconds: 30,
     cassTimelineTimeoutSeconds: 120,
     remoteCass: {
       enabled: false,

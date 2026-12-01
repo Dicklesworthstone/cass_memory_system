@@ -1,6 +1,6 @@
 import { execFile, spawn, spawnSync } from "node:child_process";
 import fsSync from "node:fs";
-import fs from "node:fs/promises";
+import { readBoundedFile } from "./input-limits.js";
 import path from "node:path";
 import { promisify } from "node:util";
 import { getSanitizeConfig, loadConfig } from "./config.js";
@@ -13,6 +13,7 @@ import {
   type CassTimelineGroup,
   type CassTimelineResult,
   type Config,
+  DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS,
   RemoteCassHost,
 } from "./types.js";
 import { canonicalAgentName, error, expandPath, log, validatePositiveInt, warn } from "./utils.js";
@@ -37,7 +38,7 @@ export interface CassRunner {
   execFile: (
     file: string,
     args: string[],
-    options?: { maxBuffer?: number; timeout?: number },
+    options?: { maxBuffer?: number; timeout?: number; killSignal?: NodeJS.Signals },
   ) => Promise<{ stdout: string; stderr: string }>;
   spawnSync: (
     file: string,
@@ -971,6 +972,10 @@ export async function safeCassSearch(
 
 // --- Export ---
 
+function transcriptExecOptions(seconds = DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS) {
+  return { timeout: seconds * 1000, killSignal: "SIGKILL" as const };
+}
+
 export async function cassExport(
   sessionPath: string,
   format: "markdown" | "json" | "text" = "markdown",
@@ -982,7 +987,9 @@ export async function cassExport(
   const resolvedCassPath = expandPath(cassPath);
 
   try {
+    const activeConfig = config ?? await loadConfig();
     const { stdout } = await runner.execFile(resolvedCassPath, args, {
+      ...transcriptExecOptions(activeConfig.cassExportTimeoutSeconds),
       maxBuffer: 50 * 1024 * 1024,
     });
 
@@ -1008,7 +1015,6 @@ export async function cassExport(
       }
     }
 
-    const activeConfig = config || (await loadConfig());
     const sanitizeConfig = getSanitizeConfig(activeConfig);
     const compiledConfig = {
       ...sanitizeConfig,
@@ -1041,16 +1047,7 @@ export async function handleSessionExportFailure(
 
   try {
     const resolvedPath = expandPath(sessionPath);
-    const stats = await fs.stat(resolvedPath);
-    if (stats.size > 10 * 1024 * 1024) {
-      // 10MB limit
-      warn(
-        `[cass] Session file too large for fallback parse (${(stats.size / 1024 / 1024).toFixed(2)}MB). Skipping.`,
-      );
-      return null;
-    }
-
-    const fileContent = await fs.readFile(resolvedPath, "utf-8");
+    const fileContent = await readBoundedFile(resolvedPath, 10 * 1024 * 1024);
     const ext = path.extname(sessionPath).toLowerCase();
     const activeConfig = config || (await loadConfig());
     const sanitizeConfig = getSanitizeConfig(activeConfig);
@@ -1117,12 +1114,13 @@ export async function cassExportRecords(
   sessionPath: string,
   cassPath = "cass",
   runner: CassRunner = DEFAULT_CASS_RUNNER,
+  timeoutSeconds = DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS,
 ): Promise<unknown[] | null> {
   try {
     const { stdout } = await runner.execFile(
       expandPath(cassPath),
       ["export", "--format", "json", "--", sessionPath],
-      { maxBuffer: 50 * 1024 * 1024 },
+      { ...transcriptExecOptions(timeoutSeconds), maxBuffer: 50 * 1024 * 1024 },
     );
     const parsed = parseCassJsonOutput(stdout);
     if (Array.isArray(parsed)) return parsed;
@@ -1136,9 +1134,7 @@ export async function cassExportRecords(
 
   try {
     const resolvedPath = expandPath(sessionPath);
-    const stats = await fs.stat(resolvedPath);
-    if (stats.size > RECORDS_FALLBACK_MAX_BYTES) return null;
-    const fileContent = await fs.readFile(resolvedPath, "utf-8");
+    const fileContent = await readBoundedFile(resolvedPath, RECORDS_FALLBACK_MAX_BYTES);
     const ext = path.extname(resolvedPath).toLowerCase();
     if (ext === ".jsonl") {
       const records: unknown[] = [];
@@ -1151,7 +1147,8 @@ export async function cassExportRecords(
           // Skip a torn or non-JSON line.
         }
       }
-      return records;
+      // An unreadable nonempty transcript must not reset the reflection watermark.
+      return records.length === 0 && fileContent.trim() ? null : records;
     }
     if (ext === ".json") {
       const parsed = JSON.parse(fileContent);
@@ -1188,10 +1185,10 @@ export async function cassExpand(
   const resolvedCassPath = expandPath(cassPath);
 
   try {
-    const { stdout } = await runner.execFile(resolvedCassPath, args);
+    const activeConfig = config ?? await loadConfig();
+    const { stdout } = await runner.execFile(resolvedCassPath, args, transcriptExecOptions(activeConfig.cassExportTimeoutSeconds));
 
     // Sanitize expanded output
-    const activeConfig = config || (await loadConfig());
     const sanitizeConfig = getSanitizeConfig(activeConfig);
     const compiledConfig = {
       ...sanitizeConfig,

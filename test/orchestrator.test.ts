@@ -1715,6 +1715,42 @@ describe("orchestrateReflection incomplete session safety (#99)", () => {
     });
   }
 
+  test("an unreadable export preserves the committed prefix and retries when the transcript recovers", async () => {
+    await withIsolatedHome(async env => {
+      const sessionPath = path.join(env.home, "sessions", "recover-export.jsonl");
+      const first = { role: "user", content: "Inspect the shipping configuration and confirm the delivery options." };
+      const next = { role: "assistant", content: "I checked the delivery options and verified the permanent configuration change." };
+      writeJsonlSession(sessionPath, [first]);
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+      const config = createTestConfig({
+        playbookPath: env.playbookPath, diaryDir: env.diaryDir, cassPath: "/__missing__/cass",
+        validationEnabled: false, semanticSearchEnabled: false,
+      });
+      const current = async () => {
+        const log = new ProcessedLog(expandPath(getProcessedLogPath()));
+        await log.load();
+        return log.get(sessionPath);
+      };
+      await withEnv({ CASS_MEMORY_LLM: "none" }, async () => {
+        await withLlmShim({ reflector: { deltas: [] } }, async io => {
+          expect((await orchestrateReflection(config, { session: sessionPath, io })).errors).toEqual([]);
+          const before = (await current())!;
+          expect(before.recordCount).toBe(1);
+          writeFileSync(sessionPath, '{"partial":');
+          const failed = await orchestrateReflection(config, { session: sessionPath, io });
+          expect(failed.errors).toHaveLength(1);
+          expect(failed.sessionsProcessed).toBe(0);
+          expect(await current()).toMatchObject({ status: "failed", recordCount: 1, lastRecordHash: before.lastRecordHash });
+          writeJsonlSession(sessionPath, [first, next]);
+          const retry = await orchestrateReflection(config, { session: sessionPath, io });
+          expect(retry.errors).toEqual([]);
+          expect(retry.sessionsProcessed).toBe(1);
+          expect((await current())?.recordCount).toBe(2);
+        });
+      });
+    });
+  });
+
   test("a failed continuation retains its watermark and retries without double feedback or counters", async () => {
     await withIsolatedHome(async env => {
       const oldRule = createBullet({ id: "b-old111", content: "Check parser diagnostics before rewriting token handling." });

@@ -419,6 +419,10 @@ export async function loadConfig(
   if (historyTimeout !== undefined && historyTimeout > 0) {
     envOverrides.cassHistoryTimeoutSeconds = historyTimeout;
   }
+  const exportTimeout = parseEnvInt(process.env.CM_CASS_EXPORT_TIMEOUT_SECONDS);
+  if (exportTimeout !== undefined && exportTimeout > 0 && exportTimeout <= 2147483) {
+    envOverrides.cassExportTimeoutSeconds = exportTimeout;
+  }
   const timelineTimeout = parseEnvInt(process.env.CM_CASS_TIMELINE_TIMEOUT_SECONDS);
   if (timelineTimeout !== undefined && timelineTimeout > 0) {
     envOverrides.cassTimelineTimeoutSeconds = timelineTimeout;

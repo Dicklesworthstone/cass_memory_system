@@ -229,7 +229,7 @@ export async function scanForTraumas(
     try {
       // Executed commands, from structured tool-call inputs (#83). Records are
       // unsanitized, so everything surfaced from them is sanitized below.
-      const records = await cassExportRecords(sessionPath, config.cassPath, cassRunner);
+      const records = await cassExportRecords(sessionPath, config.cassPath, cassRunner, config.cassExportTimeoutSeconds);
       const commandSegments = records
         ? extractExecutedCommands(records).flatMap((command) =>
             splitShellCommand(command).map((segment) => ({ command, segment })),

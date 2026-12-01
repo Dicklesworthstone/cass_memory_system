@@ -690,12 +690,7 @@ export async function orchestrateReflection(
       try {
         let content = "";
         let sliceNote = "";
-        if (!incremental) {
-          const exported = await cassExport(sessionPath, "text", config.cassPath, config);
-          if (exported === null) throw new Error(`Failed to export session: ${sessionPath}`);
-          content = exported;
-        }
-        const records = await cassExportRecords(sessionPath, config.cassPath);
+        const records = await cassExportRecords(sessionPath, config.cassPath, undefined, config.cassExportTimeoutSeconds);
         const fileMetadata = readSessionMetadata(sessionPath);
         const fileWorkspace = fileMetadata.workspace;
         const exportedWorkspace = records ? extractSessionWorkspace(records) : undefined;
@@ -752,7 +747,6 @@ export async function orchestrateReflection(
             }
             continue;
           }
-          content = formatSessionRecords(records.slice(watermark), config, { includeToolEvidence: true });
           sliceNote = `[Continuation of a session reflected earlier: records ${watermark + 1}-${total} only. Earlier turns were already reflected.]\n\n`;
         }
         const watermarkFields = records ? watermarkFor(records) : {};
@@ -775,6 +769,12 @@ export async function orchestrateReflection(
         const rendered = records
           ? formatSessionRecords(incremental ? records.slice(watermark) : records, sessionConfig, { includeToolEvidence: true })
           : "";
+        // Older exporters and Markdown sessions may only have a text view.
+        if (!rendered && !incremental) {
+          const exported = await cassExport(sessionPath, "text", config.cassPath, sessionConfig);
+          if (exported === null) throw new Error(`Failed to export session: ${sessionPath}`);
+          content = exported;
+        }
         const sanitization = getSanitizeConfig(sessionConfig);
         content = rendered || sanitize(content, {
           ...sanitization, extraPatterns: compileExtraPatterns(sanitization.extraPatterns),
