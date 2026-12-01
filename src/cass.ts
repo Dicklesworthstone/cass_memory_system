@@ -5,7 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { getSanitizeConfig, loadConfig } from "./config.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
-import { isCmSubprocessTranscriptPath } from "./subprocess-tag.js";
+import { containsCmSubprocessPayload, isCmSubprocessTranscriptPath } from "./subprocess-tag.js";
 import { normalizeWorkspacePath, workspaceMatches } from "./workspace.js";
 import {
   type CassHit,
@@ -274,6 +274,12 @@ function formatSessionEntry(entry: any, options: SessionRenderOptions): string |
 function joinMessages(entries: any[], options: SessionRenderOptions = {}): string | null {
   const parts = entries.map((e) => formatSessionEntry(e, options)).filter((v): v is string => Boolean(v));
   return parts.length ? parts.join("\n") : null;
+}
+
+/** The request can precede a processed watermark or match a project's redactions. */
+export function isCmSubprocessSession(records: unknown[], sessionPath: string, configuredCwd?: string): boolean {
+  return isCmSubprocessTranscriptPath(sessionPath, configuredCwd) ||
+    records.some(record => containsCmSubprocessPayload(formatSessionEntry(record) ?? ""));
 }
 
 function parseCassJsonOutput(stdout: string): unknown {

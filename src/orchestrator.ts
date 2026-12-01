@@ -7,6 +7,7 @@ import {
   extractSessionWorkspace,
   findUnprocessedSessions,
   formatSessionRecords,
+  isCmSubprocessSession,
   readSessionMetadata,
 } from "./cass.js";
 import { HOOK_ACTIVE_ENV } from "./commands/hook.js";
@@ -817,7 +818,8 @@ export async function orchestrateReflection(
         // paste cm's internal prompt into their own transcript. Losing one
         // session's insights is much cheaper than re-opening the loop, and the
         // skip is reported with an explicit reason rather than silently.
-        if (containsCmSubprocessPayload(content)) {
+        if (isCmSubprocessSession(records ?? [], sessionPath, sessionConfig.cliSubprocessCwd) ||
+            containsCmSubprocessPayload(content)) {
           options.onProgress?.({
             phase: "session_skip",
             index: i + 1,

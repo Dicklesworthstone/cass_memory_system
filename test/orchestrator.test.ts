@@ -825,6 +825,23 @@ describe("orchestrateReflection (unit)", () => {
         // Marked processed so it can never consume the discovery budget again.
         const logContent = readFileSync(expandPath(getProcessedLogPath()), "utf-8");
         expect(logContent).toContain(sessionPath);
+
+        // A long-running CLI can append its response after cm has already
+        // seen the tagged request. The new record carries no marker itself.
+        await fs.appendFile(sessionPath, JSON.stringify({
+          role: "assistant", content: "Following b-aaa111 successfully resolved the problem by applying the rule to the entire project.",
+        }) + "\n");
+        const continued = await orchestrateReflection(config, {
+          session: sessionPath,
+          onProgress: (e) => { if (e.phase === "session_skip") skips.push(e.reason); },
+        });
+        expect(continued.errors).toEqual([]);
+        expect(continued.sessionsProcessed).toBe(0);
+        expect(continued.autoOutcome).toBeUndefined();
+        expect(skips).toEqual(Array(2).fill("Transcript of cm's own LLM subprocess call"));
+        const ledger = new ProcessedLog(expandPath(getProcessedLogPath()));
+        await ledger.load();
+        expect(ledger.get(sessionPath)?.recordCount).toBe(3);
       });
     });
   });
