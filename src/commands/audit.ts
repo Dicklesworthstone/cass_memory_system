@@ -1,6 +1,6 @@
 import chalk from "chalk";
 import { auditSessions } from "../audit.js";
-import { type CassRunner, cassTimeline } from "../cass.js";
+import { type CassRunner, cassTimeline, extractSessionWorkspace } from "../cass.js";
 import { loadConfig } from "../config.js";
 import { getAvailableProviders, type LLMIO } from "../llm.js";
 import { iconPrefix } from "../output.js";
@@ -99,11 +99,17 @@ export async function auditCommand(
     if (timeline.error !== undefined) {
       throw new Error(timeline.timedOut ? "Session discovery timed out." : "Could not read the session timeline.");
     }
-    const sessions = new Map<string, { path: string; workspace?: string }>();
+    const sessions = new Map<string, { path: string; indexedWorkspaces: Set<string> }>();
     for (const group of timeline.groups) {
       for (const session of group.sessions) {
         if (typeof session.path !== "string" || !session.path.trim()) continue;
-        if (!sessions.get(session.path)?.workspace) sessions.set(session.path, session);
+        let item = sessions.get(session.path);
+        if (!item) {
+          item = { path: session.path, indexedWorkspaces: new Set() };
+          sessions.set(session.path, item);
+        }
+        const workspace = extractSessionWorkspace([session]);
+        if (workspace) item.indexedWorkspaces.add(workspace);
       }
     }
 

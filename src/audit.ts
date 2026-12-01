@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { type CassRunner, cassExport, readSessionMetadata } from "./cass.js";
-import { loadConfig } from "./config.js";
+import { loadConfig, loadSourceRedactions } from "./config.js";
 import { fillPrompt, type LLMIO, llmWithFallback, PROMPTS } from "./llm.js";
 import { getActiveBullets, type MergedPlaybookWithSources, ruleWorkspace } from "./playbook.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
@@ -38,7 +38,7 @@ export async function scanSessionsForViolations(
 }
 
 export async function auditSessions(
-  sessions: Array<{ path: string; workspace?: string }>,
+  sessions: Array<{ path: string; workspace?: string; indexedWorkspaces?: Set<string> }>,
   playbook: Playbook,
   config: Config,
   io?: LLMIO,
@@ -78,17 +78,20 @@ export async function auditSessions(
 
   const callerWorkspace = normalizeWorkspacePath(process.cwd());
   const policies = new Map<string, Promise<Config>>();
+  const sourcePatterns = new Map<string, Promise<string[]>>();
+  function strictPatterns(directory: string): Promise<string[]> {
+    let pending = sourcePatterns.get(directory);
+    if (!pending) {
+      pending = loadSourceRedactions(directory);
+      sourcePatterns.set(directory, pending);
+    }
+    return pending;
+  }
   function sourcePolicy(workspace?: string): Promise<Config> {
     if (!workspace || workspace === callerWorkspace) return Promise.resolve(config);
     let policy = policies.get(workspace);
     if (!policy) {
-      policy = loadConfig({}, { cwd: workspace }).then(source => ({
-        ...source,
-        sanitization: {
-          ...source.sanitization,
-          extraPatterns: [...new Set([...config.sanitization.extraPatterns, ...source.sanitization.extraPatterns])],
-        },
-      }));
+      policy = loadConfig({}, { cwd: workspace });
       policies.set(workspace, policy);
     }
     return policy;
@@ -105,16 +108,30 @@ export async function auditSessions(
         const checked: string[] = [];
         let stage: Stage = "policy";
         try {
-          const recordedWorkspace = readSessionMetadata(sessionPath).workspace || session.workspace;
-          const workspace = recordedWorkspace ? normalizeWorkspacePath(recordedWorkspace) : undefined;
+          const recorded = readSessionMetadata(sessionPath).workspace;
+          const indexed = new Set(Array.from(session.indexedWorkspaces ?? [], normalizeWorkspacePath));
+          if (session.workspace) indexed.add(normalizeWorkspacePath(session.workspace));
+          if (!recorded && indexed.size > 1) throw new Error("Ambiguous indexed audit workspace");
+          const workspace = recorded ? normalizeWorkspacePath(recorded) : indexed.values().next().value;
           const applicable = activeBullets.filter(bullet => {
             if (bullet.scope !== "workspace") return true;
             const scope = ruleWorkspace(bullet, sources);
             return !!scope && !!workspace && workspaceMatches(scope, workspace);
           });
           if (applicable.length === 0) return { skipped: true } as const;
-          const policy = await sourcePolicy(workspace);
-          const redaction = { ...policy.sanitization, extraPatterns: compileExtraPatterns(policy.sanitization.extraPatterns) };
+          // Recorded provenance selects provider, spending and rule scope.
+          // All known origins can add privacy requirements, even when a stale
+          // timeline disagrees with the transcript's recorded project.
+          const directories = new Set([callerWorkspace, ...indexed]);
+          if (workspace) directories.add(workspace);
+          const extra = await Promise.all([...directories].map(strictPatterns));
+          const source = await sourcePolicy(workspace);
+          const patterns = [...new Set([...config.sanitization.extraPatterns,
+            ...source.sanitization.extraPatterns, ...extra.flat()].map(p => p.trim()).filter(Boolean))];
+          const compiled = compileExtraPatterns(patterns);
+          if (compiled.length !== patterns.length) throw new Error("Invalid audit redaction pattern");
+          const policy = { ...source, sanitization: { ...source.sanitization, extraPatterns: patterns } };
+          const redaction = { ...policy.sanitization, extraPatterns: compiled };
           stage = "export";
           const content = await cassExport(sessionPath, "text", config.cassPath, policy, cassRunner);
           if (!content?.trim()) return { sessionPath, stage, checked, findings };

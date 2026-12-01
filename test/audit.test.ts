@@ -159,7 +159,10 @@ describe("audit command - Unit Tests", () => {
     await withTempCassHome(async (env) => {
       const caller = path.join(env.home, "caller");
       const source = path.join(env.home, "source");
-      for (const [dir, pattern] of [[caller, "CALLER_ONLY"], [source, "SOURCE_ONLY"]]) {
+      const stale = path.join(env.home, "stale");
+      const other = path.join(env.home, "other");
+      for (const [dir, pattern] of [[caller, "CALLER_ONLY"], [source, "SOURCE_ONLY"],
+        [stale, "INDEX_ONLY"], [other, "SECOND_ONLY"]]) {
         mkdirSync(path.join(dir, ".cass"), { recursive: true });
         execFileSync("git", ["init", "-q", dir]);
         writeFileSync(path.join(dir, ".cass/config.json"), JSON.stringify({ sanitization: { extraPatterns: [pattern] } }));
@@ -171,10 +174,20 @@ describe("audit command - Unit Tests", () => {
       writeFileSync(path.join(caller, ".cass/playbook.yaml"), yaml.stringify(createTestPlaybook([portable])));
       const archived = path.join(env.home, "archived.jsonl");
       writeFileSync(archived, JSON.stringify({ cwd: source }));
-      const sessions = [{ path: archived }, { path: "/timeline-only", workspace: caller }, { path: "/unknown" }];
+      const sessions = [{ path: archived, workspace: stale }, { path: archived, workspace: other },
+        { path: "/timeline-only", workspace: caller }, { path: "/unknown" }];
       const runner = createCassRunnerStub({
         timeline: JSON.stringify({ groups: [{ sessions }] }), exportText: "Transcript for CALLER_ONLY.",
       });
+      const originalExec = runner.execFile;
+      let archivedExports = 0;
+      runner.execFile = async (file, args, options) => {
+        if (args[0] === "export" && args.at(-1) === archived) {
+          archivedExports++;
+          return { stdout: "Transcript for CALLER_ONLY, SOURCE_ONLY, INDEX_ONLY and SECOND_ONLY.", stderr: "" };
+        }
+        return originalExec(file, args, options);
+      };
       const prompts: string[] = [];
       const io: LLMIO = {
         generateObject: async <T>(opts: any) => {
@@ -192,8 +205,25 @@ describe("audit command - Unit Tests", () => {
         .toEqual([[scoped.id, archived], [portable.id, "/timeline-only"]]);
       expect(prompts).toHaveLength(2);
       expect(prompts.some(p => p.includes(scoped.id) && p.includes(portable.id))).toBe(false);
-      expect(prompts.join(" ")).not.toMatch(/CALLER_ONLY|SOURCE_ONLY/);
-      expect(output).not.toMatch(/CALLER_ONLY|SOURCE_ONLY/);
+      expect(prompts.join(" ")).not.toMatch(/CALLER_ONLY|SOURCE_ONLY|INDEX_ONLY|SECOND_ONLY/);
+      expect(output).not.toMatch(/CALLER_ONLY|SOURCE_ONLY|INDEX_ONLY|SECOND_ONLY/);
+      expect(archivedExports).toBe(1);
+
+      // A broken indexed policy must stop the export even when the recorded
+      // workspace has a valid config. Other sessions remain independently auditable.
+      for (const invalid of ["{", '{"sanitization":{"extraPatterns":["["]}}']) {
+        writeFileSync(path.join(other, ".cass/config.json"), invalid);
+        const exitCode = process.exitCode;
+        try {
+          const failed = await withCwd(caller, () => captureConsoleLog(() => auditCommand({ json: true }, { io, cassRunner: runner })));
+          const envelope = JSON.parse(failed.output);
+          expect(envelope.success).toBe(false);
+          expect(envelope.error.details.failures).toEqual([{ stage: "policy", sessionPath: archived }]);
+          expect(archivedExports).toBe(1);
+        } finally {
+          process.exitCode = exitCode;
+        }
+      }
     });
   });
 
