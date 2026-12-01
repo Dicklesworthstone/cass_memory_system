@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import { isIP } from "node:net";
 import { performance } from "node:perf_hooks";
-import { safeCassSearch } from "../cass.js";
+import { safeCassSearchWithDegraded } from "../cass.js";
 import { loadConfig } from "../config.js";
 import { loadAllDiaries } from "../diary.js";
 import { applyOutcomeFeedback, loadOutcomes, recordOutcome, replayOutcomeLog, scoreImplicitFeedback } from "../outcome.js";
@@ -14,7 +14,7 @@ import {
   loadMergedPlaybookWithSources,
 } from "../playbook.js";
 import { analyzeScoreDistribution, getEffectiveScore, isStale } from "../scoring.js";
-import { type Config, type CurationResult, ErrorCode, type PlaybookBullet } from "../types.js";
+import { type Config, type ContextResult, type CurationResult, ErrorCode, type PlaybookBullet } from "../types.js";
 import {
   extractKeywords,
   getVersion,
@@ -401,7 +401,7 @@ const TOOL_DEFS = [
   },
   {
     name: "memory_search",
-    description: "Search playbook bullets and/or cass history",
+    description: "Search playbook bullets and/or cass history. Partial or unavailable history is reported in degraded.cass and degraded.remoteCass.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1057,7 +1057,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       const namedScopes = parseNamedScopeFilters(args);
       const config = await loadConfig({}, { cwd: effectiveWorkspace });
 
-      const result: { playbook?: any[]; cass?: any[] } = {};
+      const result: { playbook?: any[]; cass?: any[]; degraded?: ContextResult["degraded"] } = {};
 
       if (scope === "playbook" || scope === "both") {
         const t0 = performance.now();
@@ -1073,8 +1073,8 @@ async function handleToolCall(name: string, args: any): Promise<any> {
         const t0 = performance.now();
         // Only the cass-backed branch contends on `cassPath`; a playbook-only
         // search stays unbounded and fast.
-        const hits = await withCassAdmission("memory_search", () =>
-          safeCassSearch(
+        const history = await withCassAdmission("memory_search", () =>
+          safeCassSearchWithDegraded(
             queryCheck.value,
             { limit, days, agent, workspace },
             config.cassPath,
@@ -1082,7 +1082,10 @@ async function handleToolCall(name: string, args: any): Promise<any> {
           ),
         );
         maybeProfile("memory_search cass search", t0);
-        result.cass = hits.slice(0, limit).map((h) => ({
+        if (history.degraded || history.remoteDegraded) {
+          result.degraded = { cass: history.degraded, remoteCass: history.remoteDegraded };
+        }
+        result.cass = history.hits.slice(0, limit).map((h) => ({
           path: h.source_path,
           agent: h.agent,
           origin: h.origin,

@@ -1655,6 +1655,46 @@ describe("successful tool calls", () => {
     }, "serve-search-cass-scope");
   });
 
+  it("memory_search returns available hits and identifies local and remote history failures", async () => {
+    await withTempCassHome(async env => {
+      const cassPath = await makeCassStub(env.home, { exitCode: 3, search: "[]" });
+      const row = JSON.stringify([{ source_path: "/sessions/test", line_number: 1, agent: "codex", snippet: "migration" }]);
+      await makeCassStub(env.home, 0, row, "ssh");
+      await writeFile(env.configPath, JSON.stringify({
+        cassPath, remoteCass: { enabled: true, hosts: [{ host: "build-box" }] },
+      }));
+      const originalPath = process.env.PATH;
+      process.env.PATH = env.home + path.delimiter + originalPath;
+      const search = async () => {
+        const response = await routeRequest({ jsonrpc: "2.0", method: "tools/call", id: 1,
+          params: { name: "memory_search", arguments: { query: "migration", scope: "cass" } } });
+        if (!("result" in response)) throw new Error(JSON.stringify(response));
+        return unwrapToolResult(response.result);
+      };
+      try {
+        const remoteOnly = await search();
+        expect(remoteOnly.cass.map((h: any) => h.origin)).toEqual([{ kind: "remote", host: "build-box" }]);
+        expect(remoteOnly.degraded.cass.reason).toBe("INDEX_MISSING");
+        expect(remoteOnly.degraded.remoteCass).toBeUndefined();
+
+        await makeCassStub(env.home, { search: row });
+        await makeCassStub(env.home, 255, "", "ssh");
+        const localOnly = await search();
+        expect(localOnly.cass.map((h: any) => h.origin)).toEqual([{ kind: "local" }]);
+        expect(localOnly.degraded.cass).toBeUndefined();
+        expect(localOnly.degraded.remoteCass.map((r: any) => r.host)).toEqual(["build-box"]);
+
+        await makeCassStub(env.home, { search: "[]" });
+        await makeCassStub(env.home, 0, "[]", "ssh");
+        const empty = await search();
+        expect(empty.cass).toEqual([]);
+        expect(empty.degraded).toBeUndefined();
+      } finally {
+        process.env.PATH = originalPath;
+      }
+    });
+  });
+
   it("caps context and memory_search history after ranking and returns its host", async () => {
     await withTempCassHome(async env => {
       const hit = (score: number) => JSON.stringify([{
