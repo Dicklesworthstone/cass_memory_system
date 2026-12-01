@@ -1779,7 +1779,7 @@ export interface ValidatorResult {
   verdict: "ACCEPT" | "REJECT" | "REFINE" | "ACCEPT_WITH_CAUTION";
   confidence: number;
   reason: string;
-  evidence: Array<{ sessionPath: string; snippet: string; supports: boolean }>;
+  evidence: Array<{ sessionPath: string; snippet: string; supports: boolean; lineNumber?: number; host?: string }>;
   suggestedRefinement?: string;
 }
 

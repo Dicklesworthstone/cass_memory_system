@@ -1,4 +1,4 @@
-import { type CassRunner, cassSessionKey, safeCassSearch } from "./cass.js";
+import { type CassRunner, cassSessionKey, safeCassSearchWithDegraded } from "./cass.js";
 import { type LLMIO, runValidator, VALIDATOR_EVIDENCE_CHARS, type ValidatorResult } from "./llm.js";
 import { containsCmSubprocessPayload, isCmSubprocessTranscriptPath } from "./subprocess-tag.js";
 import {
@@ -98,10 +98,14 @@ export async function collectValidationEvidence(
   if (proposal?.sourceSession?.trim()) excluded.add(normalizeWorkspacePath(proposal.sourceSession));
   const seenPages = new Set<string>();
   let evidence: CassHit[] = [];
+  const historyIssues: string[] = [];
   for (let page = 0; page < 8; page++) {
-    const hits = await safeCassSearch(query, {
+    const pageResult = await safeCassSearchWithDegraded(query, {
       limit: pageSize, offset: page * pageSize, days: config.validationLookbackDays, workspace,
     }, config.cassPath, searchConfig, runner);
+    const { hits, degraded, remoteDegraded } = pageResult;
+    if (degraded) historyIssues.push(`local: ${degraded.reason}`);
+    for (const issue of remoteDegraded ?? []) historyIssues.push(`${issue.host}: ${issue.reason}`);
     if (!hits.length) break;
     const fingerprint = JSON.stringify(hits.map(hit => [hit.origin, hit.source_path, hit.line_number]));
     if (seenPages.has(fingerprint)) break;
@@ -123,9 +127,14 @@ export async function collectValidationEvidence(
       bySession.set(key, snippets);
     }
     evidence = selectValidationEvidence(bySession);
-    if (hits.length < pageSize || new Set(evidence.map(cassSessionKey)).size >= MAX_EVIDENCE_HITS) break;
+    if (historyIssues.length > 0 || hits.length < pageSize || new Set(evidence.map(cassSessionKey)).size >= MAX_EVIDENCE_HITS) break;
   }
-  return { gate: assessEvidence(evidence), hits: evidence };
+  const gate = assessEvidence(evidence);
+  if (historyIssues.length > 0) {
+    gate.historyIssues = historyIssues;
+    gate.reason = `History search incomplete (${historyIssues.join(", ")}). Retaining the proposed rule as a draft.`;
+  }
+  return { gate, hits: evidence };
 }
 
 export async function evidenceCountGate(content: string, config: Config, runner?: CassRunner): Promise<EvidenceGateResult> {
@@ -275,7 +284,11 @@ export function groundValidatorVerdict(
       const key = JSON.stringify([session, hit.snippet, citation.supports]);
       if (seen.has(key)) continue;
       seen.add(key);
-      evidence.push({ sessionPath: hit.source_path, snippet: hit.snippet, supports: citation.supports });
+      evidence.push({
+        sessionPath: hit.source_path, snippet: hit.snippet, supports: citation.supports,
+        lineNumber: hit.line_number,
+        ...(hit.origin?.kind === "remote" ? { host: hit.origin.host } : {}),
+      });
     }
   }
 
@@ -368,12 +381,12 @@ export async function validateDelta(
   // without paying an LLM to reject them for lack of corroboration (#54).
   // Failure-only history is informative too: the model must determine whether
   // it contradicts the proposed rule or supports a corrective prohibition.
-  if (!hasValidationOutcomeSignal(gate)) {
+  if (gate.historyIssues?.length || !hasValidationOutcomeSignal(gate)) {
     decisionLog.push({
       timestamp: now(),
       phase: "add",
       action: "accepted",
-      reason: `Accepted as draft (novel/uncorroborated, no outcome signal): ${gate.reason}`,
+      reason: gate.historyIssues?.length ? gate.reason : `Accepted as draft (novel/uncorroborated, no outcome signal): ${gate.reason}`,
       content: content.slice(0, 100),
     });
     return {
@@ -400,8 +413,7 @@ export async function validateDelta(
   const supporting = result.evidence
     .filter((e) => e.supports)
     .map((e) => ({
-      sessionPath: e.sessionPath,
-      snippet: e.snippet,
+      ...e,
       supports: true,
       confidence: 1.0, // Default confidence
     }));
@@ -409,8 +421,7 @@ export async function validateDelta(
   const contradicting = result.evidence
     .filter((e) => !e.supports)
     .map((e) => ({
-      sessionPath: e.sessionPath,
-      snippet: e.snippet,
+      ...e,
       supports: false,
       confidence: 1.0,
     }));

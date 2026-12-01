@@ -435,6 +435,49 @@ describe("validateDelta — auto-draft bypass (Finding A, #54)", () => {
     return { io, calls };
   }
 
+  it("keeps a rule in draft when a later page fails after five supporting sessions", async () => {
+    const firstPage = Array.from({ length: 20 }, (_, i) => ({
+      source_path: `session-${i % 5}.jsonl`, line_number: i + 1, agent: "stub",
+      snippet: `successfully tested deployment ${i}`,
+    }));
+    const runner = createCassRunnerForSearch("");
+    const offsets: number[] = [];
+    runner.execFile = async (_file, args) => {
+      const offset = args.includes("--offset") ? Number(args[args.indexOf("--offset") + 1]) : 0;
+      offsets.push(offset);
+      if (offset > 0) throw new Error("search timed out");
+      return { stdout: JSON.stringify(firstPage), stderr: "" };
+    };
+    const { io, calls } = createRecordingLLMIO("ACCEPT", {
+      supporting: firstPage.slice(0, 5).map((h, i) => `[${i + 1}] ${h.snippet}`), contradicting: [],
+    });
+    const result = await validateDelta(createAddDelta("Always test deployments"),
+      createTestConfig({ validationEnabled: true }), runner, io);
+    expect(offsets).toEqual([0, 20]);
+    expect(calls.called).toBe(false);
+    expect(result.valid).toBe(true);
+    expect(result.gate).toMatchObject({ suggestedState: "draft", sessionCount: 5, successCount: 5,
+      historyIssues: ["local: TIMEOUT"] });
+    expect(result.decisionLog?.at(-1)?.reason).toContain("History search incomplete");
+  });
+
+  it("retains partial hits as diagnostics when a configured remote archive fails", async () => {
+    const runner = createCassRunnerForSearch("");
+    runner.execFile = async (file) => {
+      if (file === "ssh") throw new Error("connection timed out");
+      return { stdout: JSON.stringify([{ source_path: "session.jsonl", line_number: 1,
+        agent: "stub", snippet: "The build failed to compile after changing compiler flags." }]), stderr: "" };
+    };
+    const { io, calls } = createRecordingLLMIO("REJECT");
+    const result = await validateDelta(createAddDelta("Use the documented compiler flags"),
+      createTestConfig({ validationEnabled: true, remoteCass: { enabled: true, hosts: [{ host: "archive" }] } }),
+      runner, io);
+    expect(result.gate?.historyIssues?.[0]).toContain("archive:");
+    expect(result.gate?.failureCount).toBe(1);
+    expect(result.valid).toBe(true);
+    expect(calls.called).toBe(false);
+  });
+
   it("uses one project-filtered evidence set for the gate and the model", async () => {
     await withTempDir("validation-evidence", async (dir) => {
       const workspace = path.join(dir, "project");
@@ -683,6 +726,17 @@ describe("groundValidatorVerdict", () => {
     const result = groundValidatorVerdict(verdict([...quotes, ...quotes]), sameSession);
     expect(result.suggestedState).toBe("draft");
     expect(result.result.evidence).toHaveLength(1);
+  });
+
+  it("preserves the origin and line of identical quotes from distinct hosts", () => {
+    const remote = ["first", "second"].map((host, i) => ({
+      ...hits[0]!, source_path: "/sessions/shared.jsonl", line_number: i + 2,
+      origin: { kind: "remote" as const, host },
+    }));
+    const grounded = groundValidatorVerdict(verdict([`[1] ${snippet}`, `[2] ${snippet}`]), remote);
+    expect(grounded.result.evidence.map(c => [c.sessionPath, c.host, c.lineNumber])).toEqual([
+      ["/sessions/shared.jsonl", "first", 2], ["/sessions/shared.jsonl", "second", 3],
+    ]);
   });
 
   it("does not promote fabricated, mismatched, or out-of-range citations", () => {

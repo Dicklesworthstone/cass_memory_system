@@ -882,6 +882,7 @@ export const EvidenceGateResultSchema = z.object({
   passed: z.boolean(),
   reason: z.string(),
   suggestedState: z.enum(["draft", "active", "retired"]).optional(),
+  historyIssues: z.array(z.string()).optional(),
   sessionCount: z.number(),
   successCount: z.number(),
   failureCount: z.number(),
@@ -890,6 +891,8 @@ export type EvidenceGateResult = z.infer<typeof EvidenceGateResultSchema>;
 
 export const ValidationEvidenceSchema = z.object({
   sessionPath: z.string(),
+  lineNumber: z.number().optional(),
+  host: z.string().optional(),
   snippet: z.string(),
   supports: z.boolean(),
   confidence: z.number(),

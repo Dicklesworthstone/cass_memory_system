@@ -223,6 +223,7 @@ describe("E2E: CLI validate command", () => {
           log.snapshot("output", output);
 
           expect(output).toContain("REJECT");
+          expect(output).toContain("Contradicts: /sessions/s1.jsonl:1");
         });
       });
     });
@@ -511,14 +512,17 @@ describe("E2E: CLI validate command", () => {
           });
           await writeFile(env.configPath, JSON.stringify(config));
 
+          const snippet = "The parser works correctly after giving the flags descriptive names.";
           const cassRunner = createMockCassRunner([
-            { source_path: "/sessions/test.jsonl", snippet: "context for the rule", score: 0.8 },
+            { source_path: "/sessions/test.jsonl", snippet, line_number: 14, score: 0.8 },
+            { source_path: "/sessions/uncited.jsonl", snippet: "Names appeared in the documentation.", score: 0.6 },
           ]);
 
           const io = createMockLLMIO({
             verdict: "ACCEPT",
             confidence: 0.85,
             reason: "Good rule",
+            evidence: { supporting: [`[1] ${snippet}`], contradicting: [] },
           });
 
           log.step("Execute: Run validate --json");
@@ -537,8 +541,10 @@ describe("E2E: CLI validate command", () => {
           const output = capture.all();
           const parsed = JSON.parse(output);
 
-          expect(parsed.data).toHaveProperty("evidence");
-          expect(Array.isArray(parsed.data.evidence)).toBe(true);
+          expect(parsed.data.evidence).toHaveLength(2);
+          expect(parsed.data.citations).toEqual([{
+            sessionPath: "/sessions/test.jsonl", lineNumber: 14, snippet, supports: true,
+          }]);
         });
       });
     });

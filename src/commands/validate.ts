@@ -1,7 +1,7 @@
 import chalk from "chalk";
 import type { CassRunner } from "../cass.js";
 import { loadConfig } from "../config.js";
-import { type LLMIO, runValidator } from "../llm.js";
+import { type LLMIO, type ValidatorResult, runValidator } from "../llm.js";
 import { printJsonResult } from "../utils.js";
 import { collectValidationEvidence, formatValidationEvidence, groundValidatorVerdict, hasValidationOutcomeSignal } from "../validate.js";
 
@@ -21,6 +21,8 @@ interface ValidationOutput {
   reason: string;
   suggestedState: "draft" | "active";
   refinedRule?: string | null;
+  citations: ValidatorResult["evidence"];
+  historyIssues?: string[];
   evidence: Array<{ session: string; snippet: string; outcome?: string; host?: string }>;
 }
 
@@ -50,13 +52,15 @@ export async function validateCommand(
 
   // Keep novel lessons as candidates when history is absent or uninformative,
   // consistently with reflection. Failure-only history still needs judgment.
-  if (!hasValidationOutcomeSignal(gate)) {
+  if (gate.historyIssues?.length || !hasValidationOutcomeSignal(gate)) {
     const output: ValidationOutput = {
       proposedRule,
       verdict: "ACCEPT_WITH_CAUTION",
       confidence: 0.6,
       reason: gate.reason,
       suggestedState: "draft",
+      citations: [],
+      ...(gate.historyIssues?.length ? { historyIssues: gate.historyIssues } : {}),
       evidence,
     };
     return printResult(output, options, { command, startedAtMs });
@@ -75,6 +79,7 @@ export async function validateCommand(
     reason: llmResult.reason,
     suggestedState,
     refinedRule: llmResult.suggestedRefinement,
+    citations: llmResult.evidence,
     evidence,
   };
 
@@ -133,7 +138,14 @@ function printResult(
     console.log(result.refinedRule);
   }
 
-  if (result.evidence.length > 0) {
+  if (result.citations.length > 0) {
+    console.log(chalk.bold("\nCited evidence:"));
+    for (const citation of result.citations) {
+      const host = citation.host ? ` [${citation.host}]` : "";
+      const line = citation.lineNumber === undefined ? "" : `:${citation.lineNumber}`;
+      console.log(`- ${citation.supports ? "Supports" : "Contradicts"}: ${citation.sessionPath}${line}${host}: ${citation.snippet}`);
+    }
+  } else if (result.evidence.length > 0) {
     console.log(chalk.bold("\nEvidence (cass):"));
     result.evidence.slice(0, 5).forEach((e) => {
       const host = e.host ? ` [${e.host}]` : "";
