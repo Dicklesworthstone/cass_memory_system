@@ -3,7 +3,7 @@ import fsSync from "node:fs";
 import { readBoundedFile } from "./input-limits.js";
 import path from "node:path";
 import { promisify } from "node:util";
-import { getSanitizeConfig, loadConfig } from "./config.js";
+import { getSanitizeConfig, loadConfig, loadSourceRedactions } from "./config.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
 import { containsCmSubprocessPayload, isCmSubprocessTranscriptPath } from "./subprocess-tag.js";
 import { normalizeWorkspacePath, workspaceMatches } from "./workspace.js";
@@ -944,13 +944,58 @@ export async function safeCassSearchWithDegraded(
   // Keep the whole merged page for callers that paginate each host. Context
   // and MCP apply the display limit after ranking. Stable sort preserves
   // local-first ties and each host's native order on equal scores.
-  const hits = [...localHits, ...remoteResults.flatMap((r) => r.hits)].map((hit) => ({
-    ...hit,
-    origin: hit.origin ?? { kind: "local" as const },
-    ...(hit.title !== undefined ? { title: sanitize(hit.title, compiledConfig) } : {}),
-    snippet: sanitize(hit.snippet, compiledConfig),
-  })).sort((a, b) => (b.score ?? 0) - (a.score ?? 0) ||
-    Number(a.origin.kind === "remote") - Number(b.origin.kind === "remote"));
+  const hits: CassHit[] = [];
+  const sessionWorkspaces = new Map<string, string | undefined>();
+  const sourcePatterns = new Map<string, RegExp[] | null>();
+  let withheld = 0;
+  for (const hit of [...localHits, ...remoteResults.flatMap((r) => r.hits)]) {
+    const origin = hit.origin ?? { kind: "local" as const };
+    let policy = compiledConfig;
+    if (origin.kind === "local" && compiledConfig.enabled) {
+      // Recorded provenance may differ from an older index. Both sources can
+      // add redactions. Remote pathnames never authorize local file reads.
+      if (!sessionWorkspaces.has(hit.source_path)) {
+        sessionWorkspaces.set(hit.source_path, path.isAbsolute(expandPath(hit.source_path))
+          ? readSessionWorkspace(hit.source_path) : undefined);
+      }
+      const workspaces = new Set([extractSessionWorkspace([hit]), sessionWorkspaces.get(hit.source_path)]);
+      let policyMissing = false;
+      for (const workspace of workspaces) {
+        if (!workspace) continue;
+        if (!sourcePatterns.has(workspace)) {
+          try {
+            const source = await loadSourceRedactions(workspace);
+            const patterns = compileExtraPatterns(source);
+            sourcePatterns.set(workspace, patterns.length === source.length ? patterns : null);
+          } catch {
+            sourcePatterns.set(workspace, null);
+          }
+        }
+        const extra = sourcePatterns.get(workspace);
+        if (!extra) {
+          policyMissing = true;
+          break;
+        }
+        if (extra.length) policy = { ...policy, extraPatterns: [...policy.extraPatterns, ...extra] };
+      }
+      if (policyMissing) {
+        withheld++;
+        continue;
+      }
+    }
+    hits.push({
+      ...hit, origin,
+      ...(hit.title !== undefined ? { title: sanitize(hit.title, policy) } : {}),
+      snippet: sanitize(hit.snippet, policy),
+    });
+  }
+  if (withheld) {
+    const message = `Withheld ${withheld} local history hit(s) whose source redaction policy could not be read or applied.`;
+    degraded = degraded ? { ...degraded, message: `${degraded.message} ${message}` }
+      : { available: true, reason: "OTHER", message };
+  }
+  hits.sort((a, b) => (b.score ?? 0) - (a.score ?? 0) ||
+    Number(a.origin?.kind === "remote") - Number(b.origin?.kind === "remote"));
   return {
     hits,
     degraded,

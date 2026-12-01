@@ -132,9 +132,9 @@ function migrateLlmConfig(config: Partial<any>): Partial<any> {
 
 // --- Loading ---
 
-async function loadConfigFile(filePath: string, options: { privateFile?: boolean } = {}): Promise<Partial<Config>> {
+async function loadConfigFile(filePath: string, options: { privateFile?: boolean; strict?: boolean } = {}): Promise<Partial<Config>> {
   const expanded = expandPath(filePath);
-  if (!(await fileExists(expanded))) return {};
+  if (!options.strict && !(await fileExists(expanded))) return {};
 
   // A selected configuration can carry the memory path, privacy policy and
   // spending limits. A storage failure must not silently replace those with
@@ -153,7 +153,7 @@ async function loadConfigFile(filePath: string, options: { privateFile?: boolean
   } catch (error: any) {
     // An excessive input must fail the request, including when this is a
     // repository selected by an MCP client. Never silently drop its settings.
-    if (error instanceof InputLimitError) throw error;
+    if (options.strict || error instanceof InputLimitError) throw error;
     warn(`Failed to load config from ${expanded}: ${error.message}`);
     return {};
   }
@@ -178,7 +178,7 @@ const _shadowWarned = new Set<string>();
  *
  * @returns Loaded config and which source was used (for diagnostics)
  */
-async function loadConfigFromDir(dir: string): Promise<{
+async function loadConfigFromDir(dir: string, options: { strict?: boolean } = {}): Promise<{
   config: Partial<Config>;
   source: string | null;
 }> {
@@ -194,8 +194,57 @@ async function loadConfigFromDir(dir: string): Promise<{
     );
   }
 
-  const config = await loadConfigFile(file.path);
+  const config = await loadConfigFile(file.path, options);
   return { config, source: file.path };
+}
+
+function repoRedactionPatterns(config: Partial<Config>): string[] {
+  const patterns = config?.sanitization?.extraPatterns;
+  if (Array.isArray(patterns)) {
+    return patterns.filter((p): p is string => typeof p === "string").map(p => p.trim()).filter(Boolean);
+  }
+  if (patterns !== undefined) {
+    throw new Error("Expected string[] for repository sanitization.extraPatterns");
+  }
+  return [];
+}
+
+/** A history hit can add its source's redactions, never its provider or other settings. */
+export async function loadSourceRedactions(workspace: string): Promise<string[]> {
+  // Search the physical checkout without relying on git rev-parse, whose
+  // missing-binary, permissions and unsafe-ownership errors are not evidence
+  // that the project has no policy. A deleted subdirectory may still belong
+  // to an existing checkout. fileExists distinguishes ENOENT from a dangling
+  // link or an inaccessible path.
+  let directory = expandPath(workspace);
+  if (!path.isAbsolute(directory)) throw new Error("Expected an absolute source workspace");
+  while (!(await fileExists(directory))) {
+    const parent = path.dirname(directory);
+    if (parent === directory) return [];
+    directory = parent;
+  }
+  directory = await fs.realpath(directory);
+  for (;;) {
+    if (await fileExists(path.join(directory, ".git"))) {
+      const dir = path.join(directory, ".cass");
+      if (!(await fileExists(dir))) return [];
+      const { config } = await loadConfigFromDir(dir, { strict: true });
+      if (!config || typeof config !== "object" || Array.isArray(config)) {
+        throw new Error("Expected a source configuration object");
+      }
+      const policy = config.sanitization;
+      if (policy !== undefined && (!policy || typeof policy !== "object" || Array.isArray(policy))) {
+        throw new Error("Expected a source sanitization policy object");
+      }
+      if (Array.isArray(policy?.extraPatterns) && !policy.extraPatterns.every(p => typeof p === "string")) {
+        throw new Error("Expected string source redaction patterns");
+      }
+      return [...new Set(repoRedactionPatterns(config))];
+    }
+    const parent = path.dirname(directory);
+    if (parent === directory) return [];
+    directory = parent;
+  }
 }
 
 /** Parse only operator settings. Neither input documents nor repo config reach this function. */
@@ -351,13 +400,9 @@ export async function loadConfig(
     repoConfig = migrateLlmConfig(repoConfigRaw);
 
     // Allow repos to *add* extra sanitization patterns, but never disable sanitization.
-    const maybeExtra = (repoConfig as any)?.sanitization?.extraPatterns;
-    if (Array.isArray(maybeExtra)) {
-      repoSanitizationExtraPatterns = maybeExtra
-        .filter((p: unknown): p is string => typeof p === "string")
-        .map((p) => p.trim())
-        .filter(Boolean);
-    } else if (maybeExtra !== undefined) {
+    try {
+      repoSanitizationExtraPatterns = repoRedactionPatterns(repoConfig);
+    } catch {
       warn(
         `Ignoring repo sanitization.extraPatterns: expected string[] (repo config cannot override sanitization settings)`,
       );

@@ -1,4 +1,6 @@
 import { describe, expect, it } from "bun:test";
+import { rename, symlink } from "node:fs/promises";
+import path from "node:path";
 import {
   CASS_EXIT_CODES,
   type CassRunner,
@@ -13,6 +15,8 @@ import {
   safeCassSearchWithDegraded,
 } from "../src/cass.js";
 import { createTestConfig } from "./helpers/factories.js";
+import { withTempGitRepo } from "./helpers/git.js";
+import { writeFileInDir } from "./helpers/temp.js";
 
 function createCassRunnerStub(opts: {
   versionOk?: boolean;
@@ -210,6 +214,50 @@ describe("cass.ts core functions (runner stubbed)", () => {
     expect(hits).toHaveLength(2);
     expect(hits[0].source_path).toBe("a.ts");
     expect(hits[1].source_path).toBe("b.ts");
+  });
+
+  it("combines caller, indexed and recorded project redactions only for local history", async () => {
+    await withTempGitRepo(async indexed => withTempGitRepo(async recorded => {
+      await writeFileInDir(indexed, ".cass/config.yaml", "sanitization:\n  extra_patterns: [index-private]\n");
+      await writeFileInDir(recorded, ".cass/config.json", JSON.stringify({
+        sanitization: { enabled: false, extraPatterns: ["source-private", "source-private"] },
+      }));
+      const transcript = await writeFileInDir(recorded, "session.jsonl", JSON.stringify({ cwd: path.join(recorded, "old-subdir") }));
+      const body = "caller-private index-private source-private";
+      const row = { source_path: transcript, workspace: indexed, agent: "codex", line_number: 1, title: body, snippet: body };
+      const config = createTestConfig();
+      config.sanitization.extraPatterns = ["caller-private"];
+      config.remoteCass = { enabled: true, hosts: [{ host: "other-host" }] };
+      const runner = createCassRunnerStub({ execStdout: { search: JSON.stringify([row]) } });
+      const localExec = runner.execFile;
+      runner.execFile = async (file, args, opts) => file === "ssh"
+        ? { stdout: JSON.stringify([row]), stderr: "" } : localExec(file, args, opts);
+
+      const search = () => safeCassSearchWithDegraded("private", {}, "cass", config, runner);
+      const first = await search();
+      expect(first.degraded).toBeUndefined();
+      expect(first.hits.map(h => [h.origin?.kind, h.title, h.snippet])).toEqual([
+        ["local", "[REDACTED] [REDACTED] [REDACTED]", "[REDACTED] [REDACTED] [REDACTED]"],
+        ["remote", "[REDACTED] index-private source-private", "[REDACTED] index-private source-private"],
+      ]);
+
+      const expectWithheld = async () => {
+        const partial = await search();
+        expect(partial.hits.map(h => h.origin?.kind)).toEqual(["remote"]);
+        expect(partial.degraded?.message).toContain("Withheld 1");
+        expect(partial.degraded?.available).toBe(true);
+      };
+      for (const invalid of ["{", "null", '{"sanitization":{"extraPatterns":[5]}}',
+        '{"sanitization":{"extraPatterns":["["]}}']) {
+        await writeFileInDir(recorded, ".cass/config.json", invalid);
+        await expectWithheld();
+      }
+      if (process.platform !== "win32") {
+        await rename(path.join(recorded, ".cass"), path.join(recorded, "moved-config"));
+        await symlink(path.join(recorded, "missing-config-dir"), path.join(recorded, ".cass"));
+        await expectWithheld();
+      }
+    }));
   });
 
   it("safeCassSearch parses JSON when prefixed by inline log text", async () => {
