@@ -234,11 +234,18 @@ async function requestOllamaEmbeddings(input: string | string[], runtime: Embedd
   }
 
   const count = typeof input === "string" ? 1 : input.length;
-  const json = (await response.json()) as { embeddings?: unknown[] } | null;
-  if (!Array.isArray(json?.embeddings) || json.embeddings.length !== count) {
-    throw new OllamaInputError(`Unexpected Ollama response: expected ${count} embeddings`);
+  const json: unknown = await response.json();
+  const embeddings = json !== null && typeof json === "object" && "embeddings" in json
+    ? json.embeddings : undefined;
+  if (!Array.isArray(embeddings) || embeddings.length !== count) {
+    const message = `Unexpected Ollama response: expected ${count} embeddings`;
+    // A server may reject the batch format yet support individual inputs.
+    // If its single-input envelope is also invalid, retrying every remaining
+    // rule cannot recover the protocol; stop while keeping valid cached work.
+    if (Array.isArray(input)) throw new OllamaInputError(message);
+    throw new Error(message);
   }
-  return json.embeddings;
+  return embeddings;
 }
 
 /**

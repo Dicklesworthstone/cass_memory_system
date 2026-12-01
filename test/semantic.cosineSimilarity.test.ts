@@ -358,6 +358,68 @@ describe("semantic: provider output and request ownership", () => {
     });
   });
 
+  for (const [name, envelope] of [
+    ["null", null],
+    ["boolean", true],
+    ["number", 42],
+    ["string", "model loading"],
+    ["array", []],
+    ["missing embeddings", {}],
+    ["non-array embeddings", { embeddings: "unavailable" }],
+    ["empty embeddings", { embeddings: [] }],
+    ["wrong embedding count", { embeddings: [[1, 0], [0, 1]] }],
+  ] as const) {
+    test(`stops after one malformed ${name} envelope probe and preserves completed chunks for recovery`, async () => {
+      await withTempCassHome(async () => {
+        let malformed = true;
+        const calls: Array<string | string[]> = [];
+        const rules = Array.from({ length: 130 }, (_, index) => createTestBullet({ id: `b-envelope-${index}`, content: `rule ${index}` }));
+        await withOllamaServer(request => {
+          calls.push(request.input);
+          const texts = Array.isArray(request.input) ? request.input : [request.input];
+          if (malformed && texts.some(text => Number(text.slice("rule ".length)) >= 64)) {
+            return Response.json(envelope);
+          }
+          return embeddingResponse(request, [1, 0]);
+        }, async config => {
+          const partial = await loadOrComputeEmbeddingsForBullets(rules, { config });
+          expect(calls).toEqual([
+            rules.slice(0, 64).map(rule => rule.content),
+            rules.slice(64, 128).map(rule => rule.content),
+            rules[64].content,
+          ]);
+          expect(partial.stats).toEqual({ reused: 0, computed: 64, skipped: 66 });
+          expect(rules.filter(rule => isValidEmbedding(rule.embedding, 2))).toHaveLength(64);
+          const persisted = JSON.parse(await fs.readFile(getEmbeddingCachePath({ config }), "utf8"));
+          expect(Object.keys(persisted.bullets)).toHaveLength(64);
+
+          malformed = false;
+          calls.length = 0;
+          const complete = await loadOrComputeEmbeddingsForBullets(rules, { config });
+          expect(complete.stats).toEqual({ reused: 64, computed: 66, skipped: 0 });
+          expect(calls.flat()).toEqual(rules.slice(64).map(rule => rule.content));
+          expect(rules.every(rule => isValidEmbedding(rule.embedding, 2))).toBe(true);
+        });
+      });
+    });
+  }
+
+  test("recovers a malformed batch envelope when individual inputs still return valid vectors", async () => {
+    await withTempCassHome(async () => {
+      const calls: Array<string | string[]> = [];
+      const rules = [createTestBullet({ content: "First rule" }), createTestBullet({ content: "Second rule" })];
+      await withOllamaServer(request => {
+        calls.push(request.input);
+        return Array.isArray(request.input) ? Response.json(null) : embeddingResponse(request, [1, 0]);
+      }, async config => {
+        const result = await loadOrComputeEmbeddingsForBullets(rules, { config });
+        expect(calls).toEqual([rules.map(rule => rule.content), ...rules.map(rule => rule.content)]);
+        expect(result.stats).toEqual({ reused: 0, computed: 2, skipped: 0 });
+        expect(rules.every(rule => isValidEmbedding(rule.embedding, 2))).toBe(true);
+      });
+    });
+  });
+
   test("one deadline owns query and corpus requests, including a stalled response body", async () => {
     await withTempCassHome(async () => {
       await withOllamaServer(request => {
