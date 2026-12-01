@@ -162,17 +162,18 @@ describe("robot-docs schemas match real command output", () => {
 
   test("context --json", async () => {
     await withTempCassHome(async (env) => {
+      writeFileSync(env.configPath, JSON.stringify({ semanticSearchEnabled: false }));
+      const rule = createTestBullet({ content: "Validate JWT expiry on every request", category: "security" });
       writeFileSync(
         env.playbookPath,
-        yaml.stringify(
-          createTestPlaybook([
-            createTestBullet({ content: "Validate JWT expiry on every request", category: "security" }),
-          ]),
-        ),
+        yaml.stringify(createTestPlaybook([rule])),
       );
-      const out = await captureStdout(() => contextCommand("jwt expiry validation", { json: true }));
+      const out = await captureStdout(() => contextCommand("jwt expiry validation", {
+        json: true, history: 0, workspace: env.home,
+      }));
       const payload = successEnvelopeSchema(ContextResultSchema).parse(JSON.parse(out));
       expect(payload.data.task).toBe("jwt expiry validation");
+      expect(payload.data.relevantBullets).toContainEqual(expect.objectContaining({ id: rule.id, content: rule.content }));
     });
   });
 });

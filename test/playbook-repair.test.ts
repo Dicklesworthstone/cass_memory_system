@@ -944,11 +944,14 @@ describe("explicit trusted retired-rule archival (#101)", () => {
       await savePlaybook(createEmptyPlaybook(), repoPath);
       const logPath = getProcessedLogPath();
       const sessionPath = path.join(env.home, "pending-session.jsonl");
+      const recoveredEvidenceKey = "te1:" + "b".repeat(64);
       const pending: NonNullable<ProcessedEntry["pendingOutcomes"]>[number] = {
         id: "outcome-before-archival", sessionId: sessionPath, outcome: "success",
         rulesUsed: ["b-retired"], recordedAt: timestamp, workspace: env.home,
         globalPlaybookPath: env.playbookPath, path: path.join(env.cassMemoryDir, "outcomes.jsonl"),
         ruleTargets: [{ ruleId: "b-retired", playbookPath: env.playbookPath }],
+        autoGraded: true,
+        transcriptEvidence: [{ ruleId: "b-retired", recordKeys: [recoveredEvidenceKey] }],
       };
       const entry: ProcessedEntry = { sessionPath, processedAt: timestamp, deltasGenerated: 1, pendingOutcomes: [pending] };
       const interruption = rememberSpy(spyOn(fs, "rename").mockImplementation(async (...args: Parameters<typeof fs.rename>) => {
@@ -984,6 +987,9 @@ describe("explicit trusted retired-rule archival (#101)", () => {
       expect(await fs.readFile(archived.archivePath!, "utf8")).toBe(beforeArchive);
       const history = yaml.parse(beforeArchive).bullets.find((bullet: any) => bullet.id === "b-retired");
       expect(history.feedbackEvents.some((event: any) => event.outcomeId === pending.id)).toBe(true);
+      expect(history.state).toBe("retired");
+      expect(history.feedbackEvents.find((event: any) => event.outcomeId === pending.id))
+        .toMatchObject({ transcriptEvidenceKeys: [recoveredEvidenceKey] });
     });
   });
 });
