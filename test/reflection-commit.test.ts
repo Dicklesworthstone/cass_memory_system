@@ -11,11 +11,12 @@ import { undoCommand } from "../src/commands/undo.js";
 import { getActiveLocks, withLock } from "../src/lock.js";
 import { archiveRetiredPlaybook, createEmptyPlaybook, loadPlaybook, loadPlaybookWithRecovery, recordReflectionRun, repairPlaybookEmbeddings, savePlaybook } from "../src/playbook.js";
 import {
-  assertPlaybookArchiveAllowed, PendingOutcomeTargetError, pendingOutcomeRegistryPath, PENDING_OUTCOME_LIMITS,
+  assertPlaybookArchiveAllowed, discoverPendingOutcomeLogs, PendingOutcomeTargetError, pendingOutcomeRegistryPath, PENDING_OUTCOME_LIMITS,
   recoverReflectionCommit, REFLECTION_COMMIT_LIMITS, ReflectionCommit, reflectionCommitPendingPath,
 } from "../src/reflection-commit.js";
 import { getProcessedLogPath, ProcessedLog } from "../src/tracking.js";
 import type { ProcessedEntry } from "../src/types.js";
+import { formatRemoteSessionReference } from "../src/utils.js";
 import { createBullet, createTestPlaybook } from "./helpers/factories.js";
 import { type TestEnv, withTempCassHome } from "./helpers/temp.js";
 
@@ -511,6 +512,118 @@ describe("archive recovery guard", () => {
 });
 
 describe("prepared reflection commits", () => {
+  test("a remote session keeps its source identity and frozen destination through fresh-process recovery", async () => {
+    await withFixture(async f => {
+      const reference = formatRemoteSessionReference("agent@peer-a", "/sessions/shared project.jsonl");
+      const sourceWorkspace = formatRemoteSessionReference("agent@peer-a", "/srv/project");
+      const destinationWorkspace = path.dirname(path.dirname(f.repoPath));
+      const remoteLogPath = path.join(path.dirname(f.logPath), "remote.processed.log");
+      const binding = {
+        sourceWorkspace, destinationWorkspace,
+        globalPlaybookPath: f.env.playbookPath, repoPlaybookPath: f.repoPath,
+        projectRoot: destinationWorkspace, projectRuleRouting: "repo" as const,
+      };
+      const entry: ProcessedEntry = {
+        ...f.entry,
+        sessionPath: ` ${reference.replace("cass-remote://", "CASS-REMOTE://").replaceAll("%2F", "%2f")} `,
+        sourceWorkspace,
+        remoteReflection: binding,
+        pendingOutcomes: f.entry.pendingOutcomes!.map(outcome => ({ ...outcome, sessionId: reference })),
+      };
+      let id = "";
+      await withLock(f.env.playbookPath, async () => {
+        const transaction = await ReflectionCommit.create(f.env.playbookPath, remoteLogPath, [entry], { sessionsProcessed: 1 });
+        id = transaction.id;
+        const global = await transaction.loadPlaybook(f.env.playbookPath);
+        recordReflectionRun(global, 1);
+        await transaction.savePlaybook(global, f.env.playbookPath);
+        const repo = await transaction.loadPlaybook(f.repoPath);
+        repo.bullets[0]!.helpfulCount++;
+        repo.bullets[0]!.feedbackEvents.push({ type: "helpful", timestamp: entry.processedAt, sessionPath: reference });
+        await transaction.savePlaybook(repo, f.repoPath);
+        await publishBeforeFirstWrite(f, transaction);
+        expect(await transaction.abort()).toBe(false);
+      });
+      const { manifest } = await pendingData(f.env.playbookPath);
+      expect(manifest.entries[0].sessionPath).toBe(reference);
+      expect(manifest.entries[0].remoteReflection).toEqual(binding);
+      expect(manifest.logPath).toBe(remoteLogPath);
+
+      // A restart in an unrelated checkout must replay the already-approved
+      // images, without resolving source addresses against that checkout.
+      const retryCwd = path.join(f.env.home, "retry-checkout");
+      await fs.mkdir(retryCwd);
+      const modulePath = path.resolve(import.meta.dir, "../src/reflection-commit.ts");
+      const child = Bun.spawn([process.execPath, "-e", `
+import { recoverReflectionCommit } from ${JSON.stringify(modulePath)};
+console.log(JSON.stringify(await recoverReflectionCommit(process.argv[1])));
+`, f.env.playbookPath], {
+        cwd: retryCwd, env: { ...process.env, HOME: f.env.home }, stdout: "pipe", stderr: "pipe",
+      });
+      const [status, output, errors] = await Promise.all([
+        child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+      ]);
+      expect(errors).toBe("");
+      expect(status).toBe(0);
+      expect(JSON.parse(output)).toEqual({ id, logPath: remoteLogPath, sessionsProcessed: 1 });
+      const ledger = new ProcessedLog(remoteLogPath);
+      await ledger.load();
+      expect([...ledger.getSessionPaths()]).toEqual([reference]);
+      expect(ledger.get(reference)).toMatchObject({
+        recordCount: entry.recordCount, sourceWorkspace, remoteReflection: binding,
+        pendingOutcomes: entry.pendingOutcomes,
+      });
+      expect((await loadPlaybook(f.env.playbookPath)).metadata.totalSessionsProcessed).toBe(1);
+      expect((await loadPlaybook(f.repoPath)).bullets[0]!.feedbackEvents).toEqual([
+        { type: "helpful", timestamp: entry.processedAt, sessionPath: reference },
+      ]);
+      expect(await discoverPendingOutcomeLogs(f.env.playbookPath)).toEqual({ logPaths: [remoteLogPath], errors: [] });
+      await expect(assertPlaybookArchiveAllowed(f.repoPath)).rejects.toThrow("pending outcome feedback");
+      expect(await recoverReflectionCommit(f.env.playbookPath)).toBeNull();
+      expect((await loadPlaybook(f.repoPath)).bullets[0]!.helpfulCount).toBe(1);
+    });
+  });
+
+  test("unregistered remote outcome queues remain discoverable and block archival", async () => {
+    await withFixture(async f => {
+      const reference = formatRemoteSessionReference("peer-a", "/sessions/source.jsonl");
+      const remoteLogPath = path.join(path.dirname(f.logPath), "remote.processed.log");
+      const sourceWorkspace = formatRemoteSessionReference("peer-a", "/srv/project");
+      const destinationWorkspace = path.dirname(path.dirname(f.repoPath));
+      await new ProcessedLog(remoteLogPath).append({
+        ...f.entry, sessionPath: reference, sourceWorkspace,
+        remoteReflection: {
+          sourceWorkspace, destinationWorkspace, globalPlaybookPath: f.env.playbookPath,
+          repoPlaybookPath: f.repoPath, projectRoot: destinationWorkspace, projectRuleRouting: "repo",
+        },
+        pendingOutcomes: f.entry.pendingOutcomes!.map(outcome => ({ ...outcome, sessionId: reference })),
+      });
+      expect(await Bun.file(pendingOutcomeRegistryPath(f.env.playbookPath)).exists()).toBe(false);
+      await expect(assertPlaybookArchiveAllowed(f.repoPath)).rejects.toThrow("pending outcome feedback");
+      const before = await fs.readFile(remoteLogPath, "utf8");
+      expect(await discoverPendingOutcomeLogs(f.env.playbookPath, { dryRun: true })).toEqual({
+        logPaths: [remoteLogPath], errors: [],
+      });
+      expect(await Bun.file(pendingOutcomeRegistryPath(f.env.playbookPath)).exists()).toBe(false);
+      expect(await fs.readFile(remoteLogPath, "utf8")).toBe(before);
+      expect(await discoverPendingOutcomeLogs(f.env.playbookPath)).toEqual({ logPaths: [remoteLogPath], errors: [] });
+    });
+  });
+
+  test("malformed remote session references cannot be published as local commit records", async () => {
+    await withFixture(async f => {
+      const before = await snapshotRecoveryFiles(f.env);
+      await withLock(f.env.playbookPath, async () => {
+        for (const reference of ["cass-remote://peer/%ZZ", "cass-remote://peer/no/path", "cass-remote://-peer/%2Fsource"]) {
+          await expect(ReflectionCommit.create(f.env.playbookPath, f.logPath, [{
+            ...f.entry, sessionPath: reference,
+          }])).rejects.toThrow("Invalid remote session");
+        }
+      });
+      expect(await snapshotRecoveryFiles(f.env)).toEqual(before);
+    });
+  });
+
   test("stages and recovers a trusted playbook beyond the ordinary node ceiling without changing history", async () => {
     await withFixture(async f => {
       await fs.writeFile(f.env.configPath, JSON.stringify({ playbookLimits: { maxNodes: 500_000 } }));

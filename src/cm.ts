@@ -730,6 +730,7 @@ export function createProgram(argv: string[] = process.argv): Command {
     .option("--max-sessions <n>", "Max sessions to process", toInt)
     .option("--dry-run", "Show proposed changes without applying")
     .option("--workspace <path>", "Only reflect sessions that ran in this directory (or below)")
+    .option("--destination-workspace <path>", "Local project that receives learning from an explicit remote --session")
     .option("--agent <names>", "Only reflect sessions from these agents (comma-separated: claude,codex)")
     .option("-j, --json", "Output JSON")
     .option("--session <path>", "Process specific session file")
@@ -743,6 +744,7 @@ export function createProgram(argv: string[] = process.argv): Command {
         "reflect --agent claude,codex --workspace . --json",
         "reflect --session /path/to/session.jsonl --json",
         "reflect --session /path/to/session.jsonl --force --json",
+        'reflect --session "cass-remote://workstation/%2Fsessions%2Fwork.jsonl" --destination-workspace . --json',
         "reflect --dry-run --json",
       ]),
     )

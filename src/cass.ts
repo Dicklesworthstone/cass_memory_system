@@ -279,7 +279,8 @@ function joinMessages(entries: any[], options: SessionRenderOptions = {}): strin
 
 /** The request can precede a processed watermark or match a project's redactions. */
 export function isCmSubprocessSession(records: readonly unknown[], sessionPath: string, configuredCwd?: string): boolean {
-  return isCmSubprocessTranscriptPath(sessionPath, configuredCwd) ||
+  const sourcePath = parseRemoteSessionReference(sessionPath.trim())?.sessionPath ?? sessionPath;
+  return isCmSubprocessTranscriptPath(sourcePath, configuredCwd) ||
     records.some(record => containsCmSubprocessPayload(formatSessionEntry(record, {}) ?? ""));
 }
 

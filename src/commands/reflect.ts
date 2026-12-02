@@ -8,6 +8,7 @@ import { ErrorCode, type PlaybookDelta } from "../types.js";
 import {
   buildJsonErrorPayload,
   getCliName,
+  parseRemoteSessionReference,
   printJson,
   printJsonResult,
   reportError,
@@ -64,6 +65,7 @@ export async function reflectCommand(
     maxSessions?: number;
     agent?: string;
     workspace?: string;
+    destinationWorkspace?: string;
     dryRun?: boolean;
     json?: boolean;
     session?: string;
@@ -155,6 +157,31 @@ export async function reflectCommand(
     return;
   }
 
+  const destinationCheck = validateNonEmptyString(options.destinationWorkspace, "destination-workspace", {
+    allowUndefined: true,
+  });
+  if (!destinationCheck.ok) {
+    reportError(destinationCheck.message, {
+      code: ErrorCode.INVALID_INPUT, details: destinationCheck.details,
+      json: options.json, command, startedAtMs,
+    });
+    return;
+  }
+  try {
+    const remote = sessionCheck.value ? parseRemoteSessionReference(sessionCheck.value) : undefined;
+    if (destinationCheck.value && !remote) throw new Error("--destination-workspace requires --session with a remote reference");
+    if (remote && !destinationCheck.value) throw new Error("Remote reflection requires --destination-workspace <local-project>");
+    if (remote && workspaceCheck.value) throw new Error("Use --destination-workspace for a remote session; --workspace filters automatic discovery");
+    if (destinationCheck.value && parseRemoteSessionReference(destinationCheck.value)) {
+      throw new Error("Reflection destination must be a local directory");
+    }
+  } catch (error) {
+    reportError(error instanceof Error ? error.message : String(error), {
+      code: ErrorCode.INVALID_INPUT, json: options.json, command, startedAtMs,
+    });
+    return;
+  }
+
   const normalizedOptions = {
     ...options,
     ...(daysCheck.value !== undefined ? { days: daysCheck.value } : {}),
@@ -162,6 +189,7 @@ export async function reflectCommand(
     ...(agentCheck.value !== undefined ? { agent: agentCheck.value } : {}),
     ...(workspaceCheck.value !== undefined ? { workspace: workspaceCheck.value } : {}),
     ...(sessionCheck.value !== undefined ? { session: sessionCheck.value } : {}),
+    ...(destinationCheck.value !== undefined ? { destinationWorkspace: destinationCheck.value } : {}),
   };
 
   const config = await loadConfig({}, { cwd: workspaceCheck.value });
@@ -193,6 +221,7 @@ export async function reflectCommand(
     console.log(chalk.bold("REFLECT"));
     console.log(divider);
     console.log(chalk.dim(`Workspace: ${normalizedOptions.workspace || "global"}`));
+    if (normalizedOptions.destinationWorkspace) console.log(chalk.dim(`Destination: ${normalizedOptions.destinationWorkspace}`));
     if (normalizedOptions.session) console.log(chalk.dim(`Session: ${normalizedOptions.session}`));
     if (normalizedOptions.dryRun)
       console.log(chalk.dim("Mode: dry-run (no changes will be written)"));
@@ -206,6 +235,7 @@ export async function reflectCommand(
     maxSessions: normalizedOptions.maxSessions,
     agent: normalizedOptions.agent,
     workspace: normalizedOptions.workspace,
+    destinationWorkspace: normalizedOptions.destinationWorkspace,
     session: normalizedOptions.session,
     force: normalizedOptions.force === true,
     dryRun: normalizedOptions.dryRun,

@@ -413,6 +413,11 @@ export function getProcessedLogPath(workspacePath?: string): string {
   return path.join(reflectionsDir, `ws-${hash}.processed.log`);
 }
 
+/** All remote learning shares one ledger, regardless of the caller's cwd/filter. */
+export function getRemoteProcessedLogPath(): string {
+  return path.join(resolveGlobalDir(), "reflections", "remote.processed.log");
+}
+
 function normalizeSessionPathForLog(sessionPath: string): string {
   const trimmed = (sessionPath || "").trim();
   if (!trimmed) return "";
@@ -999,6 +1004,13 @@ function pickIncrementalFields(raw: Record<string, unknown>): Partial<ProcessedE
   if (nonNegInt(raw.totalRecordCount)) out.totalRecordCount = raw.totalRecordCount;
   if (str(raw.sourceAgent)) out.sourceAgent = raw.sourceAgent;
   if (str(raw.sourceWorkspace)) out.sourceWorkspace = raw.sourceWorkspace;
+  if (raw.remoteReflection !== undefined) {
+    const binding = ProcessedEntrySchema.shape.remoteReflection.safeParse(raw.remoteReflection);
+    if (!binding.success) {
+      throw new ReflectionCommitRecoveryError("Processed log contains invalid remote reflection ownership; repair the binding before reflecting");
+    }
+    out.remoteReflection = binding.data;
+  }
   if (str(raw.lastRecordHash)) out.lastRecordHash = raw.lastRecordHash;
   if (nonNeg(raw.messageCount)) out.messageCount = raw.messageCount;
   if (str(raw.endedAt)) out.endedAt = raw.endedAt;

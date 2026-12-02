@@ -1012,6 +1012,17 @@ export const OutcomeRecordSchema = OutcomeInputObjectSchema.extend({
   })).optional(),
 }).superRefine(validateTranscriptEvidence);
 
+// A remote transcript is learned into one explicitly selected local project.
+// Persist both ends so cwd/config changes cannot silently move a continuation.
+export const RemoteReflectionBindingSchema = z.object({
+  sourceWorkspace: z.string().min(1),
+  destinationWorkspace: z.string().min(1),
+  globalPlaybookPath: z.string().min(1),
+  repoPlaybookPath: z.string().min(1).nullable(),
+  projectRoot: z.string().min(1),
+  projectRuleRouting: z.enum(["off", "scoped", "repo"]),
+}).strict();
+
 export const ProcessedEntrySchema = z.object({
   sessionPath: z.string(),
   processedAt: z.string(),
@@ -1030,6 +1041,7 @@ export const ProcessedEntrySchema = z.object({
   // Original transcript metadata is rechecked before transmitting or grading.
   sourceAgent: z.string().optional(),
   sourceWorkspace: z.string().optional(),
+  remoteReflection: RemoteReflectionBindingSchema.optional(),
   // Hash of the last reflected record; a mismatch means the file was
   // rewritten, so the watermark cannot be trusted.
   lastRecordHash: z.string().optional(),

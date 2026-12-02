@@ -47,6 +47,7 @@ import { containsCmSubprocessPayload, stripCmSubprocessPayloads } from "./subpro
 import {
   classifySessionForReflection,
   getProcessedLogPath,
+  getRemoteProcessedLogPath,
   pendingOutcomeIdentity,
   ProcessedLog,
   type ProcessedLogReadBudget,
@@ -66,6 +67,7 @@ import {
   ensureDir,
   expandPath,
   fileExists,
+  formatRemoteSessionReference,
   generateBulletId,
   hashContent,
   ruleTextKey,
@@ -88,6 +90,8 @@ export interface ReflectionOptions {
   maxSessions?: number;
   agent?: string;
   workspace?: string;
+  /** Explicit local owner for learning from a canonical remote session. */
+  destinationWorkspace?: string;
   session?: string; // Specific session path
   /**
    * With `session`: reflect the whole transcript again even if it was
@@ -335,8 +339,20 @@ export async function orchestrateReflection(
   config: Config,
   options: ReflectionOptions,
 ): Promise<ReflectionOutcome> {
-  if (options.session && parseRemoteSessionReference(options.session.trim())) {
-    throw new Error("Automatic reflection requires a local transcript. Use cm onboard read with the remote reference to extract rules from another machine.");
+  const explicitRemote = options.session ? parseRemoteSessionReference(options.session.trim()) : undefined;
+  if (options.destinationWorkspace !== undefined && !explicitRemote) {
+    throw new Error("--destination-workspace requires --session with a remote session reference");
+  }
+  if (explicitRemote) {
+    if (!options.destinationWorkspace?.trim()) {
+      throw new Error("Remote reflection requires --destination-workspace <local-project> to select the owner of learned rules");
+    }
+    if (options.workspace !== undefined) {
+      throw new Error("Use --destination-workspace for a remote session; --workspace filters automatic discovery");
+    }
+    if (!config.remoteCass.enabled || !config.remoteCass.hosts.some(host => host.host.trim() === explicitRemote.host)) {
+      throw new Error(`Remote session host '${explicitRemote.host}' is not enabled in config.remoteCass.hosts`);
+    }
   }
   const runWorkspace = normalizeWorkspacePath(process.cwd());
   // Session addresses are provenance, not distinct evidence. Use the same
@@ -344,10 +360,21 @@ export async function orchestrateReflection(
   // up watermarks, or creating diary/delta/inline-feedback provenance. Freeze
   // cwd here so relative addresses cannot change meaning during callbacks.
   // Historical provenance is retained as written; its original cwd may be unknown.
-  const sessionPathFor = (address: string): string =>
-    normalizeWorkspacePath(path.resolve(runWorkspace, expandPath(address.trim())));
+  const sessionPathFor = (address: string): string => {
+    const remote = parseRemoteSessionReference(address.trim());
+    return remote ? formatRemoteSessionReference(remote.host, remote.sessionPath)
+      : normalizeWorkspacePath(path.resolve(runWorkspace, expandPath(address.trim())));
+  };
+  if (options.destinationWorkspace && parseRemoteSessionReference(options.destinationWorkspace.trim())) {
+    throw new Error("Reflection destination must be a local directory");
+  }
+  const destinationWorkspace = options.destinationWorkspace
+    ? normalizeWorkspacePath(options.destinationWorkspace) : undefined;
+  if (destinationWorkspace && !fs.statSync(destinationWorkspace).isDirectory()) {
+    throw new Error("Reflection destination must be an existing local directory");
+  }
   const configWorkspace = normalizeWorkspacePath(options.workspace ?? runWorkspace);
-  const logPath = expandPath(getProcessedLogPath(options.workspace));
+  const logPath = expandPath(explicitRemote ? getRemoteProcessedLogPath() : getProcessedLogPath(options.workspace));
   // Freeze the storage owner once. Directory aliases must share the same
   // journal and lock, while a final-component symlink remains its own atomic
   // replacement destination.
@@ -451,7 +478,7 @@ export async function orchestrateReflection(
       if (indexedLog !== processedLog) {
         recordedAliases.clear();
         for (const recordedPath of processedLog.getSessionPaths()) {
-          const identity = normalizeWorkspacePath(recordedPath);
+          const identity = sessionPathFor(recordedPath);
           if (identity === recordedPath) continue;
           const aliases = recordedAliases.get(identity) ?? [];
           aliases.push(recordedPath);
@@ -693,6 +720,7 @@ export async function orchestrateReflection(
       bySession: feedbackEvidence, byDelta: feedbackByDelta, judgedRules: judgedRulesBySession,
     };
     const pendingOutcomes = new Map<string, Array<{ input: OutcomeInput; context: ReflectionContext }>>();
+    const sourceProvenance = new Map<string, Pick<ProcessedEntry, "sourceAgent" | "sourceWorkspace" | "remoteReflection">>();
     let sessionsProcessed = 0;
     let inlineFeedbackDeltaCount = 0;
 
@@ -704,6 +732,7 @@ export async function orchestrateReflection(
       // no watermark must retain its processed marker to prevent double grading.
       if (!prior || prior.status === "failed" || prior.recordCount !== undefined) pendingFailureEntries.push({
         ...(prior ?? {}),
+        ...sourceProvenance.get(sessionPath),
         sessionPath,
         processedAt: prior?.processedAt ?? now(),
         deltasGenerated: prior?.deltasGenerated ?? 0,
@@ -744,23 +773,32 @@ export async function orchestrateReflection(
       if (messageCount !== undefined) growthSignals.messageCount = messageCount;
       const endedAt = discovered?.endedAt ?? prior?.endedAt;
       if (endedAt) growthSignals.endedAt = endedAt;
-      const sizeBytes = statSizeSync(sessionPath);
+      const remote = parseRemoteSessionReference(sessionPath);
+      const sizeBytes = remote ? undefined : statSizeSync(sessionPath);
       if (sizeBytes !== undefined) growthSignals.sizeBytes = sizeBytes;
       let proposedDeltas: PlaybookDelta[] | undefined;
 
       try {
+        if (remote && prior?.remoteReflection) {
+          if (prior.remoteReflection.destinationWorkspace !== destinationWorkspace ||
+              prior.remoteReflection.globalPlaybookPath !== globalPath) {
+            throw new Error("Remote reflection destination or global playbook changed; resume with the original destination and playbook");
+          }
+        } else if (remote && prior?.recordCount !== undefined) {
+          throw new Error("Remote reflection watermark is missing its frozen ownership; repair the processed log before retrying");
+        }
         let content = "";
         let sliceNote = "";
-        const { records, malformedLines } = await cassExportRecordSnapshot(
-          sessionPath, config.cassPath, undefined, config.cassExportTimeoutSeconds,
+        const { records, malformedLines, metadata: snapshotMetadata } = await cassExportRecordSnapshot(
+          sessionPath, config.cassPath, undefined, config.cassExportTimeoutSeconds, config,
         );
-        const fileMetadata = readSessionMetadata(sessionPath);
+        const fileMetadata = remote ? {} : readSessionMetadata(sessionPath);
         const fileWorkspace = fileMetadata.workspace;
-        const exportedWorkspace = records ? extractSessionWorkspace(records) : undefined;
+        const exportedWorkspace = snapshotMetadata?.workspace ?? (records ? extractSessionWorkspace(records) : undefined);
         const sessionWorkspace = fileWorkspace ?? exportedWorkspace ?? discovered?.workspace;
         // Discovery can be stale. Check again before refreshing an old
         // watermark, sending a diary to a provider, or attributing feedback.
-        const outside = options.workspace && [fileWorkspace, exportedWorkspace, discovered?.workspace]
+        const outside = !remote && options.workspace && [fileWorkspace, exportedWorkspace, discovered?.workspace]
           .find(workspace => workspace && !workspaceMatches(configWorkspace, workspace));
         if (outside || (options.workspace && !sessionWorkspace && !options.session)) {
           const reason = outside
@@ -778,12 +816,47 @@ export async function orchestrateReflection(
           throw new Error(`Incomplete JSONL transcript: ${malformedLines} malformed record(s); retry after the transcript is repaired`);
         }
         const structuredTranscript = [".json", ".jsonl"].includes(path.extname(sessionPath).toLowerCase());
-        if (records === null && (watermark !== undefined || structuredTranscript)) {
+        if (records === null && (remote || watermark !== undefined || structuredTranscript)) {
           // Neither a partial first pass nor --force may replace resumable
           // progress with a legacy marker that hides later continuations.
           // Genuinely text-only archives can still use their ordinary export.
           throw new Error(`Failed to export session records: ${sessionPath}; structured evidence is required before advancing reflection progress`);
         }
+
+        // The source path is literal SSH provenance. Only the explicitly
+        // chosen destination may supply local policy and rule ownership.
+        if (remote && (!exportedWorkspace || !path.posix.isAbsolute(exportedWorkspace) ||
+            exportedWorkspace.split("/").includes("..") || exportedWorkspace.includes("\0"))) {
+          throw new Error("Remote reflection requires an absolute source workspace in the verified export");
+        }
+        const requestedWorkspace = remote ? destinationWorkspace
+          : sessionWorkspace ?? (options.session ? options.workspace : undefined);
+        const context = await contextForSession(
+          requestedWorkspace ?? (options.session ? runWorkspace : undefined),
+          requestedWorkspace !== undefined,
+        );
+        const sessionConfig = context.config;
+        const projectRoot = context.projectRoot;
+        const sourceWorkspace = remote
+          ? formatRemoteSessionReference(remote.host, exportedWorkspace!) : context.workspace;
+        const remoteReflection: ProcessedEntry["remoteReflection"] = remote ? {
+          sourceWorkspace: sourceWorkspace!,
+          destinationWorkspace: destinationWorkspace!,
+          globalPlaybookPath: globalPath,
+          repoPlaybookPath: context.repoPath ? canonicalStoragePath(context.repoPath) : null,
+          projectRoot: projectRoot!,
+          projectRuleRouting: sessionConfig.projectRuleRouting,
+        } : undefined;
+        if (remoteReflection && prior?.remoteReflection &&
+            Object.keys(remoteReflection).some(key =>
+              remoteReflection[key as keyof typeof remoteReflection] !== prior.remoteReflection![key as keyof typeof remoteReflection])) {
+          throw new Error("Remote source provenance or destination ownership changed; restore the original mapping and policy before resuming");
+        }
+        sourceProvenance.set(sessionPath, {
+          sourceAgent: snapshotMetadata?.agent ?? fileMetadata.agent ?? discovered?.agent,
+          sourceWorkspace,
+          ...(remoteReflection ? { remoteReflection } : {}),
+        });
         if (incremental) {
           if (records === null) {
             throw new Error(`Failed to export session: ${sessionPath}`);
@@ -820,6 +893,7 @@ export async function orchestrateReflection(
                 ...(prior?.diaryId ? { diaryId: prior.diaryId } : {}),
                 deltasGenerated: prior?.deltasGenerated ?? 0,
                 pendingOutcomes: prior?.pendingOutcomes,
+                ...sourceProvenance.get(sessionPath),
                 ...watermarkFor(records),
                 ...growthSignals,
               });
@@ -828,19 +902,7 @@ export async function orchestrateReflection(
           }
         }
 
-        // Discovery/transcript provenance wins over a requested filter. An
-        // explicit session with no metadata may use the caller's workspace;
-        // an automatic discovery with no provenance cannot borrow its repo.
-
-        const requestedWorkspace = sessionWorkspace ?? (options.session ? options.workspace : undefined);
-        const context = await contextForSession(
-          requestedWorkspace ?? (options.session ? runWorkspace : undefined),
-          requestedWorkspace !== undefined,
-        );
-        const sessionConfig = context.config;
-        const projectRoot = context.projectRoot;
-
-        // The export above is local I/O. Before diary/reflector transmission,
+        // Before diary/reflector transmission,
         // render the original records with this project's additional privacy
         // patterns as well as the run's protections.
         const sourceParts = records
@@ -858,7 +920,7 @@ export async function orchestrateReflection(
           sliceNote += `[Source backlog: this pass covers records ${startRecord + 1}-${endRecord} of ${records.length}. Later records will be reflected in a subsequent pass.]\n\n`;
         }
         // Older exporters and Markdown sessions may only have a text view.
-        if (!rendered && !incremental) {
+        if (!rendered && !incremental && !remote) {
           const exported = await cassExport(sessionPath, "text", config.cassPath, sessionConfig);
           if (exported === null) throw new Error(`Failed to export session: ${sessionPath}`);
           content = exported;
@@ -919,6 +981,7 @@ export async function orchestrateReflection(
             processedAt: now(),
             deltasGenerated: 0,
             pendingOutcomes: prior?.pendingOutcomes,
+            ...sourceProvenance.get(sessionPath),
             ...(records ? watermarkFor(records) : watermarkFields),
             ...growthSignals,
           });
@@ -945,6 +1008,7 @@ export async function orchestrateReflection(
             processedAt: now(),
             deltasGenerated: 0,
             pendingOutcomes: prior?.pendingOutcomes,
+            ...sourceProvenance.get(sessionPath),
             ...watermarkFields,
             ...growthSignals,
           });
@@ -953,8 +1017,9 @@ export async function orchestrateReflection(
 
         const indexedAgent = canonicalAgentName(discovered?.agent);
         const diary = await generateDiaryFromContent(sessionPath, sliceNote + content, sessionConfig, {
-          agent: indexedAgent && indexedAgent !== "unknown" ? indexedAgent : fileMetadata.agent,
-          ...(context.workspace ? { workspace: context.workspace } : {}),
+          agent: remote ? snapshotMetadata?.agent
+            : indexedAgent && indexedAgent !== "unknown" ? indexedAgent : fileMetadata.agent,
+          ...(sourceWorkspace ? { workspace: sourceWorkspace } : {}),
           persist: !options.dryRun,
         });
 
@@ -1123,8 +1188,8 @@ export async function orchestrateReflection(
           sessionPath,
           processedAt: now(),
           diaryId: diary.id,
+          ...sourceProvenance.get(sessionPath),
           sourceAgent: diary.agent,
-          sourceWorkspace: context.workspace,
           deltasGenerated: validatedDeltas.length,
           pendingOutcomes: prior?.pendingOutcomes,
           ...watermarkFields,

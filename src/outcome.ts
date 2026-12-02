@@ -18,9 +18,11 @@ import {
   ensureDurableDirectory,
   expandPath,
   fileExists,
+  formatRemoteSessionReference,
   type InlineFeedback,
   now,
   parseInlineFeedback,
+  parseRemoteSessionReference,
   resolveGlobalDir,
   resolveRepoDir,
   syncDirectory,
@@ -994,9 +996,15 @@ export function buildTranscriptRecordEvidence(
   if (!Number.isSafeInteger(endRecord) || endRecord < options.startRecord || endRecord > records.length) {
     throw new Error("Transcript evidence end must follow its start within the full record stream");
   }
+  // Remote evidence belongs to its configured SSH host and literal source
+  // path. Resolving that reference against a local cwd would count the same
+  // record again when a continuation runs from another checkout.
+  const remote = parseRemoteSessionReference(sessionPath.trim());
+  const session = remote
+    ? formatRemoteSessionReference(remote.host, remote.sessionPath)
+    : normalizeWorkspacePath(sessionPath);
   // The marker can live outside the selected window or span record boundaries.
-  if (isCmSubprocessSession(records, sessionPath, config.cliSubprocessCwd)) return [];
-  const session = normalizeWorkspacePath(sessionPath);
+  if (isCmSubprocessSession(records, remote?.sessionPath ?? sessionPath, config.cliSubprocessCwd)) return [];
   const requested = new Set(options.ruleIds);
   const evidence: Array<{ recordKey: string; ruleIds: string[]; inlineFeedback: InlineFeedback[] }> = [];
   const occurrences = new Map<string, number>();

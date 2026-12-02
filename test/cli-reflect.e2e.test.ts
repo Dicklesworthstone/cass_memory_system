@@ -24,7 +24,8 @@ import { PLAYBOOK_INPUT_LIMITS } from "../src/input-limits.js";
 import { prepareOutcome } from "../src/outcome.js";
 import { loadPlaybook } from "../src/playbook.js";
 import { ReflectionCommit, reflectionCommitPendingPath } from "../src/reflection-commit.js";
-import { getProcessedLogPath, ProcessedLog } from "../src/tracking.js";
+import { getProcessedLogPath, getRemoteProcessedLogPath, ProcessedLog } from "../src/tracking.js";
+import { formatRemoteSessionReference } from "../src/utils.js";
 import { createTestBullet } from "./helpers/factories.js";
 import { createTestLogger, type TestLogger } from "./helpers/logger.js";
 import {
@@ -167,6 +168,44 @@ describe("E2E: reflect failure status (#99)", () => {
     ].map(record => JSON.stringify(record)).join("\n") + "\n");
     return sessionPath;
   }
+
+  it("learns a remote session through the real CLI and refuses a different destination on restart", async () => {
+    await withTempCassHome(async env => {
+      await setup(env);
+      const destination = path.join(env.home, "destination");
+      const otherDestination = path.join(env.home, "another-project");
+      await mkdir(destination);
+      await mkdir(otherDestination);
+      const bin = path.join(env.home, "bin");
+      await mkdir(bin);
+      const snapshot = { source_path: "/remote/session.jsonl", workspace: "/remote/project", agent: "codex",
+        messages: [{ role: "user", content: "Check every successful remote reflection by inspecting both its durable learned rule and source record watermark." }] };
+      await writeFile(path.join(bin, "ssh"), `#!/usr/bin/env bun\nprocess.stdout.write(${JSON.stringify(JSON.stringify(snapshot))});\n`, { mode: 0o755 });
+      const config = JSON.parse(await readFile(env.configPath, "utf8"));
+      await writeFile(env.configPath, JSON.stringify({ ...config, remoteCass: { enabled: true, hosts: [{ host: "peer-a" }] } }));
+      const reference = formatRemoteSessionReference("peer-a", snapshot.source_path);
+      const overrides = { PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+      const missing = runReflect(env, ["--session", reference, "--json"], overrides);
+      expect(missing.status).not.toBe(0);
+      expect(JSON.parse(missing.stdout).error.code).toBe("INVALID_INPUT");
+      const first = runReflect(env, ["--session", reference, "--destination-workspace", destination, "--json"], overrides);
+      expect(first.status).toBe(0);
+      const payload = JSON.parse(first.stdout);
+      expect(payload.success).toBe(true);
+      expect(payload.data.sessionsProcessed).toBe(1);
+      const learned = (await loadPlaybook(env.playbookPath)).bullets.find(b => b.content === rule)!;
+      expect(learned.sourceSessions).toContain(reference);
+      const ledger = new ProcessedLog(getRemoteProcessedLogPath());
+      await ledger.load();
+      expect(ledger.get(reference)?.remoteReflection?.destinationWorkspace).toBe(destination);
+      const second = runReflect(env, ["--session", reference, "--destination-workspace", otherDestination, "--force", "--json"], overrides);
+      expect(second.status).not.toBe(0);
+      const failure = JSON.parse(second.stdout);
+      expect(failure.error.code).toBe("REFLECTION_FAILED");
+      expect(JSON.stringify(failure)).toContain("destination or global playbook changed");
+      expect((await loadPlaybook(env.playbookPath)).bullets.filter(b => b.content === rule)).toHaveLength(1);
+    }, "reflect-remote-cli");
+  });
 
   it("reports pending source records in JSON and human output and resumes their saved boundary", async () => {
     await withTempCassHome(async env => {

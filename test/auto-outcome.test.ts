@@ -28,6 +28,7 @@ import { orchestrateReflection, type ReflectionOutcome } from "../src/orchestrat
 import { loadPlaybook, savePlaybook } from "../src/playbook.js";
 import { CM_SUBPROCESS_PAYLOAD_BEGIN, CM_SUBPROCESS_PAYLOAD_END, tagCmSubprocessPrompt } from "../src/subprocess-tag.js";
 import type { DiaryEntry, PlaybookDelta } from "../src/types.js";
+import { formatRemoteSessionReference } from "../src/utils.js";
 import { createTestBullet, createTestConfig, createTestPlaybook } from "./helpers/factories.js";
 import { withLlmShim } from "./helpers/llm-shim.js";
 import { withTempCassHome } from "./helpers/temp.js";
@@ -269,6 +270,43 @@ describe("buildTranscriptEvidence", () => {
       expect(buildTranscriptEvidence(alias, [first], config, options)).toEqual(initial);
       expect(buildTranscriptEvidence(distinct, [first], config, options)).not.toEqual(initial);
     });
+  });
+
+  it("keeps remote record evidence independent of local cwd and distinct across source hosts", async () => {
+    await withTempCassHome(async env => {
+      const originalCwd = process.cwd();
+      const otherCwd = path.join(env.home, "another-checkout");
+      await fs.mkdir(otherCwd);
+      const sourcePath = path.join(env.home, "shared.jsonl");
+      await fs.writeFile(sourcePath, JSON.stringify(first) + "\n");
+      const remote = formatRemoteSessionReference("agent@peer-a", sourcePath);
+      const otherHost = formatRemoteSessionReference("agent@peer-b", sourcePath);
+      const alternateSpelling = `  ${remote.replace("cass-remote://", "CASS-REMOTE://").replaceAll("%2F", "%2f")}  `;
+      const records = [first, second, first];
+      const options = { startRecord: 0, ruleIds: ["b-evidence1", "b-evidence2"] };
+      const initial = buildTranscriptEvidence(remote, records, config, options);
+      expect(initial[0].recordKeys).toHaveLength(2);
+      expect(new Set(initial[0].recordKeys).size).toBe(2);
+      try {
+        process.chdir(otherCwd);
+        expect(buildTranscriptEvidence(alternateSpelling, records, config, options)).toEqual(initial);
+        expect(buildTranscriptEvidence(remote, records, config, { ...options, startRecord: 2 })).toEqual([
+          { ruleId: "b-evidence1", recordKeys: [initial[0].recordKeys[1]] },
+        ]);
+        expect(buildTranscriptEvidence(otherHost, records, config, options)).not.toEqual(initial);
+        expect(buildTranscriptEvidence(sourcePath, records, config, options)).not.toEqual(initial);
+      } finally {
+        process.chdir(originalCwd);
+      }
+    });
+  });
+
+  it("rejects malformed remote evidence addresses instead of treating them as local filenames", () => {
+    for (const reference of ["cass-remote://peer/%ZZ", "cass-remote://peer/no/path", "cass-remote://-peer/%2Fsource"]) {
+      expect(() => buildTranscriptEvidence(reference, [first], config, {
+        startRecord: 0, ruleIds: ["b-evidence1"],
+      })).toThrow("Invalid remote session");
+    }
   });
 
   it("abstains without records or with an empty suffix and rejects invalid boundaries", () => {

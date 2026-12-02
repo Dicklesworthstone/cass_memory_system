@@ -39,6 +39,29 @@ describe("ProcessedLog", () => {
     for (const sessionPath of [local, first, second]) expect(loaded.has(sessionPath)).toBe(true);
   });
 
+  it("retains frozen remote ownership through compaction and fails on corrupt ownership", async () => {
+    const dir = await createTmpDir();
+    const logPath = path.join(dir, "remote.processed.log");
+    const reference = formatRemoteSessionReference("peer", "/sessions/chat.jsonl");
+    const remoteReflection = {
+      sourceWorkspace: formatRemoteSessionReference("peer", "/project"),
+      destinationWorkspace: dir, globalPlaybookPath: path.join(dir, "playbook.yaml"),
+      repoPlaybookPath: null, projectRoot: dir, projectRuleRouting: "scoped" as const,
+    };
+    const log = new ProcessedLog(logPath);
+    await log.append({ sessionPath: reference, processedAt: "2026-12-02T00:00:00Z", deltasGenerated: 1,
+      recordCount: 2, totalRecordCount: 4, remoteReflection });
+    const loaded = new ProcessedLog(logPath);
+    await loaded.load();
+    await loaded.save();
+    const compacted = new ProcessedLog(logPath);
+    await compacted.load();
+    expect(compacted.get(reference)?.remoteReflection).toEqual(remoteReflection);
+    await fs.appendFile(logPath, JSON.stringify({ sessionPath: reference,
+      remoteReflection: { ...remoteReflection, destinationWorkspace: null } }) + "\n");
+    await expect(new ProcessedLog(logPath).load()).rejects.toThrow("invalid remote reflection ownership");
+  });
+
   it("saves and reloads entries round-trip", async () => {
     const dir = await createTmpDir();
     const logPath = path.join(dir, "log.processed.log");

@@ -2119,8 +2119,29 @@ The target stays part of session identity in rule provenance and completion
 tracking, so identical transcript paths on two machines and the local machine
 remain separate. Sampling reports unavailable history in `historyIssues`. Failed
 remote reads return an error without falling back to a same-named local file.
-Automatic `cm reflect` and diary creation still require local transcripts; use
-the onboarding flow above to extract rules from remote history.
+An explicitly selected remote session can also run the complete reflection
+pipeline, including rule extraction, curation, feedback and resumable record
+windows:
+
+```bash
+cm reflect --session "$remote_session" --destination-workspace ~/code/project --json
+cm reflect --session "$remote_session" --destination-workspace ~/code/project --dry-run --json
+```
+
+The destination must be an existing local directory. Its configuration and rules
+apply to the learning run, together with the caller's privacy protections; the
+source machine's project configuration is never opened locally. The remote export
+must contain complete structured records and an absolute source workspace. Diary
+and rule provenance retain the host-qualified source, while project rules and
+outcomes belong to the selected local destination.
+
+Remote reflection uses one durable ledger regardless of the launch directory.
+Its first verified attempt fixes the source workspace, destination, playbook
+owners and project-routing policy. Continuations and `--force` reject changes to
+that binding instead of moving learned rules or awarding duplicate feedback.
+Restore the original destination and policy to resume interrupted work. Remote
+diary creation is also supported with `cm diary "$remote_session" --workspace
+~/code/project --json`.
 
 #### Semantic Search Settings
 

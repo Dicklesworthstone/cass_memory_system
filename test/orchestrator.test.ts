@@ -22,16 +22,18 @@ import { prepareOutcome } from "../src/outcome.js";
 import { archiveRetiredPlaybook, loadPlaybook, repairPlaybookEmbeddings } from "../src/playbook.js";
 import { pendingOutcomeRegistryPath, reflectionCommitPendingPath } from "../src/reflection-commit.js";
 import { slugifyProjectDir, tagCmSubprocessPrompt } from "../src/subprocess-tag.js";
-import { getProcessedLogPath, ProcessedLog } from "../src/tracking.js";
+import { getProcessedLogPath, getRemoteProcessedLogPath, ProcessedLog } from "../src/tracking.js";
 import type { Config, PlaybookBullet, PlaybookDelta, ProcessedEntry } from "../src/types.js";
 import { expandPath, formatRemoteSessionReference, jaccardSimilarity, now } from "../src/utils.js";
 import { createBullet, createTestConfig, createTestFeedbackEvent, createTestPlaybook } from "./helpers/factories.js";
 import { type LlmShimConfig, withLlmShim } from "./helpers/llm-shim.js";
 import { cleanupEnvironment, createIsolatedEnvironment, makeCassStub, type TestEnv } from "./helpers/temp.js";
 
-test("remote session references never enter local automatic reflection", async () => {
+test("remote reflection requires an explicit local destination and valid source", async () => {
   const reference = formatRemoteSessionReference("peer-a", "/sessions/shared.jsonl");
-  await expect(orchestrateReflection(createTestConfig(), { session: reference })).rejects.toThrow("cm onboard read");
+  await expect(orchestrateReflection(createTestConfig(), { session: reference })).rejects.toThrow("--destination-workspace");
+  await expect(orchestrateReflection(createTestConfig(), { session: reference, destinationWorkspace: "/tmp" })).rejects.toThrow("not enabled");
+  await expect(orchestrateReflection(createTestConfig(), { session: "/tmp/local.jsonl", destinationWorkspace: "/tmp" })).rejects.toThrow("remote session reference");
   await expect(orchestrateReflection(createTestConfig(), { session: "cass-remote://peer/%ZZ" })).rejects.toThrow("encoding");
 });
 
@@ -74,6 +76,178 @@ async function withIsolatedHome<T>(fn: (env: TestEnv) => Promise<T>): Promise<T>
     await cleanupEnvironment(env);
   }
 }
+
+async function withRemoteReflection<T>(fn: (fixture: {
+  env: TestEnv; config: Config; reference: string; destination: string; sourceWorkspace: string;
+  repoPath: string; snapshotPath: string; callsPath: string;
+  writeSnapshot: (messages: unknown[], overrides?: Record<string, unknown>) => void;
+}) => Promise<T>): Promise<T> {
+  return withIsolatedHome(async env => {
+    const destination = path.join(env.home, "destination");
+    const sourceWorkspace = path.join(env.home, "remote-source");
+    const sourcePath = path.join(sourceWorkspace, "session.jsonl");
+    const repoPath = path.join(destination, ".cass", "playbook.yaml");
+    mkdirSync(path.dirname(repoPath), { recursive: true });
+    mkdirSync(path.join(destination, ".git"), { recursive: true });
+    mkdirSync(path.join(sourceWorkspace, ".git"), { recursive: true });
+    mkdirSync(path.join(sourceWorkspace, ".cass"), { recursive: true });
+    expect(Bun.spawnSync(["git", "init", "--quiet", destination]).exitCode).toBe(0);
+    expect(Bun.spawnSync(["git", "init", "--quiet", sourceWorkspace]).exitCode).toBe(0);
+    // Identically named local evidence and policy must never be opened.
+    writeFileSync(path.join(sourceWorkspace, ".cass", "config.json"), "{broken local policy");
+    writeFileSync(sourcePath, JSON.stringify({ role: "user", content: "COLLIDING_LOCAL_TRANSCRIPT" }));
+    writeFileSync(repoPath, yaml.stringify(createTestPlaybook([])));
+    writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+    writeFileSync(path.join(destination, ".cass", "config.json"), JSON.stringify({
+      projectRuleRouting: "repo", sanitization: { extraPatterns: ["DESTINATION_PRIVATE"] },
+    }));
+    const config = createTestConfig({
+      playbookPath: env.playbookPath, diaryDir: env.diaryDir, cassPath: "/__missing__/cass",
+      validationEnabled: false, maxReflectorIterations: 1, reflectSessionMaxChars: 10_000,
+      remoteCass: { enabled: true, hosts: [{ host: "peer-a" }, { host: "peer-b" }] },
+      sanitization: { enabled: true, extraPatterns: ["CALLER_PRIVATE"], auditLog: false, auditLevel: "info" },
+    });
+    writeFileSync(env.configPath, JSON.stringify(config));
+    const reference = formatRemoteSessionReference("peer-a", sourcePath);
+    const bin = path.join(env.home, "bin");
+    mkdirSync(bin, { recursive: true });
+    const snapshotPath = path.join(env.home, "remote-export.json");
+    const callsPath = path.join(env.home, "ssh-calls.jsonl");
+    writeFileSync(path.join(bin, "ssh"), `#!/usr/bin/env bun\nimport fs from "node:fs";\nfs.appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(process.argv.slice(2)) + "\\n");\nprocess.stdout.write(fs.readFileSync(${JSON.stringify(snapshotPath)}, "utf8"));\n`);
+    chmodSync(path.join(bin, "ssh"), 0o755);
+    const writeSnapshot = (messages: unknown[], overrides: Record<string, unknown> = {}) => {
+      writeFileSync(snapshotPath, JSON.stringify({ source_path: sourcePath, workspace: sourceWorkspace,
+        agent: "codex", messages, ...overrides }));
+    };
+    return withEnv({ PATH: `${bin}${path.delimiter}${process.env.PATH}`, CASS_MEMORY_LLM: "none" },
+      () => fn({ env, config, reference, destination, sourceWorkspace, repoPath, snapshotPath, callsPath, writeSnapshot }));
+  });
+}
+
+describe("remote reflection destination and recovery", () => {
+  test("learns into the selected repository with source provenance and both privacy policies", async () => {
+    await withRemoteReflection(async ({ config, reference, destination, sourceWorkspace, repoPath, env, writeSnapshot }) => {
+      const source = "Repair the deployment workflow using CALLER_PRIVATE and DESTINATION_PRIVATE while preserving the reusable verification procedure.";
+      writeSnapshot([{ role: "user", content: source }, { role: "assistant", content: "Run the deployment readiness command before changing the service configuration." }]);
+      const prompts: string[] = [];
+      const io: LLMIO = {
+        generateObject: async options => {
+          prompts.push(JSON.stringify(options));
+          return { object: { deltas: [{ type: "add", bullet: { content: "Run the readiness check before deploying a service.", category: "deployment",
+            scope: "workspace", workspace: "/invented-project", scopeKey: null, kind: null, type: null, isNegative: null, tags: null }, reason: "Observed successful procedure" }] } } as any;
+        },
+      };
+      const result = await orchestrateReflection(config, { session: reference, destinationWorkspace: destination, io });
+      expect(result.errors).toEqual([]);
+      expect(result.sessionsProcessed).toBe(1);
+      expect(prompts.length).toBeGreaterThan(0);
+      expect(prompts.join("")).not.toContain("CALLER_PRIVATE");
+      expect(prompts.join("")).not.toContain("DESTINATION_PRIVATE");
+      expect(prompts.join("")).not.toContain("COLLIDING_LOCAL_TRANSCRIPT");
+      const learned = (await loadPlaybook(repoPath)).bullets.find(b => b.content.includes("readiness check"))!;
+      expect(learned).toBeDefined();
+      expect(learned.scope).toBe("workspace");
+      expect(learned.sourceSessions).toContain(reference);
+      expect(learned.sourceAgents).toContain("codex");
+      expect((await loadPlaybook(env.playbookPath)).bullets).toHaveLength(0);
+      const ledger = new ProcessedLog(getRemoteProcessedLogPath());
+      await ledger.load();
+      const entry = ledger.get(reference)!;
+      expect(entry.recordCount).toBe(2);
+      expect(entry.remoteReflection).toMatchObject({
+        sourceWorkspace: formatRemoteSessionReference("peer-a", sourceWorkspace), destinationWorkspace: destination,
+        globalPlaybookPath: env.playbookPath, repoPlaybookPath: repoPath, projectRoot: destination, projectRuleRouting: "repo",
+      });
+      const diary = JSON.parse(readFileSync(path.join(env.diaryDir, `${entry.diaryId}.json`), "utf8"));
+      expect(diary.workspace).toBe(formatRemoteSessionReference("peer-a", sourceWorkspace));
+      expect(diary.sessionPath).toBe(reference);
+    });
+  });
+
+  test("resumes record windows from another cwd and counts each remote source occurrence once", async () => {
+    await withRemoteReflection(async ({ config, reference, destination, repoPath, env, writeSnapshot }) => {
+      const bullet = createBullet({ id: "b-remote123", content: "Verify the service before deployment.", scope: "workspace" });
+      writeFileSync(repoPath, yaml.stringify(createTestPlaybook([bullet])));
+      writeSnapshot([
+        { role: "assistant", content: "First independent use. ".repeat(600) + " // [cass: helpful b-remote123]" },
+        { role: "assistant", content: "Second independent use. ".repeat(600) + " // [cass: helpful b-remote123]" },
+      ]);
+      await withLlmShim({ reflector: { deltas: [] } }, async io => {
+        const first = await orchestrateReflection(config, { session: reference, destinationWorkspace: destination, io });
+        expect(first.errors).toEqual([]);
+        expect(first.pendingSessions).toEqual([{ sessionPath: reference, processedRecords: 1, totalRecords: 2, pendingRecords: 1 }]);
+        expect((await loadPlaybook(repoPath)).bullets[0]!.feedbackEvents).toHaveLength(1);
+        const otherCwd = path.join(env.home, "other-launch-directory");
+        mkdirSync(otherCwd);
+        process.chdir(otherCwd);
+        const second = await orchestrateReflection(config, { session: reference, destinationWorkspace: destination, io });
+        expect(second.errors).toEqual([]);
+        expect(second.sessionsProcessed).toBe(1);
+        expect(second.pendingSessions).toBeUndefined();
+        expect((await loadPlaybook(repoPath)).bullets[0]!.feedbackEvents).toHaveLength(2);
+        const force = await orchestrateReflection(config, { session: reference, destinationWorkspace: destination, force: true, io });
+        expect(force.errors).toEqual([]);
+        expect((await loadPlaybook(repoPath)).bullets[0]!.feedbackEvents).toHaveLength(2);
+      });
+    });
+  });
+
+  test("freezes destination, source workspace, global owner and routing through failed retries", async () => {
+    await withRemoteReflection(async ({ config, reference, destination, sourceWorkspace, env, writeSnapshot, callsPath }) => {
+      const messages = [{ role: "user", content: "Continue improving the remote session learning pipeline with durable project ownership." }];
+      writeSnapshot(messages);
+      await withLlmShim({ reflector: { deltas: [] } }, async io => {
+        expect((await orchestrateReflection(config, { session: reference, destinationWorkspace: destination, io })).errors).toEqual([]);
+        const firstCalls = readFileSync(callsPath, "utf8");
+        const elsewhere = path.join(env.home, "elsewhere");
+        mkdirSync(elsewhere);
+        const changed = await orchestrateReflection(config, { session: reference, destinationWorkspace: elsewhere, force: true, io });
+        expect(changed.errors.join(" ")).toContain("destination or global playbook changed");
+        expect(readFileSync(callsPath, "utf8")).toBe(firstCalls);
+        const changedOwner = await orchestrateReflection({ ...config, playbookPath: path.join(env.home, "another.yaml") },
+          { session: reference, destinationWorkspace: destination, force: true, io });
+        expect(changedOwner.errors.join(" ")).toContain("destination or global playbook changed");
+        writeSnapshot(messages, { workspace: "/different-remote-project" });
+        const changedSource = await orchestrateReflection(config, { session: reference, destinationWorkspace: destination, force: true, io });
+        expect(changedSource.errors.join(" ")).toContain("provenance or destination ownership changed");
+        writeSnapshot(messages);
+        writeFileSync(path.join(destination, ".cass", "config.json"), JSON.stringify({ projectRuleRouting: "scoped" }));
+        const changedRouting = await orchestrateReflection(config, { session: reference, destinationWorkspace: destination, force: true, io });
+        expect(changedRouting.errors.join(" ")).toContain("provenance or destination ownership changed");
+        const ledger = new ProcessedLog(getRemoteProcessedLogPath());
+        await ledger.load();
+        expect(ledger.get(reference)?.recordCount).toBe(1);
+        expect(ledger.get(reference)?.remoteReflection?.sourceWorkspace).toBe(formatRemoteSessionReference("peer-a", sourceWorkspace));
+        expect(ledger.get(reference)?.remoteReflection?.destinationWorkspace).toBe(destination);
+        expect(ledger.get(reference)?.remoteReflection?.projectRuleRouting).toBe("repo");
+      });
+    });
+  });
+
+  test("dry runs leave the remote ledger and playbooks untouched; malformed SSH data has no local fallback", async () => {
+    await withRemoteReflection(async ({ config, reference, destination, repoPath, env, writeSnapshot, snapshotPath }) => {
+      writeSnapshot([{ role: "user", content: "Evaluate the deployment procedure and retain source identity for the extracted rules." }]);
+      const globalBefore = readFileSync(env.playbookPath, "utf8");
+      const repoBefore = readFileSync(repoPath, "utf8");
+      await withLlmShim({ reflector: { deltas: [] } }, async io => {
+        const preview = await orchestrateReflection(config, { session: reference, destinationWorkspace: destination, dryRun: true, io });
+        expect(preview.errors).toEqual([]);
+        expect(preview.sessionsProcessed).toBe(1);
+        expect(existsSync(getRemoteProcessedLogPath())).toBe(false);
+        expect(readdirSync(env.diaryDir)).toHaveLength(0);
+        writeFileSync(snapshotPath, "{not a complete SSH export");
+        const failed = await orchestrateReflection(config, { session: reference, destinationWorkspace: destination, io });
+        expect(failed.sessionsProcessed).toBe(0);
+        expect(failed.errors.join(" ")).toContain("structured evidence is required");
+        expect(readFileSync(env.playbookPath, "utf8")).toBe(globalBefore);
+        expect(readFileSync(repoPath, "utf8")).toBe(repoBefore);
+        const ledger = new ProcessedLog(getRemoteProcessedLogPath());
+        await ledger.load();
+        expect(ledger.get(reference)?.recordCount).toBeUndefined();
+      });
+    });
+  });
+});
 
 function writeJsonlSession(
   sessionPath: string,

@@ -14,7 +14,9 @@ import {
 } from "./playbook.js";
 import { ProcessedLog, PROCESSED_LOG_RECOVERY_MAX_BYTES, type ProcessedLogReadBudget } from "./tracking.js";
 import { type Playbook, type ProcessedEntry, ProcessedEntrySchema } from "./types.js";
-import { atomicWrite, canonicalStoragePath, ensureDurableDirectory, expandPath, fileExists, resolveGlobalDir, syncDirectory } from "./utils.js";
+import { atomicWrite, canonicalStoragePath, ensureDurableDirectory, expandPath, fileExists, formatRemoteSessionReference, parseRemoteSessionReference, resolveGlobalDir, syncDirectory } from "./utils.js";
+
+const PROCESSED_LOG_FILENAME = /^(global|remote|ws-[a-f0-9]{8})\.processed\.log$/;
 
 /** Journal limits do not relax the limits on any individual playbook. */
 export const REFLECTION_COMMIT_LIMITS = Object.freeze({
@@ -59,9 +61,13 @@ export class PendingOutcomeTargetError extends Error {
   }
 }
 
-function absolute(file: string): string {
-  if (!file.trim()) throw new Error("Reflection commit paths must not be empty");
-  return path.resolve(expandPath(file));
+function canonicalSessionAddress(address: string): string {
+  const trimmed = address.trim();
+  if (!trimmed) throw new Error("Reflection commit paths must not be empty");
+  const remote = parseRemoteSessionReference(trimmed);
+  return remote
+    ? formatRemoteSessionReference(remote.host, remote.sessionPath)
+    : path.resolve(expandPath(trimmed));
 }
 
 function sha256(bytes: Buffer): string {
@@ -133,7 +139,7 @@ function validateManifest(raw: unknown, owner: string): Manifest {
   const reflectionsDirectory = path.dirname(path.dirname(source));
   if (manifest.logPath !== canonicalStoragePath(manifest.logPath)
     || path.dirname(manifest.logPath) !== reflectionsDirectory
-    || !/^(global|ws-[a-f0-9]{8})\.processed\.log$/.test(path.basename(manifest.logPath))) {
+    || !PROCESSED_LOG_FILENAME.test(path.basename(manifest.logPath))) {
     throw new Error("Reflection commit has an invalid processed-log destination");
   }
   const targetPaths = new Set<string>();
@@ -150,7 +156,7 @@ function validateManifest(raw: unknown, owner: string): Manifest {
   }
   if (!targetPaths.has(owner)) throw new Error("Reflection commit must include its global playbook");
   if (manifest.sessionsProcessed > manifest.entries.length
-    || manifest.entries.some(entry => entry.sessionPath !== absolute(entry.sessionPath))) {
+    || manifest.entries.some(entry => entry.sessionPath !== canonicalSessionAddress(entry.sessionPath))) {
     throw new Error("Reflection commit has invalid session records");
   }
   return manifest;
@@ -445,7 +451,7 @@ function validateOutcomeLogPath(owner: string, logPath: string): string {
   const canonical = canonicalStoragePath(logPath);
   const directory = path.dirname(path.dirname(reflectionCommitPendingPath(owner)));
   if (canonical !== logPath || path.dirname(canonical) !== directory
-    || !/^(global|ws-[a-f0-9]{8})\.processed\.log$/.test(path.basename(canonical))) {
+    || !PROCESSED_LOG_FILENAME.test(path.basename(canonical))) {
     throw new Error(`Invalid pending-outcome ledger destination: ${logPath}`);
   }
   return canonical;
@@ -578,7 +584,7 @@ export async function assertPlaybookArchiveAllowed(filePath: string): Promise<vo
       if (++examined > PENDING_OUTCOME_LIMITS.maxDiscoveryEntries) {
         throw new InputLimitError(ledgerDirectory, "archive check exceeds the pending-outcome discovery entry limit");
       }
-      if (!/^(global|ws-[a-f0-9]{8})\.processed\.log$/.test(entry.name)) continue;
+      if (!PROCESSED_LOG_FILENAME.test(entry.name)) continue;
       const file = path.join(ledgerDirectory, entry.name);
       if (!entry.isFile() || entry.isSymbolicLink()) {
         throw new Error(`Expected a regular pending-outcome ledger: ${file}`);
@@ -676,7 +682,7 @@ export async function discoverPendingOutcomeLogs(
         if (++examined > PENDING_OUTCOME_LIMITS.maxDiscoveryEntries) {
           throw new InputLimitError(directory, "pending-outcome discovery entry limit exceeded; inspect the reflections directory before retrying");
         }
-        if (!/^(global|ws-[a-f0-9]{8})\.processed\.log$/.test(entry.name)) continue;
+        if (!PROCESSED_LOG_FILENAME.test(entry.name)) continue;
         const file = path.join(directory, entry.name);
         try {
           if (!entry.isFile() || entry.isSymbolicLink()) throw new Error(`Expected a regular pending-outcome ledger: ${file}`);
@@ -802,7 +808,7 @@ export class ReflectionCommit {
     const owner = await resolvePlaybookStoragePath(globalPath);
     if (await readManifest(owner)) throw new Error("Recover the pending reflection commit before preparing another");
     assertInputLimits(entries, PLAYBOOK_INPUT_LIMITS, "reflection commit entries");
-    const normalized = entries.map(entry => ({ ...entry, sessionPath: absolute(entry.sessionPath) }));
+    const normalized = entries.map(entry => ({ ...entry, sessionPath: canonicalSessionAddress(entry.sessionPath) }));
     const encoded = JSON.stringify(normalized);
     assertTextSize(encoded, REFLECTION_COMMIT_LIMITS.maxManifestBytes, "reflection commit entries");
     const frozen = JSON.parse(encoded) as ProcessedEntry[];
