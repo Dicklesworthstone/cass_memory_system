@@ -1412,7 +1412,7 @@ export function addBullet(
     deprecated: false,
     pinned: false,
     deprecatedAt: undefined,
-    confidenceDecayHalfLifeDays: defaultDecayHalfLifeDays,
+    confidenceDecayHalfLifeDays: data.confidenceDecayHalfLifeDays ?? defaultDecayHalfLifeDays,
   };
 
   playbook.bullets.push(newBullet);

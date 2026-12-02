@@ -4,11 +4,15 @@ import type { BulletMaturity, Config, FeedbackEvent, PlaybookBullet } from "./ty
 // Internal helpers to tolerate config drift (scoring section vs legacy fields)
 // ---------------------------------------------------------------------------
 
-function getHalfLifeDays(config: Config): number {
+function getHalfLifeDays(config: Config, bullet: PlaybookBullet): number {
+  // Stored policies belong to the rule, including an explicit 90-day value.
+  // Only an absent or invalid legacy policy inherits the current defaults.
+  const fromBullet = bullet.confidenceDecayHalfLifeDays;
+  if (typeof fromBullet === "number" && Number.isFinite(fromBullet) && fromBullet > 0) return fromBullet;
   const fromScoring = (config as any)?.scoring?.decayHalfLifeDays;
-  if (typeof fromScoring === "number" && fromScoring > 0) return fromScoring;
+  if (typeof fromScoring === "number" && Number.isFinite(fromScoring) && fromScoring > 0) return fromScoring;
   const legacy = (config as any)?.defaultDecayHalfLife;
-  if (typeof legacy === "number" && legacy > 0) return legacy;
+  if (typeof legacy === "number" && Number.isFinite(legacy) && legacy > 0) return legacy;
   return 90;
 }
 
@@ -38,7 +42,7 @@ export function getDecayedCounts(
   config: Config,
 ): { decayedHelpful: number; decayedHarmful: number } {
   const now = new Date();
-  const halfLifeDays = getHalfLifeDays(config);
+  const halfLifeDays = getHalfLifeDays(config, bullet);
   let decayedHelpful = 0;
   let decayedHarmful = 0;
 

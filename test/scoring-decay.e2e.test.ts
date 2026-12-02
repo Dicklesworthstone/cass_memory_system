@@ -101,6 +101,7 @@ describe("Confidence Decay E2E", () => {
       });
 
       const bullet = createTestBullet({
+        confidenceDecayHalfLifeDays: undefined,
         feedbackEvents: [createTestFeedbackEvent("helpful", { timestamp: daysAgo(30) })],
       });
 

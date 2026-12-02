@@ -7,7 +7,9 @@ import {
   checkForPromotion,
   getDecayedCounts,
   getEffectiveScore,
+  getFeedbackMultiplier,
   isStale,
+  updateFeedbackMaturity,
 } from "../src/scoring.js";
 import {
   createTestBullet,
@@ -218,6 +220,72 @@ describe("Confidence Decay", () => {
   });
 
   describe("getDecayedCounts", () => {
+    test("uses each rule's half-life for weighted helpful and harmful feedback", () => {
+      const feedbackEvents = [
+        { ...createTestFeedbackEvent("helpful", 90), decayedValue: 2 },
+        { ...createTestFeedbackEvent("harmful", 90), decayedValue: 0.5 },
+      ];
+      const shortLived = createTestBullet({ confidenceDecayHalfLifeDays: 30, feedbackEvents });
+      const longLived = createTestBullet({ confidenceDecayHalfLifeDays: 180, feedbackEvents });
+
+      const shortCounts = getDecayedCounts(shortLived, config);
+      const longCounts = getDecayedCounts(longLived, config);
+
+      expect(shortCounts.decayedHelpful).toBeCloseTo(0.25, 5);
+      expect(shortCounts.decayedHarmful).toBeCloseTo(0.0625, 5);
+      expect(longCounts.decayedHelpful).toBeCloseTo(Math.SQRT2, 5);
+      expect(longCounts.decayedHarmful).toBeCloseTo(Math.SQRT1_2 / 2, 5);
+    });
+
+    test("an explicit 90-day rule policy overrides a changed global default", () => {
+      const fastConfig = createTestConfig({ scoring: { ...config.scoring, decayHalfLifeDays: 30 } });
+      const bullet = createTestBullet({
+        confidenceDecayHalfLifeDays: 90,
+        feedbackEvents: [createTestFeedbackEvent("helpful", 90)],
+      });
+
+      expect(getDecayedCounts(bullet, fastConfig).decayedHelpful).toBeCloseTo(0.5, 5);
+    });
+
+    test("invalid legacy rule policies inherit a valid configured half-life", () => {
+      const fastConfig = createTestConfig({ scoring: { ...config.scoring, decayHalfLifeDays: 30 } });
+      for (const halfLife of [0, -30, Number.NaN, Number.POSITIVE_INFINITY]) {
+        const bullet = createTestBullet({
+          confidenceDecayHalfLifeDays: halfLife,
+          feedbackEvents: [createTestFeedbackEvent("helpful", 30)],
+        });
+        expect(getDecayedCounts(bullet, fastConfig).decayedHelpful).toBeCloseTo(0.5, 5);
+      }
+    });
+
+    test("rule lifetime reaches retrieval confidence and automatic retirement", () => {
+      const feedbackEvents = Array.from({ length: 8 }, () => createTestFeedbackEvent("harmful", 90));
+      const fast = createTestBullet({
+        confidenceDecayHalfLifeDays: 7, maturity: "established", state: "active", feedbackEvents,
+      });
+      const slow = createTestBullet({
+        confidenceDecayHalfLifeDays: 90, maturity: "established", state: "active", feedbackEvents,
+      });
+
+      expect(getEffectiveScore(fast, config)).toBeGreaterThan(-0.01);
+      expect(getEffectiveScore(slow, config)).toBeCloseTo(-16, 4);
+      expect(getFeedbackMultiplier(slow, config)).toBeLessThan(getFeedbackMultiplier(fast, config));
+      updateFeedbackMaturity(fast, config);
+      updateFeedbackMaturity(slow, config);
+      expect(fast.maturity).toBe("candidate");
+      expect(fast.deprecated).toBe(false);
+      expect(slow.maturity).toBe("deprecated");
+      expect(slow.state).toBe("retired");
+
+      // Retracting the evidence must use the same rule policy when deciding
+      // whether a feedback-retired rule can return to active use.
+      slow.feedbackEvents = feedbackEvents.slice(0, 2);
+      updateFeedbackMaturity(slow, config, true);
+      expect(slow.maturity).toBe("candidate");
+      expect(slow.deprecated).toBe(false);
+      expect(slow.state).toBe("active");
+    });
+
     test("should return zeros for no feedback", () => {
       const bullet = createTestBullet({ feedbackEvents: [] });
       const { decayedHelpful, decayedHarmful } = getDecayedCounts(bullet, config);
@@ -277,6 +345,7 @@ describe("Confidence Decay", () => {
         scoring: { ...base.scoring, decayHalfLifeDays: 30 },
       });
       const bullet = createTestBullet({
+        confidenceDecayHalfLifeDays: undefined,
         feedbackEvents: [createTestFeedbackEvent("helpful", 30)],
       });
       const { decayedHelpful } = getDecayedCounts(bullet, fastDecayConfig);

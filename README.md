@@ -1705,6 +1705,15 @@ function getEffectiveScore(bullet: PlaybookBullet): number {
 
 ### Score Decay Visualization
 
+Each rule can set `confidenceDecayHalfLifeDays` to a positive, finite number.
+That saved policy takes precedence over `scoring.decayHalfLifeDays`, including
+an explicit value of `90`. Rules without a policy inherit the current configured
+half-life (90 days by default); nonpositive legacy values also fall back to the
+configured policy. New rules record the configured half-life at creation unless
+an explicit rule policy is supplied. Omit the field when a rule should follow
+future configuration changes. The same policy drives helpful and harmful
+feedback decay, retrieval confidence, maturity, and automatic retirement.
+
 ```
 Initial score: 10.0 (10 helpful marks today)
 

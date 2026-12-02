@@ -203,7 +203,7 @@ describe("PlaybookBulletSchema", () => {
     expect(result.helpfulCount).toBe(0);
     expect(result.harmfulCount).toBe(0);
     expect(result.feedbackEvents).toEqual([]);
-    expect(result.confidenceDecayHalfLifeDays).toBe(90);
+    expect(result.confidenceDecayHalfLifeDays).toBeUndefined();
     expect(result.pinned).toBe(false);
     expect(result.deprecated).toBe(false);
     expect(result.sourceSessions).toEqual([]);

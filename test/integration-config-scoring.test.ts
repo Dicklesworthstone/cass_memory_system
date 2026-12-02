@@ -9,6 +9,8 @@ import { writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import { DEFAULT_CONFIG, getDefaultConfig, loadConfig } from "../src/config.js";
+import { generateContextResult } from "../src/commands/context.js";
+import { loadPlaybook, savePlaybook } from "../src/playbook.js";
 import {
   analyzeScoreDistribution,
   calculateDecayedValue,
@@ -19,11 +21,68 @@ import {
   getEffectiveScore,
   isStale,
 } from "../src/scoring.js";
-import { createTestBullet, createTestFeedbackEvent, daysAgo } from "./helpers/factories.js";
+import { createTestBullet, createTestFeedbackEvent, createTestPlaybook, daysAgo } from "./helpers/factories.js";
 import { type TestEnv, withTempCassHome } from "./helpers/temp.js";
 
 describe("Integration: Config + Scoring", () => {
   describe("Decay calculation with configurable half-life", () => {
+    it("preserves inherited and explicit policies across storage and config changes", async () => {
+      await withTempCassHome(async (env: TestEnv) => {
+        await writeFile(env.configPath, JSON.stringify({ scoring: { decayHalfLifeDays: 30 } }));
+        const feedbackEvents = [createTestFeedbackEvent("helpful", 90)];
+        const playbook = createTestPlaybook([
+          createTestBullet({ id: "inherited", confidenceDecayHalfLifeDays: undefined, feedbackEvents }),
+          createTestBullet({ id: "explicit", confidenceDecayHalfLifeDays: 90, feedbackEvents }),
+        ]);
+        // Start with persisted input whose absent override must not be
+        // materialized as a 90-day override during schema loading.
+        await writeFile(env.playbookPath, JSON.stringify(playbook));
+        const loaded = await loadPlaybook(env.playbookPath);
+        expect(loaded.bullets[0].confidenceDecayHalfLifeDays).toBeUndefined();
+        expect(loaded.bullets[1].confidenceDecayHalfLifeDays).toBe(90);
+        const config30 = await loadConfig({}, { cwd: env.home });
+        expect(getDecayedCounts(loaded.bullets[0], config30).decayedHelpful).toBeCloseTo(0.125, 5);
+        expect(getDecayedCounts(loaded.bullets[1], config30).decayedHelpful).toBeCloseTo(0.5, 5);
+
+        await savePlaybook(loaded, env.playbookPath);
+        await writeFile(env.configPath, JSON.stringify({ scoring: { decayHalfLifeDays: 180 } }));
+        const reloaded = await loadPlaybook(env.playbookPath);
+        const config180 = await loadConfig({}, { cwd: env.home });
+        expect(reloaded.bullets[0].confidenceDecayHalfLifeDays).toBeUndefined();
+        expect(getDecayedCounts(reloaded.bullets[0], config180).decayedHelpful).toBeCloseTo(Math.SQRT1_2, 5);
+        expect(getDecayedCounts(reloaded.bullets[1], config180).decayedHelpful).toBeCloseTo(0.5, 5);
+      });
+    });
+
+    it("context ranks equally relevant persisted rules by their own decayed evidence", async () => {
+      await withTempCassHome(async (env: TestEnv) => {
+        await writeFile(env.configPath, JSON.stringify({
+          semanticSearchEnabled: false,
+          scoring: { decayHalfLifeDays: 30 },
+        }));
+        const feedbackEvents = Array.from({ length: 8 }, () => createTestFeedbackEvent("helpful", 90));
+        await savePlaybook(createTestPlaybook([
+          createTestBullet({
+            id: "a-short", content: "Validate database transactions before committing",
+            maturity: "established", confidenceDecayHalfLifeDays: 7, feedbackEvents,
+          }),
+          createTestBullet({
+            id: "z-long", content: "Validate database transactions before committing",
+            maturity: "established", confidenceDecayHalfLifeDays: 90, feedbackEvents,
+          }),
+        ]), env.playbookPath);
+
+        const { result } = await generateContextResult("Validate database transactions", {
+          workspace: env.home, history: 0, limit: 2, maxTokens: 0,
+        });
+        expect(result.semanticMode).toBe("keyword");
+        expect(result.relevantBullets.map(bullet => bullet.id)).toEqual(["z-long", "a-short"]);
+        expect(result.relevantBullets[0].relevanceScore).toBe(result.relevantBullets[1].relevanceScore);
+        expect(result.relevantBullets[0].effectiveScore).toBeCloseTo(4, 3);
+        expect(result.relevantBullets[1].effectiveScore).toBeLessThan(0.01);
+      });
+    });
+
     it("uses config.scoring.decayHalfLifeDays for decay calculation", async () => {
       await withTempCassHome(async (env: TestEnv) => {
         // Write config with custom half-life (45 days instead of default 90)
@@ -39,6 +98,7 @@ describe("Integration: Config + Scoring", () => {
 
         // Create bullet with event 45 days ago
         const bullet = createTestBullet({
+          confidenceDecayHalfLifeDays: undefined,
           feedbackEvents: [createTestFeedbackEvent("helpful", 45)],
         });
 
@@ -82,6 +142,7 @@ describe("Integration: Config + Scoring", () => {
       };
 
       const bullet = createTestBullet({
+        confidenceDecayHalfLifeDays: undefined,
         feedbackEvents: [createTestFeedbackEvent("helpful", 30)],
       });
 
@@ -280,6 +341,7 @@ describe("Integration: Config + Scoring", () => {
 
         // 3 events from 90 days ago (3 half-lives = 0.125 each, total 0.375)
         const bullet = createTestBullet({
+          confidenceDecayHalfLifeDays: undefined,
           feedbackEvents: [
             createTestFeedbackEvent("helpful", 90),
             createTestFeedbackEvent("helpful", 90),
@@ -388,6 +450,7 @@ describe("Integration: Config + Scoring", () => {
 
         // Create test bullet
         const bullet = createTestBullet({
+          confidenceDecayHalfLifeDays: undefined,
           maturity: "established",
           feedbackEvents: [
             createTestFeedbackEvent("helpful", 0),

@@ -102,7 +102,9 @@ export const PlaybookBulletSchema = z.object({
   retractedFeedbackKeys: z.array(z.string().regex(/^(?:fe1|te1):[0-9a-f]{64}$/))
     .max(PLAYBOOK_INPUT_LIMITS.maxArrayLength).optional(),
   lastValidatedAt: z.string().optional(),
-  confidenceDecayHalfLifeDays: z.number().default(90),
+  // Missing values inherit scoring.decayHalfLifeDays. A load-time default
+  // would turn that inheritance into an explicit per-rule override.
+  confidenceDecayHalfLifeDays: z.number().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   pinned: z.boolean().default(false),

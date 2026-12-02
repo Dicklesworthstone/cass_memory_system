@@ -1280,6 +1280,15 @@ describe("addBullet", () => {
 
     expect(bullet.confidenceDecayHalfLifeDays).toBe(60);
   });
+
+  it("keeps an explicit rule half-life instead of replacing it with the creation default", () => {
+    const pb = createEmptyPlaybook();
+    const bullet = addBullet(pb, {
+      content: "Rule", category: "test", confidenceDecayHalfLifeDays: 14,
+    }, "/path/session.jsonl", 60);
+
+    expect(bullet.confidenceDecayHalfLifeDays).toBe(14);
+  });
 });
 
 // =============================================================================
