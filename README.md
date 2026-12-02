@@ -1968,6 +1968,27 @@ API provider to a CLI uses the CLI default rather than the API provider's model.
 Codex and Gemini also receive `--model`; custom wrapper scripts must accept or
 forward that option, or use `"model": "default"` to manage selection themselves.
 
+Diary extraction, reflection, validation, context generation, and audits can
+recover from a temporary API-provider outage by trying another available
+provider. The selected primary keeps its configured model and credentials.
+Available alternates are considered in Anthropic, OpenAI, Google, Bedrock,
+Ollama, then CLI order; each uses its own credentials and default model.
+The request schema follows the actual provider, including transitions between
+native structured output and prompt-only JSON or CLI output.
+
+Explicit `provider: "cli"`, `provider: "ollama"`, and custom `baseUrl` settings
+keep requests on the selected backend, including when its executable or
+credentials are missing. `cm doctor` reports that unavailable backend so you
+can repair its configuration. Ordinary API configurations with a missing key
+can still use another available provider.
+
+Provider switching handles transient service and transport failures. Invalid
+credentials, rejected requests, and output-validation errors do not trigger a
+switch; invalid output receives the existing bounded repair attempts on the
+same provider. Every API attempt checks the shared budget and records usage
+under its actual provider and model. Accounting failures stop further requests,
+and a caller's total deadline covers the whole provider chain.
+
 #### Scoring Settings
 
 | Option | Default | Description |

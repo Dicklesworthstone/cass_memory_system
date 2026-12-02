@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { type LLMIO, REFLECTOR_PLAYBOOK_CHARS, resolveEffectiveLLMConfig, runReflector, usesJsonModeFallback } from "./llm.js";
+import { type LLMIO, REFLECTOR_PLAYBOOK_CHARS, runReflector, usesJsonModeFallback } from "./llm.js";
 import { extractRuleIdsFromTranscript } from "./outcome.js";
 import { getActiveBullets, isAntiPattern } from "./playbook.js";
 import {
@@ -483,12 +483,10 @@ export async function reflectOnSession(
     return { deltas: allDeltas, decisionLog };
   }
 
-  // Select the schema after resolving an automatic provider fallback, just
-  // as diary extraction does. A configured API provider can actually run via
-  // the CLI, and a configured CLI can fall back to a strict API provider.
-  if (!io) config = resolveEffectiveLLMConfig(config);
-  const outputSchema =
-    config.provider === "cli" || usesJsonModeFallback(config.provider, config.disableStructuredOutputs)
+  // Resolve per attempt: availability and runtime failover can switch between
+  // native structured output and a prompt-only CLI or JSON-mode backend.
+  const outputSchema = (providerConfig: Config) =>
+    providerConfig.provider === "cli" || usesJsonModeFallback(providerConfig.provider, providerConfig.disableStructuredOutputs)
       ? ReflectorOutputWithProvenanceSchema
       : ReflectorOutputSchema;
 

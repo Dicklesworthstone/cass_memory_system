@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { NoObjectGeneratedError } from "ai";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -37,7 +37,11 @@ interface EnvBackup {
   ANTHROPIC_API_KEY?: string;
   GOOGLE_GENERATIVE_AI_API_KEY?: string;
   OLLAMA_BASE_URL?: string;
+  OLLAMA_HOST?: string;
   AWS_ACCESS_KEY_ID?: string;
+  AWS_SECRET_ACCESS_KEY?: string;
+  AWS_PROFILE?: string;
+  AWS_WEB_IDENTITY_TOKEN_FILE?: string;
   CASS_CLI_COMMAND?: string;
 }
 
@@ -49,7 +53,11 @@ function saveEnv() {
     ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
     GOOGLE_GENERATIVE_AI_API_KEY: process.env.GOOGLE_GENERATIVE_AI_API_KEY,
     OLLAMA_BASE_URL: process.env.OLLAMA_BASE_URL,
+    OLLAMA_HOST: process.env.OLLAMA_HOST,
     AWS_ACCESS_KEY_ID: process.env.AWS_ACCESS_KEY_ID,
+    AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY,
+    AWS_PROFILE: process.env.AWS_PROFILE,
+    AWS_WEB_IDENTITY_TOKEN_FILE: process.env.AWS_WEB_IDENTITY_TOKEN_FILE,
     CASS_CLI_COMMAND: process.env.CASS_CLI_COMMAND,
   };
 }
@@ -60,7 +68,11 @@ function restoreEnv() {
     "ANTHROPIC_API_KEY",
     "GOOGLE_GENERATIVE_AI_API_KEY",
     "OLLAMA_BASE_URL",
+    "OLLAMA_HOST",
     "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_PROFILE",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
     "CASS_CLI_COMMAND",
   ];
   for (const key of keys) {
@@ -78,7 +90,11 @@ function clearAllApiKeys() {
   delete process.env.ANTHROPIC_API_KEY;
   delete process.env.GOOGLE_GENERATIVE_AI_API_KEY;
   delete process.env.OLLAMA_BASE_URL;
+  delete process.env.OLLAMA_HOST;
   delete process.env.AWS_ACCESS_KEY_ID;
+  delete process.env.AWS_SECRET_ACCESS_KEY;
+  delete process.env.AWS_PROFILE;
+  delete process.env.AWS_WEB_IDENTITY_TOKEN_FILE;
   // The cli provider is auto-detected from claude/codex/gemini binaries on
   // PATH, so "no keys" tests were not hermetic on dev machines that have
   // those tools installed. Pointing CASS_CLI_COMMAND at a nonexistent binary
@@ -571,7 +587,7 @@ describe("LLM usage accounting across failed outputs", () => {
     });
   }
 
-  it("stops provider fallback after a failed output exhausts the budget", async () => {
+  it("stops provider fallback after a failed request exhausts the budget", async () => {
     await withUsageHome(async (home) => {
       process.env.OPENAI_API_KEY = "sk-test-openai";
       process.env.ANTHROPIC_API_KEY = "sk-ant-test-anthropic";
@@ -580,7 +596,7 @@ describe("LLM usage accounting across failed outputs", () => {
       let calls = 0;
       const io: LLMIO = { generateObject: async <T>() => {
         calls++;
-        if (calls === 1) throw invalidOutput();
+        if (calls === 1) throw Object.assign(new Error("Provider temporarily unavailable"), { statusCode: 503, usage });
         return { object: { value: "unexpected fallback" } as T, usage };
       } };
       await expect(llmWithFallback(schema, "prompt", settings, io)).rejects.toThrow("budget exceeded");
@@ -1299,6 +1315,322 @@ describe("llmWithFallback", () => {
     await expect(llmWithFallback(schema, "test prompt", config)).rejects.toThrow(
       "OPENAI_API_KEY, ANTHROPIC_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, or OLLAMA_BASE_URL",
     );
+  });
+});
+
+describe("runtime provider failover", () => {
+  const schema = z.object({ value: z.string() }).strict();
+  type RequestRecord = { url: string; headers: Headers; body: any; signal?: AbortSignal | null };
+
+  beforeEach(() => {
+    saveEnv();
+    clearAllApiKeys();
+    process.env.ANTHROPIC_API_KEY = "anthropic-fixture-credential";
+    process.env.OPENAI_API_KEY = "openai-fixture-credential";
+  });
+  afterEach(() => restoreEnv());
+
+  function unavailable() {
+    return Response.json({ type: "error", error: { type: "overloaded_error", message: "Provider temporarily unavailable" } }, { status: 503 });
+  }
+
+  function openAIResponse(object: unknown) {
+    return Response.json({
+      id: "chatcmpl-fixture", object: "chat.completion", created: 1, model: "gpt-4o-mini",
+      choices: [{ index: 0, message: { role: "assistant", content: JSON.stringify(object) }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    });
+  }
+
+  async function withTransport(
+    respond: (request: RequestRecord, calls: RequestRecord[]) => Response | Promise<Response>,
+    run: (calls: RequestRecord[], home: string) => Promise<void>,
+  ) {
+    await withTempDir("llm-runtime-failover", async home => {
+      const previousHome = process.env.CASS_MEMORY_HOME;
+      const previousMode = process.env.CASS_MEMORY_LLM;
+      const previousStubs = process.env.CM_REFLECTOR_STUBS;
+      process.env.CASS_MEMORY_HOME = path.join(home, ".cass-memory");
+      delete process.env.CASS_MEMORY_LLM;
+      delete process.env.CM_REFLECTOR_STUBS;
+      const calls: RequestRecord[] = [];
+      const preconnect = globalThis.fetch.preconnect;
+      const mockFetch = Object.assign(async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const request = {
+          url: typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+          headers: new Headers(init?.headers),
+          body: JSON.parse(String(init?.body)),
+          signal: init?.signal,
+        };
+        calls.push(request);
+        return respond(request, calls);
+      }, { preconnect });
+      const transport = spyOn(globalThis, "fetch").mockImplementation(mockFetch);
+      try {
+        await run(calls, home);
+      } finally {
+        transport.mockRestore();
+        if (previousHome === undefined) delete process.env.CASS_MEMORY_HOME;
+        else process.env.CASS_MEMORY_HOME = previousHome;
+        if (previousMode === undefined) delete process.env.CASS_MEMORY_LLM;
+        else process.env.CASS_MEMORY_LLM = previousMode;
+        if (previousStubs === undefined) delete process.env.CM_REFLECTOR_STUBS;
+        else process.env.CM_REFLECTOR_STUBS = previousStubs;
+      }
+    });
+  }
+
+  it("recovers generation through an alternate provider after a transient primary outage", async () => {
+    await withTransport(request => request.url.startsWith("https://api.anthropic.com/")
+      ? unavailable() : openAIResponse({ value: "alternate provider" }), async (calls, home) => {
+      const config = createTestConfig({ provider: "anthropic", model: "selected-primary-model", apiKey: "primary-override-fixture" });
+      expect(await generateObjectSafe(schema, "Extract a lesson", config, 1)).toEqual({ value: "alternate provider" });
+      expect(calls).toHaveLength(2);
+      expect(calls[0].body.model).toBe("selected-primary-model");
+      expect(calls[0].headers.get("x-api-key")).toBe("primary-override-fixture");
+      expect(calls[1].url).toBe("https://api.openai.com/v1/chat/completions");
+      expect(calls[1].body.model).toBe("gpt-4o-mini");
+      expect(calls[1].headers.get("authorization")).toBe("Bearer openai-fixture-credential");
+      expect(config).toMatchObject({ provider: "anthropic", model: "selected-primary-model", apiKey: "primary-override-fixture" });
+      const rows = (await fs.readFile(path.join(home, ".cass-memory", "cost", `monthly-${new Date().toISOString().slice(0, 7)}.jsonl`), "utf8"))
+        .trim().split("\n").map(line => JSON.parse(line));
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ provider: "openai", model: "gpt-4o-mini", tokensIn: 10, tokensOut: 5 });
+      expect(rows[0].cost).toBeCloseTo(0.0000045, 10);
+    });
+  });
+
+  it("keeps a configured private endpoint within its routing boundary", async () => {
+    await withTransport(() => unavailable(), async calls => {
+      const config = createTestConfig({ provider: "openai", model: "private-model", baseUrl: "https://private-provider.invalid/v1", apiKey: "private-fixture-credential" });
+      await expect(llmWithFallback(schema, "Private lesson", config)).rejects.toThrow("Provider temporarily unavailable");
+      expect(calls).toHaveLength(1);
+      expect(calls[0].url).toBe("https://private-provider.invalid/v1/chat/completions");
+      expect(calls[0].headers.get("authorization")).toBe("Bearer private-fixture-credential");
+    });
+  });
+
+  it("does not treat an invalid structured response as a provider outage", async () => {
+    await withTransport(() => openAIResponse({ value: 42 }), async calls => {
+      const config = createTestConfig({ provider: "openai", model: "gpt-4o-mini" });
+      await expect(llmWithFallback(schema, "Extract a lesson", config)).rejects.toThrow();
+      expect(calls).toHaveLength(1);
+      expect(calls[0].url).toBe("https://api.openai.com/v1/chat/completions");
+    });
+  });
+
+  for (const entrypoint of ["generateObjectSafe", "llmWithFallback"] as const) {
+    it(`${entrypoint} keeps an unavailable explicit CLI local despite cloud credentials`, async () => {
+      await withTransport(() => openAIResponse({ value: "unexpected cloud request" }), async calls => {
+        const config = createTestConfig({ provider: "cli", model: "default", cliCommand: "cass-nonexistent-explicit-cli" });
+        expect(resolveEffectiveLLMConfig(config)).toBe(config);
+        const result = entrypoint === "generateObjectSafe"
+          ? generateObjectSafe(schema, "Private lesson", config, 1)
+          : llmWithFallback(schema, "Private lesson", config);
+        await expect(result).rejects.toThrow("No CLI");
+        expect(calls).toHaveLength(0);
+      });
+    });
+
+    it(`${entrypoint} keeps an explicit Ollama outage on its local endpoint`, async () => {
+      await withTransport(() => unavailable(), async calls => {
+        const config = createTestConfig({ provider: "ollama", model: "local-only-model", ollamaBaseUrl: "http://127.0.0.1:11434" });
+        const result = entrypoint === "generateObjectSafe"
+          ? generateObjectSafe(schema, "Private lesson", config, 1)
+          : llmWithFallback(schema, "Private lesson", config);
+        await expect(result).rejects.toThrow();
+        expect(calls).toHaveLength(1);
+        expect(new URL(calls[0].url).origin).toBe("http://127.0.0.1:11434");
+      });
+    });
+  }
+
+  it("preserves a private endpoint when its selected credentials are missing", async () => {
+    delete process.env.ANTHROPIC_API_KEY;
+    await withTransport(() => openAIResponse({ value: "unexpected cloud request" }), async calls => {
+      const config = createTestConfig({ provider: "anthropic", baseUrl: "https://private-provider.invalid/v1" });
+      expect(resolveEffectiveLLMConfig(config)).toBe(config);
+      await expect(generateObjectSafe(schema, "Private lesson", config, 1)).rejects.toThrow("ANTHROPIC_API_KEY");
+      expect(calls).toHaveLength(0);
+    });
+  });
+
+  it("uses the alternate key when the primary override is blank", async () => {
+    delete process.env.ANTHROPIC_API_KEY;
+    await withTransport(() => openAIResponse({ value: "alternate" }), async calls => {
+      const config = createTestConfig({ provider: "anthropic", apiKey: "   " });
+      expect(await generateObjectSafe(schema, "Lesson", config, 1)).toEqual({ value: "alternate" });
+      expect(calls).toHaveLength(1);
+      expect(calls[0].headers.get("authorization")).toBe("Bearer openai-fixture-credential");
+    });
+  });
+
+  for (const entrypoint of ["generateObjectSafe", "llmWithFallback"] as const) {
+    for (const apiKey of ["   ", "  primary-override-fixture  "]) {
+      it(`${entrypoint} normalizes primary credentials for ${apiKey.trim() ? "padded" : "blank"} overrides`, async () => {
+        await withTransport(() => openAIResponse({ value: "primary" }), async calls => {
+          const config = createTestConfig({ provider: "openai", model: "gpt-4o-mini", apiKey });
+          const result = entrypoint === "generateObjectSafe"
+            ? await generateObjectSafe(schema, "Lesson", config, 1)
+            : await llmWithFallback(schema, "Lesson", config);
+          expect(result).toEqual({ value: "primary" });
+          expect(calls).toHaveLength(1);
+          expect(calls[0].headers.get("authorization"))
+            .toBe(`Bearer ${apiKey.trim() || "openai-fixture-credential"}`);
+        });
+      });
+    }
+  }
+
+  it("treats whitespace-only primary environment credentials as unavailable", async () => {
+    process.env.ANTHROPIC_API_KEY = "  \t ";
+    await withTransport(() => openAIResponse({ value: "alternate" }), async calls => {
+      expect(await generateObjectSafe(schema, "Lesson", createTestConfig({ provider: "anthropic" }), 1))
+        .toEqual({ value: "alternate" });
+      expect(calls).toHaveLength(1);
+      expect(calls[0].url).toBe("https://api.openai.com/v1/chat/completions");
+    });
+  });
+
+  for (const status of [401, 413, 422]) {
+    it(`does not retry or switch providers for HTTP${status} mentioning timeout503`, async () => {
+      await withTransport(() => Response.json({
+        type: "error", error: { type: "invalid_request_error", message: "Invalid input containing timeout503" },
+      }, { status }), async calls => {
+        const config = createTestConfig({ provider: "anthropic" });
+        await expect(llmWithRetry(() => generateObjectSafe(schema, "Lesson", config, 3), "hard-input-error"))
+          .rejects.toThrow("Invalid input containing timeout503");
+        expect(calls).toHaveLength(1);
+      });
+    });
+  }
+
+  it("recovers from a network error nested in the fetch failure", async () => {
+    await withTransport(request => {
+      if (request.url.startsWith("https://api.anthropic.com/")) {
+        throw new TypeError("fetch failed", { cause: Object.assign(new Error("Connection reset"), { code: "ECONNRESET" }) });
+      }
+      return openAIResponse({ value: "alternate" });
+    }, async calls => {
+      expect(await generateObjectSafe(schema, "Lesson", createTestConfig({ provider: "anthropic" }), 1))
+        .toEqual({ value: "alternate" });
+      expect(calls).toHaveLength(2);
+    });
+  });
+
+  it("repairs the alternate provider's output without returning to the failed primary", async () => {
+    await withTransport((request, calls) => request.url.startsWith("https://api.anthropic.com/")
+      ? unavailable() : openAIResponse({ value: calls.length === 2 ? 42 : "repaired" }), async calls => {
+      expect(await generateObjectSafe(schema, "Lesson", createTestConfig({ provider: "anthropic" }), 3))
+        .toEqual({ value: "repaired" });
+      expect(calls.map(call => new URL(call.url).hostname)).toEqual(["api.anthropic.com", "api.openai.com", "api.openai.com"]);
+      expect(JSON.stringify(calls[2].body.messages)).toContain("PREVIOUS ATTEMPT FAILED");
+    });
+  });
+
+  it("does not restart the provider chain when schema diagnostics mention timeout503", async () => {
+    const invalidSchema = z.object({ value: z.string().refine(() => false, "Invalid field timeout503") });
+    await withTransport(() => openAIResponse({ value: "invalid" }), async calls => {
+      const config = createTestConfig({ provider: "openai", model: "gpt-4o-mini", disableStructuredOutputs: true });
+      await expect(llmWithRetry(() => generateObjectSafe(invalidSchema, "Lesson", config, 2), "invalid-output"))
+        .rejects.toThrow("Invalid field timeout503");
+      expect(calls).toHaveLength(2);
+      expect(calls.every(call => new URL(call.url).hostname === "api.openai.com")).toBe(true);
+    });
+  });
+
+  it("keeps the original total deadline while the alternate provider is pending", async () => {
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY = "google-fixture-credential";
+    await withTransport(async request => {
+      if (request.url.startsWith("https://api.anthropic.com/")) return unavailable();
+      return new Promise<Response>((_resolve, reject) => {
+        const signal = request.signal;
+        if (signal?.aborted) reject(signal.reason);
+        else signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    }, async calls => {
+      const config = createTestConfig({ provider: "anthropic" });
+      await expect(llmWithRetry(() => generateObjectSafe(schema, "Lesson", config, 3), "failover-deadline", {
+        perOperationTimeoutMs: 2_000, totalTimeoutMs: 250,
+      })).rejects.toThrow("failover-deadline total deadline timed out after 250ms");
+      expect(calls).toHaveLength(2);
+      expect(calls[0].signal).toBe(calls[1].signal);
+      expect(calls[1].signal?.aborted).toBe(true);
+      expect(calls.some(call => call.url.includes("googleapis.com"))).toBe(false);
+    });
+  });
+
+  it("stops failover after usage persistence fails on the successful alternate", async () => {
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY = "google-fixture-credential";
+    let monthlyLog = "";
+    await withTransport(async request => {
+      if (request.url.startsWith("https://api.anthropic.com/")) return unavailable();
+      await fs.mkdir(monthlyLog, { recursive: true });
+      return openAIResponse({ value: "paid result" });
+    }, async (calls, home) => {
+      monthlyLog = path.join(home, ".cass-memory", "cost", `monthly-${new Date().toISOString().slice(0, 7)}.jsonl`);
+      await expect(generateObjectSafe(schema, "Lesson", createTestConfig({ provider: "anthropic" }), 3))
+        .rejects.toThrow("Failed to record LLM usage");
+      expect(calls).toHaveLength(2);
+      expect(calls.some(call => call.url.includes("googleapis.com"))).toBe(false);
+    });
+  });
+
+  it("selects the strict diary schema for the provider that actually recovers the request", async () => {
+    const { generateDiaryFromContent } = await import("../src/diary.js");
+    const extraction = {
+      status: "success", accomplishments: ["Added a regression"], decisions: [], challenges: [],
+      preferences: [], keyLearnings: ["Validate the request schema"], tags: [],
+    };
+    await withTransport(request => request.url.startsWith("https://api.anthropic.com/")
+      ? unavailable() : openAIResponse(extraction), async calls => {
+      const config = createTestConfig({ provider: "anthropic", cassPath: "cass-runtime-test-unavailable", maxRelatedSessions: 0 });
+      const diary = await generateDiaryFromContent("/sessions/lesson.jsonl", "The regression passed after correcting the request schema.", config, { persist: false });
+      expect(diary.keyLearnings).toEqual(extraction.keyLearnings);
+      expect(diary.sessionPath).toBe("/sessions/lesson.jsonl");
+      expect(calls).toHaveLength(2);
+      const nativeSchema = calls[1].body.response_format.json_schema.schema;
+      expect(nativeSchema.required.toSorted()).toEqual(Object.keys(nativeSchema.properties).sort());
+      expect(nativeSchema.additionalProperties).toBe(false);
+    });
+  });
+
+  it("switches reflection to prompt-only schema while retaining authoritative provenance", async () => {
+    const output = { deltas: [{ type: "helpful", bulletId: "b-helpful", context: null, sourceSession: "/forged.jsonl" }] };
+    await withTransport(request => request.url.startsWith("https://api.anthropic.com/")
+      ? unavailable() : openAIResponse(output), async calls => {
+      const config = createTestConfig({ provider: "anthropic", disableStructuredOutputs: true, maxReflectorIterations: 1, cassPath: "cass-runtime-test-unavailable" });
+      const diary = createTestDiary({ sessionPath: "/sessions/authoritative.jsonl" });
+      const result = await reflectOnSession(diary, createTestPlaybook(), config);
+      expect(result.failure).toBeUndefined();
+      expect(result.deltas).toEqual([{ type: "helpful", bulletId: "b-helpful", sourceSession: diary.sessionPath }]);
+      expect(calls).toHaveLength(2);
+      const primarySchema = calls[0].body.output_config?.format?.schema ?? calls[0].body.tools?.[0]?.input_schema;
+      expect(primarySchema).toBeDefined();
+      expect(JSON.stringify(primarySchema)).not.toContain("sourceSession");
+      expect(calls[1].body.response_format).toEqual({ type: "json_object" });
+      expect(JSON.stringify(calls[1].body.messages)).toContain("sourceSession");
+    });
+  });
+
+  it("uses a current Google fallback with its own key, schema, and cost estimate", async () => {
+    delete process.env.OPENAI_API_KEY;
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY = "google-fixture-credential";
+    await withTransport(request => request.url.startsWith("https://api.anthropic.com/")
+      ? unavailable() : Response.json({
+        candidates: [{ content: { role: "model", parts: [{ text: '{"value":"google alternate"}' }] }, finishReason: "STOP", index: 0 }],
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+        modelVersion: "gemini-3.5-flash-lite", responseId: "google-fixture",
+      }), async calls => {
+      const config = createTestConfig({ provider: "anthropic", apiKey: "primary-override-fixture" });
+      expect(await generateObjectSafe(schema, "Lesson", config, 1)).toEqual({ value: "google alternate" });
+      expect(calls).toHaveLength(2);
+      expect(calls[1].url).toContain("generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent");
+      expect(calls[1].headers.get("x-goog-api-key")).toBe("google-fixture-credential");
+      expect(calls[1].body.generationConfig.temperature).toBeUndefined();
+      expect(calls[1].body.generationConfig.responseJsonSchema.properties.value).toMatchObject({ type: "string" });
+      expect((await getUsageStats(config)).total).toBeCloseTo(0.0000155, 10);
+    });
   });
 });
 

@@ -22,6 +22,7 @@ import {
 } from "../input-limits.js";
 import {
   getAvailableProviders,
+  isCliAvailable,
   isLLMAvailable,
   resolveCliCommand,
   resolveOllamaBaseUrl,
@@ -733,30 +734,32 @@ async function computeDoctorChecks(
   }
 
   // 3) LLM config (optional - system works without it via graceful degradation)
-  const availableProviders = getAvailableProviders();
+  const availableProviders = getAvailableProviders(config);
   // Ollama and Bedrock are available when explicitly configured even without
   // standard env vars — Ollama defaults to localhost, Bedrock uses IAM roles.
-  const usesImplicitAuth =
-    config.provider === "ollama" || config.provider === "bedrock" || config.provider === "cli";
-  const hasAnyApiKey = availableProviders.length > 0 || !!config.apiKey || usesImplicitAuth;
-  const configuredProviderAvailable =
-    isLLMAvailable(config.provider) || !!config.apiKey || usesImplicitAuth;
+  const usesImplicitAuth = config.provider === "ollama" || config.provider === "bedrock";
+  const configuredProviderAvailable = config.provider === "cli"
+    ? isCliAvailable(config.cliCommand)
+    : isLLMAvailable(config.provider) || !!config.apiKey?.trim() || usesImplicitAuth;
 
   let llmMessage: string;
   let llmStatus: CheckStatus = "warn";
 
-  if (hasAnyApiKey) {
+  if (configuredProviderAvailable) {
     llmStatus = "pass";
-    if (configuredProviderAvailable) {
-      if (config.provider === "ollama") {
-        const baseUrl = resolveOllamaBaseUrl(config.ollamaBaseUrl);
-        llmMessage = `Provider: ollama (${baseUrl})`;
-      } else {
-        llmMessage = `Provider: ${config.provider} (ready)`;
-      }
+    if (config.provider === "ollama") {
+      const baseUrl = resolveOllamaBaseUrl(config.ollamaBaseUrl);
+      llmMessage = `Provider: ollama (${baseUrl})`;
     } else {
-      llmMessage = `Provider: ${config.provider} not configured, but ${availableProviders.join(", ")} available (will auto-fallback)`;
+      llmMessage = `Provider: ${config.provider} (ready)`;
     }
+  } else if (config.provider === "cli") {
+    llmMessage = "Provider: cli — CLI executable not found. Configure cliCommand or install the selected tool; requests remain on the explicit CLI provider.";
+  } else if (config.baseUrl?.trim()) {
+    llmMessage = `Provider: ${config.provider} — credentials missing for the configured custom endpoint. Configure this provider's credentials; requests remain on that endpoint.`;
+  } else if (availableProviders.length > 0) {
+    llmStatus = "pass";
+    llmMessage = `Provider: ${config.provider} not configured, but ${availableProviders.join(", ")} available (will auto-fallback)`;
   } else {
     llmMessage = `No API keys set (optional - set ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, OLLAMA_BASE_URL, AWS credentials, or install a CLI tool like claude/codex/gemini for AI-powered reflection)`;
   }

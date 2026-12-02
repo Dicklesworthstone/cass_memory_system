@@ -41,6 +41,8 @@ const MODEL_COSTS: Record<string, { input: number; output: number }> = {
   "gpt-4-turbo": { input: 10.0, output: 30.0 },
 
   // Google
+  // https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite#pricing
+  "gemini-3.5-flash-lite": { input: 0.3, output: 2.5 },
   "gemini-1.5-pro": { input: 3.5, output: 10.5 },
   "gemini-1.5-flash": { input: 0.075, output: 0.3 },
   "gemini-2.0-flash": { input: 0.1, output: 0.4 }, // Estimate

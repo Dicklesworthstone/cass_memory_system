@@ -770,6 +770,34 @@ describe("doctorCommand", () => {
         },
       );
     });
+
+    for (const setting of [
+      { label: "explicit CLI", config: { provider: "cli", cliCommand: "cass-doctor-nonexistent-cli" }, message: "CLI executable not found" },
+      { label: "private endpoint", config: { provider: "anthropic", baseUrl: "https://private-provider.invalid/v1" }, message: "custom endpoint" },
+    ]) {
+      test(`does not advertise cloud fallback for an unavailable ${setting.label}`, async () => {
+        await withEnvAsync({
+          ANTHROPIC_API_KEY: undefined,
+          OPENAI_API_KEY: "openai-fixture-credential",
+          GOOGLE_GENERATIVE_AI_API_KEY: undefined,
+          CASS_CLI_COMMAND: "cass-doctor-nonexistent-cli",
+        }, async () => {
+          await withTempCassHome(async env => {
+            await withCwd(env.home, async () => {
+              await writeFile(env.configPath, JSON.stringify({ cassPath: "cass", semanticSearchEnabled: false, ...setting.config }));
+              await writeFile(env.playbookPath, createValidPlaybookYaml());
+              process.exitCode = 0;
+              const { output } = await captureConsoleLog(() => doctorCommand({ json: true }));
+              const check = JSON.parse(output).data.checks.find((row: any) => row.category === "LLM Configuration");
+              expect(check.status).toBe("warn");
+              expect(check.message).toContain(setting.message);
+              expect(check.message).not.toContain("auto-fallback");
+              expect(check.message).not.toContain("(ready)");
+            });
+          });
+        });
+      });
+    }
   });
 
   describe("playbook schema version checks", () => {

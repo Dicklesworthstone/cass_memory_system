@@ -42,6 +42,9 @@ export interface LLMIO {
   generateObject: <T>(options: any) => Promise<LLMGenerateObjectResult<T>>;
 }
 
+/** Some providers enforce a native schema; prompt-only backends need a different shape. */
+export type LLMOutputSchema<T> = z.ZodSchema<T> | ((config: Config) => z.ZodSchema<T>);
+
 const DEFAULT_LLM_IO: LLMIO = {
   generateObject: generateObject as any,
 };
@@ -199,7 +202,7 @@ export function getModel(config: {
     return bedrock(config.model);
   }
 
-  const apiKey = config.apiKey || getApiKey(provider);
+  const apiKey = config.apiKey?.trim() || getApiKey(provider);
 
   // Support custom base URL for OpenAI-compatible endpoints (OpenRouter, Azure, etc.)
   const baseURL = config.baseUrl;
@@ -832,11 +835,12 @@ export function isLLMAvailable(provider: LLMProvider): boolean {
     return isCliAvailable();
   }
   const envVar = ENV_VAR_MAP[provider];
-  return !!process.env[envVar];
+  return !!process.env[envVar]?.trim();
 }
 
-export function getAvailableProviders(): LLMProvider[] {
-  return (Object.keys(ENV_VAR_MAP) as LLMProvider[]).filter((provider) => isLLMAvailable(provider));
+export function getAvailableProviders(config?: Pick<Config, "cliCommand">): LLMProvider[] {
+  return (Object.keys(ENV_VAR_MAP) as LLMProvider[]).filter((provider) =>
+    provider === "cli" ? isCliAvailable(config?.cliCommand) : isLLMAvailable(provider));
 }
 
 // --- Prompt Templates ---
@@ -1216,7 +1220,7 @@ export async function llmWithRetry<T>(
         // An in-flight call may ignore cancellation and settle later. Retrying a
         // wrapper timeout would duplicate work; admission/accounting errors must
         // also remain terminal even when their filesystem cause mentions 429/500.
-        if (isTerminalLLMError(err)) throw err;
+        if (isTerminalLLMError(err) || hasNonRetryableProviderError(err)) throw err;
         attempt++;
         const isRetryable = LLM_RETRY_CONFIG.retryableErrors.some((e) => {
           const lowerE = e.toLowerCase();
@@ -1254,6 +1258,41 @@ class LLMUsageAccountingError extends Error {
 function isTerminalLLMError(error: unknown): boolean {
   return error instanceof BudgetAdmissionError || error instanceof LLMUsageAccountingError ||
     error instanceof LLMOperationTimeoutError || error instanceof CLILifecycleError;
+}
+
+/** Do not mistake validation diagnostics (which can contain HTTP-like numbers) for an outage. */
+function hasNonRetryableProviderError(error: unknown): boolean {
+  const seen = new Set<object>();
+  let current = error;
+  while (current && typeof current === "object" && !seen.has(current) && seen.size < 16) {
+    seen.add(current);
+    const details = current as { name?: string; code?: string; message?: string; statusCode?: number; status?: number; cause?: unknown };
+    if (isTerminalLLMError(current) || current instanceof z.ZodError || current instanceof SyntaxError ||
+      details.name === "AbortError" || details.code === "ABORT_ERR" ||
+      ["AI_NoObjectGeneratedError", "AI_TypeValidationError", "AI_JSONParseError", "AI_InvalidArgumentError", "AI_InvalidPromptError", "AI_UnsupportedFunctionalityError"].includes(details.name ?? "") ||
+      details.message?.toLowerCase().includes("budget exceeded")) return true;
+    const status = details.statusCode ?? details.status;
+    if (typeof status === "number" && status >= 400 && status < 500 && status !== 408 && status !== 429) return true;
+    current = details.cause;
+  }
+  return false;
+}
+
+/** Only a settled transport/provider failure permits sending the request to another provider. */
+function isTransientProviderError(error: unknown): boolean {
+  if (hasNonRetryableProviderError(error)) return false;
+  const seen = new Set<object>();
+  let current = error;
+  while (current && typeof current === "object" && !seen.has(current) && seen.size < 16) {
+    seen.add(current);
+    const details = current as { name?: string; code?: string; statusCode?: number; status?: number; isRetryable?: boolean; cause?: unknown };
+    const status = details.statusCode ?? details.status;
+    if (typeof status === "number" && (status === 408 || status === 429 || status >= 500 && status < 600)) return true;
+    if (["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_SOCKET"].includes(details.code ?? "")) return true;
+    if (details.name === "AI_APICallError" && details.isRetryable === true) return true;
+    current = details.cause;
+  }
+  return false;
 }
 
 /** Accept only reported token counts; never infer usage from response text. */
@@ -1384,39 +1423,51 @@ export function resolveEffectiveLLMConfig(config: Config): Config {
   const usesImplicitAuth = provider === "ollama" || provider === "bedrock";
   const providerAvailable =
     provider === "cli" ? isCliAvailable(config.cliCommand) : isLLMAvailable(provider);
-  if (hasApiKeyOverride || usesImplicitAuth || providerAvailable) return config;
+  // Explicit CLI and custom endpoints are routing boundaries, including when
+  // their executable/credentials are missing. Never silently send them to a
+  // cloud provider merely because unrelated keys are present in the shell.
+  if (hasApiKeyOverride || usesImplicitAuth || providerAvailable || provider === "cli" || config.baseUrl?.trim()) return config;
 
-  const available = getAvailableProviders();
+  const available = getAvailableProviders(config);
   for (const fallback of FALLBACK_ORDER) {
     if (fallback === provider || !available.includes(fallback)) continue;
     if (!_autoFallbackNoticeShown) {
       _autoFallbackNoticeShown = true;
-      const envVar = provider === "cli" ? "CASS_CLI_COMMAND" : `the ${provider} API key`;
+      const envVar = `the ${provider} API key`;
       const target =
         fallback === "cli" ? "local CLI tool" : `${fallback} (${FALLBACK_MODELS[fallback]})`;
       warn(
         `[LLM] Provider '${provider}' is not configured — auto-falling back to ${target}. Configure ${envVar} to use '${provider}' directly.`,
       );
     }
-    return { ...config, provider: fallback, model: FALLBACK_MODELS[fallback] };
+    return fallbackProviderConfig(config, fallback);
   }
   // Nothing usable — return unchanged and let the normal error surface.
   return config;
 }
 
 export async function generateObjectSafe<T>(
-  schema: z.ZodSchema<T>,
+  schema: LLMOutputSchema<T>,
   prompt: string,
   config: Config,
   maxAttempts: number = 3,
   io: LLMIO = DEFAULT_LLM_IO,
 ): Promise<T> {
   llmOperationSignal.getStore()?.throwIfAborted();
-  // Honor the auto-fallback chain doctor advertises (real LLM calls only —
-  // mock LLMIO tests inject responses directly and must stay hermetic).
-  if (io === DEFAULT_LLM_IO) {
-    config = resolveEffectiveLLMConfig(config);
-  }
+  // Injected IO remains hermetic; real calls can recover through configured
+  // alternates within the caller's existing deadline and budget admission.
+  const effectiveConfig = io === DEFAULT_LLM_IO ? resolveEffectiveLLMConfig(config) : config;
+  return generateAcrossProviders(schema, prompt, effectiveConfig, maxAttempts, io, io === DEFAULT_LLM_IO);
+}
+
+async function generateForProvider<T>(
+  schema: z.ZodSchema<T>,
+  prompt: string,
+  config: Config,
+  maxAttempts: number,
+  io: LLMIO,
+): Promise<T> {
+  llmOperationSignal.getStore()?.throwIfAborted();
 
   // CLI provider: bypass AI SDK entirely and shell out to the CLI tool
   if (config.provider === "cli" && io === DEFAULT_LLM_IO) {
@@ -1478,7 +1529,10 @@ export async function generateObjectSafe<T>(
           ? `[PREVIOUS ATTEMPT FAILED - OUTPUT MUST BE VALID JSON]\n\n${prompt}\n\nCRITICAL: Your response MUST be valid JSON matching the provided schema exactly. Ensure all required fields are present.`
           : prompt;
 
-      const temperature = attempt > 1 ? 0.35 : 0.3;
+      // The current Google fallback has removed sampling controls. Keep
+      // provider defaults rather than sending a deprecated temperature.
+      const temperature = config.provider === "google" && config.model === FALLBACK_MODELS.google
+        ? undefined : attempt > 1 ? 0.35 : 0.3;
 
       const result = await monitoredGenerateObject<T>(
         {
@@ -1526,25 +1580,18 @@ export async function generateObjectSafe<T>(
         );
       }
 
-      const isHardApiError = status === 400 || status === 401 || status === 403;
+      const isHardApiError = typeof status === "number" && status >= 400 && status < 500 && status !== 408 && status !== 429;
 
       if (isHardApiError) {
         warn(`[LLM] Hard API error (${status}): ${errorMsg}. Not retrying.`);
         throw err;
       }
 
-      // Check if it's a network/rate-limit error that llmWithRetry should handle
-      const isNetworkOrApiError = LLM_RETRY_CONFIG.retryableErrors.some(
-        (e) =>
-          errorMsg.toLowerCase().includes(e.toLowerCase()) ||
-          err.code?.toString().includes(e) ||
-          err.statusCode?.toString().includes(e),
-      );
-
-      if (isNetworkOrApiError) {
-        // Rethrow so llmWithRetry can handle the backoff/retry logic at the higher level
-        throw err;
-      }
+      // Runtime failover handles settled transport failures; schema repair
+      // stays on this provider and retains its own bounded attempt count.
+      if (isTransientProviderError(err)) throw err;
+      if (err.name === "AbortError" || err.code === "ABORT_ERR" ||
+        ["AI_InvalidArgumentError", "AI_InvalidPromptError", "AI_UnsupportedFunctionalityError"].includes(err.name)) throw err;
 
       // If we are here, it's likely a schema validation error or model hallucination (JSON parse error).
       // We log it and continue the loop to retry with a "fix it" prompt.
@@ -1624,7 +1671,7 @@ function nextReflectorStub<T>(): T | null {
 }
 
 export async function extractDiary<T>(
-  schema: z.ZodSchema<T>,
+  schema: LLMOutputSchema<T>,
   sessionContent: string,
   metadata: { sessionPath: string; agent: string; workspace?: string },
   config: Config,
@@ -1693,7 +1740,7 @@ function reflectorSessionEvidence(sessionContent: string | undefined, config: Co
  * the same ones, which curation cannot always recognize as duplicates (#96).
  */
 export async function runReflector<T>(
-  schema: z.ZodSchema<T>,
+  schema: LLMOutputSchema<T>,
   diary: DiaryEntry,
   existingBullets: string,
   cassHistory: string,
@@ -1934,117 +1981,75 @@ const FALLBACK_MODELS: Record<LLMProvider, string> = {
   // retired upstream in Oct 2025, so the anthropic fallback hop itself 404'd.
   anthropic: DEFAULT_ANTHROPIC_MODEL,
   openai: "gpt-4o-mini",
-  google: "gemini-1.5-flash",
+  // Stable, structured-output-capable replacement for the retired 1.5 model.
+  // https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite
+  google: "gemini-3.5-flash-lite",
   ollama: "llama3.2:3b",
   bedrock: "anthropic.claude-sonnet-4-20250514-v1:0",
   cli: "default",
 };
 
+function fallbackProviderConfig(config: Config, provider: LLMProvider): Config {
+  return {
+    ...config,
+    provider,
+    model: FALLBACK_MODELS[provider],
+    // Credentials and custom endpoints belong only to the selected primary.
+    apiKey: undefined,
+    baseUrl: undefined,
+  };
+}
+
+async function generateAcrossProviders<T>(
+  schema: LLMOutputSchema<T>,
+  prompt: string,
+  config: Config,
+  maxAttempts: number,
+  io: LLMIO,
+  allowFallback: boolean,
+): Promise<T> {
+  const providers = [config];
+  // Explicit local/tool-managed and custom-endpoint choices are routing
+  // boundaries, even when unrelated cloud credentials exist in the shell.
+  if (allowFallback && config.provider !== "cli" && config.provider !== "ollama" && !config.baseUrl?.trim()) {
+    const available = getAvailableProviders(config);
+    for (const provider of FALLBACK_ORDER) {
+      if (provider !== config.provider && available.includes(provider)) {
+        providers.push(fallbackProviderConfig(config, provider));
+      }
+    }
+  }
+
+  for (let index = 0; index < providers.length; index++) {
+    const candidate = providers[index];
+    llmOperationSignal.getStore()?.throwIfAborted();
+    // Schema construction is an input operation, never a provider failure.
+    const outputSchema = typeof schema === "function" ? schema(candidate) : schema;
+    try {
+      return await generateForProvider(outputSchema, prompt, candidate, maxAttempts, io);
+    } catch (error) {
+      llmOperationSignal.getStore()?.throwIfAborted();
+      if (!isTransientProviderError(error) || index === providers.length - 1) throw error;
+      warn(`[LLM] ${candidate.provider} temporarily unavailable: ${error instanceof Error ? error.message : String(error)}. Trying ${providers[index + 1].provider}...`);
+    }
+  }
+  throw new Error("No LLM provider attempted");
+}
+
 export async function llmWithFallback<T>(
-  schema: z.ZodSchema<T>,
+  schema: LLMOutputSchema<T>,
   prompt: string,
   config: Config,
   io: LLMIO = DEFAULT_LLM_IO,
 ): Promise<T> {
-  const primaryProvider = config.provider as LLMProvider;
-  const primaryModel = config.model;
-
-  const apiKeyOverride =
-    typeof config.apiKey === "string" && config.apiKey.trim() !== ""
-      ? config.apiKey.trim()
-      : undefined;
-
-  const availableProviders = getAvailableProviders();
-  const providerOrder: Array<{ provider: LLMProvider; model: string; apiKey?: string }> = [];
-
-  // Ollama and Bedrock are always considered available when explicitly configured
-  // as the primary provider: Ollama defaults to localhost:11434, and Bedrock can
-  // use IAM roles or instance profiles that we can't detect via env vars.
-  const primaryUsesImplicitAuth =
-    primaryProvider === "ollama" || primaryProvider === "bedrock" || primaryProvider === "cli";
-  if (
-    availableProviders.includes(primaryProvider) ||
-    apiKeyOverride !== undefined ||
-    primaryUsesImplicitAuth
-  ) {
-    providerOrder.push({ provider: primaryProvider, model: primaryModel, apiKey: apiKeyOverride });
-  }
-
-  for (const fallback of FALLBACK_ORDER) {
-    if (fallback !== primaryProvider && availableProviders.includes(fallback)) {
-      providerOrder.push({ provider: fallback, model: FALLBACK_MODELS[fallback] });
-    }
-  }
-
-  if (providerOrder.length === 0) {
+  llmOperationSignal.getStore()?.throwIfAborted();
+  const effectiveConfig = resolveEffectiveLLMConfig(config);
+  const implicitAuth = effectiveConfig.provider === "ollama" || effectiveConfig.provider === "bedrock" || effectiveConfig.provider === "cli";
+  if (!implicitAuth && !effectiveConfig.apiKey?.trim() && !isLLMAvailable(effectiveConfig.provider)) {
     throw new Error(
       "No LLM providers available. Set one of: OPENAI_API_KEY, ANTHROPIC_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, or OLLAMA_BASE_URL. " +
         "Other options: configure AWS credentials for Bedrock (AWS_ACCESS_KEY_ID+AWS_SECRET_ACCESS_KEY) or install a local CLI tool (claude, codex, gemini).",
     );
   }
-
-  const errors: Array<{ provider: string; error: string }> = [];
-
-  for (let i = 0; i < providerOrder.length; i++) {
-    const { provider, model, apiKey } = providerOrder[i];
-    const isLastProvider = i === providerOrder.length - 1;
-
-    try {
-      llmOperationSignal.getStore()?.throwIfAborted();
-      // CLI provider: bypass AI SDK, shell out directly
-      if (provider === "cli") {
-        const result = await cliGenerateObject<T>(
-          schema,
-          prompt,
-          config.cliCommand,
-          config.llmTimeoutMs,
-          config.cliSubprocessCwd,
-          model,
-        );
-        return result.object;
-      }
-
-      const llmModel = getModel({
-        provider,
-        model,
-        apiKey,
-        baseUrl: config.baseUrl,
-        ollamaBaseUrl: config.ollamaBaseUrl,
-        disableStructuredOutputs: config.disableStructuredOutputs,
-      });
-      const costConfig: Config = { ...config, provider, model, apiKey };
-
-      const result = await monitoredGenerateObject<T>(
-        {
-          model: llmModel,
-          schema,
-          prompt,
-          temperature: 0.3,
-          // Keyed on the per-iteration fallback provider, not config.provider:
-          // a fallback hop to/from openai must get the right request shape.
-          jsonModeFallback: usesJsonModeFallback(provider, config.disableStructuredOutputs),
-        },
-        costConfig,
-        "llmWithFallback",
-        io,
-      );
-
-      return result.object;
-    } catch (err: any) {
-      llmOperationSignal.getStore()?.throwIfAborted();
-      if (isTerminalLLMError(err)) throw err;
-      const errorMsg = err.message || String(err);
-      errors.push({ provider, error: errorMsg });
-
-      if (isLastProvider) {
-        warn(`[LLM] ${provider} failed: ${errorMsg}. No more providers to try.`);
-      } else {
-        warn(`[LLM] ${provider} failed: ${errorMsg}. Trying next provider...`);
-      }
-    }
-  }
-
-  const errorSummary = errors.map((e) => `${e.provider}: ${e.error}`).join("\n  ");
-
-  throw new Error(`All LLM providers failed:\n  ${errorSummary}`);
+  return generateAcrossProviders(schema, prompt, effectiveConfig, 1, io, true);
 }
