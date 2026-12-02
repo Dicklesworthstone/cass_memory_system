@@ -123,6 +123,36 @@ function runGit(...args: string[]): void {
   if (result.exitCode !== 0) throw new Error(result.stderr.toString());
 }
 
+describe("harmful feedback learning", () => {
+  it("turns repeated marks into one persisted warning in the rule's owning playbook", async () => {
+    await withFeedbackWorkspace(async env => {
+      const globalPath = path.join(env.cassMemoryDir, "playbook.yaml");
+      const repoPath = path.join(env.repoCassDir, "playbook.yaml");
+      const id = "b-warning-marks";
+      const global = createEmptyPlaybook();
+      global.bullets = [createTestBullet({ id, content: "Keep an unrelated global instruction" })];
+      await savePlaybook(global, globalPath);
+      const repo = createEmptyPlaybook();
+      repo.bullets = [createTestBullet({ id, content: "Use shared mutable request data", scope: "workspace" })];
+      await savePlaybook(repo, repoPath);
+
+      for (let index = 0; index < 3; index++) {
+        await recordFeedback(id, { harmful: true, session: `/sessions/mark-${index}`, workspace: env.repo });
+      }
+      const saved = await loadPlaybook(repoPath);
+      const original = saved.bullets.find(bullet => bullet.id === id)!;
+      const warning = saved.bullets.find(bullet => bullet.id === original.replacedBy);
+      expect(original).toMatchObject({ harmfulCount: 3, state: "retired", deprecated: true });
+      expect(warning).toMatchObject({ type: "anti-pattern", isNegative: true, scope: "workspace", deprecated: false });
+      expect(warning?.workspace).toBeUndefined();
+      expect(saved.bullets).toHaveLength(2);
+      expect((await loadPlaybook(globalPath)).bullets[0].harmfulCount).toBe(0);
+      await recordFeedback(id, { harmful: true, session: "/sessions/mark-later", workspace: env.repo });
+      expect((await loadPlaybook(repoPath)).bullets).toHaveLength(2);
+    });
+  });
+});
+
 async function writeRule(playbookPath: string, content: string, id = "shared-rule"): Promise<void> {
   const playbook = createEmptyPlaybook();
   playbook.bullets = [createTestBullet({ id, content, scope: "workspace" })];

@@ -2,7 +2,7 @@ import chalk from "chalk";
 import { loadConfig } from "../config.js";
 import { withLock } from "../lock.js";
 import { icon } from "../output.js";
-import { loadPlaybook, resolveRepoPlaybookPath, savePlaybook } from "../playbook.js";
+import { applyFeedbackInversion, loadPlaybook, resolveRepoPlaybookPath, savePlaybook } from "../playbook.js";
 import { getEffectiveScore, updateFeedbackMaturity } from "../scoring.js";
 import { ErrorCode, type FeedbackEvent, type HarmfulReason, HarmfulReasonEnum } from "../types.js";
 import {
@@ -105,6 +105,9 @@ export async function recordFeedback(
       }
 
       targetBullet.updatedAt = now();
+      if (type === "harmful") {
+        applyFeedbackInversion(targetPlaybook, targetBullet, config, { newHarmfulEvidence: true });
+      }
       updateFeedbackMaturity(targetBullet, config);
 
       await savePlaybook(targetPlaybook, saveTarget);

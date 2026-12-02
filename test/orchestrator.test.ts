@@ -2918,6 +2918,63 @@ else process.exit(1);
 }
 
 describe("orchestrateReflection session workspace ownership", () => {
+  test("new harmful reflection evidence creates one owned warning after automatic retirement", async () => {
+    await withWorkspaceReflection(async f => {
+      const sourceId = "b-aaa111";
+      writeFileSync(f.env.playbookPath, yaml.stringify(createTestPlaybook([
+        createBullet({ id: sourceId, content: "GLOBAL_ONLY: validate production cache lifetimes.", scope: "global" }),
+      ])));
+      const originalGlobal = readPlaybook(f.env.playbookPath).bullets;
+      const originalAlpha = readFileSync(f.alphaPath, "utf8");
+      let lastSession = "";
+      for (let index = 0; index < 3; index++) {
+        lastSession = f.session(`harmful-${index}`, f.beta,
+          `// [cass: harmful ${sourceId}] - the suggested integration check failed to cover the regression ${index}.`);
+        const result = await f.run({ deltas: [] }, { session: lastSession });
+        expect(result.errors).toEqual([]);
+        expect(readPlaybook(f.betaPath).bullets[0].harmfulCount).toBe(index + 1);
+        if (index === 1) {
+          expect(readPlaybook(f.betaPath).bullets[0]).toMatchObject({
+            deprecated: true, state: "retired",
+          });
+          expect(readPlaybook(f.betaPath).bullets[0].replacedBy).toBeUndefined();
+        }
+      }
+      const saved = readPlaybook(f.betaPath);
+      const source = saved.bullets[0];
+      const warning = saved.bullets.find((bullet: PlaybookBullet) => bullet.id === source.replacedBy);
+      expect(source).toMatchObject({ deprecated: true, state: "retired", harmfulCount: 3 });
+      expect(warning).toMatchObject({ type: "anti-pattern", isNegative: true, scope: "workspace", state: "active" });
+      expect(warning.feedbackEvents).toEqual([]);
+      expect(warning.feedbackInversion.sourceId).toBe(sourceId);
+      expect(readPlaybook(f.env.playbookPath).bullets).toEqual(originalGlobal);
+      expect(readFileSync(f.alphaPath, "utf8")).toBe(originalAlpha);
+
+      expect((await f.run({ deltas: [] }, { session: lastSession })).sessionsProcessed).toBe(0);
+      expect(readPlaybook(f.betaPath).bullets).toEqual(saved.bullets);
+    });
+  });
+
+  test.each(["manual", "merged", "forgotten"])("new harmful reflection evidence preserves a %s retirement", async mode => {
+    await withWorkspaceReflection(async f => {
+      const playbook = readPlaybook(f.betaPath);
+      const source = playbook.bullets[0];
+      Object.assign(source, {
+        deprecated: true, state: "retired", maturity: "deprecated", harmfulCount: 2,
+        feedbackEvents: [0, 1].map(index => ({ type: "harmful", timestamp: now(), sessionPath: `prior-${index}` })),
+        deprecationReason: mode === "forgotten" ? "Auto-deprecated due to negative score" : "Replaced after review",
+      });
+      if (mode === "merged") source.replacedBy = playbook.bullets[1].id;
+      if (mode === "forgotten") writeFileSync(path.join(path.dirname(f.betaPath), "blocked.log"), JSON.stringify({
+        id: source.id, content: source.content, reason: "obsolete", forgottenAt: now(),
+      }));
+      writeFileSync(f.betaPath, yaml.stringify(playbook));
+      const session = f.session(`retired-${mode}`, f.beta, `// [cass: harmful ${source.id}] - the old instruction caused another failure.`);
+      expect((await f.run({ deltas: [] }, { session })).errors).toEqual([]);
+      expect(readPlaybook(f.betaPath).bullets).toEqual(playbook.bullets);
+    });
+  });
+
   test("carries recorded and indexed agent identity through diaries, new rules and reinforcement", async () => {
     await withWorkspaceReflection(async f => {
       const explicit = f.session("archived-rollout", f.beta, "Validated the release binaries and the migration suite.");

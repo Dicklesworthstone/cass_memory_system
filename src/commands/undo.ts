@@ -13,8 +13,8 @@ import { loadConfig } from "../config.js";
 import { withLock } from "../lock.js";
 import { icon } from "../output.js";
 import {
-  type BlockedEntry, deprecateBullet, forgottenAntiPatternContent, loadBlockedLog,
-  loadPlaybook, removeFromBlockedLog, resolveRepoPlaybookPath, retractFeedbackEvent, savePlaybook,
+  type BlockedEntry, deprecateBullet, findFeedbackInversion, forgottenAntiPatternContent, loadBlockedLog,
+  loadPlaybook, reconcileFeedbackInversions, removeFromBlockedLog, resolveRepoPlaybookPath, retractFeedbackEvent, savePlaybook,
 } from "../playbook.js";
 import { assertPlaybookWriteAllowed } from "../reflection-commit.js";
 import { updateFeedbackMaturity } from "../scoring.js";
@@ -127,8 +127,23 @@ function undoLastFeedback(bullet: PlaybookBullet): {
 
 const UNDONE_INVERSION_REASON = "Original rule restored by undo of forget inversion";
 
-function planDeprecationUndo(source: PlaybookBullet, bullets: PlaybookBullet[], entries: BlockedEntry[]) {
+function planDeprecationUndo(source: PlaybookBullet, bullets: PlaybookBullet[], entries: BlockedEntry[]): {
+  decisions: BlockedEntry[];
+  inverse: PlaybookBullet | undefined;
+  alreadyRestored: boolean;
+  feedbackInverse?: boolean;
+} {
   const related = entries.filter(entry => entry.id === source.id && entry.content === source.content);
+  const feedbackInverse = findFeedbackInversion({ bullets }, source);
+  if (feedbackInverse) {
+    if (feedbackInverse.pinned || feedbackInverse.feedbackEvents.length || feedbackInverse.helpfulCount || feedbackInverse.harmfulCount) {
+      throw new Error(`Feedback warning ${feedbackInverse.id} has independent feedback or is pinned; review it before restoring ${source.id}.`);
+    }
+    return { decisions: [], inverse: feedbackInverse, alreadyRestored: false, feedbackInverse: true };
+  }
+  if (source.replacedBy && source.deprecationReason === `Inverted to anti-pattern: ${source.replacedBy}`) {
+    throw new Error(`Feedback inversion receipt does not uniquely match replacement ${source.replacedBy} for ${source.id}.`);
+  }
   const matchesInverse = (entry: BlockedEntry, inverse: PlaybookBullet) =>
     entry.replacementId === inverse.id && inverse.type === "anti-pattern" && inverse.isNegative
     && inverse.kind === "anti_pattern" && inverse.tags.includes("inverted")
@@ -301,7 +316,7 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
           wouldChange =
             "Bullet would be restored to active state (deprecated → active, maturity reset to candidate if needed)";
           if (restore?.inverse && !restore.inverse.deprecated) {
-            wouldChange += `; its forget inverse ${restore.inverse.id} would be retired`;
+            wouldChange += `; its ${restore.feedbackInverse ? "feedback" : "forget"} inverse ${restore.inverse.id} would be retired`;
           } else if (restore?.alreadyRestored) {
             wouldChange = "The original is already restored; finish any pending removal of its block";
           }
@@ -420,6 +435,7 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
         }
 
         retractFeedbackEvent(bullet, removedEvent);
+        const withdrawn = reconcileFeedbackInversions(currentPlaybook, config, { changedBulletIds: new Set([bullet.id]) });
         updateFeedbackMaturity(bullet, config, true);
 
         await savePlaybook(currentPlaybook, playbookPath);
@@ -435,6 +451,7 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
             deprecated: bullet.deprecated,
             state: bullet.state,
             maturity: bullet.maturity,
+            ...(withdrawn.length ? { withdrawnInverseId: withdrawn[0] } : {}),
           },
           message: `Removed last ${removedEvent.type} feedback from ${bulletId}`,
         };
@@ -463,14 +480,16 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
         if (restore.alreadyRestored) {
           await removeFromBlockedLog(bulletId, blockPath, restore.decisions);
         } else {
-          if (restore.decisions.some(entry => entry.replacementId && entry.replacementId === bullet.replacedBy)) {
+          if (restore.feedbackInverse || restore.decisions.some(entry => entry.replacementId && entry.replacementId === bullet.replacedBy)) {
             bullet.replacedBy = undefined;
           }
           if (withdraw) {
             // One playbook write switches both directions. Keep the block in
             // force until the switch is durable; a retry recognizes the reverse
             // link if removing the block fails after that write.
-            deprecateBullet(currentPlaybook, inverse.id, UNDONE_INVERSION_REASON, bulletId);
+            deprecateBullet(currentPlaybook, inverse.id,
+              restore.feedbackInverse ? "Original rule explicitly restored by undo of feedback inversion" : UNDONE_INVERSION_REASON,
+              bulletId);
             await savePlaybook(currentPlaybook, playbookPath);
             await removeFromBlockedLog(bulletId, blockPath, restore.decisions);
           } else {
@@ -492,7 +511,7 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
             ...(withdraw ? { withdrawnInverseId: inverse.id } : {}),
           },
           message: restore.alreadyRestored ? `Bullet ${bulletId} is already restored`
-            : `Restored bullet ${bulletId} from deprecated state${withdraw ? ` and retired its forget inverse ${inverse.id}` : ""}`,
+            : `Restored bullet ${bulletId} from deprecated state${withdraw ? ` and retired its ${restore.feedbackInverse ? "feedback" : "forget"} inverse ${inverse.id}` : ""}`,
         };
       }
 

@@ -1762,50 +1762,30 @@ After 365 days:              0.78
 
 ### Anti-Pattern Conversion
 
-When a rule accumulates too much negative feedback:
+When decayed harmful evidence reaches `pruneHarmfulThreshold` (default: 3) and
+exceeds twice the decayed helpful evidence, an eligible positive rule becomes
+an `AVOID:` warning. Manual marks, recorded outcomes, and reflection curation
+share this behavior. New harmful evidence can complete conversion after an
+automatic feedback retirement; manual, merged, forgotten, and pinned rules
+retain their existing protection.
 
-```typescript
-function maybeConvertToAntiPattern(playbook: Playbook, bulletId: string): void {
-  const bullet = playbook.getBullet(bulletId);
-  const harmfulRatio = bullet.harmfulCount / (bullet.helpfulCount + bullet.harmfulCount);
+The original stays retired, while the warning starts with independent feedback
+and preserves its source's scope, provenance, and decay policy. Both changes
+are saved together in the owning playbook. A receipt records the exact source,
+warning definition, and harmful evidence so corrections can be applied safely.
 
-  if (harmfulRatio > 0.5 && bullet.harmfulCount >= 3) {
-    // Convert to anti-pattern
-    const antiPattern: PlaybookBullet = {
-      ...bullet,
-      id: `b-anti-${Date.now()}`,
-      type: 'anti-pattern',
-      isNegative: true,
-      content: invertToAntiPattern(bullet.content),
-      // Reset feedback for new anti-pattern
-      helpfulCount: 0,
-      harmfulCount: 0,
-      feedbackEvents: [],
-      maturity: 'candidate',
-      reasoning: `Inverted from harmful rule ${bulletId}: ${bullet.reasoning}`
-    };
+`cm undo <rule-id> --feedback` removes the latest observation. If the remaining
+evidence no longer supports an unchanged warning with no independent feedback,
+that warning is retired and the original's maturity is reconsidered. Scrubbing
+polluted sessions also withdraws unsupported warnings, but leaves retired
+originals retired. Imported corrections carry the same protection against stale
+copies reintroducing an unsupported warning.
 
-    // Deprecate original
-    bullet.deprecated = true;
-    bullet.maturity = 'deprecated';
-
-    // Add anti-pattern
-    playbook.bullets.push(antiPattern);
-  }
-}
-
-function invertToAntiPattern(content: string): string {
-  // "Always X" → "PITFALL: Don't always X"
-  // "Use X for Y" → "PITFALL: Avoid using X for Y without consideration"
-  if (content.startsWith('Always ')) {
-    return `PITFALL: Don't ${content.slice(7).toLowerCase()}`;
-  }
-  if (content.startsWith('Use ')) {
-    return `PITFALL: Avoid ${content.slice(0, 1).toLowerCase() + content.slice(1)} without careful consideration`;
-  }
-  return `PITFALL: Avoid - ${content}`;
-}
-```
+Edited, pinned, or independently judged warnings retain their own lifecycle.
+Explicit `cm undo <rule-id>` restores a source and retires its verified,
+unchanged warning together; it reports an error when that pairing cannot be
+verified or the warning needs separate review. Passive aging alone never
+restores the original instruction.
 
 ---
 

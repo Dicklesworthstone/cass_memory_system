@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { formatSessionRecords } from "./cass.js";
 import { getSanitizeConfig, loadConfig, resolvePlaybookStoragePath } from "./config.js";
 import { withLock } from "./lock.js";
-import { createFeedbackAppender, loadPlaybook, loadRuleBlockFilter, resolveRepoPlaybookPath, savePlaybook } from "./playbook.js";
+import { applyFeedbackInversion, createFeedbackAppender, loadPlaybook, loadRuleBlockFilter, resolveRepoPlaybookPath, savePlaybook } from "./playbook.js";
 import { sanitize } from "./sanitize.js";
 import { updateFeedbackMaturity } from "./scoring.js";
 import { containsCmSubprocessPayload } from "./subprocess-tag.js";
@@ -899,6 +899,9 @@ export async function applyOutcomeFeedback(
         }
 
         bullet.updatedAt = now();
+        if (item.feedback.type === "harmful") {
+          applyFeedbackInversion(playbook, bullet, config, { newHarmfulEvidence: true });
+        }
         if (!retired) updateFeedbackMaturity(bullet, config);
         modified = true;
         applied++;

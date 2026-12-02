@@ -18,6 +18,28 @@ async function withTempPlaybook(run: (playbookPath: string) => Promise<void>) {
 }
 
 describe("applyOutcomeFeedback", () => {
+  test("learns a durable warning from successive failures without duplicating it on replay", async () => {
+    await withTempCassHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      const bullet = createTestBullet({ id: "b-warning-outcomes", content: "Use shared mutable request data" });
+      await savePlaybook(createTestPlaybook([bullet]), config.playbookPath);
+      const records: OutcomeRecord[] = Array.from({ length: 3 }, (_, index) => ({
+        id: `failure-${index}`, sessionId: `/sessions/failure-${index}`, workspace: env.home,
+        outcome: "failure", rulesUsed: [bullet.id], recordedAt: new Date().toISOString(),
+        path: path.join(env.cassMemoryDir, "outcomes.jsonl"),
+      }));
+      for (const record of records) expect((await applyOutcomeFeedback(record, config)).applied).toBe(1);
+      const saved = await loadPlaybook(config.playbookPath);
+      const original = saved.bullets.find(rule => rule.id === bullet.id)!;
+      expect(original).toMatchObject({ harmfulCount: 3, deprecated: true, state: "retired" });
+      expect(saved.bullets.find(rule => rule.id === original.replacedBy)).toMatchObject({
+        type: "anti-pattern", isNegative: true, deprecated: false,
+      });
+      expect((await applyOutcomeFeedback(records, config)).applied).toBe(0);
+      expect((await loadPlaybook(config.playbookPath)).bullets).toEqual(saved.bullets);
+    });
+  });
+
   test("applies helpful feedback for success outcome", async () => {
     await withTempPlaybook(async (playbookPath) => {
       const bullet = createTestBullet({ id: "b-1" });

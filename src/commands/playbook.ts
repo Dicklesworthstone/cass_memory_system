@@ -40,6 +40,7 @@ import {
   loadPlaybook,
   mergeImportedBullet,
   normalizeImportedFeedback,
+  reconcileFeedbackInversions,
   recoverTrustedPlaybookLimits,
   repairPlaybookEmbeddings,
   resolveRepoPlaybookPath,
@@ -883,6 +884,10 @@ export async function playbookCommand(
         mergeProgress.update(i + 1, "Merging bullets...");
       }
 
+      // Corrections imported from another agent withdraw derived warnings in
+      // the same saved image, before those warnings can re-enter retrieval.
+      reconcileFeedbackInversions(existingPlaybook, config);
+
       // Contradictions between what was just imported and what was already there.
       const addedIds = new Set(newlyAdded.map((b) => b.id));
       const sources = repoPath
@@ -1574,6 +1579,7 @@ async function handleScrub(
     noRemainingFeedback,
     noRemainingSources,
     deprecated: reports.flatMap((r) => r.deprecated),
+    withdrawnInverseIds: reports.flatMap((r) => r.withdrawnInverseIds ?? []),
     playbooks: reports,
   };
 
@@ -1597,6 +1603,9 @@ async function handleScrub(
         `${r.eventsRemoved} feedback event(s) and ${r.sourcesRemoved} source session(s) removed from ${r.bulletsTouched} bullet(s)`,
     );
     if (r.backupPath) console.log(chalk.gray(`  Backup: ${r.backupPath}`));
+    if (r.withdrawnInverseIds?.length) {
+      console.log(chalk.gray(`  Withdrew derived warnings: ${r.withdrawnInverseIds.join(" ")}`));
+    }
     for (const b of r.bullets) {
       const maturity =
         b.maturity.before === b.maturity.after

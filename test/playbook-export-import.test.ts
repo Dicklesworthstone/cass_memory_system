@@ -7,6 +7,7 @@ import path from "node:path";
 import yaml from "yaml";
 import { playbookCommand } from "../src/commands/playbook.js";
 import { PLAYBOOK_INPUT_LIMITS } from "../src/input-limits.js";
+import { applyFeedbackInversion, retractFeedbackEvent } from "../src/playbook.js";
 import { createTestBullet, createTestConfig, createTestPlaybook } from "./helpers/factories.js";
 import { withTempCassHome, withTempDir } from "./helpers/temp.js";
 
@@ -685,6 +686,46 @@ describe("playbook import command", () => {
         expect(saved.maturity).toBe("candidate");
         expect(saved.deprecated).toBe(false);
         expect(saved.retractedFeedbackKeys.sort()).toEqual([key("1"), key("2")]);
+      }
+    });
+  });
+
+  it.each([false, true])("withdraws unsupported feedback warnings when importing corrections and stale copies (replace: %s)", async replace => {
+    await withTempCassHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      const rule = createTestBullet({
+        id: "b-exchanged-warning", content: "Share mutable process state between request handlers", harmfulCount: 3,
+        feedbackEvents: Array.from({ length: 3 }, (_, index) => ({
+          type: "harmful" as const, timestamp: new Date().toISOString(), sessionPath: `failure-${index}`,
+        })),
+      });
+      const original = createTestPlaybook([rule]);
+      const inversion = applyFeedbackInversion(original, rule, config)!;
+      await savePlaybookToPath(original, env.playbookPath);
+      const staleFile = path.join(env.home, "stale-warning.json");
+      await writeFile(staleFile, JSON.stringify(original));
+      const corrected = structuredClone(rule);
+      retractFeedbackEvent(corrected, corrected.feedbackEvents.pop()!);
+      corrected.harmfulCount = 2;
+      const correctionFile = path.join(env.home, "correction.json");
+      await writeFile(correctionFile, JSON.stringify({ bullets: [corrected] }));
+
+      for (const input of [correctionFile, staleFile, staleFile]) {
+        const capture = captureConsole();
+        try {
+          await playbookCommand("import", [input], { json: true, replace });
+          expect(JSON.parse(capture.logs.join("\n")).success).toBe(true);
+        } finally {
+          capture.restore();
+        }
+        const saved = yaml.parse(await readFile(env.playbookPath, "utf8"));
+        expect(saved.bullets).toHaveLength(2);
+        expect(saved.bullets.find((bullet: typeof rule) => bullet.id === rule.id)).toMatchObject({
+          harmfulCount: 2, state: "active", maturity: "candidate", deprecated: false,
+        });
+        expect(saved.bullets.find((bullet: typeof rule) => bullet.id === inversion.antiPatternId)).toMatchObject({
+          type: "anti-pattern", state: "retired", deprecated: true, replacedBy: rule.id,
+        });
       }
     });
   });

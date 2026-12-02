@@ -8,7 +8,10 @@ import path from "node:path";
 import yaml from "yaml";
 import { playbookCommand } from "../src/commands/playbook.js";
 import { applyOutcomeFeedback, prepareOutcome } from "../src/outcome.js";
-import { loadPlaybook, savePlaybook, scrubFeedbackFromSessions, sessionPathMatcher } from "../src/playbook.js";
+import {
+  applyFeedbackInversion, getActiveBullets, loadPlaybook, reconcileFeedbackInversions,
+  savePlaybook, scrubFeedbackFromSessions, sessionPathMatcher,
+} from "../src/playbook.js";
 import {
   cmSubprocessPathFragments,
   DEFAULT_CLI_SUBPROCESS_CWD,
@@ -163,6 +166,58 @@ describe("scrubFeedbackFromSessions", () => {
     const result = scrubFeedbackFromSessions(createTestPlaybook([]), matches, config);
     expect(result).toEqual({ bulletsTouched: 0, eventsRemoved: 0, sourcesRemoved: 0, bullets: [] });
   });
+
+  it("withdraws a warning based on scrubbed harm without promoting its retired source", () => {
+    const rule = createTestBullet({
+      id: "b-polluted-harm", harmfulCount: 3,
+      feedbackEvents: [ev("harmful", POLLUTED), ev("harmful", `${GENUINE}-1`), ev("harmful", `${GENUINE}-2`)],
+    });
+    const playbook = createTestPlaybook([rule]);
+    const inversion = applyFeedbackInversion(playbook, rule, config)!;
+    expect(getActiveBullets(playbook).map(bullet => bullet.id)).toEqual([inversion.antiPatternId]);
+
+    const result = scrubFeedbackFromSessions(playbook, matches, config);
+    expect(result.withdrawnInverseIds).toEqual([inversion.antiPatternId]);
+    expect(rule).toMatchObject({ harmfulCount: 2, state: "retired", maturity: "deprecated", deprecated: true });
+    expect(rule.replacedBy).toBeUndefined();
+    expect(getActiveBullets(playbook)).toEqual([]);
+    expect(playbook.bullets[1]).toMatchObject({ state: "retired", deprecated: true, replacedBy: rule.id });
+    expect(scrubFeedbackFromSessions(playbook, matches, config).eventsRemoved).toBe(0);
+    // Neither a later import reconciliation nor aging can promote scrubbed advice.
+    expect(reconcileFeedbackInversions(playbook, config)).toEqual([]);
+    expect(rule.deprecated).toBe(true);
+  });
+
+  it.each(["content", "category", "tags", "decay", "pinned", "feedback", "manual retirement"])(
+    "preserves a warning with independent %s after scrubbing its original evidence", mode => {
+      const rule = createTestBullet({
+        id: "b-edited-warning-source", harmfulCount: 3,
+        feedbackEvents: [ev("harmful", POLLUTED), ev("harmful", `${GENUINE}-1`), ev("harmful", `${GENUINE}-2`)],
+      });
+      const playbook = createTestPlaybook([rule]);
+      applyFeedbackInversion(playbook, rule, config);
+      const warning = playbook.bullets[1];
+      if (mode === "content") warning.content += " after reviewing the stack trace";
+      if (mode === "category") warning.category = "security";
+      if (mode === "tags") warning.tags.push("reviewed");
+      if (mode === "decay") warning.confidenceDecayHalfLifeDays = 7;
+      if (mode === "pinned") warning.pinned = true;
+      if (mode === "feedback") {
+        warning.feedbackEvents.push(ev("helpful", GENUINE));
+        warning.helpfulCount = 1;
+      }
+      if (mode === "manual retirement") {
+        warning.deprecated = true;
+        warning.state = "retired";
+        warning.deprecationReason = "Superseded after review";
+      }
+      const expectedWarning = structuredClone(warning);
+      const result = scrubFeedbackFromSessions(playbook, matches, config);
+      expect(result.withdrawnInverseIds).toBeUndefined();
+      expect(warning).toEqual(expectedWarning);
+      expect(rule).toMatchObject({ deprecated: true, state: "retired", replacedBy: warning.id, harmfulCount: 2 });
+    },
+  );
 });
 
 describe("cm playbook scrub (command)", () => {

@@ -16,7 +16,7 @@ import yaml from "yaml";
 import { recordFeedback } from "../src/commands/mark.js";
 import { undoCommand } from "../src/commands/undo.js";
 import { applyOutcomeFeedback, recordOutcome } from "../src/outcome.js";
-import { mergeImportedBullet } from "../src/playbook.js";
+import { applyFeedbackInversion, mergeImportedBullet, reconcileFeedbackInversions } from "../src/playbook.js";
 import type { Playbook, PlaybookBullet } from "../src/types.js";
 import {
   createTestBullet as factoryCreateBullet,
@@ -535,11 +535,18 @@ describe("undoCommand integration", () => {
         for (let i = 0; i < 4; i++) await recordFeedback(auto.id, { harmful: true });
         const rules = () => yaml.parse(readFileSync(env.playbookPath, "utf8")).bullets;
         expect(rules()[0].deprecated).toBe(true);
+        const warningId = rules()[0].replacedBy;
+        expect(rules().find((rule: PlaybookBullet) => rule.id === warningId)).toMatchObject({
+          type: "anti-pattern", state: "active", deprecated: false,
+        });
         await undoCommand(auto.id, { feedback: true, json: true });
         expect(rules()[0].deprecated).toBe(true);
         await undoCommand(auto.id, { feedback: true, json: true });
         expect(rules()[0]).toMatchObject({
           deprecated: false, state: "active", maturity: "candidate", harmfulCount: 2,
+        });
+        expect(rules().find((rule: PlaybookBullet) => rule.id === warningId)).toMatchObject({
+          state: "retired", deprecated: true, replacedBy: auto.id,
         });
         await undoCommand(manual.id, { feedback: true, json: true });
         expect(rules()[1]).toMatchObject({
@@ -574,6 +581,7 @@ describe("undoCommand integration", () => {
         }
         expect((await applyOutcomeFeedback(records, config)).applied).toBe(3);
         const beforeUndo = readRule();
+        const beforeUndoPlaybook: Playbook = yaml.parse(readFileSync(env.playbookPath, "utf8"));
         expect(beforeUndo).toMatchObject({ state: "retired", maturity: "deprecated", harmfulCount: 3 });
 
         await undoCommand(rule.id, { feedback: true, json: true });
@@ -586,6 +594,10 @@ describe("undoCommand integration", () => {
         expect(mergeImportedBullet(corrected, beforeUndo, config)).toBe(0);
         // Importing a corrected copy into an older one conveys the same retraction.
         expect(mergeImportedBullet(beforeUndo, corrected, config)).toBe(0);
+        // The linked warning must be verified before the original can return.
+        beforeUndoPlaybook.bullets[0] = beforeUndo;
+        const previousWarningId = beforeUndo.replacedBy!;
+        expect(reconcileFeedbackInversions(beforeUndoPlaybook, config)).toEqual([previousWarningId]);
         expect(beforeUndo).toMatchObject({ deprecated: false, harmfulCount: 2 });
         expect(beforeUndo.feedbackEvents).toHaveLength(2);
 
@@ -593,6 +605,86 @@ describe("undoCommand integration", () => {
           transcriptEvidence: [{ ruleId: rule.id, recordKeys: [keys[2], keys[3]] }] };
         expect((await applyOutcomeFeedback(overlapping, config)).applied).toBe(1);
         expect(readRule().feedbackEvents.at(-1)?.transcriptEvidenceKeys).toEqual([keys[3]]);
+      } finally {
+        process.chdir(original);
+        capture.restore();
+      }
+    });
+  });
+
+  test.each(["unchanged", "edited", "pinned", "independently judged"])("explicit undo handles a %s feedback warning atomically", async mode => {
+    await withTempCassHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      const rule = factoryCreateBullet({
+        id: "b-feedback-undo-pair", harmfulCount: 3,
+        feedbackEvents: Array.from({ length: 3 }, (_, index) => ({
+          type: "harmful" as const, timestamp: new Date().toISOString(), sessionPath: `failure-${index}`,
+        })),
+      });
+      const playbook = factoryCreatePlaybook([rule]);
+      const inversion = applyFeedbackInversion(playbook, rule, config)!;
+      const warning = playbook.bullets.find(bullet => bullet.id === inversion.antiPatternId)!;
+      if (mode === "edited") warning.content = "AVOID: A revised instruction";
+      if (mode === "pinned") warning.pinned = true;
+      if (mode === "independently judged") {
+        warning.feedbackEvents.push({ type: "helpful", timestamp: new Date().toISOString() });
+        warning.helpfulCount = 1;
+      }
+      await writePlaybook(env.playbookPath, playbook);
+      const original = process.cwd();
+      const capture = captureConsole();
+      try {
+        process.chdir(env.home);
+        const before = readFileSync(env.playbookPath, "utf8");
+        await undoCommand(rule.id, { dryRun: true, json: true });
+        expect(readFileSync(env.playbookPath, "utf8")).toBe(before);
+        await undoCommand(rule.id, { json: true });
+        if (mode !== "unchanged") {
+          expect(capture.getOutput()).toContain('"success": false');
+          expect(readFileSync(env.playbookPath, "utf8")).toBe(before);
+        } else {
+          const saved: Playbook = yaml.parse(readFileSync(env.playbookPath, "utf8"));
+          expect(saved.bullets[0]).toMatchObject({ deprecated: false, state: "active", maturity: "candidate" });
+          expect(saved.bullets[0].replacedBy).toBeUndefined();
+          expect(saved.bullets[1]).toMatchObject({ deprecated: true, state: "retired", replacedBy: rule.id });
+          expect(JSON.parse(capture.logs.at(-1)!).data.after.withdrawnInverseId).toBe(warning.id);
+        }
+      } finally {
+        process.chdir(original);
+        capture.restore();
+      }
+    });
+  });
+
+  test("sequential feedback corrections withdraw a warning after its independent endorsement is undone", async () => {
+    await withTempCassHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      const rule = factoryCreateBullet({
+        id: "b-sequential-correction", harmfulCount: 3,
+        feedbackEvents: Array.from({ length: 3 }, (_, index) => ({
+          type: "harmful" as const, timestamp: new Date().toISOString(), sessionPath: `failure-${index}`,
+        })),
+      });
+      const playbook = factoryCreatePlaybook([rule]);
+      applyFeedbackInversion(playbook, rule, config);
+      const warning = playbook.bullets[1];
+      warning.helpfulCount = 1;
+      warning.feedbackEvents = [{ type: "helpful", timestamp: new Date().toISOString(), sessionPath: "independent-review" }];
+      await writePlaybook(env.playbookPath, playbook);
+      const original = process.cwd();
+      const capture = captureConsole();
+      try {
+        process.chdir(env.home);
+        await undoCommand(rule.id, { feedback: true, json: true });
+        let saved: Playbook = yaml.parse(readFileSync(env.playbookPath, "utf8"));
+        expect(saved.bullets[0]).toMatchObject({ deprecated: true, harmfulCount: 2, replacedBy: warning.id });
+        expect(saved.bullets[1]).toMatchObject({ deprecated: false, helpfulCount: 1 });
+        await undoCommand(warning.id, { feedback: true, json: true });
+        saved = yaml.parse(readFileSync(env.playbookPath, "utf8"));
+        expect(saved.bullets[0]).toMatchObject({ deprecated: false, state: "active", harmfulCount: 2 });
+        expect(saved.bullets[0].replacedBy).toBeUndefined();
+        expect(saved.bullets[1]).toMatchObject({ deprecated: true, state: "retired", helpfulCount: 0, replacedBy: rule.id });
+        expect(JSON.parse(capture.logs.at(-1)!).data.after.withdrawnInverseId).toBe(warning.id);
       } finally {
         process.chdir(original);
         capture.restore();

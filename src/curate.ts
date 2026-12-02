@@ -1,5 +1,5 @@
 import path from "node:path";
-import { addBullet, createFeedbackAppender, deprecateBullet, findBullet, getActiveBullets, isAntiPattern, type MergedPlaybookWithSources, ruleWorkspace } from "./playbook.js";
+import { addBullet, applyFeedbackInversion, createFeedbackAppender, deprecateBullet, findBullet, getActiveBullets, isAntiPattern, isFeedbackRetired, type MergedPlaybookWithSources, ruleWorkspace, SCORE_FEEDBACK_DEPRECATION_REASON } from "./playbook.js";
 import { checkForDemotion, checkForPromotion, getDecayedCounts } from "./scoring.js";
 import { cosineSimilarity, type SemanticDedupIndex } from "./semantic.js";
 import type {
@@ -14,7 +14,6 @@ import type {
 } from "./types.js";
 import {
   extractAgentFromPath,
-  generateBulletId,
   hashContent,
   jaccardSimilarity,
   jaccardSimilaritySets,
@@ -747,43 +746,6 @@ function logDecision(
   });
 }
 
-// --- Helper: Anti-Pattern Inversion ---
-
-function invertToAntiPattern(bullet: PlaybookBullet, config: Config): PlaybookBullet {
-  const reason = `Marked harmful ${bullet.harmfulCount} times`;
-  const cleaned = bullet.content
-    .replace(/^(always |prefer |use |try |consider |ensure )/i, "")
-    .trim();
-  const invertedContent = `AVOID: ${cleaned}. ${reason}`;
-
-  return {
-    id: generateBulletId(),
-    content: invertedContent,
-    category: bullet.category,
-    kind: "anti_pattern",
-    type: "anti-pattern",
-    isNegative: true,
-    scope: bullet.scope,
-    scopeKey: bullet.scopeKey,
-    workspace: bullet.workspace,
-    source: "learned", // Derived from existing rule, so implicitly learned/inferred
-    state: "active",
-    maturity: "candidate",
-    createdAt: now(),
-    updatedAt: now(),
-    // Copy provenance arrays to avoid aliasing mutations between bullets.
-    sourceSessions: [...(bullet.sourceSessions || [])],
-    sourceAgents: [...(bullet.sourceAgents || [])],
-    tags: [...(bullet.tags || []), "inverted", "anti-pattern"],
-    feedbackEvents: [],
-    helpfulCount: 0,
-    harmfulCount: 0,
-    deprecated: false,
-    pinned: false,
-    confidenceDecayHalfLifeDays: config.scoring.decayHalfLifeDays,
-  };
-}
-
 // --- Main Curator ---
 
 /**
@@ -911,6 +873,7 @@ export function curatePlaybook(
 
   const judgedRules = new Map<string, Set<string>>();
   const feedbackTargets = new Set<string>();
+  const newHarmfulEvidence = new Set<string>();
   for (const delta of deltas) {
     if (delta.type !== "helpful" && delta.type !== "harmful") continue;
     feedbackTargets.add(delta.bulletId);
@@ -1327,6 +1290,7 @@ export function curatePlaybook(
         }
         bullet.harmfulCount++;
         bullet.updatedAt = now();
+        newHarmfulEvidence.add(bullet.id);
         applied = true;
         logDecision(decisionLog, "feedback", "accepted", "Harmful feedback recorded", {
           bulletId: delta.bulletId,
@@ -1393,7 +1357,7 @@ export function curatePlaybook(
       }
 
       case "merge": {
-        applyCurationLifecycle(targetPlaybook, config, result);
+        applyCurationLifecycle(targetPlaybook, config, result, newHarmfulEvidence);
         for (const bullet of targetPlaybook.bullets) {
           if (!metadataById.has(bullet.id)) {
             targetBulletIds.add(bullet.id);
@@ -1498,11 +1462,16 @@ export function curatePlaybook(
     else result.skipped++;
   }
 
-  applyCurationLifecycle(targetPlaybook, config, result);
+  applyCurationLifecycle(targetPlaybook, config, result, newHarmfulEvidence);
   return result;
 }
 
-function applyCurationLifecycle(targetPlaybook: Playbook, config: Config, result: CurationResult): void {
+function applyCurationLifecycle(
+  targetPlaybook: Playbook,
+  config: Config,
+  result: CurationResult,
+  newHarmfulEvidence: ReadonlySet<string> = new Set(),
+): void {
   const decisionLog = result.decisionLog ?? (result.decisionLog = []);
   // --- Post-Processing on TARGET ---
 
@@ -1513,7 +1482,9 @@ function applyCurationLifecycle(targetPlaybook: Playbook, config: Config, result
   // Use the retrieval lifecycle predicate: any retirement marker must keep a
   // rule retired, including legacy/imported entries with inconsistent flags.
   // The filtered array also lets inversion safely append new warnings.
-  for (const bullet of getActiveBullets(targetPlaybook)) {
+  for (const bullet of [...targetPlaybook.bullets].filter(bullet =>
+    (!bullet.deprecated && bullet.maturity !== "deprecated" && bullet.state !== "retired") ||
+    (newHarmfulEvidence.has(bullet.id) && isFeedbackRetired(bullet)))) {
     if (bullet.pinned) continue;
 
     const { decayedHarmful, decayedHelpful } = getDecayedCounts(bullet, config);
@@ -1541,25 +1512,12 @@ function applyCurationLifecycle(targetPlaybook: Playbook, config: Config, result
           },
         );
       } else {
-        const antiPattern = invertToAntiPattern(bullet, config);
-        targetPlaybook.bullets.push(antiPattern);
-
-        deprecateBullet(
-          targetPlaybook,
-          bullet.id,
-          `Inverted to anti-pattern: ${antiPattern.id}`,
-          antiPattern.id,
-        );
-        invertedBulletIds.add(bullet.id);
-
-        inversions.push({
-          originalId: bullet.id,
-          originalContent: bullet.content,
-          antiPatternId: antiPattern.id,
-          antiPatternContent: antiPattern.content,
-          bulletId: bullet.id,
-          reason: `Marked as blocked/anti-pattern`,
+        const inversion = applyFeedbackInversion(targetPlaybook, bullet, config, {
+          newHarmfulEvidence: newHarmfulEvidence.has(bullet.id),
         });
+        if (!inversion) continue;
+        invertedBulletIds.add(bullet.id);
+        inversions.push(inversion);
 
         logDecision(
           decisionLog,
@@ -1569,7 +1527,7 @@ function applyCurationLifecycle(targetPlaybook: Playbook, config: Config, result
           {
             bulletId: bullet.id,
             content: bullet.content.slice(0, 100),
-            details: { antiPatternId: antiPattern.id, decayedHarmful, decayedHelpful },
+            details: { antiPatternId: inversion.antiPatternId, decayedHarmful, decayedHelpful },
           },
         );
       }
@@ -1608,7 +1566,7 @@ function applyCurationLifecycle(targetPlaybook: Playbook, config: Config, result
 
     const demotionCheck = checkForDemotion(bullet, config);
     if (demotionCheck === "auto-deprecate") {
-      deprecateBullet(targetPlaybook, bullet.id, "Auto-deprecated due to negative score");
+      deprecateBullet(targetPlaybook, bullet.id, SCORE_FEEDBACK_DEPRECATION_REASON);
       result.pruned++;
       logDecision(
         decisionLog,

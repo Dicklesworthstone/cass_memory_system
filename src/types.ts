@@ -111,6 +111,17 @@ export const PlaybookBulletSchema = z.object({
   pinnedReason: z.string().optional(),
   deprecated: z.boolean().default(false),
   replacedBy: z.string().optional(),
+  // A generated warning depends on these exact source instructions and
+  // harmful observations. Corrections can withdraw it without guessing from
+  // prose or transferring confidence to a different instruction.
+  feedbackInversion: z.object({
+    sourceId: z.string(),
+    sourceDefinitionHash: z.string().regex(/^[0-9a-f]{64}$/),
+    warningDefinitionHash: z.string().regex(/^[0-9a-f]{64}$/),
+    evidenceKeys: z.array(z.string().regex(/^fe1:[0-9a-f]{64}$/))
+      .max(PLAYBOOK_INPUT_LIMITS.maxArrayLength),
+    harmfulEventCount: z.number().int().nonnegative(),
+  }).optional(),
   deprecationReason: z.string().optional(),
   sourceSessions: z.array(z.string()).max(PLAYBOOK_INPUT_LIMITS.maxArrayLength).default([]),
   sourceAgents: z.array(z.string()).max(PLAYBOOK_INPUT_LIMITS.maxArrayLength).default([]),

@@ -19,13 +19,14 @@ import {
 import { withLock } from "./lock.js";
 import { isAntiPattern, normalizeWorkspacePath, resolveProjectRoot } from "./workspace.js";
 import { formatMaturityIcon, iconPrefix } from "./output.js";
-import { calculateMaturityState, getEffectiveScore, isStale, updateFeedbackMaturity } from "./scoring.js";
+import { calculateMaturityState, FEEDBACK_DEPRECATION_REASON, getDecayedCounts, getEffectiveScore, isStale, updateFeedbackMaturity } from "./scoring.js";
 import {
   BulletMaturity,
   type Config,
   DeprecatedPatternSchema,
   type FeedbackEvent,
   FeedbackEventSchema,
+  type InversionReport,
   NewBulletData,
   type Playbook,
   type PlaybookBullet,
@@ -1441,6 +1442,160 @@ function retireBullet(bullet: PlaybookBullet, reason: string, replacedBy?: strin
   bullet.updatedAt = now();
 }
 
+// --- Feedback-derived warnings ---
+
+export const SCORE_FEEDBACK_DEPRECATION_REASON = "Auto-deprecated due to negative score";
+const WITHDRAWN_FEEDBACK_INVERSION_REASON = "Harmful evidence for this warning was retracted";
+
+/** Only a known automatic retirement can acquire a warning from new harm. */
+export function isFeedbackRetired(bullet: PlaybookBullet): boolean {
+  if (bullet.replacedBy || !(bullet.deprecated || bullet.maturity === "deprecated" || bullet.state === "retired")) return false;
+  return bullet.deprecationReason === FEEDBACK_DEPRECATION_REASON ||
+    bullet.deprecationReason === SCORE_FEEDBACK_DEPRECATION_REASON;
+}
+
+function feedbackDefinitionHash(bullet: PlaybookBullet): string {
+  return crypto.createHash("sha256").update(JSON.stringify([
+    bullet.id, bullet.createdAt, bullet.content, bullet.category,
+    bullet.scope, bullet.scopeKey ?? null, bullet.workspace ?? null,
+    bullet.kind, bullet.type, bullet.isNegative,
+  ])).digest("hex");
+}
+
+function warningDefinitionHash(warning: PlaybookBullet): string {
+  return crypto.createHash("sha256").update(JSON.stringify([
+    feedbackDefinitionHash(warning), [...warning.tags].sort(),
+    warning.confidenceDecayHalfLifeDays ?? null,
+  ])).digest("hex");
+}
+
+function hasInversionEvidence(bullet: PlaybookBullet, config: Config): boolean {
+  const { decayedHarmful, decayedHelpful } = getDecayedCounts(bullet, config);
+  return decayedHarmful >= (config.pruneHarmfulThreshold ?? 3) - 0.01 &&
+    decayedHarmful > decayedHelpful * 2;
+}
+
+/**
+ * Convert sufficiently supported harmful advice into one independent warning.
+ * The source stays retired. A previously retired source requires new harmful
+ * evidence and a known automatic retirement, never a manual/merge decision.
+ * All callers save the source and warning together in their owning playbook.
+ */
+export function applyFeedbackInversion(
+  playbook: Playbook,
+  bullet: PlaybookBullet,
+  config: Config,
+  options: { newHarmfulEvidence?: boolean } = {},
+): InversionReport | undefined {
+  const retired = bullet.deprecated || bullet.maturity === "deprecated" || bullet.state === "retired";
+  if (bullet.pinned || bullet.replacedBy || isAntiPattern(bullet) ||
+      (retired && !(options.newHarmfulEvidence && isFeedbackRetired(bullet))) ||
+      !hasInversionEvidence(bullet, config)) return undefined;
+  // Never attach a warning to a different occurrence of an ambiguous ID.
+  const sources = playbook.bullets.filter(candidate => candidate.id === bullet.id);
+  if (sources.length !== 1 || sources[0] !== bullet) return undefined;
+
+  const cleaned = bullet.content.replace(/^(always |prefer |use |try |consider |ensure )/i, "").trim();
+  const content = `AVOID: ${cleaned}. Marked harmful ${bullet.harmfulCount} times`;
+  const harmful = bullet.feedbackEvents.filter(event => event.type === "harmful");
+  const warning: PlaybookBullet = {
+    id: generateBulletId(), content, category: bullet.category,
+    kind: "anti_pattern", type: "anti-pattern", isNegative: true,
+    scope: bullet.scope, scopeKey: bullet.scopeKey, workspace: bullet.workspace,
+    source: "learned", state: "active", maturity: "candidate",
+    createdAt: now(), updatedAt: now(),
+    sourceSessions: [...bullet.sourceSessions], sourceAgents: [...bullet.sourceAgents],
+    tags: [...new Set([...bullet.tags, "inverted", "anti-pattern"])],
+    feedbackEvents: [], helpfulCount: 0, harmfulCount: 0, deprecated: false, pinned: false,
+    confidenceDecayHalfLifeDays: bullet.confidenceDecayHalfLifeDays,
+  };
+  warning.feedbackInversion = {
+    sourceId: bullet.id,
+    sourceDefinitionHash: feedbackDefinitionHash(bullet),
+    warningDefinitionHash: warningDefinitionHash(warning),
+    evidenceKeys: [...new Set(harmful.map(event => retractionKey(feedbackIdentity(event))))],
+    harmfulEventCount: harmful.length,
+  };
+  playbook.bullets.push(warning);
+  retireBullet(bullet, `Inverted to anti-pattern: ${warning.id}`, warning.id);
+  return {
+    originalId: bullet.id, originalContent: bullet.content,
+    antiPatternId: warning.id, antiPatternContent: warning.content,
+    bulletId: bullet.id, reason: "Marked as blocked/anti-pattern",
+  };
+}
+
+function matchesFeedbackInversion(source: PlaybookBullet, warning: PlaybookBullet): boolean {
+  const receipt = warning.feedbackInversion;
+  return receipt !== undefined && receipt.sourceId === source.id &&
+    receipt.sourceDefinitionHash === feedbackDefinitionHash(source) &&
+    receipt.warningDefinitionHash === warningDefinitionHash(warning) &&
+    warning.kind === "anti_pattern" && warning.type === "anti-pattern" && warning.isNegative &&
+    warning.scope === source.scope && warning.scopeKey === source.scopeKey && warning.workspace === source.workspace;
+}
+
+/** A verified inverse that an explicit undo may retire together with its source. */
+export function findFeedbackInversion(
+  playbook: Pick<Playbook, "bullets">,
+  source: PlaybookBullet,
+): PlaybookBullet | undefined {
+  if (!source.replacedBy || source.deprecationReason !== `Inverted to anti-pattern: ${source.replacedBy}`) return undefined;
+  const candidates = playbook.bullets.filter(bullet => bullet.id === source.replacedBy);
+  return candidates.length === 1 && matchesFeedbackInversion(source, candidates[0]) ? candidates[0] : undefined;
+}
+
+/**
+ * Retracting the source evidence also retracts an unchanged warning with no
+ * independent feedback. Mere passage of time never restores old advice.
+ * Run after undo/scrub/import corrections; edited, pinned, manually retired,
+ * or independently judged warnings keep their own lifecycle.
+ */
+export function reconcileFeedbackInversions(
+  playbook: Playbook,
+  config: Config,
+  options: { restoreSources?: boolean; changedBulletIds?: ReadonlySet<string> } = {},
+): string[] {
+  const byId = new Map<string, PlaybookBullet[]>();
+  for (const bullet of playbook.bullets) {
+    const matches = byId.get(bullet.id) ?? [];
+    matches.push(bullet);
+    byId.set(bullet.id, matches);
+  }
+  const withdrawn: string[] = [];
+  for (const warning of playbook.bullets) {
+    const receipt = warning.feedbackInversion;
+    if (!receipt || (options.changedBulletIds && !options.changedBulletIds.has(receipt.sourceId) &&
+        !options.changedBulletIds.has(warning.id)) ||
+        warning.pinned || warning.feedbackEvents.length || warning.helpfulCount || warning.harmfulCount ||
+        byId.get(warning.id)?.length !== 1) continue;
+    const sources = byId.get(receipt.sourceId);
+    const source = sources?.length === 1 ? sources[0] : undefined;
+    if (!source || !matchesFeedbackInversion(source, warning)) continue;
+    const linked = source.replacedBy === warning.id &&
+      source.deprecationReason === `Inverted to anti-pattern: ${warning.id}`;
+    const restored = !source.replacedBy && !source.deprecated && source.maturity !== "deprecated" && source.state !== "retired";
+    if (!linked && !restored) continue;
+    const warningRetired = warning.deprecated || warning.maturity === "deprecated" || warning.state === "retired";
+    if (warningRetired && warning.deprecationReason !== WITHDRAWN_FEEDBACK_INVERSION_REASON) continue;
+    const harmful = source.feedbackEvents.filter(event => event.type === "harmful");
+    const retained = new Set(harmful.map(event => retractionKey(feedbackIdentity(event))));
+    const corrected = harmful.length < receipt.harmfulEventCount || receipt.evidenceKeys.some(key => !retained.has(key));
+    if (!corrected || hasInversionEvidence(source, config)) continue;
+
+    if (!warningRetired) {
+      retireBullet(warning, WITHDRAWN_FEEDBACK_INVERSION_REASON, source.id);
+      withdrawn.push(warning.id);
+    }
+    if (linked) {
+      source.replacedBy = undefined;
+      source.deprecationReason = FEEDBACK_DEPRECATION_REASON;
+      if (options.restoreSources !== false) updateFeedbackMaturity(source, config, true);
+      source.updatedAt = now();
+    }
+  }
+  return withdrawn;
+}
+
 // --- Playbook Import Merge ---
 
 function feedbackIdentity(event: FeedbackEvent): string {
@@ -1596,6 +1751,8 @@ export interface ScrubResult {
   eventsRemoved: number;
   sourcesRemoved: number;
   bullets: ScrubbedBulletReport[];
+  /** Unchanged warnings whose generating harmful evidence was removed. */
+  withdrawnInverseIds?: string[];
 }
 
 /**
@@ -1672,6 +1829,15 @@ export function scrubFeedbackFromSessions(
     });
   }
 
+  if (result.eventsRemoved > 0) {
+    const withdrawn = reconcileFeedbackInversions(playbook, config, {
+      // Scrub never promotes a retired source. It still withdraws guidance
+      // generated solely from the evidence the user explicitly removed.
+      restoreSources: false,
+      changedBulletIds: new Set(result.bullets.filter(bullet => bullet.removedEvents > 0).map(bullet => bullet.id)),
+    });
+    if (withdrawn.length) result.withdrawnInverseIds = withdrawn;
+  }
   return result;
 }
 

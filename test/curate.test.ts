@@ -780,6 +780,33 @@ describe("curatePlaybook", () => {
   // ANTI-PATTERN INVERSION
   // =========================================================================
   describe("anti-pattern inversion", () => {
+    it("preserves a warning after sequential harmful feedback reaches the inversion threshold", () => {
+      const bullet = createTestBullet({ id: "b-sequential", content: "Use shared mutable state for request data" });
+      const playbook = createTestPlaybook([bullet]);
+      const deltas: PlaybookDelta[] = Array.from({ length: 3 }, (_, index) => ({
+        type: "harmful", bulletId: bullet.id, sourceSession: `/sessions/harmful-${index}`, reason: "caused_bug",
+      }));
+
+      curatePlaybook(playbook, [deltas[0]], config);
+      curatePlaybook(playbook, [deltas[1]], config);
+      // Keep the existing protective retirement before enough evidence exists
+      // to infer an inverse. New evidence must still be able to teach a warning.
+      expect(getActiveBullets(playbook)).toEqual([]);
+      const result = curatePlaybook(playbook, [deltas[2]], config);
+
+      expect(result.inversions).toHaveLength(1);
+      const warning = getActiveBullets(playbook)[0];
+      expect(warning).toMatchObject({ type: "anti-pattern", isNegative: true });
+      expect(bullet).toMatchObject({ deprecated: true, state: "retired", replacedBy: warning.id });
+      expect(bullet.harmfulCount).toBe(3);
+      expect(warning.feedbackEvents).toEqual([]);
+
+      const replay = curatePlaybook(playbook, [deltas[2]], config);
+      expect(replay.inversions).toEqual([]);
+      expect(playbook.bullets).toHaveLength(2);
+      expect(bullet.harmfulCount).toBe(3);
+    });
+
     for (const [name, marker] of [
       ["retired state", { state: "retired" }],
       ["deprecated maturity", { maturity: "deprecated" }],
@@ -1002,7 +1029,7 @@ describe("curatePlaybook", () => {
       expect(result.inversions).toHaveLength(0);
     });
 
-    it("applies configured decay half-life to inverted anti-patterns", () => {
+    it("preserves inherited decay policy on inverted anti-patterns", () => {
       const now = new Date().toISOString();
       const harmfulBullet = createTestBullet({
         id: "harmful-1",
@@ -1013,6 +1040,7 @@ describe("curatePlaybook", () => {
           .map(() => createFeedbackEvent("harmful", { timestamp: now })),
       });
       const playbook = createTestPlaybook([harmfulBullet]);
+      harmfulBullet.confidenceDecayHalfLifeDays = undefined;
 
       const customConfig = createTestConfig({
         scoring: {
@@ -1024,7 +1052,23 @@ describe("curatePlaybook", () => {
       const result = curatePlaybook(playbook, [], customConfig);
 
       const antiPattern = result.playbook.bullets.find((b) => b.kind === "anti_pattern");
-      expect(antiPattern?.confidenceDecayHalfLifeDays).toBe(45);
+      expect(antiPattern).toBeDefined();
+      expect(antiPattern?.confidenceDecayHalfLifeDays).toBeUndefined();
+    });
+
+    it("preserves an explicit source decay policy on inverted anti-patterns", () => {
+      const bullet = createTestBullet({
+        id: "b-fast-decay-inversion", confidenceDecayHalfLifeDays: 15,
+        harmfulCount: 4,
+        feedbackEvents: Array.from({ length: 4 }, (_, index) => createFeedbackEvent("harmful", {
+          timestamp: new Date().toISOString(), sessionPath: `failure-${index}`,
+        })),
+      });
+      const customConfig = createTestConfig({ scoring: { ...config.scoring, decayHalfLifeDays: 45 } });
+      const result = curatePlaybook(createTestPlaybook([bullet]), [], customConfig);
+      expect(result.inversions).toHaveLength(1);
+      expect(result.playbook.bullets.find(rule => rule.id === result.inversions[0].antiPatternId)
+        ?.confidenceDecayHalfLifeDays).toBe(15);
     });
 
     it("does not invert when harmful events are stale and decayed", () => {

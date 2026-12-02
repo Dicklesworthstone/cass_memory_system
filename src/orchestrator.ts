@@ -29,6 +29,7 @@ import {
 import {
   findBullet,
   getActiveBullets,
+  isFeedbackRetired,
   loadMergedPlaybookWithSources,
   loadRuleBlockFilter,
   mergePlaybooks,
@@ -1240,8 +1241,9 @@ export async function orchestrateReflection(
         if (target === repoPlaybook) localRepoResult = accumulateCurationResult(localRepoResult, result);
         else localGlobalResult = accumulateCurationResult(localGlobalResult, result);
       };
-      const boundOwner = (id: string): Playbook | undefined => {
-        const ownerPath = context.ruleOwners.get(id);
+      const boundOwner = (id: string, allowFeedbackRetired = false): Playbook | undefined => {
+        const ownerPath = context.ruleOwners.get(id) ??
+          (allowFeedbackRetired ? context.outcomeOwners.get(id) : undefined);
         if (!ownerPath) return undefined;
         const layer = ownerPath === repoPath ? repoLayer : globalLayer;
         const current = layer && findBullet(layer.playbook, id);
@@ -1249,7 +1251,8 @@ export async function orchestrateReflection(
           if (layer && [...layer.excluded].some(b => b.id === id)) return undefined;
           throw new Error(`Rule ${id} is no longer available in its original playbook ${ownerPath}; reflection was not committed`);
         }
-        return layer && isActiveBullet(current) ? layer.playbook : undefined;
+        return layer && (isActiveBullet(current) || (allowFeedbackRetired && isFeedbackRetired(current)))
+          ? layer.playbook : undefined;
       };
       const rejectBlockedText = (target: Playbook, operation: string, content: string): boolean => {
         if (!isBlocked({ content })) return false;
@@ -1303,7 +1306,7 @@ export async function orchestrateReflection(
           } else globalDeltas.push(delta);
           continue;
         }
-        const target = boundOwner(delta.bulletId);
+        const target = boundOwner(delta.bulletId, delta.type === "harmful");
         if (target && delta.type === "replace" && rejectBlockedText(target, "replace", delta.newContent)) continue;
         if (target === repoPlaybook && repoPlaybook) repoDeltas.push(delta);
         else if (target === globalPlaybook) globalDeltas.push(delta);
@@ -1365,7 +1368,7 @@ export async function orchestrateReflection(
             ? repoPlaybook : globalPlaybook;
           return repoPlaybook && repoIds.has(id) ? repoPlaybook : globalPlaybook;
         };
-        const sourceOwners = delta.bulletIds.map(boundOwner);
+        const sourceOwners = delta.bulletIds.map(id => boundOwner(id));
         const target = repoPlaybook && sourceOwners.length > 0 && sourceOwners.every(layer => layer === repoPlaybook)
           ? repoPlaybook : globalPlaybook;
         const rejectMerge = (reason: string) => {
