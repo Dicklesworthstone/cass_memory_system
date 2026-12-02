@@ -11,7 +11,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { withLock } from "./lock.js";
-import { atomicWrite, expandPath, fileExists, resolveGlobalDir, warn } from "./utils.js";
+import { atomicWrite, expandPath, fileExists, formatRemoteSessionReference, parseRemoteSessionReference, resolveGlobalDir, warn } from "./utils.js";
 
 // Schema version for future migrations
 const STATE_VERSION = 1;
@@ -48,6 +48,8 @@ export type OnboardState = z.infer<typeof OnboardStateSchema>;
 export function normalizeSessionPath(sessionPath: string): string {
   const trimmed = (sessionPath || "").trim();
   if (!trimmed) return "";
+  const remote = parseRemoteSessionReference(trimmed);
+  if (remote) return formatRemoteSessionReference(remote.host, remote.sessionPath);
   return path.resolve(expandPath(trimmed));
 }
 

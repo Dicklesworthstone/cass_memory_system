@@ -132,6 +132,9 @@ export async function validateSessionPath(sessionPath: string): Promise<string |
   if (!sessionPath || sessionPath.trim() === "") {
     return null;
   }
+  // Diary persistence and its source policy require a local transcript.
+  // Remote onboarding references must never turn into cwd-relative filenames.
+  if (/^cass-remote:/i.test(sessionPath.trim())) return null;
 
   const expanded = path.resolve(expandPath(sessionPath));
 

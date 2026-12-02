@@ -24,10 +24,16 @@ import { pendingOutcomeRegistryPath, reflectionCommitPendingPath } from "../src/
 import { slugifyProjectDir, tagCmSubprocessPrompt } from "../src/subprocess-tag.js";
 import { getProcessedLogPath, ProcessedLog } from "../src/tracking.js";
 import type { Config, PlaybookBullet, PlaybookDelta, ProcessedEntry } from "../src/types.js";
-import { expandPath, jaccardSimilarity, now } from "../src/utils.js";
+import { expandPath, formatRemoteSessionReference, jaccardSimilarity, now } from "../src/utils.js";
 import { createBullet, createTestConfig, createTestFeedbackEvent, createTestPlaybook } from "./helpers/factories.js";
 import { type LlmShimConfig, withLlmShim } from "./helpers/llm-shim.js";
 import { cleanupEnvironment, createIsolatedEnvironment, makeCassStub, type TestEnv } from "./helpers/temp.js";
+
+test("remote session references never enter local automatic reflection", async () => {
+  const reference = formatRemoteSessionReference("peer-a", "/sessions/shared.jsonl");
+  await expect(orchestrateReflection(createTestConfig(), { session: reference })).rejects.toThrow("cm onboard read");
+  await expect(orchestrateReflection(createTestConfig(), { session: "cass-remote://peer/%ZZ" })).rejects.toThrow("encoding");
+});
 
 async function withEnv<T>(
   overrides: Record<string, string | undefined>,

@@ -290,6 +290,8 @@ export type EmbeddingCache = z.infer<typeof EmbeddingCacheSchema>;
 export const CassHitOriginSchema = z.object({
   kind: z.enum(["local", "remote"]),
   host: z.string().min(1).optional(),
+  /** Configured SSH target; host may be a human-readable display label. */
+  sshTarget: z.string().min(1).optional(),
 });
 export type CassHitOrigin = z.infer<typeof CassHitOriginSchema>;
 

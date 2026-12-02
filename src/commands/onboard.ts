@@ -15,6 +15,7 @@ import {
   type CassSearchOptions,
   cassExport,
   cassSessionKey,
+  cassSessionReference,
   cassTimeline,
   handleCassUnavailable,
   readSessionWorkspace,
@@ -53,9 +54,9 @@ import { getActiveBullets, loadMergedPlaybookWithSources } from "../playbook.js"
 import { createProgress, type ProgressReporter } from "../progress.js";
 import { compileExtraPatterns } from "../sanitize.js";
 import { findSimilarBulletsSemantic, resolveSemanticEnabled } from "../semantic.js";
-import { isCmSubprocessTranscriptPath } from "../subprocess-tag.js";
+import { containsCmSubprocessPayload, isCmSubprocessTranscriptPath } from "../subprocess-tag.js";
 import { getProcessedLogPath, ProcessedLog, PROCESSED_LOG_RECOVERY_MAX_BYTES } from "../tracking.js";
-import { type CassTimelineGroup, type Config, DegradedCassSchema, ErrorCode, type Playbook } from "../types.js";
+import { type CassHitOrigin, type CassTimelineGroup, type Config, DegradedCassSchema, ErrorCode, type Playbook } from "../types.js";
 import {
   canonicalAgentName,
   expandPath,
@@ -64,6 +65,7 @@ import {
   formatRelativeTime,
   getCliName,
   now,
+  parseRemoteSessionReference,
   printJson,
   printJsonResult,
   reportError,
@@ -105,7 +107,9 @@ export const ONBOARD_STATUS_TIMELINE_TIMEOUT_SECONDS = 15;
 
 interface SessionSample {
   path: string;
-  origin: { kind: "local" };
+  /** Original pathname on the source machine, when path is a remote reference. */
+  sourcePath?: string;
+  origin: CassHitOrigin;
   agent: string;
   workspace: string;
   snippet: string;
@@ -225,11 +229,12 @@ async function loadOnboardContext(options: { workspace?: string; read?: string }
   // provenance also works when cass is unavailable or the session is old.
   // An explicit workspace selects the destination whose gaps/rules to show.
   const readPath = options.read ? normalizeSessionPath(options.read) : undefined;
-  const readSession = readPath
+  const remote = readPath ? parseRemoteSessionReference(readPath) : undefined;
+  const readSession = readPath && !remote
     ? inventory?.groups.flatMap((group) => group.sessions)
       .find((session) => normalizeSessionPath(session.path) === readPath)
     : undefined;
-  const recordedWorkspace = readPath ? readSessionWorkspace(readPath) : undefined;
+  const recordedWorkspace = readPath && !remote ? readSessionWorkspace(readPath) : undefined;
   const indexedWorkspace = readSession?.workspace?.trim();
   const knownWorkspace = recordedWorkspace ?? indexedWorkspace;
   const sourceWorkspace = knownWorkspace
@@ -338,6 +343,7 @@ async function sampleDiverseSessions(config: Config, options: SampleOptions = {}
   searchTruncated: boolean;
   remoteSessionsSkipped: number;
   warnings: string[];
+  historyIssues?: string[];
 }> {
   const limit = options.limit ?? 10;
   const days = options.days ?? 90;
@@ -371,6 +377,7 @@ async function sampleDiverseSessions(config: Config, options: SampleOptions = {}
   const excluded = new Set<string>();
   const remoteSessions = new Set<string>();
   let searchTruncated = false;
+  const historyIssues = new Set<string>();
 
   const totalQueries = queries.length;
   let queriesCompleted = 0;
@@ -396,23 +403,42 @@ async function sampleDiverseSessions(config: Config, options: SampleOptions = {}
       const searchOpts: CassSearchOptions = {
         limit: pageSize, offset, days, workspace: options.workspace, agent: options.agent,
       };
-      const result = await safeCassSearchWithDegraded(query, searchOpts, config.cassPath, config)
-        .catch(() => ({ hits: [] }));
+      const result = await safeCassSearchWithDegraded(query, searchOpts, config.cassPath, config);
+      if (result.degraded?.message) historyIssues.add(result.degraded.message);
+      for (const issue of result.remoteDegraded ?? []) historyIssues.add(issue.message);
       return result.hits;
-    }));
+    }).map(request => request.catch(err => {
+      historyIssues.add(err instanceof Error ? err.message : String(err));
+      return [];
+    })));
     for (const [index, hits] of pages.entries()) {
       const cursor = batch[index];
       for (const hit of hits) {
-        // Remote search is useful for retrieval, but this workflow exports
-        // and marks sessions on the local host. Never turn a remote pathname
-        // into a local read or let it shadow an unrelated local transcript.
-        if (hit.origin?.kind === "remote") {
-          remoteSessions.add(cassSessionKey(hit));
+        const remoteOrigin = hit.origin?.kind === "remote" ? hit.origin : undefined;
+        let reference: string;
+        try {
+          if (remoteOrigin) {
+            const target = remoteOrigin.sshTarget?.trim();
+            // Imported origins may have only a display label or an obsolete
+            // target. Remote workspace membership uses indexed strings only;
+            // a same-spelled local file cannot establish a remote project.
+            if (!target || !config.remoteCass.enabled
+              || !config.remoteCass.hosts.some(host => host.host.trim() === target)
+              || (options.workspace && hit.workspace?.trim() !== options.workspace)) {
+              remoteSessions.add(cassSessionKey(hit));
+              continue;
+            }
+          }
+          reference = cassSessionReference(hit);
+        } catch (err) {
+          if (remoteOrigin) remoteSessions.add(cassSessionKey(hit));
+          historyIssues.add(err instanceof Error ? err.message : String(err));
           continue;
         }
-        const key = normalizeSessionPath(hit.source_path);
-        if (!key || isCmSubprocessTranscriptPath(key, config.cliSubprocessCwd)) continue;
-        if (options.workspace && !sessionInWorkspace({
+        const key = normalizeSessionPath(reference);
+        if (!key || isCmSubprocessTranscriptPath(remoteOrigin ? hit.source_path : key, config.cliSubprocessCwd)
+          || containsCmSubprocessPayload(hit.snippet) || containsCmSubprocessPayload(hit.title ?? "")) continue;
+        if (!remoteOrigin && options.workspace && !sessionInWorkspace({
           path: hit.source_path, agent: hit.agent, workspace: hit.workspace,
         }, options.workspace)) continue;
         if (processed.has(key)) {
@@ -421,10 +447,11 @@ async function sampleDiverseSessions(config: Config, options: SampleOptions = {}
         }
         if (sessions.has(key)) continue;
         const session: SessionSample = {
-          path: hit.source_path,
-          origin: { kind: "local" },
+          path: reference,
+          origin: remoteOrigin ?? { kind: "local" },
+          ...(remoteOrigin ? { sourcePath: hit.source_path } : {}),
           agent: hit.agent,
-          workspace: readSessionWorkspace(hit.source_path) ?? hit.workspace ?? "",
+          workspace: remoteOrigin ? hit.workspace ?? "" : readSessionWorkspace(hit.source_path) ?? hit.workspace ?? "",
           snippet: hit.snippet,
           score: hit.score ?? 0,
         };
@@ -514,8 +541,9 @@ async function sampleDiverseSessions(config: Config, options: SampleOptions = {}
     searchTruncated: searchTruncated || pending.length > 0,
     remoteSessionsSkipped: remoteSessions.size,
     warnings: remoteSessions.size ? [
-      `Withheld ${remoteSessions.size} remote session candidate(s): onboarding read and mark-done use local sessions. Run onboarding on the source host or copy the transcript locally.`,
+      `Withheld ${remoteSessions.size} remote session candidate(s): an enabled SSH target and, when --workspace is set, an exact indexed workspace match are required. Remote paths are never read as local files. Check remoteCass or run onboarding on the source host.`,
     ] : [],
+    ...(historyIssues.size ? { historyIssues: [...historyIssues] } : {}),
   };
 }
 
@@ -822,7 +850,15 @@ export async function onboardCommand(
       });
       return;
     }
-    const sessionPath = sessionPathCheck.value;
+    let sessionPath: string;
+    try {
+      sessionPath = normalizeSessionPath(sessionPathCheck.value);
+    } catch (err) {
+      reportError(err instanceof Error ? err : String(err), {
+        code: ErrorCode.INVALID_INPUT, json: options.json, command: "onboard:mark-done", startedAtMs,
+      });
+      return;
+    }
     const state = await markSessionProcessed(sessionPath, 0, { skipped: true });
     const entry = getProcessedSession(state, sessionPath)!;
 
@@ -871,7 +907,17 @@ export async function onboardCommand(
       });
       return;
     }
-    readPath = readCheck.value;
+    try {
+      // Validate remote references before any inventory or local source read.
+      parseRemoteSessionReference(readCheck.value);
+      readPath = readCheck.value;
+    } catch (err) {
+      reportError(err instanceof Error ? err : String(err), {
+        code: ErrorCode.INVALID_INPUT, json: options.json,
+        command: options.template ? "onboard:read-template" : "onboard:read", startedAtMs,
+      });
+      return;
+    }
   }
 
   const { status, inventory, config, playbook, workspace, sourceWorkspace, readSession } = await loadOnboardContext({
@@ -1060,7 +1106,7 @@ export async function onboardCommand(
 
     const progressFormat = options.json ? "json" : "text";
     const sampleProgressRef: { current: ProgressReporter | null } = { current: null };
-    const { sessions, totalFound, filtered, searchTruncated, remoteSessionsSkipped, warnings } = await sampleDiverseSessions(config, {
+    const { sessions, totalFound, filtered, searchTruncated, remoteSessionsSkipped, warnings, historyIssues } = await sampleDiverseSessions(config, {
       inventory,
       limit: limitCheck.value,
       includeProcessed: options.includeProcessed,
@@ -1101,6 +1147,7 @@ export async function onboardCommand(
           searchTruncated,
           remoteSessionsSkipped,
           warnings,
+          ...(historyIssues ? { historyIssues } : {}),
           gapAnalysis: options.fillGaps ? gapAnalysis : undefined,
         },
         { startedAtMs },
@@ -1110,6 +1157,7 @@ export async function onboardCommand(
         ? "SAMPLED SESSIONS FOR GAP-FILLING"
         : "SAMPLED SESSIONS FOR ANALYSIS";
       console.log(chalk.bold(title));
+      for (const issue of historyIssues ?? []) console.log(chalk.yellow(issue));
       if (options.fillGaps) {
         const priorityCategories = gapAnalysis.gaps.critical
           .concat(gapAnalysis.gaps.underrepresented)
@@ -1142,6 +1190,7 @@ export async function onboardCommand(
             chalk.cyan(`${agentIconPrefix(s.agent)}[${s.agent}] ${s.workspace ? path.basename(s.workspace) : "unknown"}`),
           );
           console.log(chalk.dim(`  ${s.path}`));
+          if (s.origin?.kind === "remote") console.log(chalk.dim(`  Source: ${s.origin.host} (${s.sourcePath})`));
           if (options.fillGaps && s.gapScore !== undefined && s.gapScore > 0) {
             const cats = s.matchedCategories?.join(", ") || "";
             console.log(chalk.magenta(`  Gap score: ${s.gapScore} (${cats})`));
@@ -1157,6 +1206,7 @@ export async function onboardCommand(
 
   // Read session
   if (readPath !== undefined) {
+    const remote = parseRemoteSessionReference(readPath);
     const progressFormat = options.json ? "json" : "text";
     const exportProgress = createProgress({
       message: "Exporting session...",
@@ -1167,6 +1217,17 @@ export async function onboardCommand(
     const content = await exportSessionForAgent(readPath, config);
     if (!content) {
       exportProgress.fail("Failed to export session");
+      // A remote read must never report success with an empty transcript or
+      // suggest that the caller can proceed after a failed host/export check.
+      if (remote) {
+        reportError("Failed to read remote session", {
+          code: ErrorCode.SESSION_NOT_FOUND,
+          details: { sessionPath: readPath },
+          hint: "Check remoteCass.enabled, the configured SSH target, and cass on that host.",
+          json: options.json, command: options.template ? "onboard:read-template" : "onboard:read", startedAtMs,
+        });
+        return;
+      }
     } else {
       exportProgress.complete("Session exported");
     }
@@ -1253,6 +1314,7 @@ export async function onboardCommand(
       const templateOutput = {
         metadata: {
           path: readPath,
+          ...(remote ? { remote } : {}),
           agent,
           workspace: sessionWorkspace,
           workspaceName,
@@ -1348,6 +1410,7 @@ export async function onboardCommand(
           status,
           step: "read",
           sessionPath: readPath,
+          ...(remote ? { remote } : {}),
           sessionContent: content,
           extractionPrompt: getExtractionPrompt(),
         },

@@ -74,6 +74,7 @@ import {
   now,
   inlineFeedbackToDeltas,
   parseInlineFeedback,
+  parseRemoteSessionReference,
   warn,
 } from "./utils.js";
 import { validateDelta } from "./validate.js";
@@ -308,6 +309,9 @@ export async function orchestrateReflection(
   config: Config,
   options: ReflectionOptions,
 ): Promise<ReflectionOutcome> {
+  if (options.session && parseRemoteSessionReference(options.session.trim())) {
+    throw new Error("Automatic reflection requires a local transcript. Use cm onboard read with the remote reference to extract rules from another machine.");
+  }
   const runWorkspace = normalizeWorkspacePath(process.cwd());
   // Session addresses are provenance, not distinct evidence. Use the same
   // real-file identity as automatic outcome grading before exporting, looking

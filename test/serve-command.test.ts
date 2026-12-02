@@ -1673,7 +1673,7 @@ describe("successful tool calls", () => {
       };
       try {
         const remoteOnly = await search();
-        expect(remoteOnly.cass.map((h: any) => h.origin)).toEqual([{ kind: "remote", host: "build-box" }]);
+        expect(remoteOnly.cass.map((h: any) => h.origin)).toEqual([{ kind: "remote", host: "build-box", sshTarget: "build-box" }]);
         expect(remoteOnly.degraded.cass.reason).toBe("INDEX_MISSING");
         expect(remoteOnly.degraded.remoteCass).toBeUndefined();
 
@@ -1717,7 +1717,7 @@ describe("successful tool calls", () => {
           const payload = unwrapToolResult(response.result);
           const hits = payload.historySnippets ?? payload.cass;
           expect(hits).toHaveLength(1);
-          expect(hits[0].origin).toEqual({ kind: "remote", host: "build-box" });
+          expect(hits[0].origin).toEqual({ kind: "remote", host: "build-box", sshTarget: "build-box" });
         }
       } finally {
         process.env.PATH = originalPath;

@@ -13,7 +13,9 @@ import {
   ensureDurableDirectory,
   expandPath,
   fileExists,
+  formatRemoteSessionReference,
   now,
+  parseRemoteSessionReference,
   resolveGlobalDir,
   syncDirectory,
   warn,
@@ -414,6 +416,8 @@ export function getProcessedLogPath(workspacePath?: string): string {
 function normalizeSessionPathForLog(sessionPath: string): string {
   const trimmed = (sessionPath || "").trim();
   if (!trimmed) return "";
+  const remote = parseRemoteSessionReference(trimmed);
+  if (remote) return formatRemoteSessionReference(remote.host, remote.sessionPath);
   return path.resolve(expandPath(trimmed));
 }
 

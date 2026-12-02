@@ -7,6 +7,9 @@ import {
   cassAvailable,
   cassExpand,
   cassExport,
+  cassExportRecordSnapshot,
+  cassSessionKey,
+  cassSessionReference,
   cassNeedsIndex,
   cassTimeline,
   findUnprocessedSessions,
@@ -15,6 +18,7 @@ import {
   safeCassSearchWithDegraded,
 } from "../src/cass.js";
 import { createTestConfig } from "./helpers/factories.js";
+import { formatRemoteSessionReference } from "../src/utils.js";
 import { withTempGitRepo } from "./helpers/git.js";
 import { writeFileInDir } from "./helpers/temp.js";
 
@@ -190,7 +194,7 @@ describe("cass.ts core functions (runner stubbed)", () => {
         "cass", config, runner);
       const hasLocal = mode === "normal" || mode === "recovered";
       expect(result.hits.map(h => h.source_path)).toEqual(hasLocal ? ["best", "local", "first"] : ["best", "first"]);
-      expect(result.hits[0].origin).toEqual({ kind: "remote", host: "best" });
+      expect(result.hits[0].origin).toEqual({ kind: "remote", host: "best", sshTarget: "best" });
       expect(result.remoteDegraded?.map(r => r.host)).toEqual(["offline"]);
       expect(result.degraded?.reason).toBe(mode === "normal" ? undefined :
         mode === "missing" ? "NOT_FOUND" : "INDEX_MISSING");
@@ -200,6 +204,69 @@ describe("cass.ts core functions (runner stubbed)", () => {
       }
     });
   }
+
+  it("keeps remote identity distinct from display labels and local transcript paths", async () => {
+    const config = createTestConfig({ remoteCass: { enabled: true,
+      hosts: [{ host: "peer-a", label: "work" }, { host: "peer-b", label: "work" }] } });
+    const hit = { source_path: "/same/session.jsonl", line_number: 1, agent: "codex", snippet: "Fixed parser", score: 1 };
+    const runner = createCassRunnerStub({ execStdout: { search: JSON.stringify([hit]) } });
+    const local = runner.execFile;
+    runner.execFile = (file, args, options) => file === "ssh"
+      ? Promise.resolve({ stdout: JSON.stringify([hit]), stderr: "" })
+      : local(file, args, options);
+    const { hits } = await safeCassSearchWithDegraded("parser", {}, "cass", config, runner);
+    expect(hits).toHaveLength(3);
+    expect(new Set(hits.map(cassSessionKey)).size).toBe(3);
+    expect(hits.map(cassSessionReference)).toEqual([
+      hit.source_path,
+      formatRemoteSessionReference("peer-a", hit.source_path),
+      formatRemoteSessionReference("peer-b", hit.source_path),
+    ]);
+    expect(() => cassSessionReference({ ...hits[1], origin: { kind: "remote", host: "work" } })).toThrow("SSH target");
+  });
+
+  it("exports and expands only the configured remote target with bounded sanitized output", async () => {
+    const config = createTestConfig({ remoteCass: { enabled: true, hosts: [{ host: "peer-a", label: "Display Only" }] },
+      cassExportTimeoutSeconds: 7 });
+    config.sanitization.extraPatterns = ["REMOTE_SECRET"];
+    const reference = formatRemoteSessionReference("peer-a", "/srv/a b's $(echo leak).jsonl");
+    const calls: Array<{ file: string; args: string[]; options: any }> = [];
+    const runner = createCassRunnerStub({});
+    runner.execFile = async (file, args, options) => {
+      calls.push({ file, args, options });
+      return { stdout: "User: REMOTE_SECRET\nAssistant: Fixed parser", stderr: "" };
+    };
+    expect(await cassExport(reference, "text", "/local/cass", config, runner)).toBe("User: [REDACTED]\nAssistant: Fixed parser");
+    expect(calls[0].file).toBe("ssh");
+    expect(calls[0].args).toEqual(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "peer-a",
+      "'cass' 'export' '--format' 'text' '--' '/srv/a b'\"'\"'s $(echo leak).jsonl'"]);
+    expect(calls[0].options).toMatchObject({ timeout: 7000, killSignal: "SIGKILL", maxBuffer: 50 * 1024 * 1024 });
+    expect(await cassExpand(reference, 12, 2, "/local/cass", config, runner)).not.toContain("REMOTE_SECRET");
+    expect(calls[1].args.at(-1)).toStartWith("'cass' 'expand' '-n' '12' '-C' '2' '--robot' '--'");
+  });
+
+  it("never falls back to local files when a remote target is unavailable or unauthorized", async () => {
+    await withTempGitRepo(async (dir) => {
+      const localPath = await writeFileInDir(dir, "session.jsonl", JSON.stringify({ role: "user", content: "UNRELATED LOCAL EVIDENCE" }));
+      let calls = 0;
+      const runner = createCassRunnerStub({});
+      runner.execFile = async () => { calls++; throw new Error("connection refused"); };
+      const config = createTestConfig({ remoteCass: { enabled: true, hosts: [{ host: "peer-a", label: "friendly" }] } });
+      const reference = formatRemoteSessionReference("peer-a", localPath);
+      expect(await cassExport(reference, "text", "cass", config, runner)).toBeNull();
+      expect(calls).toBe(1);
+      for (const forbidden of [formatRemoteSessionReference("friendly", localPath), formatRemoteSessionReference("other-peer", localPath)]) {
+        expect(await cassExport(forbidden, "text", "cass", config, runner)).toBeNull();
+      }
+      config.remoteCass.enabled = false;
+      expect(await cassExport(reference, "text", "cass", config, runner)).toBeNull();
+      expect(calls).toBe(1);
+      expect(await cassExportRecordSnapshot(reference, "cass", runner)).toEqual({ records: null, malformedLines: 0 });
+      expect(calls).toBe(1);
+      await expect(cassExport("cass-remote://peer-a/%ZZ", "text", "cass", config, runner)).rejects.toThrow("encoding");
+      expect(calls).toBe(1);
+    });
+  });
 
   it("safeCassSearch parses NDJSON (one JSON object per line)", async () => {
     const hit1 = { source_path: "a.ts", line_number: 1, snippet: "a", agent: "stub", score: 0.9 };

@@ -868,6 +868,40 @@ export function shouldRetry(category: ErrorCategory): boolean {
 
 // --- Path Utilities ---
 
+const REMOTE_SESSION_PREFIX = "cass-remote://";
+
+/** A transcript reference keeps the configured SSH target separate from its remote pathname. */
+export function formatRemoteSessionReference(host: string, sessionPath: string): string {
+  const target = host.trim();
+  if (!target || target.startsWith("-") || /[^a-zA-Z0-9@._:%\-:[\]]/.test(target)) {
+    throw new Error("Invalid remote session host: expected a configured SSH target");
+  }
+  if (!sessionPath || sessionPath.includes("\0")) {
+    throw new Error("Invalid remote session path: expected a non-empty pathname without NUL bytes");
+  }
+  return `${REMOTE_SESSION_PREFIX}${encodeURIComponent(target)}/${encodeURIComponent(sessionPath)}`;
+}
+
+/**
+ * Decode only cm's remote-session scheme. Never resolve its path against the
+ * local cwd or HOME; a malformed reference must not become a local filename.
+ */
+export function parseRemoteSessionReference(value: string): { host: string; sessionPath: string } | undefined {
+  if (!/^cass-remote:/i.test(value)) return undefined;
+  const match = /^cass-remote:\/\/([^/]+)\/([^/?#]+)$/i.exec(value);
+  if (!match) throw new Error("Invalid remote session reference");
+  let host: string;
+  let sessionPath: string;
+  try {
+    host = decodeURIComponent(match[1]);
+    sessionPath = decodeURIComponent(match[2]);
+  } catch {
+    throw new Error("Invalid remote session reference encoding");
+  }
+  formatRemoteSessionReference(host, sessionPath);
+  return { host: host.trim(), sessionPath };
+}
+
 export function expandPath(p: string): string {
   if (!p) return "";
   if (p === "~") return process.env.HOME || os.homedir();
@@ -2486,6 +2520,7 @@ export const DEFAULT_CROSS_AGENT_ALLOWLIST: readonly string[] = [
  * returns "unknown" when nothing matches.
  */
 export function extractAgentFromPath(sessionPath: string): string {
+  sessionPath = parseRemoteSessionReference(sessionPath)?.sessionPath ?? sessionPath;
   let normalized = sessionPath.replace(/\\/g, "/").toLowerCase();
   if (!normalized.startsWith("/")) normalized = `/${normalized}`;
   for (const [marker, agent] of AGENT_PATH_MARKERS) {

@@ -7,10 +7,12 @@
  * - Error handling paths
  */
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import yaml from "yaml";
 import { onboardCommand } from "../src/commands/onboard.js";
+import { playbookCommand } from "../src/commands/playbook.js";
+import { formatRemoteSessionReference } from "../src/utils.js";
 import { loadOnboardState, markSessionProcessed } from "../src/onboard-state.js";
 import { getProcessedLogPath, ProcessedLog } from "../src/tracking.js";
 import { createTestBullet, createTestPlaybook } from "./helpers/factories.js";
@@ -119,6 +121,98 @@ async function onboardJson(options: Parameters<typeof onboardCommand>[0]) {
 }
 
 describe("project-aware onboarding", () => {
+  test("remote sampling, reading and progress keep the host through the complete onboarding workflow", async () => {
+    await withProjectOnboarding(async ({ env, projectA, projectB, sessionPath }) => {
+      mkdirSync(path.dirname(sessionPath), { recursive: true });
+      writeFileSync(sessionPath, [
+        JSON.stringify({ type: "session_meta", payload: { cwd: projectB } }),
+        JSON.stringify({ role: "user", content: "UNRELATED LOCAL EVIDENCE" }),
+      ].join("\n"));
+      writeFileSync(env.configPath, JSON.stringify({ semanticSearchEnabled: false,
+        sanitization: { extraPatterns: ["REMOTE_SECRET"] },
+        remoteCass: { enabled: true, hosts: [{ host: "peer-a", label: "work" }, { host: "peer-b", label: "work" }] },
+      }));
+      const ssh = path.join(env.home, "ssh");
+      const requests = path.join(env.home, "ssh-requests.jsonl");
+      writeFileSync(ssh, `#!${process.execPath}\nimport { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const host = args.at(-2);
+const command = args.at(-1);
+appendFileSync(${JSON.stringify(requests)}, JSON.stringify({ host, command }) + "\\n");
+if (process.env.CM_TEST_SSH_FAIL === host) { process.stderr.write("connection refused"); process.exit(255); }
+if (command.includes("'search'")) console.log(JSON.stringify([{ source_path: ${JSON.stringify(sessionPath)},
+  line_number: 1, agent: "codex", workspace: ${JSON.stringify(projectB)}, snippet: "Remote parser tests fixed", score: 8 }]));
+else if (command.includes("'export'")) process.stdout.write("User: REMOTE_SECRET PROJECT_A_SECRET\\nAssistant: Remote parser fixed on " + host);
+else process.exit(2);
+`);
+      chmodSync(ssh, 0o755);
+      const oldPath = process.env.PATH;
+      const oldFailure = process.env.CM_TEST_SSH_FAIL;
+      process.env.PATH = `${env.home}${path.delimiter}${oldPath ?? ""}`;
+      try {
+        const first = formatRemoteSessionReference("peer-a", sessionPath);
+        const second = formatRemoteSessionReference("peer-b", sessionPath);
+        const sample = await onboardJson({ sample: true, limit: 3 });
+        expect(sample.success).toBe(true);
+        expect(sample.data.sessions.map((session: { path: string }) => session.path)).toEqual([sessionPath, first, second]);
+        expect(sample.data.sessions[1]).toMatchObject({ sourcePath: sessionPath,
+          origin: { kind: "remote", host: "work", sshTarget: "peer-a" } });
+
+        // A remote path's same-spelled local project must never select policy.
+        writeFileSync(path.join(projectB, ".cass", "config.json"), "{ invalid local source config");
+        const read = await onboardJson({ read: first, template: true });
+        expect(read.success).toBe(true);
+        expect(read.data.metadata).toMatchObject({ path: first, workspace: null,
+          remote: { host: "peer-a", sessionPath }, agent: "codex" });
+        expect(read.data.context.workspace).toBe(projectA);
+        expect(read.data.sessionContent).toContain("Remote parser fixed on peer-a");
+        expect(read.data.sessionContent).not.toContain("REMOTE_SECRET");
+        expect(read.data.sessionContent).not.toContain("PROJECT_A_SECRET");
+        expect(read.data.sessionContent).not.toContain("UNRELATED LOCAL EVIDENCE");
+
+        const capture = captureConsole();
+        try {
+          for (let i = 0; i < 2; i++) {
+            await playbookCommand("add", ["When repairing the remote parser, validate escaped separators before retrying."],
+              { category: "debugging", session: first, json: true });
+          }
+        } finally { capture.restore(); }
+        const completion = await onboardJson({ markDone: first });
+        expect(completion.data).toMatchObject({ sessionPath: first, rulesExtracted: 1, skipped: false });
+        const state = await loadOnboardState();
+        expect(state.processedSessions.map(session => session.path)).toEqual([first]);
+        expect(state.stats.totalRulesExtracted).toBe(1);
+        const processedLog = new ProcessedLog(getProcessedLogPath());
+        await processedLog.load();
+        expect(processedLog.has(first)).toBe(true);
+        expect(processedLog.has(second)).toBe(false);
+        expect(processedLog.has(sessionPath)).toBe(false);
+
+        process.env.CM_TEST_SSH_FAIL = "peer-a";
+        const failed = await onboardJson({ read: first });
+        expect(failed.success).toBe(false);
+        expect(failed.error.code).toBe("SESSION_NOT_FOUND");
+        expect(JSON.stringify(failed)).not.toContain("UNRELATED LOCAL EVIDENCE");
+        const calls = readFileSync(requests, "utf-8").trim().split("\n").map(line => JSON.parse(line));
+        expect(calls.filter(call => call.command.includes("'export'")).map(call => call.host)).toEqual(["peer-a", "peer-a"]);
+      } finally {
+        if (oldPath === undefined) delete process.env.PATH;
+        else process.env.PATH = oldPath;
+        if (oldFailure === undefined) delete process.env.CM_TEST_SSH_FAIL;
+        else process.env.CM_TEST_SSH_FAIL = oldFailure;
+      }
+    });
+  }, 30000);
+
+  test("malformed remote read and completion references fail before local lookup", async () => {
+    const read = await onboardJson({ read: "cass-remote://peer/%ZZ" });
+    const done = await onboardJson({ markDone: "cass-remote://peer/%ZZ" });
+    for (const result of [read, done]) {
+      expect(result.success).toBe(false);
+      expect(result.error.code).toBe("INVALID_INPUT");
+    }
+  });
+
   test("invalid read inputs produce structured errors before loading context", async () => {
     for (const read of [42, null, {}, []]) {
       const result = await onboardJson({ read: read as unknown as string, template: true });
@@ -378,7 +472,7 @@ describe("onboarding source boundaries", () => {
     });
   });
 
-  test("withholds remote candidates without conflating their paths with locally readable sessions", async () => {
+  test("keeps configured remote sessions distinct from the same local pathname", async () => {
     await withProjectOnboarding(async ({ env, projectB, sessionPath }) => {
       writeFileSync(env.configPath, JSON.stringify({
         semanticSearchEnabled: false,
@@ -389,6 +483,61 @@ describe("onboarding source boundaries", () => {
         timeline: '{"groups":[]}', search: JSON.stringify([{ ...hit, snippet: "local history", score: 1 }]),
       }, "", "cass-origins");
       await makeCassStub(env.home, 0, JSON.stringify([{ ...hit, snippet: "remote history", score: 100 }]), "ssh");
+      const previousPath = process.env.PATH;
+      process.env.PATH = `${env.home}${path.delimiter}${previousPath ?? ""}`;
+      try {
+        const firstReference = formatRemoteSessionReference("first", sessionPath);
+        const secondReference = formatRemoteSessionReference("second", sessionPath);
+        const sampled = await onboardJson({ sample: true, limit: 3 });
+        expect(sampled.data.sessions.map((session: { path: string }) => session.path).sort())
+          .toEqual([sessionPath, firstReference, secondReference].sort());
+        expect(sampled.data.sessions.find((session: { path: string }) => session.path === sessionPath))
+          .toMatchObject({ path: sessionPath, snippet: "local history", origin: { kind: "local" } });
+        for (const [host, reference] of [["first", firstReference], ["second", secondReference]]) {
+          expect(sampled.data.sessions.find((session: { path: string }) => session.path === reference))
+            .toMatchObject({
+              path: reference, sourcePath: sessionPath, snippet: "remote history", workspace: projectB,
+              origin: { kind: "remote", host: `${host}-host`, sshTarget: host },
+            });
+        }
+        expect(sampled.data).toMatchObject({
+          totalFound: 3, filtered: 0, sessionsRemaining: 3, remoteSessionsSkipped: 0, warnings: [],
+        });
+
+        await onboardJson({ markDone: sessionPath });
+        const remaining = await onboardJson({ sample: true, limit: 3 });
+        expect(remaining.data.sessions.map((session: { path: string }) => session.path).sort())
+          .toEqual([firstReference, secondReference].sort());
+        expect(remaining.data).toMatchObject({
+          totalFound: 3, filtered: 1, sessionsRemaining: 2, remoteSessionsSkipped: 0, warnings: [],
+        });
+        expect((await loadOnboardState()).processedSessions.map(session => session.path)).toEqual([sessionPath]);
+        await onboardJson({ markDone: firstReference });
+        expect((await loadOnboardState()).processedSessions.map(session => session.path).sort())
+          .toEqual([sessionPath, firstReference].sort());
+      } finally {
+        if (previousPath === undefined) delete process.env.PATH;
+        else process.env.PATH = previousPath;
+      }
+    });
+  });
+
+  test("withholds imported remote origins without an enabled SSH target", async () => {
+    await withProjectOnboarding(async ({ env, projectB, sessionPath }) => {
+      writeFileSync(env.configPath, JSON.stringify({
+        semanticSearchEnabled: false,
+        remoteCass: { enabled: true, hosts: [{ host: "first", label: "first-host" }, { host: "second", label: "second-host" }] },
+      }));
+      const hit = { source_path: sessionPath, line_number: 1, agent: "codex", workspace: projectB };
+      process.env.CASS_PATH = await makeCassStub(env.home, {
+        timeline: '{"groups":[]}', search: JSON.stringify([
+          { ...hit, snippet: "local history", score: 1 },
+          { ...hit, snippet: "remote history", score: 100, origin: { kind: "remote", host: "first-host" } },
+          { ...hit, snippet: "remote history", score: 100,
+            origin: { kind: "remote", host: "second-host", sshTarget: "unconfigured-host" } },
+        ]),
+      }, "", "cass-imported-origins");
+      await makeCassStub(env.home, 0, JSON.stringify([]), "ssh");
       const previousPath = process.env.PATH;
       process.env.PATH = `${env.home}${path.delimiter}${previousPath ?? ""}`;
       try {
@@ -404,6 +553,77 @@ describe("onboarding source boundaries", () => {
         expect(remaining.data.remoteSessionsSkipped).toBe(2);
         expect(remaining.data.warnings.join(" ")).toMatch(/source host/i);
         expect((await loadOnboardState()).processedSessions).toHaveLength(1);
+      } finally {
+        if (previousPath === undefined) delete process.env.PATH;
+        else process.env.PATH = previousPath;
+      }
+    });
+  });
+
+  test("filters remote workspaces using indexed identity without consulting same-spelled local sessions", async () => {
+    await withProjectOnboarding(async ({ env, projectA, projectB, sessionPath }) => {
+      mkdirSync(path.dirname(sessionPath), { recursive: true });
+      const missingWorkspace = path.join(env.home, "missing-workspace.jsonl");
+      const foreignWorkspace = path.join(env.home, "foreign-workspace.jsonl");
+      const nestedWorkspace = path.join(env.home, "nested-workspace.jsonl");
+      for (const [file, workspace] of [
+        [sessionPath, projectA], [missingWorkspace, projectB], [foreignWorkspace, projectB], [nestedWorkspace, projectB],
+      ]) {
+        writeFileSync(file, JSON.stringify({ type: "session_meta", payload: { cwd: workspace } }) + "\n");
+      }
+      writeFileSync(env.configPath, JSON.stringify({
+        semanticSearchEnabled: false, remoteCass: { enabled: true, hosts: [{ host: "first" }] },
+      }));
+      process.env.CASS_PATH = await makeCassStub(env.home, {
+        timeline: '{"groups":[]}', search: JSON.stringify([]),
+      }, "", "cass-remote-membership");
+      const hit = (source_path: string, workspace?: string) => ({
+        source_path, workspace, line_number: 1, agent: "codex", snippet: "Remote parser tests", score: 1,
+      });
+      await makeCassStub(env.home, 0, JSON.stringify([
+        hit(sessionPath, projectB), hit(missingWorkspace), hit(foreignWorkspace, projectA),
+        hit(nestedWorkspace, path.join(projectB, "vendor", "independent")),
+      ]), "ssh");
+      const previousPath = process.env.PATH;
+      process.env.PATH = `${env.home}${path.delimiter}${previousPath ?? ""}`;
+      try {
+        const sampled = await onboardJson({ sample: true, workspace: projectB, limit: 10 });
+        expect(sampled.data.sessions).toHaveLength(1);
+        expect(sampled.data.sessions[0]).toMatchObject({
+          path: formatRemoteSessionReference("first", sessionPath), sourcePath: sessionPath, workspace: projectB,
+          origin: { kind: "remote", host: "first", sshTarget: "first" },
+        });
+        expect(sampled.data).toMatchObject({
+          totalFound: 1, filtered: 0, sessionsRemaining: 1, remoteSessionsSkipped: 3,
+        });
+        expect(sampled.data.warnings.join(" ")).toMatch(/workspace/i);
+      } finally {
+        if (previousPath === undefined) delete process.env.PATH;
+        else process.env.PATH = previousPath;
+      }
+    });
+  });
+
+  test("remote reads retain caller and destination redactions without borrowing local source metadata", async () => {
+    await withProjectOnboarding(async ({ env, projectB, sessionPath }) => {
+      writeFileSync(env.configPath, JSON.stringify({
+        semanticSearchEnabled: false, remoteCass: { enabled: true, hosts: [{ host: "first" }] },
+      }));
+      await makeCassStub(env.home, 0,
+        "User: Inspect PROJECT_A_SECRET and PROJECT_B_SECRET.\nAssistant: Remote authentication checks completed.", "ssh");
+      const previousPath = process.env.PATH;
+      process.env.PATH = `${env.home}${path.delimiter}${previousPath ?? ""}`;
+      try {
+        const reference = formatRemoteSessionReference("first", sessionPath);
+        const result = await onboardJson({ read: reference, workspace: projectB, template: true });
+        expect(result.success).toBe(true);
+        expect(result.data.metadata).toMatchObject({
+          path: reference, workspace: null, remote: { host: "first", sessionPath },
+        });
+        expect(result.data.context.workspace).toBe(projectB);
+        expect(result.data.sessionContent).not.toContain("PROJECT_A_SECRET");
+        expect(result.data.sessionContent).not.toContain("PROJECT_B_SECRET");
+        expect(result.data.sessionContent).toContain("Remote authentication checks completed.");
       } finally {
         if (previousPath === undefined) delete process.env.PATH;
         else process.env.PATH = previousPath;

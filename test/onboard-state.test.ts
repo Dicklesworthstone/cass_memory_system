@@ -26,8 +26,29 @@ import {
   saveOnboardState,
 } from "../src/onboard-state.js";
 import { withTempCassHome } from "./helpers/temp.js";
+import { formatRemoteSessionReference } from "../src/utils.js";
 
 describe("onboard-state - Unit Tests", () => {
+  test("credits remote extractions independently of local paths and other source hosts", async () => {
+    await withTempCassHome(async (env) => {
+      const local = path.join(env.home, "shared.jsonl");
+      const first = formatRemoteSessionReference("peer-a", local);
+      const second = formatRemoteSessionReference("peer-b", local);
+      await markSessionProcessed(local, ["b-local"]);
+      await markSessionProcessed(first, ["b-remote-a"]);
+      await markSessionProcessed(first, ["b-remote-a"]);
+      let state = await loadOnboardState();
+      expect(state.processedSessions.map(session => session.path)).toEqual([local, first]);
+      expect(state.stats).toEqual({ totalSessionsProcessed: 2, totalRulesExtracted: 2 });
+      expect(isSessionProcessed(state, second)).toBe(false);
+      expect(filterUnprocessedSessions([{ path: local }, { path: first }, { path: second }], state)).toEqual([{ path: second }]);
+      await markSessionProcessed(second, 0, { skipped: true });
+      state = await loadOnboardState();
+      expect(state.processedSessions.map(session => session.path)).toEqual([local, first, second]);
+      expect(state.stats.totalRulesExtracted).toBe(2);
+    });
+  });
+
   describe("createEmptyState", () => {
     test("creates valid empty state structure", () => {
       const state = createEmptyState();

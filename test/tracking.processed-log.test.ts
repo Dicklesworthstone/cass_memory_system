@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { getProcessedLogPath, ProcessedLog } from "../src/tracking.js";
+import { formatRemoteSessionReference } from "../src/utils.js";
 
 async function createTmpDir(prefix = "tracking-test-") {
   return await fs.mkdtemp(path.join(os.tmpdir(), prefix));
@@ -22,6 +23,22 @@ describe("getProcessedLogPath", () => {
 });
 
 describe("ProcessedLog", () => {
+  it("preserves remote host identity across durable completion log reloads", async () => {
+    const dir = await createTmpDir();
+    const logPath = path.join(dir, "remote.processed.log");
+    const local = path.join(dir, "shared.jsonl");
+    const first = formatRemoteSessionReference("peer-a", local);
+    const second = formatRemoteSessionReference("peer-b", local);
+    const log = new ProcessedLog(logPath);
+    for (const sessionPath of [local, first, second]) {
+      await log.append({ sessionPath, processedAt: "2026-12-01T00:00:00Z", deltasGenerated: 0 });
+    }
+    const loaded = new ProcessedLog(logPath);
+    await loaded.load();
+    expect([...loaded.getProcessedPaths()].sort()).toEqual([local, first, second].sort());
+    for (const sessionPath of [local, first, second]) expect(loaded.has(sessionPath)).toBe(true);
+  });
+
   it("saves and reloads entries round-trip", async () => {
     const dir = await createTmpDir();
     const logPath = path.join(dir, "log.processed.log");

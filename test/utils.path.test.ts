@@ -3,9 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import {
   expandPath,
+  extractAgentFromPath,
+  formatRemoteSessionReference,
   isAbsolutePath,
   joinPath,
   normalizePlatformPath,
+  parseRemoteSessionReference,
   toForwardSlashes,
   toNativeSeparators,
 } from "../src/utils.js";
@@ -15,6 +18,25 @@ import {
 const home = process.env.HOME || os.homedir();
 
 describe("Path Utilities", () => {
+  describe("remote session references", () => {
+    test("round-trips case-sensitive targets and opaque remote paths without local expansion", () => {
+      for (const sessionPath of ["~/.codex/sessions/a b's.jsonl", "/Sessions/a%20?#$(echo wrong).jsonl", "C:\\Users\\Agent\\.claude\\s.jsonl"]) {
+        const reference = formatRemoteSessionReference("User@WorkBox", sessionPath);
+        expect(parseRemoteSessionReference(reference)).toEqual({ host: "User@WorkBox", sessionPath });
+      }
+      expect(extractAgentFromPath(formatRemoteSessionReference("WorkBox", "/home/remote/.codex/sessions/a.jsonl"))).toBe("codex");
+      expect(parseRemoteSessionReference("/local/session.jsonl")).toBeUndefined();
+    });
+
+    test("rejects malformed or unsafe references instead of treating them as local paths", () => {
+      for (const reference of ["cass-remote:broken", "cass-remote://host/", "cass-remote://host/%ZZ", "cass-remote://host/%00", "cass-remote://-option/%2Fa", "cass-remote://two%20hosts/%2Fa"]) {
+        expect(() => parseRemoteSessionReference(reference)).toThrow();
+      }
+      expect(() => formatRemoteSessionReference("host;command", "/a")).toThrow();
+      expect(() => formatRemoteSessionReference("host", "")).toThrow();
+    });
+  });
+
   describe("expandPath", () => {
     test("expands ~ to home directory", () => {
       const result = expandPath("~");

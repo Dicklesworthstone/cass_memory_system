@@ -16,7 +16,7 @@ import {
   DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS,
   RemoteCassHost,
 } from "./types.js";
-import { canonicalAgentName, error, expandPath, log, validatePositiveInt, warn } from "./utils.js";
+import { canonicalAgentName, error, expandPath, formatRemoteSessionReference, log, parseRemoteSessionReference, validatePositiveInt, warn } from "./utils.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -523,8 +523,16 @@ export async function cassIndex(
 /** A remote transcript path belongs to its host. Resolve local aliases only for local hits. */
 export function cassSessionKey(hit: CassHit): string {
   return hit.origin?.kind === "remote"
-    ? JSON.stringify(["remote", hit.origin.host, hit.source_path])
+    ? JSON.stringify(["remote", hit.origin.sshTarget ?? hit.origin.host, hit.source_path])
     : normalizeWorkspacePath(hit.source_path);
+}
+
+/** A copyable reference that cannot confuse equal transcript paths on different machines. */
+export function cassSessionReference(hit: CassHit): string {
+  if (hit.origin?.kind !== "remote") return hit.source_path;
+  const host = hit.origin.sshTarget;
+  if (!host) throw new Error("Remote session is missing its configured SSH target; a display label cannot identify the source machine");
+  return formatRemoteSessionReference(host, hit.source_path);
 }
 
 export interface CassSearchOptions {
@@ -619,13 +627,8 @@ function coerceRemoteHostLabel(host: Config["remoteCass"]["hosts"][number]): str
   return label || host.host;
 }
 
-async function sshCassSearch(
-  host: Config["remoteCass"]["hosts"][number],
-  query: string,
-  options: CassSearchOptions,
-  runner: CassRunner,
-): Promise<CassHit[]> {
-  const sshTarget = typeof host.host === "string" ? host.host.trim() : "";
+function validateSshTarget(host: string): string {
+  const sshTarget = host.trim();
   if (!sshTarget) {
     throw new Error("Invalid remoteCass host: empty ssh target");
   }
@@ -642,6 +645,30 @@ async function sshCassSearch(
       `Invalid remoteCass host '${sshTarget}': ssh target contains unsafe characters`,
     );
   }
+  return sshTarget;
+}
+
+/** Resolve authority from the user's enabled host allowlist, never a display label. */
+function remoteSessionArgs(
+  reference: { host: string; sessionPath: string },
+  command: string[],
+  config: Config,
+): string[] {
+  if (!config.remoteCass.enabled || !config.remoteCass.hosts.some(host => host.host.trim() === reference.host)) {
+    throw new Error(`Remote session host '${reference.host}' is not enabled in config.remoteCass.hosts`);
+  }
+  const target = validateSshTarget(reference.host);
+  const remoteCommand = ["cass", ...command, "--", reference.sessionPath].map(shellEscapePosix).join(" ");
+  return ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", target, remoteCommand];
+}
+
+async function sshCassSearch(
+  host: Config["remoteCass"]["hosts"][number],
+  query: string,
+  options: CassSearchOptions,
+  runner: CassRunner,
+): Promise<CassHit[]> {
+  const sshTarget = validateSshTarget(host.host);
 
   const commandArgs = ["cass", ...buildCassSearchArgs(query, options)];
   const remoteCommand = commandArgs.map(shellEscapePosix).join(" ");
@@ -667,7 +694,7 @@ async function sshCassSearch(
   const hostLabel = coerceRemoteHostLabel(host);
   return hitsArray.map((h: any) => ({
     ...CassHitSchema.parse(h),
-    origin: { kind: "remote", host: hostLabel },
+    origin: { kind: "remote", host: hostLabel, sshTarget },
   }));
 }
 
@@ -1028,12 +1055,17 @@ export async function cassExport(
   config?: Config,
   runner: CassRunner = DEFAULT_CASS_RUNNER,
 ): Promise<string | null> {
-  const args = ["export", "--format", format, "--", sessionPath];
   const resolvedCassPath = expandPath(cassPath);
+  // Parse before the fallback boundary: malformed references must never be
+  // reinterpreted as local paths, even when a similarly named file exists.
+  const remote = parseRemoteSessionReference(sessionPath);
 
   try {
     const activeConfig = config ?? await loadConfig();
-    const { stdout } = await runner.execFile(resolvedCassPath, args, {
+    const args = remote
+      ? remoteSessionArgs(remote, ["export", "--format", format], activeConfig)
+      : ["export", "--format", format, "--", sessionPath];
+    const { stdout } = await runner.execFile(remote ? "ssh" : resolvedCassPath, args, {
       ...transcriptExecOptions(activeConfig.cassExportTimeoutSeconds),
       maxBuffer: 50 * 1024 * 1024,
     });
@@ -1046,6 +1078,7 @@ export async function cassExport(
 
     // If more than 50% of lines are UNKNOWN, try direct parsing
     if (unknownRatio > 0.5 && unknownCount > 3) {
+      if (remote) return null;
       log(
         `cass export returned ${unknownCount} UNKNOWN entries (${Math.round(unknownRatio * 100)}%). Trying direct parse...`,
         true,
@@ -1067,6 +1100,10 @@ export async function cassExport(
     };
     return sanitize(stdout, compiledConfig);
   } catch (err: any) {
+    if (remote) {
+      error(`Remote export failed: ${err.message}`);
+      return null;
+    }
     const fallback = await handleSessionExportFailure(sessionPath, err, config);
     if (fallback !== null) return fallback;
 
@@ -1085,6 +1122,7 @@ export async function handleSessionExportFailure(
   exportError: Error,
   config?: Config,
 ): Promise<string | null> {
+  if (parseRemoteSessionReference(sessionPath)) return null;
   log(
     `cass export failed for ${sessionPath}: ${exportError.message}. Attempting fallback parse...`,
     true,
@@ -1172,6 +1210,9 @@ export async function cassExportRecordSnapshot(
   runner: CassRunner = DEFAULT_CASS_RUNNER,
   timeoutSeconds = DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS,
 ): Promise<{ records: unknown[] | null; malformedLines: number }> {
+  // Remote text onboarding is supported, but local record watermarks and
+  // direct-file fallbacks cannot establish ownership of a remote transcript.
+  if (parseRemoteSessionReference(sessionPath)) return { records: null, malformedLines: 0 };
   try {
     const { stdout } = await runner.execFile(
       expandPath(cassPath),
@@ -1228,6 +1269,7 @@ export async function cassExpand(
   config?: Config,
   runner: CassRunner = DEFAULT_CASS_RUNNER,
 ): Promise<string | null> {
+  const remote = parseRemoteSessionReference(sessionPath);
   const args = [
     "expand",
     "-n",
@@ -1242,7 +1284,12 @@ export async function cassExpand(
 
   try {
     const activeConfig = config ?? await loadConfig();
-    const { stdout } = await runner.execFile(resolvedCassPath, args, transcriptExecOptions(activeConfig.cassExportTimeoutSeconds));
+    const remoteArgs = remote
+      ? remoteSessionArgs(remote, ["expand", "-n", String(lineNumber), "-C", String(contextLines), "--robot"], activeConfig)
+      : args;
+    const { stdout } = await runner.execFile(remote ? "ssh" : resolvedCassPath, remoteArgs, {
+      ...transcriptExecOptions(activeConfig.cassExportTimeoutSeconds), maxBuffer: 50 * 1024 * 1024,
+    });
 
     // Sanitize expanded output
     const sanitizeConfig = getSanitizeConfig(activeConfig);
@@ -1436,6 +1483,7 @@ export interface SessionMetadata {
 /** Read bounded provenance from the original file when an export omits metadata. */
 export function readSessionMetadata(sessionPath: string): SessionMetadata {
   try {
+    if (parseRemoteSessionReference(sessionPath)) return {};
     const fd = fsSync.openSync(expandPath(sessionPath), fsSync.constants.O_RDONLY | fsSync.constants.O_NONBLOCK);
     let head: string;
     let truncated: boolean;

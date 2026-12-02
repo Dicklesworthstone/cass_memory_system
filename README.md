@@ -784,13 +784,14 @@ global so the same historical session is not analyzed twice. `onboard guided`,
 `onboard read`, and `onboard mark-done` also accept `--workspace`; completion
 markers use that workspace's reflection log when it is supplied.
 
-Onboarding samples local sessions, with workspace membership checked against
-both indexed and recorded project metadata. Remote search candidates are
-withheld because `onboard read` and `onboard mark-done` use local sessions; JSON
-output reports `remoteSessionsSkipped` and `warnings`. Run onboarding on the
-source host or copy its transcript locally. Session reads retain the caller,
-destination, and all identified source projects' redactions, and stop if a source
-redaction policy cannot be read or compiled.
+Local onboarding checks workspace membership against indexed and recorded
+project metadata. Remote sessions from enabled SSH targets use host-qualified
+references throughout reading and completion tracking. With `--workspace`, remote
+candidates must have an exact indexed workspace match; their paths are never
+resolved against local files. Candidates that fail these checks are withheld,
+with `remoteSessionsSkipped` and `warnings` in JSON.
+Session reads retain caller, destination, and all identified local source
+projects' redactions, and stop if a required policy cannot be read or compiled.
 
 ### Onboarding Workflow for Agents
 
@@ -2032,12 +2033,48 @@ priced API usage and remain outside this monetary accounting.
 
 #### Remote History (SSH)
 
-Remote cass is **opt-in** and queries other machines via SSH (using your existing SSH config/keys). Remote hits are tagged with `historySnippets[].origin.kind="remote"` and `origin.host`.
+Remote cass is **opt-in** and queries other machines via SSH (using your existing SSH config/keys). Remote hits are tagged with `historySnippets[].origin.kind="remote"`, `origin.host` (the display label), and `origin.sshTarget` (the configured SSH target).
 
 | Option | Default | Description |
 |--------|---------|-------------|
 | `remoteCass.enabled` | `false` | Enable SSH-based remote cass history |
 | `remoteCass.hosts` | `[]` | List of SSH targets: `{ host: "workstation", label?: "work" }` |
+
+##### Onboarding from another machine
+
+`cm onboard sample --json` includes remote sessions when remote history is enabled.
+Each remote sample's `path` is a copyable `cass-remote://` reference containing the
+SSH target and encoded transcript pathname. Its `sourcePath` retains the original
+pathname, and `origin` identifies the source machine. Copy the returned `path`
+through the complete onboarding flow:
+
+```bash
+cm onboard sample --json
+
+# Use the path returned by sampling; this is an example for the workstation target.
+remote_session='cass-remote://workstation/%2Fhome%2Fme%2Fsessions%2Fchat.jsonl'
+cm onboard read "$remote_session" --template --json
+cm playbook add --file rules.json --session "$remote_session"
+cm onboard mark-done "$remote_session"
+```
+
+Reading exports the transcript through SSH, applies both the caller's and selected
+local project's redactions, and uses the selected project's rules and gaps for
+extraction. Select a destination explicitly with
+`cm onboard read "$remote_session" --workspace /path/to/project`. Remote paths are
+never interpreted as local source-project directories. Hosts must match an enabled
+entry's `host`; display labels are not connection targets.
+
+When sampling with `--workspace`, a remote session's indexed workspace must match
+the requested workspace exactly. Missing, different, or nested remote workspace
+metadata is withheld and reported in `remoteSessionsSkipped` and `warnings`.
+
+The target stays part of session identity in rule provenance and completion
+tracking, so identical transcript paths on two machines and the local machine
+remain separate. Sampling reports unavailable history in `historyIssues`. Failed
+remote reads return an error without falling back to a same-named local file.
+Automatic `cm reflect` and diary creation still require local transcripts; use
+the onboarding flow above to extract rules from remote history.
 
 #### Semantic Search Settings
 
