@@ -14,13 +14,14 @@ import { z } from "zod";
 import {
   type CassSearchOptions,
   cassExport,
+  cassSessionKey,
   cassTimeline,
   handleCassUnavailable,
   readSessionWorkspace,
   safeCassSearchWithDegraded,
   sessionInWorkspace,
 } from "../cass.js";
-import { loadConfig } from "../config.js";
+import { loadConfig, loadSourceRedactions } from "../config.js";
 import {
   analyzePlaybookGaps,
   detectCategories,
@@ -50,6 +51,7 @@ import {
 } from "../output.js";
 import { getActiveBullets, loadMergedPlaybookWithSources } from "../playbook.js";
 import { createProgress, type ProgressReporter } from "../progress.js";
+import { compileExtraPatterns } from "../sanitize.js";
 import { findSimilarBulletsSemantic, resolveSemanticEnabled } from "../semantic.js";
 import { isCmSubprocessTranscriptPath } from "../subprocess-tag.js";
 import { getProcessedLogPath, ProcessedLog, PROCESSED_LOG_RECOVERY_MAX_BYTES } from "../tracking.js";
@@ -103,6 +105,7 @@ export const ONBOARD_STATUS_TIMELINE_TIMEOUT_SECONDS = 15;
 
 interface SessionSample {
   path: string;
+  origin: { kind: "local" };
   agent: string;
   workspace: string;
   snippet: string;
@@ -166,7 +169,8 @@ async function loadOnboardContext(options: { workspace?: string; read?: string }
   sourceWorkspace?: string;
   readSession?: CassTimelineGroup["sessions"][number];
 }> {
-  const configuredWorkspace = options.workspace ?? normalizeWorkspacePath(process.cwd());
+  const callerWorkspace = normalizeWorkspacePath(process.cwd());
+  const configuredWorkspace = options.workspace ?? callerWorkspace;
   let config = await loadConfig({}, { cwd: configuredWorkspace });
   const availability = await handleCassUnavailable({ cassPath: config.cassPath });
   const cassReady = availability.canContinue && availability.fallbackMode === "none";
@@ -225,12 +229,31 @@ async function loadOnboardContext(options: { workspace?: string; read?: string }
     ? inventory?.groups.flatMap((group) => group.sessions)
       .find((session) => normalizeSessionPath(session.path) === readPath)
     : undefined;
-  const recordedWorkspace = (readPath ? readSessionWorkspace(readPath) : undefined)
-    ?? readSession?.workspace?.trim();
-  const sourceWorkspace = recordedWorkspace
-    ? normalizeWorkspacePath(recordedWorkspace)
+  const recordedWorkspace = readPath ? readSessionWorkspace(readPath) : undefined;
+  const indexedWorkspace = readSession?.workspace?.trim();
+  const knownWorkspace = recordedWorkspace ?? indexedWorkspace;
+  const sourceWorkspace = knownWorkspace
+    ? normalizeWorkspacePath(knownWorkspace)
     : undefined;
   const workspace = options.workspace ?? sourceWorkspace ?? configuredWorkspace;
+  // Choosing a destination must not weaken the caller's privacy policy. The
+  // index and transcript may disagree about provenance, so both can add
+  // redactions even though recorded metadata chooses the source identity.
+  // Unlike ordinary configuration fallback, an unreadable source policy is
+  // not permission to expose a full transcript without its protections.
+  const sourceRedactions = new Set<string>();
+  if (readPath && config.sanitization.enabled) {
+    for (const source of new Set([callerWorkspace, configuredWorkspace, recordedWorkspace, indexedWorkspace])) {
+      if (!source) continue;
+      try {
+        const patterns = await loadSourceRedactions(source);
+        if (compileExtraPatterns(patterns).length !== patterns.length) throw new Error("Invalid source pattern");
+        for (const pattern of patterns) sourceRedactions.add(pattern);
+      } catch (err) {
+        throw new Error(`Cannot apply the source redaction policy for ${source}. Refusing to export the session.`, { cause: err });
+      }
+    }
+  }
   const requestConfig = config;
   const sourceConfig = sourceWorkspace && sourceWorkspace !== configuredWorkspace
     ? await loadConfig({}, { cwd: sourceWorkspace })
@@ -247,6 +270,7 @@ async function loadOnboardContext(options: { workspace?: string; read?: string }
       extraPatterns: [...new Set([
         ...requestConfig.sanitization.extraPatterns,
         ...sourceConfig.sanitization.extraPatterns,
+        ...sourceRedactions,
       ])],
     },
   };
@@ -312,6 +336,8 @@ async function sampleDiverseSessions(config: Config, options: SampleOptions = {}
   totalFound: number;
   filtered: number;
   searchTruncated: boolean;
+  remoteSessionsSkipped: number;
+  warnings: string[];
 }> {
   const limit = options.limit ?? 10;
   const days = options.days ?? 90;
@@ -343,6 +369,7 @@ async function sampleDiverseSessions(config: Config, options: SampleOptions = {}
   const processed = new Set(options.includeProcessed ? [] : (await loadOnboardState())
     .processedSessions.map((session) => normalizeSessionPath(session.path)));
   const excluded = new Set<string>();
+  const remoteSessions = new Set<string>();
   let searchTruncated = false;
 
   const totalQueries = queries.length;
@@ -376,8 +403,18 @@ async function sampleDiverseSessions(config: Config, options: SampleOptions = {}
     for (const [index, hits] of pages.entries()) {
       const cursor = batch[index];
       for (const hit of hits) {
+        // Remote search is useful for retrieval, but this workflow exports
+        // and marks sessions on the local host. Never turn a remote pathname
+        // into a local read or let it shadow an unrelated local transcript.
+        if (hit.origin?.kind === "remote") {
+          remoteSessions.add(cassSessionKey(hit));
+          continue;
+        }
         const key = normalizeSessionPath(hit.source_path);
         if (!key || isCmSubprocessTranscriptPath(key, config.cliSubprocessCwd)) continue;
+        if (options.workspace && !sessionInWorkspace({
+          path: hit.source_path, agent: hit.agent, workspace: hit.workspace,
+        }, options.workspace)) continue;
         if (processed.has(key)) {
           excluded.add(key);
           continue;
@@ -385,8 +422,9 @@ async function sampleDiverseSessions(config: Config, options: SampleOptions = {}
         if (sessions.has(key)) continue;
         const session: SessionSample = {
           path: hit.source_path,
+          origin: { kind: "local" },
           agent: hit.agent,
-          workspace: hit.workspace || path.dirname(hit.source_path),
+          workspace: readSessionWorkspace(hit.source_path) ?? hit.workspace ?? "",
           snippet: hit.snippet,
           score: hit.score ?? 0,
         };
@@ -399,7 +437,7 @@ async function sampleDiverseSessions(config: Config, options: SampleOptions = {}
         sessions.set(key, session);
       }
       if (hits.length >= pageSize) {
-        const fingerprint = JSON.stringify(hits.map((hit) => [hit.source_path, hit.line_number, hit.timestamp]));
+        const fingerprint = JSON.stringify(hits.map((hit) => [cassSessionKey(hit), hit.line_number, hit.timestamp]));
         if (cursor.offset + pageSize >= maxPages * pageSize || cursor.seenPages.has(fingerprint)) {
           searchTruncated = true;
         } else {
@@ -452,8 +490,9 @@ async function sampleDiverseSessions(config: Config, options: SampleOptions = {}
         }
         sessions.set(key, {
           path: row.path,
+          origin: { kind: "local" },
           agent: row.agent,
-          workspace: row.workspace || options.workspace || path.dirname(row.path),
+          workspace: readSessionWorkspace(row.path) ?? row.workspace ?? "",
           snippet: "",
           score: 0,
         });
@@ -473,6 +512,10 @@ async function sampleDiverseSessions(config: Config, options: SampleOptions = {}
     totalFound: sessions.size + excluded.size,
     filtered: excluded.size,
     searchTruncated: searchTruncated || pending.length > 0,
+    remoteSessionsSkipped: remoteSessions.size,
+    warnings: remoteSessions.size ? [
+      `Withheld ${remoteSessions.size} remote session candidate(s): onboarding read and mark-done use local sessions. Run onboarding on the source host or copy the transcript locally.`,
+    ] : [],
   };
 }
 
@@ -1017,7 +1060,7 @@ export async function onboardCommand(
 
     const progressFormat = options.json ? "json" : "text";
     const sampleProgressRef: { current: ProgressReporter | null } = { current: null };
-    const { sessions, totalFound, filtered, searchTruncated } = await sampleDiverseSessions(config, {
+    const { sessions, totalFound, filtered, searchTruncated, remoteSessionsSkipped, warnings } = await sampleDiverseSessions(config, {
       inventory,
       limit: limitCheck.value,
       includeProcessed: options.includeProcessed,
@@ -1056,6 +1099,8 @@ export async function onboardCommand(
           filtered,
           sessionsRemaining: totalFound - filtered,
           searchTruncated,
+          remoteSessionsSkipped,
+          warnings,
           gapAnalysis: options.fillGaps ? gapAnalysis : undefined,
         },
         { startedAtMs },
@@ -1078,6 +1123,7 @@ export async function onboardCommand(
       if (filtered > 0) {
         console.log(chalk.dim(`(${filtered} already-processed sessions filtered out)`));
       }
+      for (const warning of warnings) console.log(chalk.yellow(warning));
       console.log("");
 
       if (sessions.length === 0) {
@@ -1093,7 +1139,7 @@ export async function onboardCommand(
       } else {
         for (const s of sessions) {
           console.log(
-            chalk.cyan(`${agentIconPrefix(s.agent)}[${s.agent}] ${path.basename(s.workspace)}`),
+            chalk.cyan(`${agentIconPrefix(s.agent)}[${s.agent}] ${s.workspace ? path.basename(s.workspace) : "unknown"}`),
           );
           console.log(chalk.dim(`  ${s.path}`));
           if (options.fillGaps && s.gapScore !== undefined && s.gapScore > 0) {

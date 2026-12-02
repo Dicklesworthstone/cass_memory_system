@@ -325,6 +325,123 @@ describe("project-aware onboarding", () => {
   });
 });
 
+describe("onboarding source boundaries", () => {
+  test("samples only local sessions with independently verified workspace membership", async () => {
+    await withProjectOnboarding(async ({ env, projectA, projectB, sessionPath }) => {
+      const nested = path.join(projectB, "vendor", "independent");
+      mkdirSync(path.join(nested, ".git"), { recursive: true });
+      mkdirSync(path.dirname(sessionPath), { recursive: true });
+      const recordedOnly = path.join(env.home, "recorded-only.jsonl");
+      const stale = path.join(env.home, "stale-index.jsonl");
+      const nestedSession = path.join(env.home, "nested-project.jsonl");
+      for (const [file, workspace] of [
+        [sessionPath, projectB], [recordedOnly, projectB], [stale, projectA], [nestedSession, nested],
+      ]) {
+        writeFileSync(file, JSON.stringify({ type: "session_meta", payload: { cwd: workspace } }) + "\n");
+      }
+      const hit = (source_path: string, workspace?: string) => ({
+        source_path, workspace, line_number: 1, agent: "codex", snippet: "Verified parser tests", score: 1,
+      });
+      process.env.CASS_PATH = await makeCassStub(env.home, {
+        timeline: '{"groups":[]}',
+        search: JSON.stringify([
+          hit(stale, projectB), hit(nestedSession, nested), hit(path.join(env.home, "unknown.jsonl")),
+          hit(path.join(env.home, "foreign.jsonl"), projectA), hit(sessionPath, projectB), hit(recordedOnly),
+        ]),
+        export: "User: Verify PROJECT_A_SECRET and PROJECT_B_SECRET.\nAssistant: Parser tests passed.",
+      }, "", "cass-membership");
+
+      const sampled = await onboardJson({ sample: true, workspace: projectB, limit: 10 });
+      expect(sampled.data.sessions.map((session: { path: string }) => session.path)).toEqual([sessionPath, recordedOnly]);
+      for (const session of sampled.data.sessions) {
+        expect(session.origin).toEqual({ kind: "local" });
+        expect(session.workspace).toBe(projectB);
+      }
+
+      const read = await onboardJson({ read: sampled.data.sessions[0].path, workspace: projectB, template: true });
+      expect(read.data.metadata.workspace).toBe(projectB);
+      expect(read.data.sessionContent).toContain("Parser tests passed.");
+      expect(read.data.sessionContent).not.toContain("PROJECT_A_SECRET");
+      expect(read.data.sessionContent).not.toContain("PROJECT_B_SECRET");
+      const marked = await onboardJson({ markDone: sampled.data.sessions[0].path, workspace: projectB });
+      expect(marked.success).toBe(true);
+      const state = await loadOnboardState();
+      expect(state.processedSessions.map((session) => session.path)).toEqual([sessionPath]);
+      // A processed session from another project cannot inflate this
+      // workspace's discovered or already-processed counts.
+      await markSessionProcessed(stale, 0);
+      const remaining = await onboardJson({ sample: true, workspace: projectB, limit: 10 });
+      expect(remaining.data.sessions.map((session: { path: string }) => session.path)).toEqual([recordedOnly]);
+      expect(remaining.data.filtered).toBe(1);
+      expect(remaining.data.totalFound).toBe(2);
+      expect(remaining.data.sessionsRemaining).toBe(1);
+    });
+  });
+
+  test("withholds remote candidates without conflating their paths with locally readable sessions", async () => {
+    await withProjectOnboarding(async ({ env, projectB, sessionPath }) => {
+      writeFileSync(env.configPath, JSON.stringify({
+        semanticSearchEnabled: false,
+        remoteCass: { enabled: true, hosts: [{ host: "first", label: "first-host" }, { host: "second", label: "second-host" }] },
+      }));
+      const hit = { source_path: sessionPath, line_number: 1, agent: "codex", workspace: projectB };
+      process.env.CASS_PATH = await makeCassStub(env.home, {
+        timeline: '{"groups":[]}', search: JSON.stringify([{ ...hit, snippet: "local history", score: 1 }]),
+      }, "", "cass-origins");
+      await makeCassStub(env.home, 0, JSON.stringify([{ ...hit, snippet: "remote history", score: 100 }]), "ssh");
+      const previousPath = process.env.PATH;
+      process.env.PATH = `${env.home}${path.delimiter}${previousPath ?? ""}`;
+      try {
+        const sampled = await onboardJson({ sample: true, limit: 1 });
+        expect(sampled.data.sessions).toHaveLength(1);
+        expect(sampled.data.sessions[0]).toMatchObject({ path: sessionPath, snippet: "local history", origin: { kind: "local" } });
+        expect(sampled.data.remoteSessionsSkipped).toBe(2);
+        expect(sampled.data.warnings.join(" ")).toMatch(/remote.*local/i);
+
+        await onboardJson({ markDone: sessionPath });
+        const remaining = await onboardJson({ sample: true, limit: 1 });
+        expect(remaining.data.sessions).toEqual([]);
+        expect(remaining.data.remoteSessionsSkipped).toBe(2);
+        expect(remaining.data.warnings.join(" ")).toMatch(/source host/i);
+        expect((await loadOnboardState()).processedSessions).toHaveLength(1);
+      } finally {
+        if (previousPath === undefined) delete process.env.PATH;
+        else process.env.PATH = previousPath;
+      }
+    });
+  });
+
+  test("retains both indexed and recorded source redactions when their project identities differ", async () => {
+    await withProjectOnboarding(async ({ projectA, sessionPath }) => {
+      mkdirSync(path.dirname(sessionPath), { recursive: true });
+      writeFileSync(sessionPath, JSON.stringify({ type: "session_meta", payload: { cwd: projectA } }) + "\n");
+      const result = await onboardJson({ read: sessionPath, template: true });
+      expect(result.data.metadata.workspace).toBe(projectA);
+      expect(result.data.sessionContent).not.toContain("PROJECT_A_SECRET");
+      expect(result.data.sessionContent).not.toContain("PROJECT_B_SECRET");
+      expect(result.data.sessionContent).toContain("Authentication checks completed.");
+    });
+  });
+
+  test("retains caller redactions when an explicit destination is the source project", async () => {
+    await withProjectOnboarding(async ({ projectB, sessionPath }) => {
+      const result = await onboardJson({ read: sessionPath, workspace: projectB, template: true });
+      expect(result.data.context.workspace).toBe(projectB);
+      expect(result.data.sessionContent).not.toContain("PROJECT_A_SECRET");
+      expect(result.data.sessionContent).not.toContain("PROJECT_B_SECRET");
+    });
+  });
+
+  test("refuses full transcript export when a source redaction policy cannot be parsed or compiled", async () => {
+    await withProjectOnboarding(async ({ projectB, sessionPath }) => {
+      for (const invalid of ["{ invalid JSON", JSON.stringify({ sanitization: { extraPatterns: ["["] } })]) {
+        writeFileSync(path.join(projectB, ".cass", "config.json"), invalid);
+        await expect(onboardJson({ read: sessionPath, template: true })).rejects.toThrow(/source redaction policy/i);
+      }
+    });
+  });
+});
+
 describe("onboardCommand input validation", () => {
   test("rejects invalid limit (negative)", async () => {
     await withTempCassHome(async () => {

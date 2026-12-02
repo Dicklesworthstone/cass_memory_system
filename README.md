@@ -784,6 +784,14 @@ global so the same historical session is not analyzed twice. `onboard guided`,
 `onboard read`, and `onboard mark-done` also accept `--workspace`; completion
 markers use that workspace's reflection log when it is supplied.
 
+Onboarding samples local sessions, with workspace membership checked against
+both indexed and recorded project metadata. Remote search candidates are
+withheld because `onboard read` and `onboard mark-done` use local sessions; JSON
+output reports `remoteSessionsSkipped` and `warnings`. Run onboarding on the
+source host or copy its transcript locally. Session reads retain the caller,
+destination, and all identified source projects' redactions, and stop if a source
+redaction policy cannot be read or compiled.
+
 ### Onboarding Workflow for Agents
 
 Recommended protocol for AI agents doing onboarding:
