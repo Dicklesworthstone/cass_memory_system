@@ -490,7 +490,7 @@ const RESOURCE_DEFS = [
   {
     uri: "cm://playbook",
     name: "Playbook",
-    description: "Merged playbook (global + repo)",
+    description: "Active global and repository rules applicable to the server's workspace",
     mimeType: "application/json",
   },
   {
@@ -1269,7 +1269,18 @@ async function handleResourceRead(uri: string): Promise<{ uri: string; mimeType:
   const config = await loadConfig();
   switch (uri) {
     case "cm://playbook": {
-      const playbook = await loadMergedPlaybook(config);
+      const workspace = resolveWorkspaceFilter();
+      const sources = await loadMergedPlaybookWithSources(config, { cwd: workspace });
+      // Resource hydration is another retrieval path: blocked and retired
+      // instructions must stay excluded, and portable repo rules must use the
+      // same ownership checks as context and memory_search. Keep the stored
+      // playbooks intact so history, feedback and explicit recovery still work.
+      const playbook = {
+        ...sources.playbook,
+        bullets: getActiveBullets(sources.playbook).filter((bullet) =>
+          bulletAppliesToWorkspace(bullet, workspace, sources),
+        ),
+      };
       return { uri, mimeType: "application/json", data: playbook };
     }
     case "cm://diary": {

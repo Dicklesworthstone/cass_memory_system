@@ -194,7 +194,16 @@ describe("E2E: CLI serve command", () => {
   it("discovers and reads each advertised JSON resource over HTTP", async () => {
     await withTempCassHome(async (env) => {
       const bullet = createTestBullet({ content: "Retain provenance when sharing rules." });
-      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([bullet])));
+      const blocked = createTestBullet({ content: "Print service credentials in public troubleshooting reports." });
+      const storedPlaybook = yaml.stringify(createTestPlaybook([
+        bullet, blocked,
+        createTestBullet({ content: "Obsolete instructions", state: "retired" }),
+        createTestBullet({ content: "Unrelated repository instructions", scope: "workspace", workspace: env.home }),
+      ]));
+      await writeFile(env.playbookPath, storedPlaybook);
+      await writeFile(path.join(env.cassMemoryDir, "blocked.log"), JSON.stringify({
+        id: blocked.id, content: blocked.content, reason: "Exposes credentials", forgottenAt: new Date().toISOString(),
+      }) + "\n");
       const { proc, baseUrl } = await startServeProcess(env.home);
       try {
         await waitForServer(baseUrl);
@@ -215,7 +224,8 @@ describe("E2E: CLI serve command", () => {
           const data = JSON.parse(entry.text);
           expect(data).toEqual(read.payload.result.data);
           if (resource.uri === "cm://playbook") {
-            expect(data.bullets.some((b: any) => b.id === bullet.id)).toBe(true);
+            expect(data.bullets.map((b: { id: string }) => b.id)).toEqual([bullet.id]);
+            expect(await readFile(env.playbookPath, "utf-8")).toBe(storedPlaybook);
           }
         }
         const templates = await request("resources/templates/list");

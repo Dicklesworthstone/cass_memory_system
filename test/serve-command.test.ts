@@ -1894,6 +1894,98 @@ describe("successful tool calls", () => {
 });
 
 describe("resource read operations", () => {
+  it("hydrates only active applicable rules, preserving repository ownership and stored history", async () => {
+    await withTempCassHome(async (env) => {
+      await withTempGitRepo(async (repo) => {
+        const otherWorkspace = path.join(env.home, "unrelated-project");
+        const repoDir = path.join(repo, ".cass");
+        const repoPlaybookPath = path.join(repoDir, "playbook.yaml");
+        const cwd = process.cwd();
+        await mkdir(repoDir);
+        await writeFile(env.configPath, JSON.stringify(createTestConfig({ playbookPath: env.playbookPath })));
+        const globalPlaybook = createTestPlaybook([
+          createTestBullet({ id: "global", content: "Keep a recovery copy before a migration" }),
+          createTestBullet({ id: "retired", content: "Outdated retired instruction", state: "retired" }),
+          createTestBullet({ id: "old-maturity", content: "Outdated maturity instruction", maturity: "deprecated" }),
+          createTestBullet({ id: "old-flag", content: "Outdated deprecated instruction", deprecated: true }),
+          createTestBullet({ id: "blocked-global", content: "Disable every safety check during deployment" }),
+          createTestBullet({ id: "here", content: "Use this project's migration runner", scope: "workspace", workspace: repo }),
+          createTestBullet({ id: "foreign", content: "Unrelated project's confidential convention", scope: "workspace", workspace: otherWorkspace }),
+          createTestBullet({ id: "unowned", content: "Unattributed workspace instruction", scope: "workspace" }),
+          createTestBullet({ id: "override", content: "Use the default verification script" }),
+          createTestBullet({ id: "shadowed", content: "Global instruction retired by the repository" }),
+          createTestBullet({ id: "language", content: "Use TypeScript exhaustiveness checks", scope: "language", scopeKey: "typescript" }),
+          createTestBullet({ id: "framework", content: "Clean up React effects", scope: "framework", scopeKey: "react" }),
+          createTestBullet({ id: "task", content: "Check dependencies during a review", scope: "task", scopeKey: "review" }),
+        ]);
+        const repoPlaybook = createTestPlaybook([
+          createTestBullet({ id: "override", content: "Use the repository verification script", scope: "workspace" }),
+          createTestBullet({ id: "shadowed", content: "Repository explicitly retired this instruction", state: "retired", scope: "workspace" }),
+          createTestBullet({ id: "portable", content: "Run the local integration suite", scope: "workspace" }),
+          createTestBullet({ id: "repo-foreign", content: "Convention from a different workspace", scope: "workspace", workspace: otherWorkspace }),
+          createTestBullet({ id: "blocked-repo", content: "Publish database passwords in public build logs", scope: "workspace" }),
+        ]);
+        const globalBytes = yaml.stringify(globalPlaybook);
+        const repoBytes = yaml.stringify(repoPlaybook);
+        await writeFile(env.playbookPath, globalBytes);
+        await writeFile(repoPlaybookPath, repoBytes);
+        for (const [dir, bullet] of [[env.cassMemoryDir, globalPlaybook.bullets[4]], [repoDir, repoPlaybook.bullets[4]]] as const) {
+          await writeFile(path.join(dir, "blocked.log"), JSON.stringify({
+            id: bullet.id, content: bullet.content, reason: "Unsafe advice", forgottenAt: new Date().toISOString(),
+          }) + "\n");
+        }
+
+        try {
+          process.chdir(repo);
+          const response = await routeRequest({
+            jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri: "cm://playbook" },
+          });
+          expect("result" in response).toBe(true);
+          if (!("result" in response)) throw new Error(JSON.stringify(response));
+          const resource = response.result;
+          expect(resource.uri).toBe("cm://playbook");
+          expect(resource.mimeType).toBe("application/json");
+          expect(JSON.parse(resource.contents[0].text)).toEqual(resource.data);
+          expect(resource.data.bullets.map((bullet: { id: string }) => bullet.id).sort()).toEqual([
+            "framework", "global", "here", "language", "override", "portable", "task",
+          ]);
+          expect(resource.data.bullets.find((bullet: { id: string }) => bullet.id === "override").content)
+            .toBe("Use the repository verification script");
+          expect(resource.data.bullets.find((bullet: { id: string }) => bullet.id === "language").scopeKey)
+            .toBe("typescript");
+          expect(resource.data.metadata).toEqual(globalPlaybook.metadata);
+          expect(await readFile(env.playbookPath, "utf-8")).toBe(globalBytes);
+          expect(await readFile(repoPlaybookPath, "utf-8")).toBe(repoBytes);
+          expect(process.cwd()).toBe(repo);
+        } finally {
+          process.chdir(cwd);
+        }
+      });
+    }, "serve-resource-applicability");
+  });
+
+  it("refreshes forgotten rules between resource reads and returns an empty active playbook", async () => {
+    await withTempCassHome(async (env) => {
+      const bullet = createTestBullet({ id: "recently-forgotten", content: "Retry every payment without an idempotency key" });
+      const contents = yaml.stringify(createTestPlaybook([bullet]));
+      await writeFile(env.configPath, JSON.stringify(createTestConfig({ playbookPath: env.playbookPath })));
+      await writeFile(env.playbookPath, contents);
+      const readResource = async () => {
+        const response = await routeRequest({
+          jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri: "cm://playbook" },
+        });
+        if (!("result" in response)) throw new Error(JSON.stringify(response));
+        return response.result.data;
+      };
+      expect((await readResource()).bullets.map((entry: { id: string }) => entry.id)).toEqual([bullet.id]);
+      await writeFile(path.join(env.cassMemoryDir, "blocked.log"), JSON.stringify({
+        id: bullet.id, content: bullet.content, reason: "Causes duplicate charges", forgottenAt: new Date().toISOString(),
+      }) + "\n");
+      expect((await readResource()).bullets).toEqual([]);
+      expect(await readFile(env.playbookPath, "utf-8")).toBe(contents);
+    }, "serve-resource-refresh");
+  });
+
   it("reads cm://playbook resource", async () => {
     await withTempCassHome(async (env) => {
       // Create a playbook with bullets
