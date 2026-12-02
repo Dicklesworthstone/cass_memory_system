@@ -2281,7 +2281,7 @@ server does not enable cross-origin browser access with CORS headers.
 | `cm_feedback` | Record helpful/harmful feedback | `bulletId: string, helpful?: boolean, harmful?: boolean, reason?: string, session?: string, workspace?: string` |
 | `cm_outcome` | Record a session outcome and apply implicit feedback | `sessionId: string, outcome: "success" \| "failure" \| "mixed" \| "partial", rulesUsed?: string[], workspace?: string, apply?: boolean (default true)` |
 | `cm_outcome_apply` | Replay stored outcomes without counting feedback twice | `workspace?: string, sessionId?: string, outcomeId?: string, limit?: number (1–1000, default 50), playbook?: string` |
-| `memory_search` | Search playbook bullets and/or cass history | `query: string, scope?: "playbook" \| "cass" \| "both", limit?: number, days?: number, workspace?: string, language?: string, framework?: string, taskType?: string` |
+| `memory_search` | Search rules with configured semantic/keyword ranking and/or cass history | `query: string, scope?: "playbook" \| "cass" \| "both", limit?: number, days?: number, workspace?: string, language?: string, framework?: string, taskType?: string` |
 | `memory_reflect` | Trigger reflection on recent sessions | `days?: number, maxSessions?: number, dryRun?: boolean, workspace?: string, agent?: string, session?: string` |
 | `cm_why` | Explain a rule using its recorded sources, feedback and matching cass history | `bulletId: string, workspace?: string, history?: boolean, verbose?: boolean` |
 | `cm_conflicts` | List directly opposing instructions with clause evidence for scope review | `category?: string, workspace?: string` |
@@ -2294,6 +2294,16 @@ it does not fall back to another project's rule. An unreadable repository
 playbook is an error, since silently updating a global rule could credit the
 wrong instruction. Named scope filters on `cm_context` and `memory_search`
 have the same exact-match behavior as the CLI flags.
+
+`memory_search` uses the same semantic configuration and relevance blend as
+context retrieval, so paraphrased rules can match even without shared words.
+Exact rule IDs, exact fields, and literal phrases keep their lookup priority.
+The result's `semanticMode` reports whether semantic scoring ran;
+`semanticError` explains a fallback after an embedding failure, while
+`semanticNotice` explains why automatic mode stayed with keywords. Rules
+without usable embeddings retain their lexical scores, and the result limit
+is applied after combining those matches. Explicit semantic opt-outs remain
+keyword-only.
 
 Use `cm why <id> --workspace <project>` to inspect the same rule from another
 directory. Diary evidence comes from the rule's recorded sources. The optional

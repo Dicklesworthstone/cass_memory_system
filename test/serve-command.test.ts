@@ -21,7 +21,7 @@ import {
   serveCommand,
   setAdmissionController,
 } from "../src/commands/serve.js";
-import { makeCassStub, withTempCassHome } from "./helpers/temp.js";
+import { makeCassStub, withTempCassHome, type TestEnv } from "./helpers/temp.js";
 import { withTempGitRepo } from "./helpers/git.js";
 import { createTestBullet, createTestConfig, createTestDiary, createTestPlaybook } from "./helpers/factories.js";
 
@@ -1404,8 +1404,194 @@ describe("successful tool calls", () => {
     });
   });
 
+  describe("memory_search semantic retrieval", () => {
+    async function withEmbeddings(
+      respond: (input: string | string[]) => Response,
+      run: (fixture: {
+        env: TestEnv;
+        configure: (overrides?: Record<string, unknown>) => Promise<void>;
+        search: (query: string, options?: Record<string, unknown>) => Promise<any>;
+      }) => Promise<void>,
+    ) {
+      await withTempCassHome(async (env) => {
+        const server = Bun.serve({
+          port: 0, hostname: "127.0.0.1",
+          fetch: async (request) => {
+            const pathname = new URL(request.url).pathname;
+            if (pathname === "/api/tags") return Response.json({ models: [{ name: "search-test:latest" }] });
+            if (pathname !== "/api/embed") return new Response("not found", { status: 404 });
+            const { input } = await request.json() as { input: string | string[] };
+            return respond(input);
+          },
+        });
+        const configure = (overrides: Record<string, unknown> = {}) => writeFile(env.configPath, JSON.stringify({
+          semanticSearchEnabled: true, embeddingBackend: "ollama", embeddingModel: "search-test",
+          ollamaBaseUrl: `http://127.0.0.1:${server.port}`, ...overrides,
+        }));
+        const search = async (query: string, options: Record<string, unknown> = {}) => {
+          const response = await routeRequest({
+            jsonrpc: "2.0", id: 1, method: "tools/call",
+            params: { name: "memory_search", arguments: { query, scope: "playbook", workspace: env.home, ...options } },
+          });
+          if (!("result" in response)) throw new Error(JSON.stringify(response));
+          const payload = unwrapToolResult(response.result);
+          expect(response.result.structuredContent).toEqual(payload);
+          return payload;
+        };
+        try {
+          await configure();
+          await run({ env, configure, search });
+        } finally {
+          server.stop(true);
+        }
+      }, "serve-semantic-search");
+    }
+
+    it("retrieves paraphrases without lexical overlap from the eligible corpus", async () => {
+      const query = "prevent memory leaks";
+      const target = "Dispose unused objects and release allocated resources promptly";
+      const foreign = "Drop stale references in another project";
+      const excludedLanguage = "Drop stale references in Python";
+      const embedded: string[] = [];
+      await withEmbeddings((input) => {
+        const texts = Array.isArray(input) ? input : [input];
+        embedded.push(...texts);
+        return Response.json({ embeddings: texts.map(text => text === query || text === target ? [1, 0] : [0, 1]) });
+      }, async ({ env, search }) => {
+        await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+          createTestBullet({ id: "b-distant", content: "Use positional parameters for SQL statements" }),
+          createTestBullet({ id: "b-target", content: target }),
+          createTestBullet({ id: "b-foreign", content: foreign, scope: "workspace", workspace: path.join(env.home, "other") }),
+          createTestBullet({ id: "b-python", content: excludedLanguage, scope: "language", scopeKey: "python" }),
+        ])));
+        const result = await search(query, { limit: 1, language: "typescript" });
+        expect(result.playbook.map((bullet: any) => bullet.id)).toEqual(["b-target"]);
+        expect(result.playbook[0]).toMatchObject({ content: target, type: "rule", kind: "workflow_rule" });
+        expect(result.semanticMode).toBe("semantic");
+        expect(result.semanticError).toBeUndefined();
+        expect(embedded).toContain(query);
+        expect(embedded).toContain(target);
+        expect(embedded).not.toContain(foreign);
+        expect(embedded).not.toContain(excludedLanguage);
+      });
+    });
+
+    it("honors explicit semantic opt-outs without contacting the embedding provider", async () => {
+      let requests = 0;
+      await withEmbeddings(() => {
+        requests++;
+        return new Response("should not be called", { status: 500 });
+      }, async ({ env, configure, search }) => {
+        await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+          createTestBullet({ id: "b-lexical", content: "Inspect memory ownership before allocating buffers" }),
+        ])));
+        for (const options of [
+          { semanticSearchEnabled: false },
+          { embeddingModel: "none" },
+          { semanticWeight: 0 },
+        ]) {
+          await configure(options);
+          const result = await search("memory");
+          expect(result.playbook.map((bullet: any) => bullet.id)).toEqual(["b-lexical"]);
+          expect(result.semanticMode).toBe("keyword");
+          expect(result.semanticError).toBeUndefined();
+        }
+        expect(requests).toBe(0);
+      });
+    });
+
+    it("uses offline readiness in automatic mode and explains keyword fallback", async () => {
+      const query = "prevent memory leaks";
+      let requests = 0;
+      await withEmbeddings((input) => {
+        requests++;
+        return Response.json({ embeddings: (Array.isArray(input) ? input : [input]).map(() => [1, 0]) });
+      }, async ({ env, configure, search }) => {
+        await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+          createTestBullet({ id: "b-synonym", content: "Dispose unused objects and release allocated resources promptly" }),
+        ])));
+        await configure({ semanticSearchEnabled: undefined, embeddingModel: "search-missing" });
+        const unavailable = await search(query);
+        expect(unavailable.playbook).toEqual([]);
+        expect(unavailable.semanticMode).toBe("keyword");
+        expect(unavailable.semanticNotice).toEqual(expect.any(String));
+        expect(unavailable.semanticError).toBeUndefined();
+        expect(requests).toBe(0);
+
+        await configure({ semanticSearchEnabled: undefined });
+        const available = await search(query);
+        expect(available.playbook.map((bullet: any) => bullet.id)).toEqual(["b-synonym"]);
+        expect(available.semanticMode).toBe("semantic");
+        expect(available.semanticNotice).toBeUndefined();
+        expect(requests).toBeGreaterThan(0);
+      });
+    });
+
+    it("reports keyword fallback when query or corpus embeddings fail and recovers later", async () => {
+      const query = "memory reclamation";
+      const synonym = "Dispose unused objects and release allocated resources promptly";
+      let failure: "query" | "corpus" | undefined = "query";
+      let corpusRequests = 0;
+      await withEmbeddings((input) => {
+        const texts = Array.isArray(input) ? input : [input];
+        const isQuery = texts.every(text => text === query);
+        if (!isQuery) corpusRequests++;
+        if ((failure === "query" && isQuery) || (failure === "corpus" && !isQuery)) {
+          return new Response("embedding service unavailable", { status: 503 });
+        }
+        return Response.json({ embeddings: texts.map(text => text === query || text === synonym ? [1, 0] : [0, 1]) });
+      }, async ({ env, search }) => {
+        await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+          createTestBullet({ id: "b-lexical", content: "Inspect memory reclamation with a profiler" }),
+          createTestBullet({ id: "b-synonym", content: synonym }),
+        ])));
+        for (const mode of ["query", "corpus"] as const) {
+          failure = mode;
+          const result = await search(query);
+          expect(result.playbook.map((bullet: any) => bullet.id)).toEqual(["b-lexical"]);
+          expect(result.semanticMode).toBe("keyword");
+          expect(result.semanticError).toEqual(expect.any(String));
+        }
+        expect(corpusRequests).toBeGreaterThan(0);
+        failure = undefined;
+        const recovered = await search(query);
+        expect(recovered.playbook.map((bullet: any) => bullet.id)).toEqual(["b-lexical", "b-synonym"]);
+        expect(recovered.semanticMode).toBe("semantic");
+        expect(recovered.semanticError).toBeUndefined();
+      });
+    });
+
+    it("combines partial semantic results with lexical matches before limiting and preserves direct lookups", async () => {
+      const query = "reclaim application memory";
+      const synonym = "Dispose unused resources after each request";
+      const lexical = "Inspect memory ownership for buffers";
+      const exact = query.toUpperCase();
+      await withEmbeddings((input) => {
+        if (!Array.isArray(input)) {
+          if (input === query || input === "b-keyword") return Response.json({ embeddings: [[1, 0]] });
+          return new Response("embedding unavailable for this input", { status: 422 });
+        }
+        return Response.json({ embeddings: input.map(text => text === synonym ? [1, 0] : text === exact || text === lexical ? [] : [0, 1]) });
+      }, async ({ env, search }) => {
+        await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+          createTestBullet({ id: "b-distant", content: "Persist audit receipts for each release" }),
+          createTestBullet({ id: "b-keyword", content: lexical }),
+          createTestBullet({ id: "b-synonym", content: synonym }),
+          createTestBullet({ id: "b-exact", content: exact }),
+        ])));
+        const result = await search(query);
+        expect(result.playbook.map((bullet: any) => bullet.id)).toEqual(["b-exact", "b-synonym", "b-keyword"]);
+        expect(result.semanticMode).toBe("semantic");
+        expect(result.semanticError).toBeUndefined();
+        expect((await search(query, { limit: 2 })).playbook.map((bullet: any) => bullet.id)).toEqual(["b-exact", "b-synonym"]);
+        expect((await search("b-keyword", { limit: 1 })).playbook[0].id).toBe("b-keyword");
+      });
+    });
+  });
+
   it("memory_search ranks multiword and tag matches, retains literal lookups, and identifies pitfalls", async () => {
     await withTempCassHome(async (env) => {
+      await writeFile(env.configPath, JSON.stringify({ semanticSearchEnabled: false }));
       const bullets = [
         createTestBullet({ id: "weak", category: "database", content: "Migration checklist and release preparation" }),
         createTestBullet({ id: "strong", category: "database", content: "Review migration ordering", tags: ["rollback"], isNegative: true }),

@@ -24,7 +24,6 @@ import {
   log,
   error as logError,
   reportError,
-  scoreLexicalRelevance,
   validateNonEmptyString,
   validateOneOf,
   validatePositiveInt,
@@ -37,6 +36,8 @@ import {
   parseContextFilters,
   parseNamedScopeFilters,
   resolveWorkspaceFilter,
+  scoreBulletsEnhanced,
+  type ScoreBulletsMeta,
 } from "./context.js";
 import { recordFeedback } from "./mark.js";
 import { buildWhyResult, lookupWhyBullet } from "./why.js";
@@ -404,7 +405,7 @@ const TOOL_DEFS = [
   },
   {
     name: "memory_search",
-    description: "Search playbook bullets and/or cass history. Partial or unavailable history is reported in degraded.cass and degraded.remoteCass.",
+    description: "Search playbook rules with configured semantic/keyword ranking and/or cass history. semanticMode reports the playbook mode; partial or unavailable history is reported in degraded.cass and degraded.remoteCass.",
     inputSchema: {
       type: "object",
       properties: {
@@ -747,19 +748,23 @@ function computePlaybookStats(playbook: any, config: any) {
 export { computePlaybookStats };
 
 /** Search only the eligible corpus so another project's vocabulary cannot affect ranking. */
-function searchPlaybookRules(bullets: PlaybookBullet[], query: string, limit: number) {
+async function searchPlaybookRules(bullets: PlaybookBullet[], query: string, limit: number, config: Config) {
   const q = query.toLowerCase();
   const documents = bullets.map((b) => ({
-    id: b.id,
-    content: b.content,
+    ...b,
     tags: [...b.tags, b.category, b.scope, ...(b.scopeKey ? [b.scopeKey] : [])],
   }));
-  const scores = scoreLexicalRelevance(documents, extractKeywords(query, Infinity));
-  return bullets.map((bullet, index) => {
+  const meta: ScoreBulletsMeta = { semanticMode: "keyword" };
+  // Share context's bounded embedding hydration, partial-vector fallback and
+  // configured lexical/semantic blend. Score before limiting so paraphrases
+  // with no shared words can enter the result set.
+  const scored = await scoreBulletsEnhanced(documents, query, extractKeywords(query, Infinity), config, { json: true, meta });
+  const scores = new Map(scored.map(bullet => [bullet.id, bullet.relevanceScore]));
+  const playbook = bullets.map((bullet, index) => {
     const { content, tags } = documents[index];
     const fields = [content, ...tags].map((field) => field.toLowerCase());
     // Direct lookups win. Keep their original order for equal names;
-    // otherwise prefer literal phrases, then rank by lexical relevance.
+    // otherwise prefer literal phrases, then rank by task relevance.
     const exactId = bullet.id.toLowerCase() === q;
     const exactField = fields.includes(q);
     const phrase = fields.some((field) => field.includes(q)) ||
@@ -780,6 +785,7 @@ function searchPlaybookRules(bullets: PlaybookBullet[], query: string, limit: nu
       type: isAntiPattern(bullet) ? "anti-pattern" : "rule",
       kind: bullet.kind,
     }));
+  return { playbook, ...meta };
 }
 
 async function handleToolCall(name: string, args: any): Promise<any> {
@@ -1060,7 +1066,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       const namedScopes = parseNamedScopeFilters(args);
       const config = await loadConfig({}, { cwd: effectiveWorkspace });
 
-      const result: { playbook?: any[]; cass?: any[]; degraded?: ContextResult["degraded"] } = {};
+      const result: { playbook?: any[]; cass?: any[]; degraded?: ContextResult["degraded"] } & Partial<ScoreBulletsMeta> = {};
 
       if (scope === "playbook" || scope === "both") {
         const t0 = performance.now();
@@ -1068,7 +1074,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
         const bullets = getActiveBullets(sources.playbook).filter((b) =>
           bulletAppliesToWorkspace(b, effectiveWorkspace, sources) && bulletAppliesToNamedScopes(b, namedScopes),
         );
-        result.playbook = searchPlaybookRules(bullets, queryCheck.value, limit);
+        Object.assign(result, await searchPlaybookRules(bullets, queryCheck.value, limit, config));
         maybeProfile("memory_search playbook scan", t0);
       }
 
