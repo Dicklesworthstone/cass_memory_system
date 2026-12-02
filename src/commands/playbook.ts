@@ -56,7 +56,7 @@ import {
   type ValidationResult,
   validateRule,
 } from "../rule-validation.js";
-import { getDecayedCounts, getEffectiveScore } from "../scoring.js";
+import { getConfidenceDecayPolicy, getDecayedCounts, getEffectiveScore, updateFeedbackMaturity } from "../scoring.js";
 import { resolveSemanticEnabled } from "../semantic.js";
 import { isCmSubprocessTranscriptPath } from "../subprocess-tag.js";
 import {
@@ -108,6 +108,7 @@ function formatBulletDetails(
   bullet: PlaybookBullet,
   effectiveScore: number,
   decayedCounts: { decayedHelpful: number; decayedHarmful: number },
+  decay: ReturnType<typeof getConfidenceDecayPolicy>,
 ): string {
   const style = getOutputStyle();
   const cli = getCliName();
@@ -173,6 +174,7 @@ function formatBulletDetails(
     formatKv(
       [
         { key: "Effective", value: `${effectiveScore.toFixed(2)} (decay)` },
+        { key: "Half-life", value: `${decay.halfLifeDays} days (${decay.mode})` },
         { key: "Raw", value: String(rawScore) },
         {
           key: "Helpful",
@@ -500,7 +502,7 @@ async function handleBatchAdd(
 }
 
 export async function playbookCommand(
-  action: "list" | "add" | "remove" | "get" | "export" | "import" | "scrub" | "conflicts" | "repair" | "archive",
+  action: "list" | "add" | "remove" | "get" | "decay" | "export" | "import" | "scrub" | "conflicts" | "repair" | "archive",
   args: string[],
   flags: {
     category?: string;
@@ -519,6 +521,7 @@ export async function playbookCommand(
     check?: boolean;
     strict?: boolean;
     repo?: boolean;
+    global?: boolean;
     fromSessions?: string[];
     cmSubprocessCalls?: boolean;
     deprecateOrphans?: boolean;
@@ -547,6 +550,93 @@ export async function playbookCommand(
 
   if (action === "conflicts") {
     await handleConflicts(config, flags, command, startedAtMs);
+    return;
+  }
+
+  if (action === "decay") {
+    const id = args[0]?.trim();
+    const value = args[1]?.trim();
+    if (!id || !value) {
+      reportError("Rule ID and a positive half-life in days or 'inherit' are required", {
+        code: ErrorCode.MISSING_REQUIRED,
+        details: { usage: "cm playbook decay <id> <days|inherit> [--repo|--global]" },
+        json: flags.json, command, startedAtMs,
+      });
+      return;
+    }
+    const days = value === "inherit" ? undefined : Number(value);
+    if (days !== undefined && (!Number.isFinite(days) || days <= 0)) {
+      reportError("Half-life must be a finite positive number of days or 'inherit'", {
+        code: ErrorCode.INVALID_INPUT,
+        details: { halfLife: value },
+        json: flags.json, command, startedAtMs,
+      });
+      return;
+    }
+    if (flags.repo && flags.global) {
+      reportError("Choose either --repo or --global for the rule's playbook", {
+        code: ErrorCode.INVALID_INPUT, json: flags.json, command, startedAtMs,
+      });
+      return;
+    }
+
+    const repoPath = flags.global ? null : await resolveRepoPlaybookPath();
+    if (flags.repo && !repoPath) {
+      reportError("Not in a git repository. Cannot select a repo playbook.", {
+        code: ErrorCode.CONFIG_INVALID, json: flags.json, command, startedAtMs,
+      });
+      return;
+    }
+    let targetPath = flags.repo && repoPath ? repoPath : config.playbookPath;
+    if (!flags.repo && repoPath && await fileExists(repoPath)) {
+      const repo = await loadPlaybook(repoPath);
+      if (repo.bullets.some(bullet => bullet.id === id)) targetPath = repoPath;
+    }
+    const target = targetPath === repoPath ? "repo" : "global";
+
+    // Freeze the selected owner before taking its lock. If its rule disappears
+    // meanwhile, report that fact instead of changing a shadowed global rule.
+    await withLock(targetPath, async () => {
+      const playbook = await loadPlaybook(targetPath);
+      const matches = playbook.bullets.filter(bullet => bullet.id === id);
+      if (matches.length > 1) {
+        reportAmbiguousBullet(id, targetPath, { json: flags.json, command, startedAtMs });
+        return;
+      }
+      const bullet = matches[0];
+      if (!bullet) {
+        reportError(`Bullet '${id}' not found in the selected ${target} playbook`, {
+          code: ErrorCode.BULLET_NOT_FOUND,
+          details: { bulletId: id, target, path: targetPath },
+          json: flags.json, command, startedAtMs,
+        });
+        return;
+      }
+
+      const previousDecay = getConfidenceDecayPolicy(bullet, config);
+      const changed = bullet.confidenceDecayHalfLifeDays !== days;
+      if (changed) {
+        if (days === undefined) delete bullet.confidenceDecayHalfLifeDays;
+        else bullet.confidenceDecayHalfLifeDays = days;
+        bullet.updatedAt = now();
+        // Recalculate current trust without reviving a retired rule or altering
+        // any of the feedback events that support its history.
+        if (!bullet.deprecated && bullet.maturity !== "deprecated" && bullet.state !== "retired") {
+          updateFeedbackMaturity(bullet, config);
+        }
+        await savePlaybook(playbook, targetPath);
+      }
+      const decay = getConfidenceDecayPolicy(bullet, config);
+      if (flags.json) {
+        printJsonResult(command, {
+          bulletId: id, target, targetPath, changed, previousDecay, decay,
+          maturity: bullet.maturity,
+          effectiveScore: getEffectiveScore(bullet, config),
+        }, { startedAtMs });
+      } else {
+        console.log(`${icon("success")} ${id}: confidence half-life ${decay.halfLifeDays} days (${decay.mode})`);
+      }
+    });
     return;
   }
 
@@ -1008,6 +1098,7 @@ export async function playbookCommand(
 
     const effectiveScore = getEffectiveScore(bullet, config);
     const decayedCounts = getDecayedCounts(bullet, config);
+    const decay = getConfidenceDecayPolicy(bullet, config);
 
     if (flags.json) {
       const ageMs = Date.now() - new Date(bullet.createdAt).getTime();
@@ -1022,12 +1113,13 @@ export async function playbookCommand(
             decayedHelpful: decayedCounts.decayedHelpful,
             decayedHarmful: decayedCounts.decayedHarmful,
             ageDays,
+            decay,
           },
         },
         { startedAtMs },
       );
     } else {
-      console.log(formatBulletDetails(bullet, effectiveScore, decayedCounts));
+      console.log(formatBulletDetails(bullet, effectiveScore, decayedCounts, decay));
     }
     return;
   }

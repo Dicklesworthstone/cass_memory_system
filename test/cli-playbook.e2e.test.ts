@@ -9,10 +9,15 @@ import { execFileSync } from "node:child_process";
 import { mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import yaml from "yaml";
+import { recordFeedback } from "../src/commands/mark.js";
 import { playbookCommand } from "../src/commands/playbook.js";
 import { onboardCommand } from "../src/commands/onboard.js";
+import { undoCommand } from "../src/commands/undo.js";
+import { loadConfig } from "../src/config.js";
 import { withLock } from "../src/lock.js";
 import { getOnboardProgress, getStatePath, markSessionProcessed } from "../src/onboard-state.js";
+import { loadPlaybook } from "../src/playbook.js";
+import { getFeedbackMultiplier } from "../src/scoring.js";
 import { PLAYBOOK_INPUT_LIMITS } from "../src/input-limits.js";
 import { withTempGitRepo } from "./helpers/git.js";
 import { createE2ELogger } from "./helpers/e2e-logger.js";
@@ -1892,6 +1897,307 @@ describe("E2E: linked worktree playbook writes", () => {
           process.chdir(prevCwd);
         }
       });
+    });
+  });
+});
+
+describe("E2E: cm playbook decay", () => {
+  async function runJson(
+    action: Parameters<typeof playbookCommand>[0],
+    args: string[],
+    flags: Parameters<typeof playbookCommand>[2] = {},
+  ) {
+    const capture = captureConsole();
+    try {
+      await playbookCommand(action, args, { ...flags, json: true });
+      return JSON.parse(capture.logs.join("\n"));
+    } finally {
+      capture.restore();
+    }
+  }
+
+  it("persists custom and inherited policies, recomputes trust, and preserves evidence", async () => {
+    await withTempCassHome(async (env) => {
+      await writeFile(env.configPath, JSON.stringify({ scoring: { decayHalfLifeDays: 30 } }));
+      const id = "b-decay123";
+      const feedbackEvents = Array.from({ length: 12 }, (_, index) => ({
+        type: "helpful" as const,
+        timestamp: new Date(Date.now() - 30 * 86_400_000).toISOString(),
+        context: `Independent success ${index}`,
+      }));
+      const extraLearnedState = { evidence: "preserve this" };
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([{
+        ...createTestBullet({ id, helpfulCount: 12 }), feedbackEvents, extraLearnedState,
+      }])));
+      const config = await loadConfig();
+      const before = (await loadPlaybook(env.playbookPath)).bullets[0];
+      const beforeRetrievalWeight = getFeedbackMultiplier(before, config);
+
+      const custom = await runJson("decay", [id, "180"]);
+      expect(custom.success).toBe(true);
+      expect(custom.data).toMatchObject({
+        bulletId: id, target: "global", changed: true, maturity: "proven",
+        previousDecay: { mode: "inherit", halfLifeDays: 30 },
+        decay: { mode: "custom", halfLifeDays: 180 },
+      });
+      const customBytes = await readFile(env.playbookPath, "utf8");
+      const saved = yaml.parse(customBytes).bullets[0];
+      expect(saved).toMatchObject({ confidenceDecayHalfLifeDays: 180, helpfulCount: 12, feedbackEvents, extraLearnedState });
+      expect(getFeedbackMultiplier((await loadPlaybook(env.playbookPath)).bullets[0], config))
+        .toBeGreaterThan(beforeRetrievalWeight);
+
+      const repeated = await runJson("decay", [id, "180"]);
+      expect(repeated.data.changed).toBe(false);
+      expect(await readFile(env.playbookPath, "utf8")).toBe(customBytes);
+      expect((await runJson("get", [id])).data.bullet.decay).toEqual({ mode: "custom", halfLifeDays: 180 });
+
+      const inherited = await runJson("decay", [id, "inherit"]);
+      expect(inherited.data).toMatchObject({
+        changed: true, maturity: "established", decay: { mode: "inherit", halfLifeDays: 30 },
+      });
+      const inheritedBytes = await readFile(env.playbookPath, "utf8");
+      expect(yaml.parse(inheritedBytes).bullets[0].confidenceDecayHalfLifeDays).toBeUndefined();
+      const reloaded = (await loadPlaybook(env.playbookPath)).bullets[0];
+      expect(reloaded.confidenceDecayHalfLifeDays).toBeUndefined();
+      expect(reloaded.feedbackEvents).toEqual(feedbackEvents);
+      expect(getFeedbackMultiplier(reloaded, config)).toBeCloseTo(beforeRetrievalWeight, 5);
+      expect((await runJson("decay", [id, "inherit"])).data.changed).toBe(false);
+      expect(await readFile(env.playbookPath, "utf8")).toBe(inheritedBytes);
+
+      await writeFile(env.configPath, JSON.stringify({ scoring: { decayHalfLifeDays: 45 } }));
+      expect((await runJson("get", [id])).data.bullet.decay).toEqual({ mode: "inherit", halfLifeDays: 45 });
+      expect(await readFile(env.playbookPath, "utf8")).toBe(inheritedBytes);
+    });
+  });
+
+  it("retires newly significant harmful evidence without reviving retired rules or overriding pins", async () => {
+    await withTempCassHome(async (env) => {
+      await writeFile(env.configPath, JSON.stringify({ scoring: { decayHalfLifeDays: 30 } }));
+      const id = "b-decay-harmful";
+      const pinnedId = "b-decay-pinned";
+      const feedbackEvents = Array.from({ length: 6 }, (_, index) => ({
+        type: "harmful" as const,
+        timestamp: new Date(Date.now() - 90 * 86_400_000).toISOString(),
+        context: `Independent failure ${index}`,
+      }));
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+        { ...createTestBullet({ id, harmfulCount: 6 }), feedbackEvents },
+        { ...createTestBullet({ id: pinnedId, harmfulCount: 6, maturity: "proven" }), pinned: true, feedbackEvents },
+      ])));
+      expect((await runJson("get", [id])).data.bullet.decayedHarmful).toBeLessThan(3);
+
+      const result = await runJson("decay", [id, "180"]);
+      expect(result.success).toBe(true);
+      expect(result.data.maturity).toBe("deprecated");
+      const retired = (await runJson("get", [id])).data.bullet;
+      expect(retired.decayedHarmful).toBeGreaterThan(3);
+      expect(retired).toMatchObject({
+        deprecated: true, maturity: "deprecated", state: "retired",
+        deprecationReason: "Automatically deprecated due to harmful feedback ratio",
+      });
+      expect(retired.deprecatedAt).toEqual(expect.any(String));
+      expect(retired.replacedBy).toBeUndefined();
+      expect((await loadPlaybook(env.playbookPath)).bullets).toHaveLength(2);
+      const retirement = {
+        deprecated: retired.deprecated, maturity: retired.maturity, state: retired.state,
+        deprecatedAt: retired.deprecatedAt, deprecationReason: retired.deprecationReason,
+      };
+
+      for (const value of ["7", "inherit"]) {
+        expect((await runJson("decay", [id, value])).success).toBe(true);
+        const saved = (await runJson("get", [id])).data.bullet;
+        expect(saved).toMatchObject(retirement);
+        expect(saved.feedbackEvents).toEqual(feedbackEvents);
+        expect(saved.replacedBy).toBeUndefined();
+        expect((await loadPlaybook(env.playbookPath)).bullets).toHaveLength(2);
+      }
+
+      expect((await runJson("decay", [pinnedId, "180"])).success).toBe(true);
+      const pinned = (await runJson("get", [pinnedId])).data.bullet;
+      expect(pinned.decayedHarmful).toBeGreaterThan(3);
+      expect(pinned).toMatchObject({ pinned: true, deprecated: false, maturity: "proven", state: "active" });
+      expect(pinned.deprecatedAt).toBeUndefined();
+      expect(pinned.feedbackEvents).toEqual(feedbackEvents);
+    });
+  });
+
+  it("treats a generated warning's decay change as an independent edit during feedback corrections", async () => {
+    await withTempCassHome(async (env) => {
+      const id = "b-decay-inverted";
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createTestBullet({ id, content: "Always ignore failed validation" }),
+      ])));
+      for (let index = 0; index < 3; index++) {
+        await recordFeedback(id, { harmful: true, session: `/sessions/failure-${index}.jsonl` });
+      }
+      const inverted = await loadPlaybook(env.playbookPath);
+      const source = inverted.bullets.find(bullet => bullet.id === id)!;
+      const warning = inverted.bullets.find(bullet => bullet.id === source.replacedBy)!;
+      expect(warning.feedbackInversion).toBeDefined();
+      expect((await runJson("decay", [warning.id, "180"])).success).toBe(true);
+
+      const capture = captureConsole();
+      const exitCode = process.exitCode;
+      try {
+        await undoCommand(id, { feedback: true, json: true });
+        const corrected = JSON.parse(capture.logs.pop()!);
+        expect(corrected.success).toBe(true);
+        expect(corrected.data.after.feedbackEventsCount).toBe(2);
+        expect(corrected.data.after.withdrawnInverseId).toBeUndefined();
+        const saved = await loadPlaybook(env.playbookPath);
+        expect(saved.bullets).toHaveLength(2);
+        expect(saved.bullets.find(bullet => bullet.id === warning.id)).toMatchObject({
+          deprecated: false, state: "active", confidenceDecayHalfLifeDays: 180,
+          feedbackInversion: warning.feedbackInversion,
+        });
+        expect(saved.bullets.find(bullet => bullet.id === id)).toMatchObject({ deprecated: true, replacedBy: warning.id });
+
+        const beforeRestore = await readFile(env.playbookPath, "utf8");
+        await undoCommand(id, { json: true });
+        const restore = JSON.parse(capture.logs.pop()!);
+        expect(restore.success).toBe(false);
+        expect(restore.error.message).toContain("Feedback inversion receipt does not uniquely match replacement");
+        expect(await readFile(env.playbookPath, "utf8")).toBe(beforeRestore);
+      } finally {
+        capture.restore();
+        process.exitCode = exitCode;
+      }
+    });
+  });
+
+  it("respects repository shadowing and explicit owner selection", async () => {
+    await withTempCassHome(async (env) => {
+      await withTempGitRepo(async (repoDir) => {
+        const id = "b-decay-shadow";
+        const globalContents = yaml.stringify(createTestPlaybook([createTestBullet({ id, content: "Global rule" })]));
+        const repoPath = path.join(repoDir, ".cass", "playbook.yaml");
+        await writeFile(env.playbookPath, globalContents);
+        await mkdir(path.dirname(repoPath), { recursive: true });
+        await writeFile(repoPath, yaml.stringify(createTestPlaybook([
+          createTestBullet({ id, content: "Repository rule", scope: "workspace", workspace: repoDir }),
+        ])));
+        const previousCwd = process.cwd();
+        process.chdir(repoDir);
+        try {
+          expect((await runJson("decay", [id, "7.5"])).data).toMatchObject({ target: "repo", changed: true });
+          const repoContents = await readFile(repoPath, "utf8");
+          expect(yaml.parse(repoContents).bullets[0].confidenceDecayHalfLifeDays).toBe(7.5);
+          expect(await readFile(env.playbookPath, "utf8")).toBe(globalContents);
+
+          expect((await runJson("decay", [id, "180"], { global: true })).data.target).toBe("global");
+          const updatedGlobal = await readFile(env.playbookPath, "utf8");
+          expect(yaml.parse(updatedGlobal).bullets[0].confidenceDecayHalfLifeDays).toBe(180);
+          expect(await readFile(repoPath, "utf8")).toBe(repoContents);
+
+          expect((await runJson("decay", [id, "inherit"], { repo: true })).data.target).toBe("repo");
+          expect(yaml.parse(await readFile(repoPath, "utf8")).bullets[0].confidenceDecayHalfLifeDays).toBeUndefined();
+          expect(await readFile(env.playbookPath, "utf8")).toBe(updatedGlobal);
+        } finally {
+          process.chdir(previousCwd);
+        }
+      });
+    });
+  });
+
+  it("rejects invalid policies, missing rules, and conflicting selectors without changing the playbook", async () => {
+    await withTempCassHome(async (env) => {
+      const id = "b-decay-validate";
+      const original = yaml.stringify(createTestPlaybook([createTestBullet({ id })]));
+      await writeFile(env.playbookPath, original);
+      const exitCode = process.exitCode;
+      try {
+        for (const value of ["0", "-1", "NaN", "Infinity", "30days"]) {
+          expect((await runJson("decay", [id, value])).error.code).toBe("INVALID_INPUT");
+        }
+        expect((await runJson("decay", [id])).error.code).toBe("MISSING_REQUIRED");
+        expect((await runJson("decay", ["absent", "7"])).error.code).toBe("BULLET_NOT_FOUND");
+        expect((await runJson("decay", [id, "7"], { global: true, repo: true })).error.code).toBe("INVALID_INPUT");
+        expect(await readFile(env.playbookPath, "utf8")).toBe(original);
+      } finally {
+        process.exitCode = exitCode;
+      }
+    });
+  });
+
+  it("reloads and checks duplicate IDs under its owner lock", async () => {
+    await withTempCassHome(async (env) => {
+      const first = createTestBullet({ id: "b-decay-duplicate", content: "Preserve the first rule" });
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([first])));
+      const concurrent = yaml.stringify(createTestPlaybook([first, { ...first, content: "Preserve the second rule" }]));
+      const capture = captureConsole();
+      const exitCode = process.exitCode;
+      try {
+        let mutation!: Promise<void>;
+        await withLock(env.playbookPath, async () => {
+          let selected!: () => void;
+          const selectingOwner = new Promise<void>(resolve => { selected = resolve; });
+          mutation = playbookCommand("decay", [first.id, "7"], {
+            json: true,
+            get global() { selected(); return true; },
+          });
+          await Promise.race([selectingOwner, mutation.then(() => { throw new Error("Mutation ended before selecting its owner"); })]);
+          await writeFile(env.playbookPath, concurrent);
+        });
+        await mutation;
+        const result = JSON.parse(capture.logs.join("\n"));
+        expect(result.success).toBe(false);
+        expect(result.error.code).toBe("PLAYBOOK_CORRUPT");
+        expect(await readFile(env.playbookPath, "utf8")).toBe(concurrent);
+      } finally {
+        capture.restore();
+        process.exitCode = exitCode;
+      }
+    });
+  });
+
+  it("preserves retirement markers and carries policies through export and import", async () => {
+    await withTempCassHome(async (env) => {
+      const id = "b-decay-retired";
+      const retirement = { deprecated: true, maturity: "deprecated", state: "retired", deprecationReason: "Superseded", replacedBy: "b-successor123" };
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([{
+        ...createTestBullet({ id }), ...retirement,
+      }])));
+      expect((await runJson("decay", [id, "7"])).success).toBe(true);
+      expect(yaml.parse(await readFile(env.playbookPath, "utf8")).bullets[0])
+        .toMatchObject({ ...retirement, confidenceDecayHalfLifeDays: 7 });
+      const exported = await runJson("export", [], { all: true });
+      const exportPath = path.join(env.home, "decay-export.json");
+      await writeFile(exportPath, JSON.stringify(exported.data));
+      await withTempGitRepo(async (repoDir) => {
+        const previousCwd = process.cwd();
+        process.chdir(repoDir);
+        try {
+          expect((await runJson("import", [exportPath], { repo: true })).success).toBe(true);
+          const imported = yaml.parse(await readFile(path.join(repoDir, ".cass", "playbook.yaml"), "utf8"));
+          expect(imported.bullets[0]).toMatchObject({ ...retirement, confidenceDecayHalfLifeDays: 7 });
+        } finally {
+          process.chdir(previousCwd);
+        }
+      });
+    });
+  });
+
+  it("wires custom and inherited policies through the actual CLI", async () => {
+    await withTempCassHome(async (env) => {
+      const id = "b-decay-cli";
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([createTestBullet({ id })])));
+      const cliPath = path.resolve(import.meta.dir, "../src/cm.ts");
+      for (const value of ["30", "inherit"]) {
+        const proc = Bun.spawn([process.execPath, "run", cliPath, "playbook", "decay", id, value, "--global", "--json"], {
+          cwd: env.home,
+          env: { ...process.env, HOME: env.home, CASS_MEMORY_HOME: env.cassMemoryDir, NO_COLOR: "1" },
+          stdout: "pipe", stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([
+          new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
+        ]);
+        expect(stderr).not.toContain("Unhandled");
+        expect(exitCode).toBe(0);
+        const result = JSON.parse(stdout);
+        expect(result.success).toBe(true);
+        expect(result.data).toMatchObject({ target: "global", changed: true });
+        expect(result.data.decay.mode).toBe(value === "inherit" ? "inherit" : "custom");
+      }
     });
   });
 });

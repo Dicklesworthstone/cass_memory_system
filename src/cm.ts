@@ -300,6 +300,23 @@ export function createProgram(argv: string[] = process.argv): Command {
     .action(async (id: string, opts: any) => await playbookCommand("get", [id], opts));
 
   playbook
+    .command("decay")
+    .description("Set a rule's confidence half-life or restore inheritance from global scoring")
+    .argument("<id>", "Rule ID")
+    .argument("<days|inherit>", "Positive half-life in days, or inherit")
+    .option("--repo", "Select only the repository playbook")
+    .option("--global", "Select only the global playbook, even when a repository rule shadows it")
+    .option("-j, --json", "Output JSON")
+    .addHelpText("after", () =>
+      formatCommandExamples([
+        "playbook decay b-abc123 30 --json",
+        "playbook decay b-abc123 180 --global --json",
+        "playbook decay b-abc123 inherit --json",
+      ]),
+    )
+    .action(async (id: string, value: string, opts: any) => await playbookCommand("decay", [id, value], opts));
+
+  playbook
     .command("export")
     .description("Export playbook for sharing")
     .option("-j, --json", "Output as JSON (default: YAML)")

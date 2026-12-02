@@ -16,6 +16,18 @@ function getHalfLifeDays(config: Config, bullet: PlaybookBullet): number {
   return 90;
 }
 
+/** Describe the effective policy without converting inheritance into a stored override. */
+export function getConfidenceDecayPolicy(
+  bullet: PlaybookBullet,
+  config: Config,
+): { mode: "inherit" | "custom"; halfLifeDays: number } {
+  const days = bullet.confidenceDecayHalfLifeDays;
+  return {
+    mode: typeof days === "number" && Number.isFinite(days) && days > 0 ? "custom" : "inherit",
+    halfLifeDays: getHalfLifeDays(config, bullet),
+  };
+}
+
 function getHarmfulMultiplier(config: Config): number {
   const fromScoring = (config as any)?.scoring?.harmfulMultiplier;
   if (typeof fromScoring === "number" && fromScoring > 0) return fromScoring;

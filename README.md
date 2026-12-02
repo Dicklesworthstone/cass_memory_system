@@ -1205,6 +1205,12 @@ cm playbook list
 # Get detailed info for a specific rule
 cm playbook get b-8f3a2c
 
+# Set a rule's confidence half-life, or follow the current configured default
+cm playbook decay b-8f3a2c 30 --json
+cm playbook decay b-8f3a2c inherit --json
+# Select the global rule explicitly when a repository rule shadows its ID
+cm playbook decay b-8f3a2c 180 --global --json
+
 # Add a new rule manually
 cm playbook add "Always run tests before committing"
 # Save a pitfall for later context and project instructions
@@ -1721,6 +1727,19 @@ configured policy. New rules record the configured half-life at creation unless
 an explicit rule policy is supplied. Omit the field when a rule should follow
 future configuration changes. The same policy drives helpful and harmful
 feedback decay, retrieval confidence, maturity, and automatic retirement.
+
+Use `cm playbook decay <id> <days|inherit>` to change this policy safely.
+Positive fractional days are supported. By default, the command updates the
+repository rule when it shadows a global rule; `--repo` and `--global` select a
+specific owner. `cm playbook get <id>` shows the effective half-life and whether
+it is custom or inherited, including `bullet.decay` in JSON output.
+
+Changing the policy immediately recalculates an active rule's maturity from its
+existing feedback. A longer half-life can make old harmful feedback count enough
+to retire a rule. Pinned rules keep their lifecycle protection, and changing the
+policy of an already retired rule does not revive it. Feedback history and source
+provenance stay intact; repeating the existing policy does not rewrite the file.
+Policy changes do not create replacement warnings; that requires new feedback.
 
 ```
 Initial score: 10.0 (10 helpful marks today)
