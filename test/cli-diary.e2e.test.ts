@@ -8,10 +8,11 @@
  * - Error handling for missing sessions
  */
 import { describe, expect, it } from "bun:test";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { readSessionMetadata } from "../src/cass.js";
 import { diaryCommand } from "../src/commands/diary.js";
+import { formatRemoteSessionReference } from "../src/utils.js";
 import { createE2ELogger } from "./helpers/e2e-logger.js";
 import { makeCassStub, withTempCassHome, type TestEnv } from "./helpers/temp.js";
 
@@ -104,6 +105,74 @@ async function diaryJson(session: string, options: Parameters<typeof diaryComman
 }
 
 describe("diary project policy and provenance", () => {
+  it("creates host-qualified remote diaries with caller policy and authoritative source metadata", async () => {
+    await withProjectDiaries(async ({ env, source, selected, session }) => {
+      const previousPath = process.env.PATH;
+      const config = JSON.parse(await readFile(env.configPath, "utf8"));
+      await writeFile(env.configPath, JSON.stringify({ ...config, remoteCass: { enabled: true,
+        hosts: [{ host: "peer-a", label: "Shared label" }, { host: "peer-b", label: "Shared label" }],
+      } }));
+      await makeCassStub(env.home, { "-o": JSON.stringify({
+        source_path: session, workspace: source, agent: "claude_code",
+        messages: [{ role: "user", content: `Remote authentication task ${privateMarkers.join(" ")}.` },
+          { role: "assistant", content: "Completed the remote authentication changes. All tests passed." }],
+      }) }, "", "ssh");
+      process.env.PATH = `${env.home}${path.delimiter}${previousPath ?? ""}`;
+      try {
+        const diaries = [];
+        for (const host of ["peer-a", "peer-b"]) {
+          const reference = formatRemoteSessionReference(host, session);
+          const result = await diaryJson(`  ${reference}  `, { workspace: selected });
+          expect(result.success).toBe(true);
+          const diary = result.data.diary;
+          diaries.push(diary);
+          expect(diary.sessionPath).toBe(reference);
+          expect(diary.workspace).toBe(formatRemoteSessionReference(host, source));
+          expect(diary.agent).toBe("claude");
+          const stored = await readFile(result.data.savedTo, "utf8");
+          expect(JSON.parse(stored)).toEqual(diary);
+          expect(stored).toContain("Remote authentication task");
+          expect(stored).toContain("SOURCE_CANARY");
+          expect(stored).not.toContain("Raw authentication task");
+          for (const marker of ["GLOBAL_CANARY", "CALLER_CANARY", "SELECTED_CANARY"]) expect(stored).not.toContain(marker);
+        }
+        expect(diaries[0].id).not.toBe(diaries[1].id);
+        expect(await readdir(env.diaryDir)).toHaveLength(2);
+      } finally {
+        if (previousPath === undefined) delete process.env.PATH;
+        else process.env.PATH = previousPath;
+      }
+    });
+  });
+
+  it("rejects unauthorized, malformed, raw and incomplete remote diaries without local fallback", async () => {
+    await withProjectDiaries(async ({ env, session }) => {
+      const previousPath = process.env.PATH;
+      const previousExitCode = process.exitCode;
+      const config = JSON.parse(await readFile(env.configPath, "utf8"));
+      await writeFile(env.configPath, JSON.stringify({ ...config,
+        remoteCass: { enabled: true, hosts: [{ host: "peer-a", label: "friendly" }] },
+      }));
+      const reference = formatRemoteSessionReference("peer-a", session);
+      process.env.PATH = `${env.home}${path.delimiter}${previousPath ?? ""}`;
+      try {
+        await makeCassStub(env.home, { "-o": "[]" }, "", "ssh");
+        for (const input of [formatRemoteSessionReference("other-peer", session),
+          formatRemoteSessionReference("friendly", session), "cass-remote://peer-a/%ZZ", reference]) {
+          expect((await diaryJson(input)).success).toBe(false);
+        }
+        expect((await diaryJson(reference, { raw: true })).success).toBe(false);
+        await makeCassStub(env.home, { "-o": '{"messages":[' }, "", "ssh");
+        expect((await diaryJson(reference)).success).toBe(false);
+        expect(await readdir(env.diaryDir)).toEqual([]);
+      } finally {
+        process.exitCode = previousExitCode;
+        if (previousPath === undefined) delete process.env.PATH;
+        else process.env.PATH = previousPath;
+      }
+    });
+  });
+
   it("fills a diary with distinct allowed sessions from its configured history window", async () => {
     await withProjectDiaries(async ({ env, session }) => {
       delete process.env.CASS_MEMORY_LLM;

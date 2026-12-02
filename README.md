@@ -1103,6 +1103,17 @@ source stays unknown. Redaction patterns from your user settings, the calling
 project, the recorded project, and any explicit workspace are combined before
 content reaches the provider or the saved diary.
 
+For an enabled SSH source, pass its canonical `cass-remote://` session reference
+to `cm diary` without `--raw`. The host must appear in your user-level
+`remoteCass.hosts` allowlist. cm reads complete structured records over SSH,
+validates their source metadata, and saves host-qualified session and workspace
+provenance, so identical paths on two machines remain distinct. Remote workspace
+paths never select a local repository's configuration. Your calling project's
+redaction policy and any explicit local `--workspace` policy protect the source
+and saved diary; the remote machine's repository configuration is not imported.
+An invalid, truncated, unauthorized, or failed SSH export creates no diary and
+never falls back to a similarly named local file.
+
 ---
 
 ## 🛠️ CLI Reference
@@ -2317,7 +2328,7 @@ server does not enable cross-origin browser access with CORS headers.
 | `cm_outcome` | Record a session outcome and apply implicit feedback | `sessionId: string, outcome: "success" \| "failure" \| "mixed" \| "partial", rulesUsed?: string[], workspace?: string, apply?: boolean (default true)` |
 | `cm_outcome_apply` | Replay stored outcomes without counting feedback twice | `workspace?: string, sessionId?: string, outcomeId?: string, limit?: number (1–1000, default 50), playbook?: string` |
 | `memory_search` | Search rules with configured semantic/keyword ranking and/or cass history | `query: string, scope?: "playbook" \| "cass" \| "both", limit?: number, days?: number, workspace?: string, language?: string, framework?: string, taskType?: string` |
-| `memory_read` | Open a local search hit at its exact historical message | `path: string, lineNumber: number, sourceId?: string, conversationId?: number, origin?: object, workspace?: string, sourceWorkspace?: string, contextLines?: number (0–100), maxChars?: number (1–50000)` |
+| `memory_read` | Open a local or enabled SSH search hit at its exact historical message | `path: string, lineNumber: number, sourceId?: string, conversationId?: number, origin?: object, workspace?: string, sourceWorkspace?: string, contextLines?: number (0–100), maxChars?: number (1–50000)` |
 | `memory_reflect` | Trigger reflection on recent sessions | `days?: number, maxSessions?: number, dryRun?: boolean, workspace?: string, agent?: string, session?: string` |
 | `cm_why` | Explain a rule using its recorded sources, feedback and matching cass history | `bulletId: string, workspace?: string, history?: boolean, verbose?: boolean` |
 | `cm_conflicts` | List directly opposing instructions with clause evidence for scope review | `category?: string, workspace?: string` |
@@ -2359,9 +2370,16 @@ returns an error.
 
 This reader requires cass's canonical `expand --message-index` support. Older
 cass versions return an actionable upgrade result, and ambiguous or missing
-targets return explicit failures. Remote origins and remote path references
-currently return `REMOTE_UNSUPPORTED`; they never open a similarly named local
-file. Failed reads retain their `degraded` details in both MCP content and
+targets return explicit failures. SSH reads require an enabled, explicitly
+configured `remoteCass.hosts` target. Pass the search hit's `origin.sshTarget`
+with its raw remote path, or use a canonical `cass-remote://` reference; a display
+label alone cannot authorize a host. The remote archive must confirm the exact
+source, conversation and message coordinate. SSH failures never retry against
+local cass or a local file. Remote workspace values remain provenance, while
+the local caller's redaction policy protects the complete messages before
+truncation. Disabled or unknown SSH targets return `REMOTE_NOT_CONFIGURED`;
+unsupported non-SSH references return `REMOTE_UNSUPPORTED`.
+Failed reads retain their `degraded` details in both MCP content and
 `structuredContent`, with `isError: true`.
 
 Use `cm why <id> --workspace <project>` to inspect the same rule from another

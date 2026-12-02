@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { cassExport, cassSessionKey, safeCassSearch } from "./cass.js";
+import { cassExport, cassExportRecordSnapshot, cassSessionKey, formatSessionRecords, safeCassSearch } from "./cass.js";
 import { extractDiary, generateSearchQueries } from "./llm.js";
 import { withLock } from "./lock.js";
 import { compileExtraPatterns, sanitize, verifySanitization } from "./sanitize.js";
@@ -25,11 +25,13 @@ import {
   expandPath,
   extractAgentFromPath,
   extractKeywords,
+  formatRemoteSessionReference,
   generateDiaryId,
   hashContent,
   log,
   error as logError,
   now,
+  parseRemoteSessionReference,
   resolveGlobalDir,
   resolveRepoDir,
   warn,
@@ -232,7 +234,12 @@ export function selectCrossAgentRelated(
   const allowlist = new Set((allowlistAgents || []).map(normalizeAgentName).filter(Boolean));
   const own = normalizeAgentName(diaryAgent);
   const excluded = new Set<string>();
-  if (options.sessionPath) excluded.add(normalizeWorkspacePath(options.sessionPath));
+  if (options.sessionPath) {
+    const remote = parseRemoteSessionReference(options.sessionPath.trim());
+    excluded.add(remote
+      ? JSON.stringify(["remote", remote.host, remote.sessionPath])
+      : normalizeWorkspacePath(options.sessionPath));
+  }
   const best = new Map<string, CassHit>();
   for (const hit of hits) {
     if (!hit.source_path.trim()) continue;
@@ -419,6 +426,39 @@ function generateQuickSummary(content: string, task?: string): string {
   return "Coding session";
 }
 
+/** Remote provenance comes from the authorized source, never a local path lookup. */
+async function exportDiarySource(
+  sessionPath: string,
+  config: Config,
+  hint?: SessionMetadataHint,
+): Promise<{ sessionPath: string; sanitizedContent: string; metadata?: SessionMetadataHint }> {
+  const remote = parseRemoteSessionReference(sessionPath.trim());
+  if (remote) {
+    const reference = formatRemoteSessionReference(remote.host, remote.sessionPath);
+    const snapshot = await cassExportRecordSnapshot(
+      reference, config.cassPath, undefined, config.cassExportTimeoutSeconds, config,
+    );
+    if (!snapshot.records?.length || snapshot.malformedLines > 0) {
+      throw new Error(`Failed to export complete remote session records: ${reference}`);
+    }
+    const sanitizedContent = formatSessionRecords(snapshot.records, config, { includeToolEvidence: true });
+    if (!sanitizedContent.trim()) throw new Error(`Remote session content is empty: ${reference}`);
+    return {
+      sessionPath: reference,
+      sanitizedContent,
+      metadata: {
+        agent: snapshot.metadata?.agent ?? extractAgentFromPath(remote.sessionPath),
+        ...(snapshot.metadata?.workspace ? {
+          workspace: formatRemoteSessionReference(remote.host, snapshot.metadata.workspace),
+        } : {}),
+      },
+    };
+  }
+  const sanitizedContent = await cassExport(sessionPath, "markdown", config.cassPath, config);
+  if (!sanitizedContent) throw new Error(`Failed to export session: ${sessionPath}`);
+  return { sessionPath, sanitizedContent, metadata: hint };
+}
+
 /**
  * Generate diary entry WITHOUT LLM (fast extraction).
  * Uses heuristics to extract key information from session content.
@@ -434,13 +474,8 @@ export async function generateDiaryFast(
   config: Config,
   hint?: SessionMetadataHint,
 ): Promise<DiaryEntry> {
-  // 1. Export Session (Sanitized via cassExport)
-  const sanitizedContent = await cassExport(sessionPath, "markdown", config.cassPath, config);
-  if (!sanitizedContent) {
-    throw new Error(`Failed to export session: ${sessionPath}`);
-  }
-
-  const diary = buildFastDiary(sessionPath, sanitizedContent, hint);
+  const source = await exportDiarySource(sessionPath, config, hint);
+  const diary = buildFastDiary(source.sessionPath, source.sanitizedContent, source.metadata);
   await saveDiary(diary, config);
   return diary;
 }
@@ -624,18 +659,8 @@ export async function generateDiary(
   config: Config,
   hint?: SessionMetadataHint,
 ): Promise<DiaryEntry> {
-  // Fast path when LLMs are disabled or unavailable
-  if (process.env.CASS_MEMORY_LLM === "none") {
-    return generateDiaryFast(sessionPath, config, hint);
-  }
-
-  // 1. Export Session (Sanitized via cassExport)
-  const sanitizedContent = await cassExport(sessionPath, "markdown", config.cassPath, config);
-  if (!sanitizedContent) {
-    throw new Error(`Failed to export session: ${sessionPath}`);
-  }
-
-  return generateDiaryFromContent(sessionPath, sanitizedContent, config, hint);
+  const source = await exportDiarySource(sessionPath, config, hint);
+  return generateDiaryFromContent(source.sessionPath, source.sanitizedContent, config, source.metadata);
 }
 
 // --- Persistence ---
@@ -650,7 +675,7 @@ export async function saveDiary(diary: DiaryEntry, config: Config): Promise<void
  * Locate a diary entry by session path.
  *
  * Returns the first diary whose sessionPath matches the provided path
- * (after resolving both to absolute paths). Returns null if none found or
+ * (after resolving local paths or canonicalizing remote references). Returns null if none found or
  * if the diary directory is missing/unreadable.
  */
 export async function findDiaryBySession(
@@ -659,9 +684,11 @@ export async function findDiaryBySession(
 ): Promise<DiaryEntry | null> {
   try {
     const base = path.resolve(expandPath(diaryDir));
-    const target = path.isAbsolute(sessionPath)
-      ? path.resolve(expandPath(sessionPath))
-      : path.resolve(base, sessionPath);
+    const remote = parseRemoteSessionReference(sessionPath.trim());
+    const target = remote ? formatRemoteSessionReference(remote.host, remote.sessionPath)
+      : path.isAbsolute(sessionPath)
+        ? path.resolve(expandPath(sessionPath))
+        : path.resolve(base, sessionPath);
 
     // Optimization: Check processed logs (global AND workspaces) to avoid scanning thousands of files
     try {
@@ -708,9 +735,17 @@ export async function findDiaryBySession(
     // Load all diaries to find the match (limit set high to ensure we search history)
     // In a future optimization, we should maintain a sessionPath -> diaryId index
     const diaries = await loadAllDiaries(diaryDir, 10000);
-    const match = diaries.find(
-      (d) => d.sessionPath && path.resolve(expandPath(d.sessionPath)) === target,
-    );
+    const match = diaries.find(d => {
+      if (!d.sessionPath) return false;
+      try {
+        const source = parseRemoteSessionReference(d.sessionPath.trim());
+        const identity = source ? formatRemoteSessionReference(source.host, source.sessionPath)
+          : path.resolve(expandPath(d.sessionPath));
+        return identity === target;
+      } catch {
+        return false;
+      }
+    });
     return match || null;
   } catch (err: any) {
     warn(`Failed to find diary for ${sessionPath}: ${err.message}`);

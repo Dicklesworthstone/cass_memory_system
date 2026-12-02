@@ -245,6 +245,76 @@ describe("cass.ts core functions (runner stubbed)", () => {
     expect(calls[1].args.at(-1)).toStartWith("'cass' 'expand' '-n' '12' '-C' '2' '--robot' '--'");
   });
 
+  it("exports complete remote record snapshots with bounded transport and unsanitized source metadata", async () => {
+    const config = createTestConfig({ remoteCass: { enabled: true, hosts: [{ host: "peer-a", label: "Display Only" }] } });
+    config.sanitization.extraPatterns = ["REMOTE_SECRET"];
+    const sourcePath = "/srv/a b's $(echo leak).jsonl";
+    const reference = formatRemoteSessionReference("peer-a", sourcePath);
+    const records = [
+      { type: "session_meta", payload: { cwd: "/remote/project" } },
+      { role: "user", content: "REMOTE_SECRET investigate the parser" },
+    ];
+    const calls: Array<{ file: string; args: string[]; options: any }> = [];
+    const runner = createCassRunnerStub({});
+    runner.execFile = async (file, args, options) => {
+      calls.push({ file, args, options });
+      return { stdout: JSON.stringify(records), stderr: "" };
+    };
+    expect(await cassExportRecordSnapshot(`  ${reference}  `, "/local/cass", runner, 7, config)).toEqual({
+      records, malformedLines: 0, metadata: { agent: "codex", workspace: "/remote/project" },
+    });
+    expect(calls[0].file).toBe("ssh");
+    expect(calls[0].args).toEqual(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "peer-a",
+      "'cass' 'export' '--format' 'json' '--' '/srv/a b'\"'\"'s $(echo leak).jsonl'"]);
+    expect(calls[0].options).toMatchObject({ timeout: 7000, killSignal: "SIGKILL", maxBuffer: 50 * 1024 * 1024 });
+  });
+
+  it("preserves remote export envelope metadata without adding synthetic records", async () => {
+    const config = createTestConfig({ remoteCass: { enabled: true, hosts: [{ host: "peer-a" }] } });
+    const records = [{ role: "user", content: "Inspect the complete source envelope." }];
+    const runner = createCassRunnerStub({});
+    runner.execFile = async () => ({ stdout: JSON.stringify({
+      source_path: "/archive/session.jsonl", agent: "claude_code", workspace: "/source/project", messages: records,
+    }), stderr: "" });
+    expect(await cassExportRecordSnapshot(formatRemoteSessionReference("peer-a", "/archive/session.jsonl"), "cass", runner, 3, config)).toEqual({
+      records, malformedLines: 0, metadata: { agent: "claude", workspace: "/source/project" },
+    });
+  });
+
+  it("rejects incomplete or conflicting remote snapshots without local fallback or implicit authorization", async () => {
+    await withTempGitRepo(async dir => {
+      const local = await writeFileInDir(dir, "session.jsonl", JSON.stringify({ role: "user", content: "UNRELATED LOCAL EVIDENCE" }));
+      const reference = formatRemoteSessionReference("peer-a", local);
+      const config = createTestConfig({ remoteCass: { enabled: true, hosts: [{ host: "peer-a", label: "friendly" }] } });
+      const records = [{ role: "user", content: "Remote evidence", cwd: "/remote/project", agent: "codex" }];
+      let output = "";
+      let calls = 0;
+      const runner = createCassRunnerStub({});
+      runner.execFile = async file => { expect(file).toBe("ssh"); calls++; return { stdout: output, stderr: "" }; };
+      for (const invalid of [
+        '{"messages":[', 'diagnostic noise\n[]', "null", "17", "[null]", "[[]]",
+        JSON.stringify({ messages: records, source_path: "/another/session.jsonl" }),
+        JSON.stringify({ messages: records, workspace: "/other/project" }),
+        JSON.stringify({ messages: records, agent: "claude" }),
+        JSON.stringify({ messages: records, truncated: true }),
+        JSON.stringify({ messages: records, _meta: { truncated: true } }),
+      ]) {
+        output = invalid;
+        expect(await cassExportRecordSnapshot(reference, "cass", runner, 3, config)).toEqual({ records: null, malformedLines: 0 });
+      }
+      const before = calls;
+      expect(await cassExportRecordSnapshot(reference, "cass", runner)).toEqual({ records: null, malformedLines: 0 });
+      for (const forbidden of ["friendly", "other-peer"]) {
+        expect(await cassExportRecordSnapshot(formatRemoteSessionReference(forbidden, local), "cass", runner, 3, config))
+          .toEqual({ records: null, malformedLines: 0 });
+      }
+      config.remoteCass.enabled = false;
+      expect(await cassExportRecordSnapshot(reference, "cass", runner, 3, config)).toEqual({ records: null, malformedLines: 0 });
+      await expect(cassExportRecordSnapshot("  cass-remote://peer-a/%ZZ  ", "cass", runner, 3, config)).rejects.toThrow("encoding");
+      expect(calls).toBe(before);
+    });
+  });
+
   it("never falls back to local files when a remote target is unavailable or unauthorized", async () => {
     await withTempGitRepo(async (dir) => {
       const localPath = await writeFileInDir(dir, "session.jsonl", JSON.stringify({ role: "user", content: "UNRELATED LOCAL EVIDENCE" }));

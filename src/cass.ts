@@ -1198,9 +1198,17 @@ export async function cassExportRecords(
   cassPath = "cass",
   runner: CassRunner = DEFAULT_CASS_RUNNER,
   timeoutSeconds = DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS,
+  config?: Config,
 ): Promise<unknown[] | null> {
-  const { records } = await cassExportRecordSnapshot(sessionPath, cassPath, runner, timeoutSeconds);
+  const { records } = await cassExportRecordSnapshot(sessionPath, cassPath, runner, timeoutSeconds, config);
   return records;
+}
+
+export interface CassRecordSnapshot {
+  records: unknown[] | null;
+  malformedLines: number;
+  /** Remote metadata is literal source-host provenance, never a local filesystem address. */
+  metadata?: SessionMetadata;
 }
 
 /** Record offsets are trustworthy only when every nonblank JSONL line parsed. */
@@ -1209,10 +1217,71 @@ export async function cassExportRecordSnapshot(
   cassPath = "cass",
   runner: CassRunner = DEFAULT_CASS_RUNNER,
   timeoutSeconds = DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS,
-): Promise<{ records: unknown[] | null; malformedLines: number }> {
-  // Remote text onboarding is supported, but local record watermarks and
-  // direct-file fallbacks cannot establish ownership of a remote transcript.
-  if (parseRemoteSessionReference(sessionPath)) return { records: null, malformedLines: 0 };
+  config?: Config,
+): Promise<CassRecordSnapshot> {
+  // Parse outside the fallback boundary. A malformed reference must never
+  // become a local pathname, including when such a file happens to exist.
+  const remote = parseRemoteSessionReference(sessionPath.trim());
+  if (remote) {
+    // Structured remote reads require explicit caller policy. The configured
+    // SSH target establishes the source machine; labels and export metadata
+    // cannot authorize another host or a local file fallback.
+    if (!config) return { records: null, malformedLines: 0 };
+    try {
+      const { stdout } = await runner.execFile(
+        "ssh", remoteSessionArgs(remote, ["export", "--format", "json"], config),
+        { ...transcriptExecOptions(timeoutSeconds), maxBuffer: 50 * 1024 * 1024 },
+      );
+      if (Buffer.byteLength(stdout, "utf8") > 50 * 1024 * 1024) return { records: null, malformedLines: 0 };
+      // JSON export is a complete snapshot, not a best-effort collection of
+      // parseable lines. Reject diagnostic noise and truncated containers so
+      // a later watermark cannot acknowledge records the exporter omitted.
+      const parsed: unknown = JSON.parse(stdout);
+      const envelope = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown>
+        : undefined;
+      const exportMetadata = envelope?._meta;
+      if (envelope?.truncated === true ||
+          (exportMetadata && typeof exportMetadata === "object" &&
+           (exportMetadata as Record<string, unknown>).truncated === true)) {
+        return { records: null, malformedLines: 0 };
+      }
+      const records = Array.isArray(parsed) ? parsed
+        : Array.isArray(envelope?.messages) ? envelope.messages
+        : envelope && (typeof envelope.role === "string" || typeof envelope.type === "string") ? [envelope]
+        : null;
+      if (!records || records.some(record => !record || typeof record !== "object" || Array.isArray(record))) {
+        return { records: null, malformedLines: 0 };
+      }
+      // An envelope can provide metadata omitted from its message list, but
+      // it cannot silently substitute a different transcript or workspace.
+      if (envelope && Array.isArray(envelope.messages)) {
+        for (const key of ["source_path", "session_path", "sessionPath", "path"]) {
+          if (envelope[key] !== undefined && envelope[key] !== remote.sessionPath) {
+            return { records: null, malformedLines: 0 };
+          }
+        }
+        const envelopeWorkspace = extractSessionWorkspace([envelope]);
+        const recordWorkspace = extractSessionWorkspace(records);
+        if (envelopeWorkspace && recordWorkspace && envelopeWorkspace !== recordWorkspace) {
+          return { records: null, malformedLines: 0 };
+        }
+        const envelopeAgent = extractSessionAgent([envelope]);
+        const recordAgent = extractSessionAgent(records);
+        if (envelopeAgent && recordAgent && envelopeAgent !== recordAgent) {
+          return { records: null, malformedLines: 0 };
+        }
+      }
+      const metadataRecords = envelope ? [envelope, ...records.slice(0, 500)] : records;
+      const workspace = extractSessionWorkspace(metadataRecords);
+      const agent = extractSessionAgent(metadataRecords);
+      return { records, malformedLines: 0, metadata: {
+        ...(workspace ? { workspace } : {}), ...(agent ? { agent } : {}),
+      } };
+    } catch {
+      return { records: null, malformedLines: 0 };
+    }
+  }
   try {
     const { stdout } = await runner.execFile(
       expandPath(cassPath),
@@ -1281,7 +1350,8 @@ export interface CassExpandedMessage {
 }
 
 export type CassMessageReadFailure = "INVALID_INPUT" | "CASS_UNAVAILABLE" | "UPGRADE_REQUIRED"
-  | "READ_FAILED" | "NOT_FOUND" | "AMBIGUOUS_SESSION" | "TIMEOUT" | "OUTPUT_LIMIT" | "INVALID_RESPONSE";
+  | "READ_FAILED" | "NOT_FOUND" | "AMBIGUOUS_SESSION" | "TIMEOUT" | "OUTPUT_LIMIT" | "INVALID_RESPONSE"
+  | "REMOTE_NOT_CONFIGURED";
 
 /** A classified failure without cass stderr or transcript fragments in its message. */
 export class CassMessageReadError extends Error {
@@ -1301,6 +1371,7 @@ export async function cassExpandMessages(
   cassPath = "cass",
   runner: CassRunner = DEFAULT_CASS_RUNNER,
   timeoutSeconds = DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS,
+  config?: Config,
 ): Promise<{ sourceId: string; conversationId: number; messages: CassExpandedMessage[] }> {
   const sourceId = request.sourceId ?? "local";
   const context = request.contextMessages ?? 5;
@@ -1312,12 +1383,28 @@ export async function cassExpandMessages(
     !positive(timeoutSeconds) || timeoutSeconds > DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS) {
     throw new CassMessageReadError("INVALID_INPUT");
   }
-  const args = ["expand", "--message-index", String(request.messageIndex), "-C", String(context), "--source", sourceId];
-  if (request.conversationId !== undefined) args.push("--conversation-id", String(request.conversationId));
-  args.push("--robot", "--", request.sessionPath);
+  let remote: ReturnType<typeof parseRemoteSessionReference>;
+  try {
+    remote = parseRemoteSessionReference(request.sessionPath.trim());
+  } catch {
+    throw new CassMessageReadError("INVALID_INPUT");
+  }
+  const command = ["expand", "--message-index", String(request.messageIndex), "-C", String(context), "--source", sourceId];
+  if (request.conversationId !== undefined) command.push("--conversation-id", String(request.conversationId));
+  command.push("--robot");
+  let args: string[];
+  if (remote) {
+    try {
+      args = remoteSessionArgs(remote, command, config ?? await loadConfig());
+    } catch {
+      throw new CassMessageReadError("REMOTE_NOT_CONFIGURED");
+    }
+  } else {
+    args = [...command, "--", request.sessionPath];
+  }
   let stdout: string;
   try {
-    ({ stdout } = await runner.execFile(expandPath(cassPath), args, {
+    ({ stdout } = await runner.execFile(remote ? "ssh" : expandPath(cassPath), args, {
       ...transcriptExecOptions(timeoutSeconds), maxBuffer: CASS_MESSAGE_WINDOW_MAX_BYTES,
     }));
   } catch (err: any) {

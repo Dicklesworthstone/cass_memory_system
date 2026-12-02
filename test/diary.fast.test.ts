@@ -10,7 +10,7 @@ import {
 } from "../src/diary.js";
 import type { CassHit } from "../src/types.js";
 import { CM_SUBPROCESS_PAYLOAD_BEGIN } from "../src/subprocess-tag.js";
-import { DEFAULT_CROSS_AGENT_ALLOWLIST } from "../src/utils.js";
+import { DEFAULT_CROSS_AGENT_ALLOWLIST, formatRemoteSessionReference } from "../src/utils.js";
 import { createTestConfig, withTempCassHome, withTempDir } from "./helpers/index.js";
 
 describe("Fast Diary Extraction", () => {
@@ -372,6 +372,17 @@ describe("selectCrossAgentRelated (cross-agent enrichment allowlist)", () => {
       sessionPath: local.source_path, agent: local.agent, relevanceScore: 0.9, snippet: "best",
       origin: { kind: "remote", host: "work" },
     }]);
+  });
+
+  test("excludes only the canonical remote source while retaining the same path on other machines", () => {
+    const local = hit("claude_code", 1);
+    const remote: CassHit = { ...local, origin: { kind: "remote", host: "Shared label", sshTarget: "peer-a" } };
+    const other: CassHit = { ...remote, origin: { kind: "remote", host: "Shared label", sshTarget: "peer-b" } };
+    const selected = selectCrossAgentRelated([remote, local, other], "codex", ["claude"], {
+      sessionPath: `  ${formatRemoteSessionReference("peer-a", local.source_path)}  `,
+    });
+    expect(selected.map(session => session.origin?.sshTarget ?? "local")).toEqual(["local", "peer-b"]);
+    expect(selected.every(session => session.sessionPath === local.source_path)).toBe(true);
   });
 
   test("the default opt-in allowlist admits codebuff sessions (#69)", () => {

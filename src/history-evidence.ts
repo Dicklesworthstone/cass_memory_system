@@ -12,7 +12,7 @@ import {
 import { getSanitizeConfig, loadConfig, loadSourceRedactions } from "./config.js";
 import { compileExtraPatterns, sanitize, type SanitizationConfig } from "./sanitize.js";
 import { type CassHitOrigin, type Config, DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS } from "./types.js";
-import { expandPath } from "./utils.js";
+import { expandPath, formatRemoteSessionReference, parseRemoteSessionReference } from "./utils.js";
 
 export const HISTORY_EVIDENCE_MAX_CHARS = 50_000;
 
@@ -35,8 +35,8 @@ export type HistoryEvidenceFailure = CassMessageReadFailure | "REMOTE_UNSUPPORTE
 export type HistoryEvidenceResult = {
   success: true;
   sessionPath: string;
-  origin: { kind: "local" };
-  sourceId: "local";
+  origin: CassHitOrigin;
+  sourceId: string;
   conversationId: number;
   coordinateSpace: "message_index";
   lineNumber: number;
@@ -58,11 +58,15 @@ export type HistoryEvidenceResult = {
 const FAILURES: Record<HistoryEvidenceFailure, { message: string; suggestedFix: string[]; retryable?: boolean }> = {
   INVALID_INPUT: {
     message: "The history evidence request has invalid coordinates or limits.",
-    suggestedFix: ["Use a local memory_search hit's path, lineNumber, sourceId and conversationId.", "Use contextLines from 0 to 100 and maxChars from 1 to 50000."],
+    suggestedFix: ["Use a memory_search hit's path, lineNumber, sourceId, conversationId and origin.", "Use contextLines from 0 to 100 and maxChars from 1 to 50000."],
   },
   REMOTE_UNSUPPORTED: {
-    message: "Canonical history evidence reads currently support the local cass archive only.",
-    suggestedFix: ["For a configured SSH session reference, use cm onboard read <cass-remote://reference>.", "Otherwise read the session on its source host; do not substitute a matching local path."],
+    message: "This remote reference does not identify a supported SSH archive.",
+    suggestedFix: ["Pass the search hit's origin.sshTarget or a canonical cass-remote:// reference.", "Do not substitute a display label or a matching local path."],
+  },
+  REMOTE_NOT_CONFIGURED: {
+    message: "The remote SSH source is not enabled in this caller's configuration.",
+    suggestedFix: ["Enable remoteCass and add the exact SSH target to your user-level remoteCass.hosts allowlist."],
   },
   SOURCE_POLICY_UNAVAILABLE: {
     message: "The complete source redaction policy could not be loaded safely.",
@@ -124,7 +128,7 @@ function boundedPrefix(text: string, limit: number): string {
 }
 
 /**
- * Follow a local search hit into complete decoded archive messages. Policies are
+ * Follow a local or configured SSH hit into complete decoded archive messages. Policies are
  * combined before sanitization, and only sanitized messages enter the output budget.
  */
 export async function readHistoryEvidence(
@@ -136,23 +140,33 @@ export async function readHistoryEvidence(
   const origin = input.origin;
   if (origin !== undefined && (!origin || typeof origin !== "object" ||
     !["local", "remote"].includes(origin.kind) ||
-    (origin.host !== undefined && (typeof origin.host !== "string" || !origin.host.trim())))) {
+    [origin.host, origin.sshTarget].some(value => value !== undefined &&
+      (typeof value !== "string" || !value.trim() || value.includes("\0"))))) {
     return failure("INVALID_INPUT");
   }
   if (input.sourceId !== undefined && (typeof input.sourceId !== "string" ||
     !input.sourceId || input.sourceId !== input.sourceId.trim() || input.sourceId.includes("\0"))) {
     return failure("INVALID_INPUT");
   }
-  // Remote provenance never authorizes opening an identically named local file.
-  if (origin?.kind === "remote" || (input.sourceId !== undefined && input.sourceId !== "local")) {
-    return failure("REMOTE_UNSUPPORTED");
-  }
   if (typeof input.sessionPath !== "string" || !input.sessionPath.trim() || input.sessionPath.includes("\0")) {
     return failure("INVALID_INPUT");
   }
+  let remote: ReturnType<typeof parseRemoteSessionReference>;
+  try {
+    remote = parseRemoteSessionReference(input.sessionPath.trim());
+    if (remote && (origin?.kind === "local" ||
+      (origin?.sshTarget !== undefined && origin.sshTarget !== remote.host))) return failure("INVALID_INPUT");
+    if (!remote && origin?.kind === "remote") {
+      if (!origin.sshTarget) return failure("REMOTE_UNSUPPORTED");
+      remote = parseRemoteSessionReference(formatRemoteSessionReference(origin.sshTarget, input.sessionPath));
+    }
+  } catch {
+    return failure("INVALID_INPUT");
+  }
+  if (!remote && input.sourceId !== undefined && input.sourceId !== "local") return failure("REMOTE_UNSUPPORTED");
   const absolutePath = path.isAbsolute(input.sessionPath);
   const localDrivePath = absolutePath && /^[a-z]:[\\/]/i.test(input.sessionPath);
-  if (!localDrivePath && (/^[a-z][a-z\d+.-]*:\/\//i.test(input.sessionPath) ||
+  if (!remote && !localDrivePath && (/^[a-z][a-z\d+.-]*:\/\//i.test(input.sessionPath) ||
     (!absolutePath && /^[^/\\]+:.+/.test(input.sessionPath)))) {
     return failure("REMOTE_UNSUPPORTED");
   }
@@ -167,14 +181,18 @@ export async function readHistoryEvidence(
     return failure("INVALID_INPUT");
   }
 
-  // Retain the archive's lexical path identity; realpath would select a different archive key.
-  const sessionPath = expandPath(input.sessionPath);
+  if (input.workspace && /^cass-remote:/i.test(input.workspace.trim())) return failure("INVALID_INPUT");
+  // Retain the archive's lexical key. An SSH identity never becomes a local path.
+  const sessionPath = remote
+    ? formatRemoteSessionReference(remote.host, remote.sessionPath) : expandPath(input.sessionPath);
   let resolvedConfig: Config;
   let sanitization: SanitizationConfig;
   try {
     const callerWorkspace = process.cwd();
     const workspace = input.workspace ? path.resolve(expandPath(input.workspace)) : callerWorkspace;
     resolvedConfig = config ?? await loadConfig({}, { cwd: workspace });
+    if (remote && (!resolvedConfig.remoteCass.enabled ||
+      !resolvedConfig.remoteCass.hosts.some(host => host.host.trim() === remote.host))) return failure("REMOTE_NOT_CONFIGURED");
     sanitization = getSanitizeConfig(resolvedConfig);
     if (sanitization.enabled !== false) {
       const currentPatterns = sanitization.extraPatterns ?? [];
@@ -184,8 +202,10 @@ export async function readHistoryEvidence(
       const patterns = new Set(currentPatterns.map(pattern => pattern.trim()).filter(Boolean));
       // Metadata is a local filesystem lookup, independent of the lexical key
       // used to identify this session in the archive.
-      const recordedWorkspace = readSessionWorkspace(path.resolve(sessionPath));
-      const sourceWorkspaces = new Set([callerWorkspace, workspace, input.sourceWorkspace, recordedWorkspace]);
+      const recordedWorkspace = remote ? undefined : readSessionWorkspace(path.resolve(sessionPath));
+      const sourceWorkspaces = new Set(remote
+        ? [callerWorkspace, workspace]
+        : [callerWorkspace, workspace, input.sourceWorkspace, recordedWorkspace]);
       for (const sourceWorkspace of sourceWorkspaces) {
         if (!sourceWorkspace) continue;
         for (const pattern of await loadSourceRedactions(sourceWorkspace)) patterns.add(pattern);
@@ -204,16 +224,24 @@ export async function readHistoryEvidence(
       sessionPath,
       messageIndex: input.lineNumber,
       contextMessages: contextLines,
-      sourceId: "local",
+      sourceId: input.sourceId ?? "local",
       conversationId: input.conversationId,
     }, cassPath, runner, Math.min(
       resolvedConfig.cassExportTimeoutSeconds,
       DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS,
-    ));
+    ), resolvedConfig);
   let window: Awaited<ReturnType<typeof cassExpandMessages>>;
   try {
     window = await readMessages(resolvedConfig.cassPath);
   } catch (error) {
+    if (remote) {
+      const result = failure(error instanceof CassMessageReadError ? error.reason : "READ_FAILED");
+      if (!result.success && result.degraded.reason === "CASS_UNAVAILABLE") {
+        result.degraded.message = "The SSH executable is unavailable.";
+        result.degraded.suggestedFix = ["Install OpenSSH and ensure ssh is available on PATH."];
+      }
+      return result;
+    }
     if (!(error instanceof CassMessageReadError) || error.reason !== "CASS_UNAVAILABLE") {
       return failure(error instanceof CassMessageReadError ? error.reason : "READ_FAILED");
     }
@@ -253,8 +281,12 @@ export async function readHistoryEvidence(
   return {
     success: true,
     sessionPath,
-    origin: { kind: "local" },
-    sourceId: "local",
+    origin: remote ? {
+      kind: "remote",
+      host: resolvedConfig.remoteCass.hosts.find(host => host.host.trim() === remote.host)?.label || remote.host,
+      sshTarget: remote.host,
+    } : { kind: "local" },
+    sourceId: window.sourceId,
     conversationId: window.conversationId,
     coordinateSpace: "message_index",
     lineNumber: input.lineNumber,

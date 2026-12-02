@@ -12,6 +12,7 @@ import path from "node:path";
 import yaml from "yaml";
 import { CONFIG_INPUT_LIMITS, PLAYBOOK_INPUT_LIMITS } from "../src/input-limits.js";
 import { withFreshWorkspaceCache, workspaceMatches } from "../src/workspace.js";
+import { formatRemoteSessionReference } from "../src/utils.js";
 
 import {
   __test,
@@ -2241,21 +2242,57 @@ describe("memory_read evidence tools", () => {
     }, "serve-read-invalid-input");
   });
 
-  it("rejects remote identities and remote references without invoking local cass", async () => {
+  it("reads enabled SSH evidence with MCP content parity and current redaction", async () => {
+    await withTempCassHome(async env => {
+      const { marker } = await installEvidenceStub(env);
+      const sshPath = await makeCassStub(env.home, 0, "", "ssh");
+      const encoded = JSON.stringify(archivedMessages()).replace(/'/g, "'\\''");
+      await writeFile(sshPath, "#!/bin/sh\nprintf '%s\\n' '" + encoded + "'\n");
+      const config = JSON.parse(await readFile(env.configPath, "utf-8"));
+      await writeFile(env.configPath, JSON.stringify({ ...config,
+        remoteCass: { enabled: true, hosts: [{ host: "build-box", label: "Buildbox" }] },
+        sanitization: { extraPatterns: ["BEGIN_PRIVATE\\n[\\s\\S]*?\\nEND_PRIVATE"] },
+      }));
+      const originalPath = process.env.PATH;
+      process.env.PATH = env.home + path.delimiter + originalPath;
+      try {
+        const result = payload(await read({
+          path: "/archive/remote.db", lineNumber: 7, contextLines: 1, conversationId: 41,
+          sourceId: "local", workspace: env.home,
+          sourceWorkspace: formatRemoteSessionReference("build-box", "/remote/project"),
+          origin: { kind: "remote", host: "untrusted label", sshTarget: "build-box" },
+        }));
+        expect(result.isError).toBeUndefined();
+        expect(result.data).toMatchObject({ success: true,
+          sessionPath: formatRemoteSessionReference("build-box", "/archive/remote.db"),
+          origin: { kind: "remote", host: "Buildbox", sshTarget: "build-box" },
+          conversationId: 41, sourceId: "local", coordinateSpace: "message_index",
+        });
+        expect(result.data.messages.find((message: any) => message.isTarget).content).toContain("answer.");
+        expect(JSON.stringify(result.data)).not.toContain("DO_NOT_EXPOSE");
+        expect(await Bun.file(marker).exists()).toBe(false);
+      } finally {
+        process.env.PATH = originalPath;
+      }
+    }, "serve-read-remote-success");
+  });
+
+  it("rejects unauthorized or unsupported remote references without invoking local cass", async () => {
     await withTempCassHome(async (env) => {
       const { sessionPath, marker } = await installEvidenceStub(env);
-      for (const remote of [
-        { origin: { kind: "remote", host: "build-box", sshTarget: "agent@build-box" } },
-        { sourceId: "remote-build-box" },
-        { path: "cass-remote://build-box/sessions/test.jsonl" },
-        { path: "build-box:/sessions/test.jsonl" },
-      ]) {
+      for (const [remote, reason] of [
+        [{ origin: { kind: "remote", host: "build-box", sshTarget: "agent@build-box" } }, "REMOTE_NOT_CONFIGURED"],
+        [{ sourceId: "remote-build-box" }, "REMOTE_UNSUPPORTED"],
+        [{ path: formatRemoteSessionReference("build-box", "/sessions/test.jsonl") }, "REMOTE_NOT_CONFIGURED"],
+        [{ path: "cass-remote://build-box/sessions/test.jsonl" }, "INVALID_INPUT"],
+        [{ path: "build-box:/sessions/test.jsonl" }, "REMOTE_UNSUPPORTED"],
+      ] as const) {
         const result = payload(await read({
           path: sessionPath, lineNumber: 7, workspace: env.home, ...remote,
         }));
         expect(result.isError).toBe(true);
         expect(result.data).toMatchObject({
-          success: false, degraded: { reason: "REMOTE_UNSUPPORTED", retryable: false },
+          success: false, degraded: { reason, retryable: false },
         });
         expect(result.data.messages).toBeUndefined();
       }
@@ -2570,6 +2607,35 @@ describe("resource read operations", () => {
         process.chdir(cwd);
       }
     }, "serve-resource-remote-provenance");
+  });
+
+  it("keeps host-qualified diary workspaces separate from colliding local policy directories", async () => {
+    await withTempCassHome(async env => {
+      const cwd = process.cwd();
+      const workspace = formatRemoteSessionReference("archive-host", "/remote/workspace");
+      const collision = path.resolve(env.home, workspace);
+      await writeSourcePolicy(collision, ["REMOTE_ONLY_PRIVATE"]);
+      await writeFile(path.join(collision, ".cass", "config.json"), "{ broken source policy");
+      await writeFile(env.configPath, JSON.stringify({ sanitization: { extraPatterns: ["CURRENT_PRIVATE"] } }));
+      await writeFile(path.join(env.diaryDir, "remote-workspace.json"), JSON.stringify(createTestDiary({
+        id: "remote-workspace", sessionPath: formatRemoteSessionReference("archive-host", "/remote/session.jsonl"),
+        workspace, keyLearnings: ["CURRENT_PRIVATE REMOTE_ONLY_PRIVATE"],
+      })));
+      try {
+        process.chdir(env.home);
+        const response = await routeRequest({
+          jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri: "cm://diary" },
+        });
+        expect("result" in response).toBe(true);
+        if ("result" in response) {
+          expect(response.result.data).toHaveLength(1);
+          expect(response.result.data[0].workspace).toBe(workspace);
+          expect(response.result.data[0].keyLearnings).toEqual(["[REDACTED] REMOTE_ONLY_PRIVATE"]);
+        }
+      } finally {
+        process.chdir(cwd);
+      }
+    }, "serve-resource-remote-workspace");
   });
 
   it("honors explicitly disabled sanitization without consulting broken source policies", async () => {

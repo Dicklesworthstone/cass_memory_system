@@ -10,6 +10,7 @@ import {
 } from "../src/cass.js";
 import { readHistoryEvidence, type HistoryEvidenceInput } from "../src/history-evidence.js";
 import { CassHitSchema } from "../src/types.js";
+import { formatRemoteSessionReference } from "../src/utils.js";
 import { createTestConfig } from "./helpers/factories.js";
 import { withTempCassHome, writeFileInDir, type TestEnv } from "./helpers/temp.js";
 
@@ -327,15 +328,121 @@ describe("canonical history evidence", () => {
     });
   });
 
-  for (const remote of [
-    { origin: { kind: "remote", host: "remote-host" } },
-    { sourceId: "remote-archive" },
-    { sourceId: "remote-archive", origin: { kind: "local" } },
-    { sessionPath: "cass-remote://remote-host/%2Fsessions%2Fsame.jsonl" },
-    { sessionPath: "cass-remote://malformed" },
-    { sessionPath: "ssh://remote-host/sessions/same.jsonl" },
-    { sessionPath: "remote-host:/sessions/same.jsonl" },
-  ]) {
+  test("reads enabled SSH search hits without consulting colliding local source policy", async () => {
+    await isolated(async (env, caller) => {
+      await policyRepository(caller, ["CALLER_PRIVATE"]);
+      const collision = path.join(env.home, "remote-project");
+      await policyRepository(collision, []);
+      await writeFileInDir(collision, ".cass/config.json", "{broken local policy");
+      const sessionPath = await writeFileInDir(env.home, "sessions/special ' $(not-a-shell).jsonl",
+        JSON.stringify({ cwd: collision }) + "\n");
+      const secret = "BEGIN_PRIVATE\n" + "private_payload".repeat(100) + "\nEND_PRIVATE";
+      const { runner, calls, probes } = archiveRunner([archiveMessage(7,
+        secret + " CALLER_PRIVATE Useful remote evidence. " + "x".repeat(200))]);
+      const config = createTestConfig({
+        remoteCass: { enabled: true, hosts: [{ host: "agent@buildbox", label: "Trusted buildbox" }] },
+        sanitization: { ...createTestConfig().sanitization, extraPatterns: ["BEGIN_PRIVATE\\n[\\s\\S]*?\\nEND_PRIVATE"] },
+      });
+      const result = await readHistoryEvidence({ ...input, sessionPath, sourceWorkspace: collision,
+        origin: { kind: "remote", host: "untrusted display label", sshTarget: "agent@buildbox" }, maxChars: 80,
+      }, config, runner);
+      expect(result).toMatchObject({ success: true,
+        sessionPath: formatRemoteSessionReference("agent@buildbox", sessionPath),
+        sourceId: "local", conversationId: 41, truncated: true,
+        origin: { kind: "remote", host: "Trusted buildbox", sshTarget: "agent@buildbox" },
+      });
+      if (!result.success) return;
+      expect(result.messages[0].content).toContain("Useful remote evidence");
+      expect(result.messages[0].content.length).toBeLessThanOrEqual(80);
+      expect(JSON.stringify(result)).not.toContain("private_payload");
+      expect(JSON.stringify(result)).not.toContain("CALLER_PRIVATE");
+      expect(calls).toHaveLength(1);
+      expect(calls[0][0]).toBe("ssh");
+      expect(calls[0][1]).toEqual(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "agent@buildbox",
+        "'cass' 'expand' '--message-index' '7' '-C' '1' '--source' 'local' '--conversation-id' '41' '--robot' '--' '" +
+          sessionPath.replace("'", "'\"'\"'") + "'",
+      ]);
+      expect(calls[0][2]).toEqual({ maxBuffer: CASS_MESSAGE_WINDOW_MAX_BYTES, timeout: 30_000, killSignal: "SIGKILL" });
+      expect(probes).toHaveLength(0);
+    });
+  });
+
+  test("retains the remote archive source ID and validates conversation identity", async () => {
+    await isolated(async () => {
+      const reference = formatRemoteSessionReference("buildbox", "/sessions/source.db");
+      const config = createTestConfig({ remoteCass: { enabled: true, hosts: [{ host: "buildbox" }] } });
+      const row = { ...archiveMessage(7), source_id: "imported-workstation" };
+      const { runner, calls } = archiveRunner([row]);
+      const result = await readHistoryEvidence({ ...input, sessionPath: reference, sourceId: row.source_id }, config, runner);
+      expect(result).toMatchObject({ success: true, sourceId: row.source_id,
+        origin: { kind: "remote", host: "buildbox", sshTarget: "buildbox" } });
+      expect(calls[0][1].at(-1)).toContain("'--source' 'imported-workstation'");
+      const mismatch = archiveRunner([{ ...row, conversation_id: 42 }]);
+      expect(await readHistoryEvidence({ ...input, sessionPath: reference, sourceId: row.source_id }, config, mismatch.runner))
+        .toMatchObject({ success: false, degraded: { reason: "INVALID_RESPONSE" } });
+      expect(mismatch.calls).toHaveLength(1);
+      expect(mismatch.probes).toHaveLength(0);
+    });
+  });
+
+  test("the exported helper trims remote references and never sends malformed ones to local cass", async () => {
+    const reference = formatRemoteSessionReference("buildbox", "/sessions/source.db");
+    const config = createTestConfig({ remoteCass: { enabled: true, hosts: [{ host: "buildbox" }] } });
+    const { runner, calls, probes } = archiveRunner([archiveMessage(7)]);
+    await cassExpandMessages({ sessionPath: "  " + reference + "  ", messageIndex: 7 }, "local-cass", runner, 30, config);
+    expect(calls).toHaveLength(1);
+    expect(calls[0][0]).toBe("ssh");
+    await expect(cassExpandMessages({ sessionPath: "  cass-remote://malformed  ", messageIndex: 7 }, "local-cass", runner, 30, config))
+      .rejects.toMatchObject({ reason: "INVALID_INPUT" });
+    expect(calls).toHaveLength(1);
+    expect(probes).toHaveLength(0);
+  });
+
+  test("rejects disabled, unknown and conflicting SSH identities before any archive access", async () => {
+    await isolated(async () => {
+      const reference = formatRemoteSessionReference("buildbox", "/sessions/source.db");
+      const configured = createTestConfig({ remoteCass: { enabled: true, hosts: [{ host: "buildbox" }] } });
+      const { runner, calls, probes } = archiveRunner([archiveMessage(7)]);
+      for (const config of [createTestConfig(), createTestConfig({ remoteCass: { enabled: true, hosts: [{ host: "elsewhere" }] } })]) {
+        expect(await readHistoryEvidence({ ...input, sessionPath: reference }, config, runner))
+          .toMatchObject({ success: false, degraded: { reason: "REMOTE_NOT_CONFIGURED" } });
+      }
+      for (const origin of [{ kind: "local" as const }, { kind: "remote" as const, sshTarget: "elsewhere" }]) {
+        expect(await readHistoryEvidence({ ...input, sessionPath: reference, origin }, configured, runner))
+          .toMatchObject({ success: false, degraded: { reason: "INVALID_INPUT" } });
+      }
+      expect(await readHistoryEvidence({ ...input, origin: { kind: "remote", host: "buildbox" } }, configured, runner))
+        .toMatchObject({ success: false, degraded: { reason: "REMOTE_UNSUPPORTED" } });
+      expect(calls).toHaveLength(0);
+      expect(probes).toHaveLength(0);
+    });
+  });
+
+  for (const [code, reason] of [["ENOENT", "CASS_UNAVAILABLE"], [255, "READ_FAILED"], ["ETIMEDOUT", "TIMEOUT"]] as const) {
+    test("SSH failure never retries local cass: " + code, async () => {
+      await isolated(async () => {
+        const { runner, calls, probes } = archiveRunner([], Object.assign(new Error("PRIVATE_REMOTE_DIAGNOSTIC"), { code }));
+        const result = await readHistoryEvidence({ ...input, sessionPath: formatRemoteSessionReference("buildbox", "/sessions/source.db") },
+          createTestConfig({ remoteCass: { enabled: true, hosts: [{ host: "buildbox" }] } }), runner);
+        expect(result).toMatchObject({ success: false, degraded: { reason } });
+        if (!result.success && code === "ENOENT") expect(result.degraded.message).toContain("SSH");
+        expect(JSON.stringify(result)).not.toContain("PRIVATE_REMOTE_DIAGNOSTIC");
+        expect(calls).toHaveLength(1);
+        expect(calls[0][0]).toBe("ssh");
+        expect(probes).toHaveLength(0);
+      });
+    });
+  }
+
+  for (const [remote, reason] of [
+    [{ origin: { kind: "remote", host: "remote-host" } }, "REMOTE_UNSUPPORTED"],
+    [{ sourceId: "remote-archive" }, "REMOTE_UNSUPPORTED"],
+    [{ sourceId: "remote-archive", origin: { kind: "local" } }, "REMOTE_UNSUPPORTED"],
+    [{ sessionPath: "cass-remote://remote-host/%2Fsessions%2Fsame.jsonl" }, "REMOTE_NOT_CONFIGURED"],
+    [{ sessionPath: "cass-remote://malformed" }, "INVALID_INPUT"],
+    [{ sessionPath: "ssh://remote-host/sessions/same.jsonl" }, "REMOTE_UNSUPPORTED"],
+    [{ sessionPath: "remote-host:/sessions/same.jsonl" }, "REMOTE_UNSUPPORTED"],
+  ] as const) {
     test("rejects remote identity before inspecting colliding local metadata: " + JSON.stringify(remote), async () => {
       await isolated(async (env, caller) => {
         await policyRepository(caller, []);
@@ -346,7 +453,7 @@ describe("canonical history evidence", () => {
         const result = await readHistoryEvidence({
           ...input, sessionPath, sourceWorkspace: caller, ...remote,
         } as HistoryEvidenceInput, createTestConfig(), runner);
-        expect(result).toMatchObject({ success: false, degraded: { reason: "REMOTE_UNSUPPORTED", retryable: false } });
+        expect(result).toMatchObject({ success: false, degraded: { reason, retryable: false } });
         expect(calls).toHaveLength(0);
         expect(probes).toHaveLength(0);
         expect(JSON.stringify(result)).not.toContain("PRIVATE_LOCAL_TRANSCRIPT");
@@ -361,6 +468,8 @@ describe("canonical history evidence", () => {
     { conversationId: 0 }, { conversationId: Number.MAX_SAFE_INTEGER + 1 },
     { sourceId: "" }, { sourceId: null }, { origin: { kind: "unknown" } },
     { sessionPath: "" }, { workspace: "" }, { sourceWorkspace: "" },
+    { workspace: "cass-remote://buildbox/%2Fproject" },
+    { workspace: "Cass-Remote://buildbox/%2Fproject" },
   ]) {
     test("rejects invalid evidence inputs without calling cass: " + JSON.stringify(invalid), async () => {
       const { runner, calls, probes } = archiveRunner([archiveMessage(7)]);

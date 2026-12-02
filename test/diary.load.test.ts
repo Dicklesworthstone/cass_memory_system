@@ -4,6 +4,7 @@ import path from "node:path";
 import { DEFAULT_CONFIG } from "../src/config.js";
 import { findDiaryBySession, loadAllDiaries, loadDiary } from "../src/diary.js";
 import type { DiaryEntry } from "../src/types.js";
+import { formatRemoteSessionReference } from "../src/utils.js";
 import { withTempDir } from "./helpers/index.js";
 
 const makeDiary = (overrides: Partial<DiaryEntry>): DiaryEntry => ({
@@ -65,6 +66,25 @@ describe("diary loading", () => {
 
       const broken = await loadDiary("broken", cfg);
       expect(broken).toBeNull();
+    });
+  });
+
+  test("findDiaryBySession keeps local and remote identities distinct and skips malformed saved references", async () => {
+    await withTempDir("diary-find-remote", async tmp => {
+      const local = path.join(tmp, "same-session.jsonl");
+      const first = formatRemoteSessionReference("peer-a", local);
+      const second = formatRemoteSessionReference("peer-b", local);
+      const entries = [
+        makeDiary({ id: "local", sessionPath: local }),
+        makeDiary({ id: "first", sessionPath: first }),
+        makeDiary({ id: "second", sessionPath: second }),
+        makeDiary({ id: "malformed", sessionPath: "cass-remote://peer-a/%ZZ", timestamp: "2099-01-01T00:00:00.000Z" }),
+      ];
+      for (const entry of entries) await writeFile(path.join(tmp, `${entry.id}.json`), JSON.stringify(entry));
+      expect((await findDiaryBySession(local, tmp))?.id).toBe("local");
+      expect((await findDiaryBySession(`  ${first.replace("cass-remote:", "CASS-REMOTE:").replaceAll("%2F", "%2f")}  `, tmp))?.id).toBe("first");
+      expect((await findDiaryBySession(second, tmp))?.id).toBe("second");
+      expect(await findDiaryBySession(formatRemoteSessionReference("peer-c", local), tmp)).toBeNull();
     });
   });
 

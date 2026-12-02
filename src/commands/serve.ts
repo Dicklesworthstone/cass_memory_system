@@ -24,6 +24,7 @@ import {
   getVersion,
   log,
   error as logError,
+  parseRemoteSessionReference,
   reportError,
   validateNonEmptyString,
   validateOneOf,
@@ -426,14 +427,14 @@ const TOOL_DEFS = [
   },
   {
     name: "memory_read",
-    description: "Read the exact local historical message returned by memory_search, with nearby complete messages sanitized before truncation. Pass the search hit's path, lineNumber, sourceId, conversationId, origin, and workspace as sourceWorkspace. Remote references return an explicit unsupported result.",
+    description: "Read the exact historical message returned by memory_search from the local archive or an enabled SSH source. Complete messages are sanitized before truncation. Pass the hit's path, lineNumber, sourceId, conversationId, origin, and workspace as sourceWorkspace. SSH reads use the caller's sanitization policy and never open remote paths locally.",
     inputSchema: {
       type: "object",
       properties: {
         path: { type: "string", minLength: 1, description: "Session path returned by memory_search" },
         lineNumber: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Canonical message coordinate returned by memory_search; not a physical file line" },
         contextLines: { type: "integer", minimum: 0, maximum: 100, default: 5, description: "Neighboring messages to request on each side of the target" },
-        sourceId: { type: "string", minLength: 1, default: "local", description: "Exact sourceId from the search hit; this reader currently supports local archives" },
+        sourceId: { type: "string", minLength: 1, default: "local", description: "Exact sourceId from the search hit, within its local or SSH archive" },
         conversationId: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Exact conversationId from the search hit; resolves duplicate indexed paths" },
         origin: {
           type: "object",
@@ -446,7 +447,7 @@ const TOOL_DEFS = [
           description: "Origin returned by search; remote paths are never opened locally",
         },
         workspace: { type: "string", minLength: 1, description: "Caller workspace used to load configuration and sanitization policy" },
-        sourceWorkspace: { type: "string", minLength: 1, description: "Workspace recorded in the search hit; adds its current source sanitization policy" },
+        sourceWorkspace: { type: "string", minLength: 1, description: "Workspace recorded in the search hit; local sources add that repository's sanitization policy, while SSH source paths remain remote provenance" },
         maxChars: { type: "integer", minimum: 1, maximum: 50000, default: 20000, description: "Total returned message content budget; the target receives priority" },
       },
       required: ["path", "lineNumber"],
@@ -1385,7 +1386,8 @@ async function readDiaryResource(config: Config): Promise<unknown[]> {
     }
     const patterns = [...currentPatterns];
     for (const workspace of workspaces) {
-      if (workspace) patterns.push(...await sourcePatterns(workspace));
+      // Host-qualified remote provenance is never a local policy directory.
+      if (workspace && !parseRemoteSessionReference(workspace)) patterns.push(...await sourcePatterns(workspace));
     }
     // All identified sources protect the complete derived diary, since its
     // summary and learnings can mix evidence from several projects.

@@ -4,13 +4,13 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import chalk from "chalk";
-import { readSessionMetadata } from "../cass.js";
+import { readSessionMetadata, type SessionMetadata } from "../cass.js";
 import { getSanitizeConfig, loadConfig } from "../config.js";
 import { formatRawSession, generateDiary, generateDiaryFromContent } from "../diary.js";
 import { iconPrefix } from "../output.js";
 import { compileExtraPatterns, sanitize } from "../sanitize.js";
 import { ErrorCode } from "../types.js";
-import { expandPath, printJsonResult, reportError } from "../utils.js";
+import { expandPath, formatRemoteSessionReference, parseRemoteSessionReference, printJsonResult, reportError } from "../utils.js";
 import { normalizeWorkspacePath } from "../workspace.js";
 
 export interface DiaryCommandOptions {
@@ -41,23 +41,27 @@ export async function diaryCommand(
 ): Promise<void> {
   const startedAtMs = Date.now();
   const command = "diary";
-  // Validate session path exists
-  const validatedPath = await validateSessionPath(sessionPath);
-  if (!validatedPath) {
-    reportError(`Session file not found: ${sessionPath}`, {
-      code: ErrorCode.FILE_NOT_FOUND,
-      details: { path: sessionPath },
-      json: options.json,
-      command,
-      startedAtMs,
-    });
-    return;
-  }
-
   try {
+    const validatedPath = await validateSessionPath(sessionPath);
+    if (!validatedPath) {
+      reportError(`Session file not found: ${sessionPath}`, {
+        code: ErrorCode.FILE_NOT_FOUND,
+        details: { path: sessionPath },
+        json: options.json,
+        command,
+        startedAtMs,
+      });
+      return;
+    }
+    const remote = parseRemoteSessionReference(validatedPath);
+    if (remote && options.raw) {
+      throw new Error("Remote sessions require an authorized cass export; omit --raw");
+    }
     // Archived transcripts usually live outside the project they describe.
     // Read provenance before selecting project policy or exporting content.
-    const recorded = readSessionMetadata(validatedPath);
+    // Remote workspace metadata belongs to another machine. Only caller and
+    // explicitly selected local policy can protect a remote diary export.
+    const recorded: SessionMetadata = remote ? {} : readSessionMetadata(validatedPath);
     const callerWorkspace = normalizeWorkspacePath(process.cwd());
     const sourceWorkspace = recorded.workspace ? normalizeWorkspacePath(recorded.workspace) : undefined;
     const selectedWorkspace = options.workspace?.trim() ? normalizeWorkspacePath(options.workspace) : undefined;
@@ -122,7 +126,7 @@ export async function diaryCommand(
 }
 
 /**
- * Validate that a session path exists and is readable.
+ * Validate a local session path or a canonical remote reference.
  *
  * @param sessionPath - Path to validate (can be relative or use ~)
  * @returns Expanded absolute path if valid, null if not found
@@ -132,9 +136,8 @@ export async function validateSessionPath(sessionPath: string): Promise<string |
   if (!sessionPath || sessionPath.trim() === "") {
     return null;
   }
-  // Diary persistence and its source policy require a local transcript.
-  // Remote onboarding references must never turn into cwd-relative filenames.
-  if (/^cass-remote:/i.test(sessionPath.trim())) return null;
+  const remote = parseRemoteSessionReference(sessionPath.trim());
+  if (remote) return formatRemoteSessionReference(remote.host, remote.sessionPath);
 
   const expanded = path.resolve(expandPath(sessionPath));
 
