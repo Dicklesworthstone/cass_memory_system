@@ -1706,9 +1706,59 @@ export async function extractDiary<T>(
 export const REFLECTOR_PLAYBOOK_CHARS = 20_000;
 export const REFLECTOR_SOURCE_CHARS = 20_000;
 
+export interface ReflectorSourceWindow {
+  /** Zero-based position in the complete, contiguous source coverage. */
+  index: number;
+  total: number;
+}
+
+function reflectorSourceLimit(config: Config): number {
+  const maxChars = Math.min(config.diaryMaxInputChars ?? 50_000, REFLECTOR_SOURCE_CHARS);
+  if (!Number.isInteger(maxChars) || maxChars < 5) {
+    throw new Error("Reflector source limit must be an integer of at least 5 characters");
+  }
+  return maxChars;
+}
+
+/**
+ * Cover the complete source with bounded, contiguous pieces. Redact before
+ * finding boundaries so multiline secrets cannot survive a split. Count the
+ * XML-escaped form that the provider receives, and never split a code point.
+ */
+export function splitReflectorSessionContent(sessionContent: string, config: Config): string[] {
+  const sanitized = sanitize(sessionContent, getSanitizeConfig(config));
+  const maxChars = reflectorSourceLimit(config);
+  const chunks: string[] = [];
+  let start = 0;
+  let end = 0;
+  let escapedLength = 0;
+  let lastNewline = 0;
+  while (end < sanitized.length) {
+    const point = sanitized.codePointAt(end)!;
+    const width = point > 0xffff ? 2 : 1;
+    const cost = point === 38 ? 5 : point === 60 || point === 62 ? 4 : width;
+    if (escapedLength + cost > maxChars) {
+      const boundary = lastNewline > start ? lastNewline : end;
+      chunks.push(sanitized.slice(start, boundary));
+      start = boundary;
+      end = boundary;
+      escapedLength = 0;
+      lastNewline = boundary;
+      continue;
+    }
+    escapedLength += cost;
+    end += width;
+    if (point === 10) lastNewline = end;
+  }
+  if (start < sanitized.length || chunks.length === 0) chunks.push(sanitized.slice(start));
+  return chunks;
+}
+
 /** Bound source evidence separately from playbook/history budgets, after redaction. */
-function reflectorSessionEvidence(sessionContent: string | undefined, config: Config): string {
-  if (!sessionContent?.trim()) return "(Original session evidence was not supplied.)";
+function reflectorSessionEvidence(sessionContent: string | undefined, config: Config, complete = false): string {
+  if (sessionContent === undefined || (!complete && !sessionContent.trim())) {
+    return "(Original session evidence was not supplied.)";
+  }
   // Redact before selecting excerpts: cutting through a secret first could
   // prevent its complete pattern from matching. The orchestrator already
   // sanitizes with the session's policy, but direct callers share this guard.
@@ -1717,8 +1767,13 @@ function reflectorSessionEvidence(sessionContent: string | undefined, config: Co
   // those bytes inside this evidence section, and count the escaped form
   // against the budget because that is what the provider actually receives.
   const quoted = sanitized.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  const maxChars = Math.min(config.diaryMaxInputChars ?? 50_000, REFLECTOR_SOURCE_CHARS);
+  const maxChars = reflectorSourceLimit(config);
   if (quoted.length <= maxChars) return quoted;
+  if (complete) {
+    // A second application of a custom policy can expand its replacement
+    // markers. Fail instead of silently clipping a chunk promised in full.
+    throw new Error("Source coverage chunk exceeds the reflector limit after redaction; refusing to omit evidence");
+  }
 
   // buildDiaryInput's middle excerpts and markers are additive. Reserve
   // room for them instead of silently growing each reflection request.
@@ -1749,6 +1804,7 @@ export async function runReflector<T>(
   io: LLMIO = DEFAULT_LLM_IO,
   earlierProposals: readonly string[] = [],
   sessionContent?: string,
+  sourceWindow?: ReflectorSourceWindow,
 ): Promise<T> {
   // Only check env-based stubs when using default IO (backward compat for subprocess E2E tests).
   // When explicit LLMIO is injected, tests control responses directly via the io object.
@@ -1784,7 +1840,7 @@ Key Learnings: ${diary.keyLearnings.join("\n- ")}
 
   const earlier = earlierProposals.map((text) => text.trim()).filter((text) => text.length > 0);
   const iterationNote =
-    iteration === 0
+    iteration === 0 && !(sourceWindow && sourceWindow.index > 0 && earlier.length > 0)
       ? ""
       : earlier.length === 0
         ? `This is iteration ${iteration + 1}. Focus on insights you may have missed in previous passes.`
@@ -1797,15 +1853,28 @@ ${truncateForContext(earlier.map((text) => `- ${text}`).join("\n"), { maxChars: 
 </earlier_passes>
 `;
 
+  if (sourceWindow && (!Number.isInteger(sourceWindow.index) || !Number.isInteger(sourceWindow.total)
+    || sourceWindow.index < 0 || sourceWindow.total < 1 || sourceWindow.index >= sourceWindow.total)) {
+    throw new Error("Invalid reflector source coverage window");
+  }
+  const sourceNote = sourceWindow
+    ? `SOURCE COVERAGE: contiguous part ${sourceWindow.index + 1}/${sourceWindow.total}.
+Ground every new delta, including helpful/harmful judgments, in the source evidence shown in this part.
+Use the diary and related history only as background; they cannot establish that a rule was used
+or that an outcome occurred in this part. A long message may cross a part boundary: do not infer
+missing steps or outcomes. Other parts are processed separately.
+`
+    : "";
+
   const safeExistingBullets = truncateForContext(existingBullets, { maxChars: REFLECTOR_PLAYBOOK_CHARS });
   const safeCassHistory = truncateForContext(cassHistory, { maxChars: 20000 });
 
   const prompt = fillPrompt(PROMPTS.reflector, {
     existingBullets: safeExistingBullets,
     diary: diaryText,
-    sessionEvidence: reflectorSessionEvidence(sessionContent, config),
+    sessionEvidence: reflectorSessionEvidence(sessionContent, config, sourceWindow !== undefined),
     cassHistory: safeCassHistory,
-    iterationNote,
+    iterationNote: sourceNote + iterationNote,
     workspaceNote,
   });
 

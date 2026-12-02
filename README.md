@@ -1080,7 +1080,7 @@ For other agents, call the same entry point from a wrapper script or the agent's
 cm hook session-end --transcript ~/.codex/sessions/2026/10/06/rollout.jsonl
 ```
 
-**Long sessions: reflect often.** The diary step reads at most `diaryMaxInputChars` (default 50,000) characters of a transcript: the start, the end, and error/correction lines picked from the middle (see [Reflection Settings](#reflection-settings)). A session that goes on for hours can be much longer than that. `cm reflect` remembers how far into each session it got, and when a session has grown it reflects only the new part. Running it often (from a hook, or cron every 30–60 minutes) therefore keeps each new part small enough to be read in full. Raising `diaryMaxInputChars` is the other option when your model has the context for it.
+**Long sessions retain their middle lessons.** The diary provides a bounded summary, while the reflector examines every contiguous part of the selected original transcript. Each source part fits within the smaller of `diaryMaxInputChars` and 20,000 characters after prompt escaping. An empty result from one part does not skip later parts, and a failed part leaves the session's previously committed progress intact. Secret redaction runs before the source is split. Long sessions can require more model calls, each subject to the usual budget and timeout checks; [Reflection Settings](#reflection-settings) control the diary summary and passes over each source part.
 
 Reflection includes textual tool inputs and results from Codex, Claude Code, and
 Gemini CLI transcripts: executed commands, patches, error output, and test results
@@ -2041,7 +2041,7 @@ priced API usage and remain outside this monetary accounting.
 |--------|---------|-------------|
 | `diaryMaxInputChars` | `50000` | How much of a session's transcript the diary step reads (10,000 to 2,000,000). A longer transcript keeps its first 60% and last 40% of this budget. Raise it if your reflection model has a large context window; the cost of each diary call grows with it. |
 | `diaryMiddleScanChars` | `8000` | Extra room (0 to 200,000; 0 turns it off) for lines from the cut middle of a long transcript that report errors or corrections: tool errors, failed tests, "actually", "no, ...", "wrong", reverts, and the user turn that follows an error. They are found by a plain text scan, not an LLM call, and are passed to the diary step as marked excerpts. |
-| `maxReflectorIterations` | `3` | Reflector passes per session diary |
+| `maxReflectorIterations` | `3` | Positive integer number of reflector passes per contiguous source part. Empty results can end that part early; later source parts are still examined. |
 
 #### Privacy Settings
 

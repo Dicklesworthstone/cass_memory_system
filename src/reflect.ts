@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { type LLMIO, REFLECTOR_PLAYBOOK_CHARS, runReflector, usesJsonModeFallback } from "./llm.js";
+import { type LLMIO, REFLECTOR_PLAYBOOK_CHARS, runReflector, splitReflectorSessionContent, usesJsonModeFallback } from "./llm.js";
 import { extractRuleIdsFromTranscript } from "./outcome.js";
 import { getActiveBullets, isAntiPattern } from "./playbook.js";
 import {
@@ -495,77 +495,100 @@ export async function reflectOnSession(
   const cassHistory = await getCassHistoryForDiary(diary, config);
 
   const maxIterations = config.maxReflectorIterations ?? 3;
+  if (!Number.isInteger(maxIterations) || maxIterations < 1) {
+    return { deltas: allDeltas, decisionLog, failure: "maxReflectorIterations must be a positive integer" };
+  }
+  let chunks: Array<string | undefined>;
+  try {
+    chunks = sessionContent?.trim() ? splitReflectorSessionContent(sessionContent, config) : [undefined];
+  } catch (err) {
+    return { deltas: allDeltas, decisionLog, failure: err instanceof Error ? err.message : String(err) };
+  }
 
-  for (let i = 0; i < maxIterations; i++) {
-    log(`Reflection iteration ${i + 1}/${maxIterations}`);
+  sourceCoverage: for (const [chunkIndex, chunk] of chunks.entries()) {
+    const sourceWindow = chunk === undefined ? undefined : { index: chunkIndex, total: chunks.length };
+    const label = chunks.length > 1 ? `Source part ${chunkIndex + 1}/${chunks.length}: ` : "";
+    const chunkStart = allDeltas.length;
+    for (let i = 0; i < maxIterations; i++) {
+      log(`${label}Reflection iteration ${i + 1}/${maxIterations}`);
 
-    try {
-      const output = await runReflector(
-        outputSchema,
-        diary,
-        existingBullets,
-        cassHistory,
-        i,
-        config,
-        io,
-        proposedRuleTexts(allDeltas),
-        sessionContent,
-      );
+      try {
+        const output = await runReflector(
+          outputSchema,
+          diary,
+          existingBullets,
+          cassHistory,
+          i,
+          config,
+          io,
+          proposedRuleTexts(allDeltas),
+          chunk,
+          sourceWindow,
+        );
 
-      // `output.deltas` are strict-mode LLM deltas (see issue #44) — null
-      // fields must be collapsed to `undefined` before curation. Additions
-      // and feedback get sourceSession from the diary, overriding any
-      // provenance a prompt-only provider may have supplied.
-      const validDeltas: PlaybookDelta[] = output.deltas.map((d) =>
-        normalizeLLMDelta(d, diary.sessionPath),
-      );
+        // `output.deltas` are strict-mode LLM deltas (see issue #44) — null
+        // fields must be collapsed to `undefined` before curation. Additions
+        // and feedback get sourceSession from the diary, overriding any
+        // provenance a prompt-only provider may have supplied.
+        const validDeltas: PlaybookDelta[] = output.deltas.map((d) =>
+          normalizeLLMDelta(d, diary.sessionPath),
+        );
 
-      const uniqueDeltas = deduplicateDeltas(validDeltas, allDeltas);
-      const duplicatesRemoved = validDeltas.length - uniqueDeltas.length;
+        const uniqueDeltas = deduplicateDeltas(validDeltas, allDeltas);
+        const duplicatesRemoved = validDeltas.length - uniqueDeltas.length;
 
-      decisionLog.push({
-        timestamp: now(),
-        phase: "add",
-        action: uniqueDeltas.length > 0 ? "accepted" : "skipped",
-        reason: `Iteration ${i + 1}: ${uniqueDeltas.length} unique deltas (${duplicatesRemoved} duplicates removed)`,
-        details: {
-          iteration: i + 1,
-          generatedCount: validDeltas.length,
-          uniqueCount: uniqueDeltas.length,
-          duplicatesRemoved,
-        },
-      });
-
-      allDeltas.push(...uniqueDeltas);
-
-      // Repeating an earlier proposal does not mean the model has exhausted
-      // the session. A later pass can still find an independent lesson; only
-      // an empty response (or a configured safety limit) ends the loop.
-      if (shouldExitEarly(i, validDeltas.length, allDeltas.length, config)) {
-        const reason = validDeltas.length === 0 ? "no deltas"
-          : allDeltas.length >= 50 ? `reached ${allDeltas.length} total deltas`
-            : `reached ${maxIterations} iterations`;
         decisionLog.push({
           timestamp: now(),
           phase: "add",
-          action: "skipped",
-          reason: `Early exit at iteration ${i + 1}: ${reason}`,
-          details: { iteration: i + 1, totalDeltas: allDeltas.length },
+          action: uniqueDeltas.length > 0 ? "accepted" : "skipped",
+          reason: `${label}Iteration ${i + 1}: ${uniqueDeltas.length} unique deltas (${duplicatesRemoved} duplicates removed)`,
+          details: {
+            iteration: i + 1,
+            ...(sourceWindow ? { sourcePart: chunkIndex + 1, sourceParts: chunks.length } : {}),
+            generatedCount: validDeltas.length,
+            uniqueCount: uniqueDeltas.length,
+            duplicatesRemoved,
+          },
         });
-        log("Ending reflection early.");
-        break;
+
+        allDeltas.push(...uniqueDeltas);
+
+        // An empty response or safety limit ends this part's extra passes,
+        // never coverage of later source. Proposals are deduplicated across
+        // all parts, and every later part sees the earlier proposals.
+        const chunkDeltas = allDeltas.length - chunkStart;
+        if (shouldExitEarly(i, validDeltas.length, chunkDeltas, config)) {
+          const reason = validDeltas.length === 0 ? "no deltas"
+            : chunkDeltas >= 50 ? `reached ${chunkDeltas} total deltas`
+              : `reached ${maxIterations} iterations`;
+          decisionLog.push({
+            timestamp: now(),
+            phase: "add",
+            action: "skipped",
+            reason: `${label}Early exit at iteration ${i + 1}: ${reason}`,
+            details: {
+              iteration: i + 1, totalDeltas: allDeltas.length,
+              ...(sourceWindow ? { sourcePart: chunkIndex + 1, sourceParts: chunks.length } : {}),
+            },
+          });
+          log(`${label}Ending reflection passes.`);
+          break;
+        }
+      } catch (err) {
+        decisionLog.push({
+          timestamp: now(),
+          phase: "add",
+          action: "rejected",
+          reason: `${label}Iteration ${i + 1} failed: ${err instanceof Error ? err.message : String(err)}`,
+          details: {
+            iteration: i + 1, error: String(err),
+            ...(sourceWindow ? { sourcePart: chunkIndex + 1, sourceParts: chunks.length } : {}),
+          },
+        });
+        log(`${label}Reflection iteration ${i + 1} failed: ${err}`);
+        failure = err instanceof Error ? err.message : String(err);
+        break sourceCoverage;
       }
-    } catch (err) {
-      decisionLog.push({
-        timestamp: now(),
-        phase: "add",
-        action: "rejected",
-        reason: `Iteration ${i + 1} failed: ${err instanceof Error ? err.message : String(err)}`,
-        details: { iteration: i + 1, error: String(err) },
-      });
-      log(`Reflection iteration ${i + 1} failed: ${err}`);
-      failure = err instanceof Error ? err.message : String(err);
-      break;
     }
   }
 

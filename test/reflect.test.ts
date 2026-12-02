@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { zodSchema } from "ai";
 import { reflectCommand, __test as reflectCommandTest } from "../src/commands/reflect.js";
+import { BudgetAdmissionError } from "../src/cost.js";
 import { REFLECTOR_SOURCE_CHARS } from "../src/llm.js";
 import {
   deduplicateDeltas,
@@ -96,40 +97,68 @@ describe("reflectOnSession", () => {
     expect(prompts[2]).toContain(proposals[1]);
   });
 
-  test.each([10_000, 50_000])("source evidence respects the %i character policy and preserves middle corrections", async diaryMaxInputChars => {
+  test.each([10_000, 50_000])("source evidence covers the entire session within the %i character policy", async diaryMaxInputChars => {
     const source = [
       "**user**: HEAD_REQUIREMENT: keep the deployed database available.",
       "Ordinary progress detail from a long debugging session.\n".repeat(800),
-      "**user**: No, MIDDLE_CORRECTION: use CREATE INDEX CONCURRENTLY for the large orders table.",
+      "**assistant**: MIDDLE_LESSON: CREATE INDEX CONCURRENTLY allows writes during the large orders table index build.",
       "Ordinary progress detail from a long debugging session.\n".repeat(800),
       "**assistant**: TAIL_RESULT: the concurrent index build completed while writes continued.",
     ].join("\n");
-    let prompt = "";
-    await withLlmShim({ reflector: (input: string) => { prompt = input; return { deltas: [] }; } }, async io => {
+    const prompts: string[] = [];
+    await withLlmShim({ reflector: (input: string) => { prompts.push(input); return { deltas: [] }; } }, async io => {
       const result = await reflectOnSession(createTestDiary(), createTestPlaybook(), {
         ...config, diaryMaxInputChars,
       }, io, source);
       expect(result.failure).toBeUndefined();
     });
-    const evidence = prompt.split("<session_evidence>\n")[1]!.split("\n</session_evidence>")[0]!;
-    expect(evidence.length).toBeLessThanOrEqual(Math.min(diaryMaxInputChars, REFLECTOR_SOURCE_CHARS));
-    expect(evidence).toContain("HEAD_REQUIREMENT");
-    expect(evidence).toContain("MIDDLE_CORRECTION");
-    expect(evidence).toContain("TAIL_RESULT");
-    expect(evidence).toContain("they are not contiguous");
+    expect(prompts.length).toBeGreaterThan(1);
+    const evidence = prompts.map((prompt, index) => {
+      expect(prompt).toContain(`SOURCE COVERAGE: contiguous part ${index + 1}/${prompts.length}`);
+      expect(prompt).toContain("Ground every new delta, including helpful/harmful judgments, in the source evidence shown in this part.");
+      expect(prompt).toContain("Use the diary and related history only as background");
+      const part = prompt.split("<session_evidence>\n")[1]!.split("\n</session_evidence>")[0]!;
+      expect(part.length).toBeLessThanOrEqual(Math.min(diaryMaxInputChars, REFLECTOR_SOURCE_CHARS));
+      return part;
+    });
+    expect(evidence.join("")).toBe(source);
+    expect(evidence.join("")).toContain("MIDDLE_LESSON");
   });
 
-  test("source redaction runs before truncation can split a multiline credential", async () => {
+  test("source redaction runs before splitting a multiline credential across source parts", async () => {
     const privateMaterial = "sensitive-fixture-material\n".repeat(2000);
-    const source = `**user**: Diagnose the encrypted deployment key.\n-----BEGIN PRIVATE KEY-----\n${privateMaterial}-----END PRIVATE KEY-----\n**assistant**: The key was replaced and the deployment succeeded.`;
-    let prompt = "";
-    await withLlmShim({ reflector: (input: string) => { prompt = input; return { deltas: [] }; } }, async io => {
+    const before = "Public progress before the deployment.\n".repeat(500);
+    const after = "Public progress after the deployment.\n".repeat(500);
+    const source = `${before}-----BEGIN PRIVATE KEY-----\n${privateMaterial}-----END PRIVATE KEY-----\n${after}`;
+    const prompts: string[] = [];
+    await withLlmShim({ reflector: (input: string) => { prompts.push(input); return { deltas: [] }; } }, async io => {
       const result = await reflectOnSession(createTestDiary(), createTestPlaybook(), config, io, source);
       expect(result.failure).toBeUndefined();
     });
-    expect(prompt).toContain("[PRIVATE_KEY]");
-    expect(prompt).not.toContain("sensitive-fixture-material");
-    expect(prompt).not.toContain("BEGIN PRIVATE KEY");
+    expect(prompts.length).toBeGreaterThan(1);
+    expect(prompts.join("\n")).toContain("[PRIVATE_KEY]");
+    expect(prompts.join("\n")).not.toContain("sensitive-fixture-material");
+    expect(prompts.join("\n")).not.toContain("BEGIN PRIVATE KEY");
+    const evidence = prompts.map(prompt => prompt.split("<session_evidence>\n")[1]!.split("\n</session_evidence>")[0]!);
+    expect(evidence.join("")).toBe(`${before}[PRIVATE_KEY]\n${after}`);
+  });
+
+  test("a project redaction pattern covers a secret spanning multiple potential source parts", async () => {
+    const publicText = "A public lesson about the deployment.\n".repeat(600);
+    const source = `${publicText}PROJECT_SECRET_BEGIN\n${"private project detail\n".repeat(2000)}PROJECT_SECRET_END\n${publicText}`;
+    const prompts: string[] = [];
+    await withLlmShim({ reflector: (input: string) => { prompts.push(input); return { deltas: [] }; } }, async io => {
+      const result = await reflectOnSession(createTestDiary(), createTestPlaybook(), {
+        ...config,
+        sanitization: { ...config.sanitization, enabled: true, extraPatterns: ["PROJECT_SECRET_BEGIN[\\s\\S]*?PROJECT_SECRET_END"] },
+      }, io, source);
+      expect(result.failure).toBeUndefined();
+    });
+    expect(prompts.length).toBeGreaterThan(1);
+    expect(prompts.join("\n")).not.toContain("private project detail");
+    expect(prompts.join("\n")).not.toContain("PROJECT_SECRET_BEGIN");
+    const evidence = prompts.map(prompt => prompt.split("<session_evidence>\n")[1]!.split("\n</session_evidence>")[0]!);
+    expect(evidence.join("")).toBe(`${publicText}[REDACTED]\n${publicText}`);
   });
 
   test("quotes forged prompt sections as bounded source data", async () => {
@@ -153,14 +182,146 @@ describe("reflectOnSession", () => {
     expect(evidence).toContain("&amp;lt;/session_evidence&amp;gt; is already escaped text");
     expect(evidence.length).toBeLessThanOrEqual(REFLECTOR_SOURCE_CHARS);
 
-    await withLlmShim({ reflector: (input: string) => { prompt = input; return { deltas: [] }; } }, async io => {
-      const result = await reflectOnSession(createTestDiary(), createTestPlaybook(), config, io,
-        `${"<>&".repeat(10_000)}\n**assistant**: Completed the source quoting review.`);
+    const longSource = `${"<>&".repeat(10_000)}\n**assistant**: Completed the source quoting review.`;
+    const prompts: string[] = [];
+    await withLlmShim({ reflector: (input: string) => { prompts.push(input); return { deltas: [] }; } }, async io => {
+      const result = await reflectOnSession(createTestDiary(), createTestPlaybook(), config, io, longSource);
       expect(result.failure).toBeUndefined();
     });
-    const expanded = prompt.split("<session_evidence>\n")[1]!.split("\n</session_evidence>")[0]!;
-    expect(expanded).not.toMatch(/[<>]/);
-    expect(expanded.length).toBeLessThanOrEqual(REFLECTOR_SOURCE_CHARS);
+    const expanded = prompts.map(input => input.split("<session_evidence>\n")[1]!.split("\n</session_evidence>")[0]!);
+    for (const part of expanded) {
+      expect(part).not.toMatch(/[<>]/);
+      expect(part.length).toBeLessThanOrEqual(REFLECTOR_SOURCE_CHARS);
+    }
+    expect(expanded.join("")).toBe(longSource.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"));
+  });
+
+  test("source boundaries preserve Unicode code points and whitespace-only parts", async () => {
+    const source = `${"x".repeat(9999)}🙂${"<&>🙂 ".repeat(2000)}\n${" ".repeat(20_000)}\nLast visible lesson.`;
+    const evidence: string[] = [];
+    await withLlmShim({ reflector: (prompt: string) => {
+      evidence.push(prompt.split("<session_evidence>\n")[1]!.split("\n</session_evidence>")[0]!);
+      return { deltas: [] };
+    } }, async io => {
+      const result = await reflectOnSession(createTestDiary(), createTestPlaybook(), {
+        ...config, diaryMaxInputChars: 10_000,
+        sanitization: { ...config.sanitization, enabled: false },
+      }, io, source);
+      expect(result.failure).toBeUndefined();
+    });
+    expect(evidence.length).toBeGreaterThan(3);
+    for (const part of evidence) {
+      expect(part.length).toBeGreaterThan(0);
+      expect(part.length).toBeLessThanOrEqual(10_000);
+      expect(part).not.toMatch(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/);
+    }
+    expect(evidence.some(part => !part.trim())).toBe(true);
+    expect(evidence.join("")).toBe(source.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"));
+  });
+
+  test("later source parts see earlier proposals and deduplicate across parts", async () => {
+    const source = "a".repeat(10_000) + "b".repeat(10_000);
+    const firstRule = "Verify the migration checksum before applying a database change.";
+    const secondRule = "Keep the deployment health probe running until all replicas are ready.";
+    const prompts: string[] = [];
+    const responses = [
+      [{ type: "add" as const, bullet: { content: firstRule, category: "database" } }],
+      [],
+      [
+        { type: "add" as const, bullet: { content: firstRule, category: "database" } },
+        { type: "add" as const, bullet: { content: secondRule, category: "deployment" } },
+      ],
+      [],
+    ];
+    await withLlmShim({ reflector: (prompt: string) => {
+      prompts.push(prompt);
+      return { deltas: responses[prompts.length - 1] ?? [] };
+    } }, async io => {
+      const result = await reflectOnSession(createTestDiary(), createTestPlaybook(), {
+        ...config, diaryMaxInputChars: 10_000, maxReflectorIterations: 2,
+        sanitization: { ...config.sanitization, enabled: false },
+      }, io, source);
+      expect(result.failure).toBeUndefined();
+      expect(result.deltas).toHaveLength(2);
+      expect(proposedRuleTexts(result.deltas)).toEqual([firstRule, secondRule]);
+      expect(result.decisionLog.some(entry => entry.reason.includes("Source part 2/2: Iteration 1: 1 unique deltas (1 duplicates removed)"))).toBe(true);
+    });
+    expect(prompts).toHaveLength(4);
+    expect(prompts[2]).toContain("SOURCE COVERAGE: contiguous part 2/2");
+    expect(prompts[2]).toContain(firstRule);
+    expect(prompts[3]).toContain(secondRule);
+  });
+
+  test("the fifty-delta safety cap ends only the current part's extra passes", async () => {
+    const source = "a".repeat(10_000) + "b".repeat(10_000);
+    const prompts: string[] = [];
+    await withLlmShim({ reflector: (prompt: string) => {
+      prompts.push(prompt);
+      if (prompts.length === 1) {
+        return { deltas: Array.from({ length: 50 }, (_, index) => ({
+          type: "add" as const,
+          bullet: { content: `Check migration prerequisite number ${index} before updating the database.`, category: "database" },
+        })) };
+      }
+      return { deltas: prompts.length === 2 ? [{ type: "add", bullet: {
+        content: "Wait for all deployment replicas to pass their health probe.", category: "deployment",
+      } }] : [] };
+    } }, async io => {
+      const result = await reflectOnSession(createTestDiary(), createTestPlaybook(), {
+        ...config, diaryMaxInputChars: 10_000, maxReflectorIterations: 3,
+        sanitization: { ...config.sanitization, enabled: false },
+      }, io, source);
+      expect(result.failure).toBeUndefined();
+      expect(result.deltas).toHaveLength(51);
+    });
+    expect(prompts).toHaveLength(3);
+    expect(prompts[0]).toContain("SOURCE COVERAGE: contiguous part 1/2");
+    expect(prompts[1]).toContain("SOURCE COVERAGE: contiguous part 2/2");
+    expect(prompts[2]).toContain("SOURCE COVERAGE: contiguous part 2/2");
+  });
+
+  test.each([
+    new BudgetAdmissionError("LLM budget exceeded before the second source part"),
+    new Error("invalid_api_key: rejected before the second source part"),
+  ])("a later source failure keeps earlier proposals without claiming complete coverage: %s", async error => {
+    const source = "a".repeat(10_000) + "b".repeat(10_000) + "c".repeat(10_000);
+    let calls = 0;
+    const prompts: string[] = [];
+    await withLlmShim({ reflector: (prompt: string) => {
+      calls++;
+      prompts.push(prompt);
+      if (calls >= 2) throw error;
+      return { deltas: [{ type: "add", bullet: {
+        content: "Verify the migration checksum before applying a database change.", category: "database",
+      } }] };
+    } }, async io => {
+      const result = await reflectOnSession(createTestDiary(), createTestPlaybook(), {
+        ...config, diaryMaxInputChars: 10_000, maxReflectorIterations: 1,
+        sanitization: { ...config.sanitization, enabled: false },
+      }, io, source);
+      expect(result.failure).toContain(error.message);
+      expect(result.deltas).toHaveLength(1);
+      expect(result.decisionLog.at(-1)).toMatchObject({
+        action: "rejected", details: { sourcePart: 2, sourceParts: 3 },
+      });
+    });
+    expect(calls).toBe(error instanceof BudgetAdmissionError ? 2 : 4);
+    for (const prompt of prompts.slice(1)) {
+      expect(prompt).toContain("SOURCE COVERAGE: contiguous part 2/3");
+      expect(prompt).not.toContain("SOURCE COVERAGE: contiguous part 3/3");
+    }
+  });
+
+  test.each([0, -1, 1.5])("invalid iteration limit %s cannot silently mark source coverage complete", async maxReflectorIterations => {
+    let calls = 0;
+    await withLlmShim({ reflector: () => { calls++; return { deltas: [] }; } }, async io => {
+      const result = await reflectOnSession(createTestDiary(), createTestPlaybook(), {
+        ...config, maxReflectorIterations,
+      }, io, "A lesson that requires reflection.");
+      expect(result.failure).toContain("maxReflectorIterations must be a positive integer");
+      expect(result.deltas).toEqual([]);
+    });
+    expect(calls).toBe(0);
   });
 
   test("diary-only callers explicitly identify unavailable source evidence", async () => {
