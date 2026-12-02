@@ -142,29 +142,42 @@ export function compileExtraPatterns(patterns: Array<string | RegExp> = []): Reg
 export function sanitize(text: string, config: SanitizationConfig = { enabled: true }): string {
   if (!config.enabled) return text;
 
-  let sanitized = text;
+  type Redaction = { start: number; end: number; replacement: string };
+  const redactions: Redaction[] = [];
   const stats: Array<{ pattern: string; count: number }> = [];
 
-  const applyPattern = (pattern: RegExp, replacement: string, label?: string) => {
-    // Ensure global flag is set for replaceAll-like behavior
-    // Optimization: Reuse existing RegExp if it already has 'g' flag
-    const matcher = pattern.global ? pattern : new RegExp(pattern.source, pattern.flags + "g");
-
-    // We only count if auditing is enabled to avoid overhead
-    if (config.auditLog) {
-      const matches = [...sanitized.matchAll(matcher)];
-      const count = matches.length;
-      if (count > 0) {
-        stats.push({ pattern: label ?? pattern.source, count });
+  const collectPattern = (pattern: RegExp, replacement: string, preserveSyntax = false) => {
+    // Every policy sees the original text, before any other redaction can
+    // remove an anchor or lookaround needed to recognize protected content.
+    // A fresh matcher also ignores caller-owned lastIndex state.
+    const matcher = new RegExp(pattern.source, pattern.global ? pattern.flags : pattern.flags + "g");
+    let count = 0;
+    for (const match of text.matchAll(matcher)) {
+      count++;
+      // Built-in templates use numeric captures to retain surrounding syntax.
+      const rendered = replacement.replace(/\$([1-9])/g, (_, group: string) => match[Number(group)] ?? "");
+      let start = 0;
+      let end = match[0].length;
+      let renderedEnd = rendered.length;
+      if (preserveSyntax) {
+        // Keep unchanged keys, quotes and URL delimiters outside the secret
+        // span. Overlapping secret detectors must not break JSON structure.
+        while (start < end && start < renderedEnd && match[0][start] === rendered[start]) start++;
+        while (end > start && renderedEnd > start && match[0][end - 1] === rendered[renderedEnd - 1]) {
+          end--;
+          renderedEnd--;
+        }
       }
+      const changed = rendered.slice(start, renderedEnd);
+      if (start === end && changed.length === 0) continue;
+      redactions.push({ start: match.index + start, end: match.index + end, replacement: changed });
     }
-
-    sanitized = sanitized.replace(matcher, replacement);
+    if (config.auditLog && count > 0) stats.push({ pattern: pattern.toString(), count });
   };
 
   // Apply built-in patterns
   for (const { pattern, replacement } of SECRET_PATTERNS) {
-    applyPattern(pattern, replacement, pattern.toString());
+    collectPattern(pattern, replacement, true);
   }
 
   // Apply extra patterns
@@ -179,10 +192,34 @@ export function sanitize(text: string, config: SanitizationConfig = { enabled: t
           })
         : compileExtraPatterns(rawExtra);
     for (const pattern of compiled) {
-      // Include both tokens to satisfy legacy expectations in tests
-      applyPattern(pattern, "[REDACTED]", pattern.toString());
+      collectPattern(pattern, "[REDACTED]");
     }
   }
+
+  redactions.sort((a, b) => a.start - b.start || b.end - a.end);
+  const merged: Redaction[] = [];
+  for (const redaction of redactions) {
+    const previous = merged[merged.length - 1];
+    if (previous && (redaction.start < previous.end ||
+      (redaction.start === previous.start && redaction.end === previous.end))) {
+      if (redaction.end > previous.end) {
+        // Partially overlapping policies protect the union of their spans.
+        // A contained match is already covered by the outer replacement.
+        previous.end = redaction.end;
+        previous.replacement = "[REDACTED]";
+      }
+    } else {
+      merged.push({ ...redaction });
+    }
+  }
+  const chunks: string[] = [];
+  let offset = 0;
+  for (const redaction of merged) {
+    chunks.push(text.slice(offset, redaction.start), redaction.replacement);
+    offset = redaction.end;
+  }
+  chunks.push(text.slice(offset));
+  const sanitized = chunks.join("");
 
   if (config.auditLog && stats.length > 0) {
     const total = stats.reduce((sum, stat) => sum + stat.count, 0);

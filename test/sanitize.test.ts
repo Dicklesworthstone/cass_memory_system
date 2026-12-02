@@ -282,6 +282,66 @@ b3BlbnNzaC1rZXktdjEAAAAA
     });
   });
 
+  describe("overlapping privacy policies", () => {
+    it("keeps a source policy effective when a caller policy matches its prefix", () => {
+      const text = "Before REDTAG:SOURCE_CONFIDENTIAL after";
+      for (const extraPatterns of [
+        ["REDTAG", "REDTAG:[A-Z_]+"],
+        ["REDTAG:[A-Z_]+", "REDTAG"],
+      ]) {
+        expect(sanitize(text, { enabled: true, extraPatterns })).toBe("Before [REDACTED] after");
+      }
+    });
+
+    it("redacts the complete union of transitively overlapping matches", () => {
+      const patterns = ["BETA:GAMMA", "ALPHA:BETA", "GAMMA:DELTA"];
+      for (const extraPatterns of [patterns, [...patterns].reverse()]) {
+        expect(sanitize("Before ALPHA:BETA:GAMMA:DELTA after", { enabled: true, extraPatterns }))
+          .toBe("Before [REDACTED] after");
+      }
+    });
+
+    it("evaluates contextual source patterns before another policy removes their context", () => {
+      expect(sanitize("REDTAG:SOURCE_CONFIDENTIAL", {
+        enabled: true, extraPatterns: [/REDTAG/g, /(?<=REDTAG:)[A-Z_]+/g],
+      })).toBe("[REDACTED]:[REDACTED]");
+    });
+
+    it("keeps source patterns effective when built-in redaction matches their anchor", () => {
+      expect(sanitize(`Before Bearer ${"Q".repeat(24)}:SOURCE_CONFIDENTIAL after`, {
+        enabled: true, extraPatterns: ["Bearer Q{24}:SOURCE_CONFIDENTIAL"],
+      })).toBe("Before [REDACTED] after");
+    });
+
+    it("preserves credential syntax when built-in secret patterns overlap", () => {
+      const values = ["A".repeat(40), "B".repeat(40), "C".repeat(40)];
+      const original = JSON.stringify({
+        api_key: values[0], password: values[1], token: values[2],
+        url: "postgres://user:password123@localhost/db", safe: "Keep this text",
+      });
+      const sanitized = sanitize(original, enabledConfig);
+      for (const value of values) expect(sanitized).not.toContain(value);
+      const parsed = JSON.parse(sanitized);
+      expect(Object.keys(parsed)).toEqual(["api_key", "password", "token", "url", "safe"]);
+      for (const key of ["api_key", "password", "token"]) {
+        expect(parsed[key]).toMatch(/^\[(AWS_SECRET_KEY|API_KEY|TOKEN|CREDENTIAL_REDACTED)\]$/);
+      }
+      expect(parsed.url).toBe("postgres://[USER]:[PASS]@localhost/db");
+      expect(parsed.safe).toBe("Keep this text");
+    });
+
+    it("matches repeated secrets regardless of regex state and handles zero-width matches", () => {
+      const pattern = /REDTAG:[A-Z_]+/g;
+      pattern.lastIndex = 20;
+      for (let i = 0; i < 2; i++) {
+        expect(sanitize("REDTAG:FIRST REDTAG:SECOND", { enabled: true, extraPatterns: [pattern] }))
+          .toBe("[REDACTED] [REDACTED]");
+      }
+      expect(sanitize("🟢PUBLIC", { enabled: true, extraPatterns: [/(?=PUBLIC)/u] }))
+        .toBe("🟢[REDACTED]PUBLIC");
+    });
+  });
+
   describe("audit logging", () => {
     it("accepts auditLog option without throwing", () => {
       const text = "AKIA1234567890123456";
