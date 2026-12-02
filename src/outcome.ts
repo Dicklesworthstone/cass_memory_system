@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { formatSessionRecords } from "./cass.js";
+import { formatSessionRecordParts, formatSessionRecords, isCmSubprocessSession } from "./cass.js";
 import { getSanitizeConfig, loadConfig, resolvePlaybookStoragePath } from "./config.js";
 import { withLock } from "./lock.js";
 import { applyFeedbackInversion, createFeedbackAppender, loadPlaybook, loadRuleBlockFilter, resolveRepoPlaybookPath, savePlaybook } from "./playbook.js";
@@ -985,16 +985,24 @@ export function buildTranscriptRecordEvidence(
   sessionPath: string,
   records: readonly unknown[],
   config: Config,
-  options: { startRecord: number; ruleIds: readonly string[] },
+  options: { startRecord: number; endRecord?: number; ruleIds: readonly string[] },
 ): Array<{ recordKey: string; ruleIds: string[]; inlineFeedback: InlineFeedback[] }> {
   if (!Number.isSafeInteger(options.startRecord) || options.startRecord < 0 || options.startRecord > records.length) {
     throw new Error("Transcript evidence start must be within the full record stream");
   }
+  const endRecord = options.endRecord ?? records.length;
+  if (!Number.isSafeInteger(endRecord) || endRecord < options.startRecord || endRecord > records.length) {
+    throw new Error("Transcript evidence end must follow its start within the full record stream");
+  }
+  // The marker can live outside the selected window or span record boundaries.
+  if (isCmSubprocessSession(records, sessionPath, config.cliSubprocessCwd)) return [];
   const session = normalizeWorkspacePath(sessionPath);
   const requested = new Set(options.ruleIds);
   const evidence: Array<{ recordKey: string; ruleIds: string[]; inlineFeedback: InlineFeedback[] }> = [];
   const occurrences = new Map<string, number>();
+  const rendered = formatSessionRecordParts(records, config);
   for (const [index, record] of records.entries()) {
+    if (index >= endRecord) break;
     const serialized = JSON.stringify(record, (_key, value) => {
       if (!value || typeof value !== "object" || Array.isArray(value)) return value;
       return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
@@ -1003,9 +1011,8 @@ export function buildTranscriptRecordEvidence(
     const fingerprint = createHash("sha256").update(serialized).digest("hex");
     const occurrence = occurrences.get(fingerprint) ?? 0;
     occurrences.set(fingerprint, occurrence + 1);
-    const content = formatSessionRecords([record], config);
-    if (containsCmSubprocessPayload(content)) return [];
     if (index < options.startRecord) continue;
+    const content = rendered[index]!;
     // Explicit feedback can cite legitimate short/custom IDs that the loose
     // transcript scanner excludes to avoid words such as "b-tree". It is
     // still restricted to the caller's known rule set.
@@ -1026,7 +1033,7 @@ export function buildTranscriptEvidence(
   sessionPath: string,
   records: readonly unknown[],
   config: Config,
-  options: { startRecord: number; ruleIds: readonly string[] },
+  options: { startRecord: number; endRecord?: number; ruleIds: readonly string[] },
 ): TranscriptRuleEvidence[] {
   const evidence = new Map<string, string[]>();
   for (const { recordKey, ruleIds } of buildTranscriptRecordEvidence(sessionPath, records, config, options)) {

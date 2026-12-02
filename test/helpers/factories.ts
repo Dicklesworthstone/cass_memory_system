@@ -48,6 +48,7 @@ export function createTestConfig(overrides: Partial<Config> = {}): Config {
     sessionIncludeAll: false,
     sessionRetryMaxFailures: 3,
     sessionRetryCooldownHours: 24,
+    reflectSessionMaxChars: 200_000,
     projectRuleRouting: "off",
     diaryMaxInputChars: 50_000,
     diaryMiddleScanChars: 8_000,

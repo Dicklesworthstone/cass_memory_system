@@ -295,6 +295,7 @@ export async function reflectCommand(
     sessionsProcessed: result.sessionsProcessed,
     deltasGenerated: result.deltasGenerated,
     errors: result.errors,
+    ...(result.pendingSessions ? { pendingSessions: result.pendingSessions } : {}),
     ...(result.failedSessions ? { failedSessions: result.failedSessions } : {}),
     ...(result.recoveredCommits ? { recoveredCommits: result.recoveredCommits } : {}),
   };
@@ -359,6 +360,9 @@ export async function reflectCommand(
           [
             { key: "Sessions processed", value: String(result.sessionsProcessed) },
             { key: "Proposed changes", value: String(deltas.length) },
+            ...(result.pendingSessions?.length ? [{
+              key: "Records remaining after this preview", value: String(result.pendingSessions.reduce((n, s) => n + s.pendingRecords, 0)),
+            }] : []),
           ],
           { indent: "  ", width: maxWidth },
         ),
@@ -422,7 +426,7 @@ export async function reflectCommand(
 
   // CLI Output
   if (result.sessionsProcessed === 0 && result.errors.length === 0
-    && !result.recoveredCommits?.length && !result.autoOutcome) {
+    && !result.recoveredCommits?.length && !result.pendingSessions?.length && !result.autoOutcome) {
     console.log(chalk.green("No new sessions to reflect on."));
   } else {
     console.log(failure
@@ -433,6 +437,10 @@ export async function reflectCommand(
         [
           { key: "Sessions processed", value: String(result.sessionsProcessed) },
           { key: "Deltas generated", value: String(result.deltasGenerated) },
+          ...(result.pendingSessions?.length ? [
+            { key: "Sessions with pending source", value: String(result.pendingSessions.length) },
+            { key: "Records remaining", value: String(result.pendingSessions.reduce((n, s) => n + s.pendingRecords, 0)) },
+          ] : []),
           ...(result.recoveredCommits?.length ? [
             { key: "Interrupted commits recovered", value: String(result.recoveredCommits.length) },
             { key: "Previously processed sessions", value: String(result.recoveredCommits.reduce(
@@ -444,6 +452,11 @@ export async function reflectCommand(
       ),
     );
     console.log("");
+
+    if (result.pendingSessions?.length) {
+      console.log(chalk.gray(`Run ${cli} reflect again to continue pending records from their saved boundaries.`));
+      console.log("");
+    }
 
     if (result.recoveredCommits?.length) {
       console.log(chalk.green("Finished the interrupted commit without repeating session processing."));

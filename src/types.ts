@@ -523,6 +523,11 @@ export const ConfigSchema = z.object({
   // passed, and the cooldown doubles with every further failure (max 30 days).
   sessionRetryMaxFailures: z.number().int().positive().default(3),
   sessionRetryCooldownHours: z.number().positive().default(24),
+  // One invocation learns this many rendered source characters per session,
+  // stopping at a whole-record boundary. An oversized first record is kept
+  // intact and covered by bounded reflector requests. --force revisits all
+  // records explicitly; ordinary invocations resume the durable backlog.
+  reflectSessionMaxChars: z.number().int().min(10_000).max(2_000_000).default(200_000),
   // Project-aware reflection (#81).
   //  - "off" (default): the reflector is not told the session's workspace.
   //  - "scoped": the reflector sees the session's project and may tag a rule
@@ -1018,6 +1023,13 @@ export const ProcessedEntrySchema = z.object({
   // (and their helpful/harmful feedback) are never counted twice. Entries
   // without it (older logs, `onboard mark-done`) are never re-reflected.
   recordCount: z.number().int().nonnegative().optional(),
+  // Full record count observed with this boundary. A larger value keeps an
+  // unchanged, partially reflected transcript eligible for the next run.
+  totalRecordCount: z.number().int().nonnegative().optional(),
+  // Discovery hints for durable backlogs that have aged out of cass's timeline.
+  // Original transcript metadata is rechecked before transmitting or grading.
+  sourceAgent: z.string().optional(),
+  sourceWorkspace: z.string().optional(),
   // Hash of the last reflected record; a mismatch means the file was
   // rewritten, so the watermark cannot be trusted.
   lastRecordHash: z.string().optional(),

@@ -168,6 +168,8 @@ describe("session eligibility (#85)", () => {
     );
     expect(classifySessionForReflection(done, { messageCount: 6 }, policy)).toBe("grown");
     expect(classifySessionForReflection(done, { sizeBytes: 101 }, policy)).toBe("grown");
+    expect(classifySessionForReflection({ ...done, totalRecordCount: 12 }, { messageCount: 5, sizeBytes: 100 }, policy)).toBe("grown");
+    expect(classifySessionForReflection({ ...done, totalRecordCount: 10 }, { messageCount: 5, sizeBytes: 100 }, policy)).toBe("skip");
     // No watermark (older log, or `onboard mark-done`): never re-reflected.
     expect(classifySessionForReflection(base, { messageCount: 99, sizeBytes: 1e9 }, policy)).toBe(
       "skip",
@@ -207,6 +209,9 @@ describe("session eligibility (#85)", () => {
         ...base,
         sessionPath: "/a.jsonl",
         recordCount: 7,
+        totalRecordCount: 12,
+        sourceAgent: "codex",
+        sourceWorkspace: "/project/source",
         lastRecordHash: "abc",
         messageCount: 3,
         sizeBytes: 42,
@@ -224,6 +229,9 @@ describe("session eligibility (#85)", () => {
     await reloaded.load();
     expect(reloaded.get("/a.jsonl")).toMatchObject({
       recordCount: 7,
+      totalRecordCount: 12,
+      sourceAgent: "codex",
+      sourceWorkspace: "/project/source",
       lastRecordHash: "abc",
       messageCount: 3,
       sizeBytes: 42,
@@ -253,6 +261,22 @@ describe("discovery with eligibility (#85)", () => {
     },
     spawnSync: () => ({ status: 0, stdout: "", stderr: "" }),
   } as unknown as CassRunner;
+
+  test("queued source is admitted without timeline growth and respects normal exclusions", async () => {
+    const pending = { path: "/archive/backlog.jsonl", agent: "codex", workspace: "/project" };
+    let calls = 0;
+    const unavailable = { ...runner, execFile: async () => { calls++; throw new Error("offline discovery"); } } as CassRunner;
+    const admitted = await findUnprocessedSessions(new Set([pending.path]), {
+      maxSessions: 1, pendingSessions: [pending], classify: () => "grown",
+    }, "cass", unavailable);
+    expect(admitted).toEqual([pending]);
+    expect(calls).toBe(0);
+    for (const filter of [{ agent: "claude" }, { excludePatterns: ["backlog"] }, { workspace: "/other-project" }]) {
+      await expect(findUnprocessedSessions(new Set(), {
+        maxSessions: 1, pendingSessions: [pending], classify: () => "grown", ...filter,
+      }, "cass", unavailable)).rejects.toThrow("fallback search discovered no sessions");
+    }
+  });
 
   test("due sessions fill the batch before retries; skipped ones are dropped", async () => {
     const kinds: Record<string, "new" | "grown" | "retry" | "skip"> = {

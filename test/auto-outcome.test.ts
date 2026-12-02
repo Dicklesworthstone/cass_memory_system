@@ -17,6 +17,7 @@ import yaml from "yaml";
 import { undoCommand } from "../src/commands/undo.js";
 import {
   buildTranscriptEvidence,
+  buildTranscriptRecordEvidence,
   classifySessionOutcome,
   detectSentiment,
   extractRuleIdsFromTranscript,
@@ -179,6 +180,38 @@ describe("buildTranscriptEvidence", () => {
     expect(whole[0].recordKeys).toHaveLength(2);
     expect(whole[0].recordKeys[0]).not.toBe(whole[0].recordKeys[1]);
     expect(suffix[0].recordKeys).toEqual([whole[0].recordKeys[1]]);
+  });
+
+  it("bounds feedback at the processed end while retaining full-stream occurrence identities", () => {
+    const repeated = { role: "assistant", content: "// [cass: helpful b-evidence1] - verified with an independent fixture" };
+    const records = [first, repeated, repeated, second];
+    const options = { startRecord: 0, ruleIds: ["b-evidence1", "b-evidence2"] };
+    const whole = buildTranscriptRecordEvidence(session, records, config, options);
+    const window = buildTranscriptRecordEvidence(session, records, config, { ...options, startRecord: 2, endRecord: 3 });
+    expect(window).toEqual([whole[2]]);
+    expect(window[0].recordKey).not.toBe(whole[1].recordKey);
+    expect(window[0].inlineFeedback).toHaveLength(1);
+    expect(buildTranscriptEvidence(session, records, config, { ...options, startRecord: 2, endRecord: 3 })).toEqual([
+      { ruleId: "b-evidence1", recordKeys: [whole[2].recordKey] },
+    ]);
+    expect(buildTranscriptRecordEvidence(session, records, config, { ...options, startRecord: 2, endRecord: 2 })).toEqual([]);
+    for (const endRecord of [0, 1.5, 5, Number.NaN]) {
+      expect(() => buildTranscriptRecordEvidence(session, records, config, { ...options, startRecord: 1, endRecord })).toThrow("Transcript evidence end");
+    }
+  });
+
+  it("does not grade a window whose rule mentions are hidden by cross-record privacy patterns", () => {
+    const records = [
+      { role: "user", content: "BEGIN_PRIVATE" },
+      { role: "assistant", content: "// [cass: helpful b-evidence1] - a confidential assessment" },
+      { role: "user", content: "END_PRIVATE" },
+    ];
+    const protectedConfig = createTestConfig({ sanitization: {
+      ...config.sanitization, extraPatterns: ["BEGIN_PRIVATE[\\s\\S]*?END_PRIVATE"],
+    } });
+    expect(buildTranscriptRecordEvidence(session, records, protectedConfig, {
+      startRecord: 1, endRecord: 2, ruleIds: ["b-evidence1"],
+    })).toEqual([]);
   });
 
   it("ignores object key order and position shifts while retaining original record differences", () => {

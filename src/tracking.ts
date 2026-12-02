@@ -996,6 +996,9 @@ function pickIncrementalFields(raw: Record<string, unknown>): Partial<ProcessedE
   const nonNeg = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
   const str = (v: unknown): v is string => typeof v === "string" && v.length > 0;
   if (nonNegInt(raw.recordCount)) out.recordCount = raw.recordCount;
+  if (nonNegInt(raw.totalRecordCount)) out.totalRecordCount = raw.totalRecordCount;
+  if (str(raw.sourceAgent)) out.sourceAgent = raw.sourceAgent;
+  if (str(raw.sourceWorkspace)) out.sourceWorkspace = raw.sourceWorkspace;
   if (str(raw.lastRecordHash)) out.lastRecordHash = raw.lastRecordHash;
   if (nonNeg(raw.messageCount)) out.messageCount = raw.messageCount;
   if (str(raw.endedAt)) out.endedAt = raw.endedAt;
@@ -1037,7 +1040,7 @@ export const MAX_SESSION_RETRY_COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000;
 
 /**
  * - "new": never attempted.
- * - "grown": reflected before, has a watermark, and has grown since.
+ * - "grown": has a watermark and either grew or has a pending record backlog.
  * - "retry": the last attempt failed and the retry policy allows another.
  * - "skip": processed and unchanged, has no watermark to resume from, or is
  *   cooling down after repeated failures.
@@ -1095,5 +1098,6 @@ export function classifySessionForReflection(
   }
   // No watermark: re-reflecting would re-count every earlier turn.
   if (entry.recordCount === undefined) return "skip";
+  if ((entry.totalRecordCount ?? entry.recordCount) > entry.recordCount) return "grown";
   return sessionHasGrown(entry, observed) ? "grown" : "skip";
 }

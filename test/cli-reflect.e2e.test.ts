@@ -168,6 +168,45 @@ describe("E2E: reflect failure status (#99)", () => {
     return sessionPath;
   }
 
+  it("reports pending source records in JSON and human output and resumes their saved boundary", async () => {
+    await withTempCassHome(async env => {
+      await setup(env);
+      const configured = JSON.parse(await readFile(env.configPath, "utf8"));
+      await writeFile(env.configPath, JSON.stringify({ ...configured, reflectSessionMaxChars: 10_000 }));
+      const sessionPath = await writeSession(env, "bounded-cli");
+      const records = ["FIRST_RECORD", "SECOND_RECORD", "THIRD_RECORD"].map(marker => ({
+        role: "user", content: `${marker} Review the evidence carefully. ${"Explain this verification step. ".repeat(140)}`,
+      }));
+      await writeFile(sessionPath, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+      const provider = { CM_REFLECTOR_STUBS: '[{"deltas":[]}]' };
+      const preview = runReflect(env, ["--session", sessionPath, "--dry-run", "--json"], provider);
+      expect(preview.status).toBe(0);
+      expect(JSON.parse(preview.stdout).data.pendingSessions).toEqual([{
+        sessionPath, processedRecords: 2, totalRecords: 3, pendingRecords: 1,
+      }]);
+      const initial = new ProcessedLog(getProcessedLogPath());
+      await initial.load();
+      expect(initial.get(sessionPath)).toBeUndefined();
+
+      const committed = runReflect(env, ["--session", sessionPath], provider);
+      expect(committed.status).toBe(0);
+      expect(committed.stdout).toContain("Records remaining");
+      expect(committed.stdout).toContain("saved boundaries");
+      const pending = new ProcessedLog(getProcessedLogPath());
+      await pending.load();
+      expect(pending.get(sessionPath)).toMatchObject({ recordCount: 2, totalRecordCount: 3 });
+
+      const resumed = runReflect(env, ["--session", sessionPath, "--json"], provider);
+      expect(resumed.status).toBe(0);
+      const result = JSON.parse(resumed.stdout);
+      expect(result.data.sessionsProcessed).toBe(1);
+      expect(result.data.pendingSessions).toBeUndefined();
+      const completed = new ProcessedLog(getProcessedLogPath());
+      await completed.load();
+      expect(completed.get(sessionPath)).toMatchObject({ recordCount: 3, totalRecordCount: 3 });
+    });
+  });
+
   for (const blockedOutcome of [false, true]) {
     it(`reports durable commit recovery accurately${blockedOutcome ? " across workspaces while queued outcome storage fails" : " on success"}`, async () => {
       await withTempCassHome(async env => {

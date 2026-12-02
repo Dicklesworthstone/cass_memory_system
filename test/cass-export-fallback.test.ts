@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { type CassRunner, cassExpand, cassExport, cassExportRecords, cassExportRecordSnapshot, formatSessionRecords, handleSessionExportFailure, isCmSubprocessSession } from "../src/cass.js";
+import { type CassRunner, cassExpand, cassExport, cassExportRecords, cassExportRecordSnapshot, formatSessionRecordParts, formatSessionRecords, handleSessionExportFailure, isCmSubprocessSession } from "../src/cass.js";
 import { tagCmSubprocessPrompt } from "../src/subprocess-tag.js";
 import { createTestConfig } from "./helpers/factories.js";
 
@@ -13,6 +13,44 @@ async function writeTempSession(ext: string, content: string): Promise<string> {
   await fs.writeFile(file, content, "utf8");
   return file;
 }
+
+describe("full-context session record parts", () => {
+  it("preserves record indexes while redacting secrets spanning a processing boundary", () => {
+    const records = [
+      { type: "session_meta", payload: { cwd: "/project" } },
+      { role: "user", content: "Safe prefix. BEGIN_PRIVATE\nfirst-half" },
+      { role: "assistant", content: "last-half\nEND_PRIVATE Safe suffix." },
+      { role: "assistant", content: "Visible later lesson." },
+    ];
+    const base = createTestConfig();
+    const config = createTestConfig({ sanitization: {
+      ...base.sanitization, enabled: true, extraPatterns: ["BEGIN_PRIVATE[\\s\\S]*?END_PRIVATE"],
+    } });
+    const parts = formatSessionRecordParts(records, config);
+    expect(parts).toHaveLength(records.length);
+    expect(parts[0]).toBe("");
+    expect(parts[1]).toBe("[user] Safe prefix. [REDACTED]");
+    expect(parts[2]).toBe(" Safe suffix.");
+    expect(parts.slice(2).join("")).not.toMatch(/first-half|last-half|END_PRIVATE/);
+    expect(parts.join("")).toBe(formatSessionRecords(records, config));
+  });
+
+  it("retains all allowed text and empty metadata records with tool rendering enabled", () => {
+    const records = [
+      { role: "user", content: "Investigate the build 🙂" },
+      { type: "session_meta", payload: { cwd: "/project" } },
+      { type: "response_item", payload: { type: "function_call", name: "shell", call_id: "build-1", arguments: '{"command":"bun run build"}' } },
+      { type: "response_item", payload: { type: "function_call_output", call_id: "build-1", output: "The build passed." } },
+      { role: "assistant", content: "The generated schema fixed the build." },
+    ];
+    const config = createTestConfig();
+    const parts = formatSessionRecordParts(records, config, { includeToolEvidence: true });
+    expect(parts[1]).toBe("");
+    expect(parts.join("")).toBe(formatSessionRecords(records, config, { includeToolEvidence: true }));
+    expect(parts.join("")).toContain("bun run build");
+    expect(formatSessionRecordParts([], config)).toEqual([]);
+  });
+});
 
 describe("handleSessionExportFailure", () => {
   it("parses jsonl sessions into readable text", async () => {

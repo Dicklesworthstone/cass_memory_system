@@ -6,7 +6,7 @@ import {
   type DiscoveredSession,
   extractSessionWorkspace,
   findUnprocessedSessions,
-  formatSessionRecords,
+  formatSessionRecordParts,
   isCmSubprocessSession,
   readSessionMetadata,
 } from "./cass.js";
@@ -112,6 +112,13 @@ export interface ReflectionOutcome {
   projectResults?: Array<{ playbookPath: string; result: CurationResult }>;
   dryRunDeltas?: PlaybookDelta[];
   errors: string[];
+  /** Durable source backlogs; rerunning reflection continues at processedRecords. */
+  pendingSessions?: Array<{
+    sessionPath: string;
+    processedRecords: number;
+    totalRecords: number;
+    pendingRecords: number;
+  }>;
   /** Uncommitted reflector proposals retained for review after a session failed. */
   failedSessions?: Array<{
     sessionPath: string;
@@ -172,10 +179,29 @@ function hashRecord(record: unknown): string {
   return hashContent(serialized);
 }
 
-function watermarkFor(records: unknown[]): Pick<ProcessedEntry, "recordCount" | "lastRecordHash"> {
-  return records.length > 0
-    ? { recordCount: records.length, lastRecordHash: hashRecord(records[records.length - 1]) }
-    : { recordCount: 0 };
+function watermarkFor(
+  records: unknown[],
+  endRecord = records.length,
+): Pick<ProcessedEntry, "recordCount" | "totalRecordCount" | "lastRecordHash"> {
+  return endRecord > 0
+    ? { recordCount: endRecord, totalRecordCount: records.length, lastRecordHash: hashRecord(records[endRecord - 1]) }
+    : { recordCount: 0, totalRecordCount: records.length };
+}
+
+/** Keep complete records and always admit one nonempty record to make progress. */
+function boundedRecordEnd(parts: readonly string[], start: number, maxChars: number): number {
+  if (!Number.isSafeInteger(maxChars) || maxChars <= 0) {
+    throw new Error("reflectSessionMaxChars must be a positive integer");
+  }
+  let chars = 0;
+  let end = start;
+  while (end < parts.length) {
+    const size = parts[end]!.length;
+    if (size > 0 && chars > 0 && chars + size > maxChars) break;
+    chars += size;
+    end++;
+  }
+  return end;
 }
 
 /** Repo playbook that project rules for `projectRoot` go to in "repo" mode, if the repo opted in. */
@@ -441,6 +467,20 @@ export async function orchestrateReflection(
       }
       return aliases.length ? processedLog.get(aliases[0]!) : undefined;
     };
+    const backlogSummary = (updates: ProcessedEntry[] = []): Pick<ReflectionOutcome, "pendingSessions"> => {
+      const entries = new Map([...processedLog.getSessionPaths()].map(sessionPath => [
+        sessionPathFor(sessionPath), processedLog.get(sessionPath)!,
+      ] as const));
+      for (const entry of updates) entries.set(sessionPathFor(entry.sessionPath), entry);
+      const pendingSessions = [...entries].flatMap(([sessionPath, entry]) => {
+        const processedRecords = entry.recordCount;
+        const totalRecords = entry.totalRecordCount;
+        return processedRecords !== undefined && totalRecords !== undefined && totalRecords > processedRecords
+          ? [{ sessionPath, processedRecords, totalRecords, pendingRecords: totalRecords - processedRecords }]
+          : [];
+      });
+      return pendingSessions.length ? { pendingSessions } : {};
+    };
     const errors: string[] = [];
     const failedSessions: NonNullable<ReflectionOutcome["failedSessions"]> = [];
     let autoOutcome: ReflectionOutcome["autoOutcome"] | undefined;
@@ -540,7 +580,7 @@ export async function orchestrateReflection(
       // Report recovery separately from newly reflected sessions. Returning
       // here also prevents a retry launched in another workspace from running
       // the frozen sessions again through that workspace's separate ledger.
-      return { sessionsProcessed: 0, deltasGenerated: 0, errors, autoOutcome, recoveredCommits };
+      return { sessionsProcessed: 0, deltasGenerated: 0, errors, autoOutcome, recoveredCommits, ...backlogSummary() };
     }
 
     // 2. Discovery Phase. Each session gets its own applicable snapshot after
@@ -562,6 +602,17 @@ export async function orchestrateReflection(
     } else {
       const nowMs = Date.now();
       try {
+        const pendingSessions = [...processedLog.getSessionPaths()].flatMap(address => {
+          const entry = processedLog.get(address)!;
+          if (entry.recordCount === undefined || (entry.totalRecordCount ?? entry.recordCount) <= entry.recordCount) return [];
+          const sessionPath = sessionPathFor(address);
+          const metadata = readSessionMetadata(sessionPath);
+          return [{
+            path: sessionPath, agent: metadata.agent ?? entry.sourceAgent ?? "unknown",
+            workspace: metadata.workspace ?? entry.sourceWorkspace,
+            messageCount: entry.messageCount, endedAt: entry.endedAt,
+          }];
+        });
         const discovered = await findUnprocessedSessions(
           processedLog.getProcessedPaths(),
           {
@@ -573,6 +624,7 @@ export async function orchestrateReflection(
             includeAll: config.sessionIncludeAll,
             cliSubprocessCwd: config.cliSubprocessCwd,
             timelineTimeoutSeconds: config.cassTimelineTimeoutSeconds,
+            pendingSessions,
             // #85: a processed session that has grown since, or a failed one
             // whose retry is due, is selected again.
             classify: (s) => {
@@ -604,7 +656,7 @@ export async function orchestrateReflection(
         }
       } catch (err: any) {
         errors.push(`Session discovery failed: ${err.message}`);
-        return { sessionsProcessed: 0, deltasGenerated: 0, errors, autoOutcome };
+        return { sessionsProcessed: 0, deltasGenerated: 0, errors, autoOutcome, ...backlogSummary() };
       }
     }
 
@@ -618,7 +670,7 @@ export async function orchestrateReflection(
       return entry.recordCount !== undefined;
     });
     if (unprocessed.length === 0) {
-      return { sessionsProcessed: 0, deltasGenerated: 0, errors, autoOutcome };
+      return { sessionsProcessed: 0, deltasGenerated: 0, errors, autoOutcome, ...backlogSummary() };
     }
 
     options.onProgress?.({ phase: "discovery", totalSessions: unprocessed.length });
@@ -737,11 +789,17 @@ export async function orchestrateReflection(
             throw new Error(`Failed to export session: ${sessionPath}`);
           }
           const total = records.length;
+          const observedTotal = prior?.totalRecordCount ?? watermark;
+          const hasBacklog = observedTotal > watermark;
           const rewritten =
             total < watermark ||
+            (hasBacklog && total < observedTotal) ||
             (watermark > 0 &&
               prior?.lastRecordHash !== undefined &&
               hashRecord(records[watermark - 1]) !== prior.lastRecordHash);
+          if (rewritten && hasBacklog) {
+            throw new Error("Unfinished transcript was rewritten before its saved boundary could be resumed; restore the original transcript or use --force to deliberately reflect its current contents");
+          }
           if (rewritten || total === watermark) {
             // Nothing to reflect. A rewritten transcript cannot be sliced
             // safely, so its current end becomes the new watermark rather than
@@ -768,9 +826,7 @@ export async function orchestrateReflection(
             }
             continue;
           }
-          sliceNote = `[Continuation of a session reflected earlier: records ${watermark + 1}-${total} only. Earlier turns were already reflected.]\n\n`;
         }
-        const watermarkFields = records ? watermarkFor(records) : {};
 
         // Discovery/transcript provenance wins over a requested filter. An
         // explicit session with no metadata may use the caller's workspace;
@@ -787,9 +843,20 @@ export async function orchestrateReflection(
         // The export above is local I/O. Before diary/reflector transmission,
         // render the original records with this project's additional privacy
         // patterns as well as the run's protections.
-        const rendered = records
-          ? formatSessionRecords(incremental ? records.slice(watermark) : records, sessionConfig, { includeToolEvidence: true })
-          : "";
+        const sourceParts = records
+          ? formatSessionRecordParts(records, sessionConfig, { includeToolEvidence: true }) : [];
+        const startRecord = incremental ? (watermark ?? 0) : 0;
+        const endRecord = records
+          ? forceFull ? records.length : boundedRecordEnd(sourceParts, startRecord, sessionConfig.reflectSessionMaxChars ?? 200_000)
+          : 0;
+        const watermarkFields = records ? watermarkFor(records, endRecord) : {};
+        const rendered = sourceParts.slice(startRecord, endRecord).join("");
+        if (incremental) {
+          sliceNote = `[Continuation of a session reflected earlier: records ${startRecord + 1}-${endRecord} only. Earlier turns were already reflected.]\n\n`;
+        }
+        if (records && endRecord < records.length) {
+          sliceNote += `[Source backlog: this pass covers records ${startRecord + 1}-${endRecord} of ${records.length}. Later records will be reflected in a subsequent pass.]\n\n`;
+        }
         // Older exporters and Markdown sessions may only have a text view.
         if (!rendered && !incremental) {
           const exported = await cassExport(sessionPath, "text", config.cassPath, sessionConfig);
@@ -804,10 +871,9 @@ export async function orchestrateReflection(
         // is not evidence that the agent followed or judged those rules.
         // Keep attribution on conversational records, including abstention
         // when a continuation contains only tool evidence.
-        let gradingSource = records
-          ? formatSessionRecords(incremental ? records.slice(watermark) : records, sessionConfig)
-          : content;
-        let gradingStartRecord = incremental ? (watermark ?? 0) : 0;
+        const gradingParts = records ? formatSessionRecordParts(records, sessionConfig) : [];
+        let gradingSource = records ? gradingParts.slice(startRecord, endRecord).join("") : content;
+        let gradingStartRecord = startRecord;
         if (forceFull && previouslyGraded) {
           gradingSource = "";
           // Force may revisit the whole transcript for rule extraction, but
@@ -817,7 +883,7 @@ export async function orchestrateReflection(
             (watermark === 0 || prior?.lastRecordHash === undefined ||
               hashRecord(records[watermark - 1]) === prior.lastRecordHash)) {
             gradingStartRecord = watermark;
-            gradingSource = formatSessionRecords(records.slice(watermark), sessionConfig);
+            gradingSource = gradingParts.slice(watermark, endRecord).join("");
           }
         }
 
@@ -853,15 +919,18 @@ export async function orchestrateReflection(
             processedAt: now(),
             deltasGenerated: 0,
             pendingOutcomes: prior?.pendingOutcomes,
-            ...watermarkFields,
+            ...(records ? watermarkFor(records) : watermarkFields),
             ...growthSignals,
           });
           continue;
         }
 
-        // Quick check for empty sessions, BEFORE the diary's LLM call (#85):
-        // an empty transcript must not cost a diary generation.
-        if (content.length < 50) {
+        // Empty windows need no diary, and an entire short session retains
+        // the existing noise filter (#85). A nonempty record window may be
+        // a brief correction or feedback annotation; reflect it before
+        // acknowledging its boundary, including a short first window.
+        const hasRecordWindow = records && (startRecord > 0 || endRecord < records.length);
+        if (content.length === 0 || (content.length < 50 && !hasRecordWindow)) {
           options.onProgress?.({
             phase: "session_skip",
             index: i + 1,
@@ -974,7 +1043,7 @@ export async function orchestrateReflection(
           if (records) {
             sessionEvidence = new Map();
             for (const entry of buildTranscriptRecordEvidence(sessionPath, records, sessionConfig, {
-              startRecord: gradingStartRecord, ruleIds: [...context.outcomeOwners.keys()],
+              startRecord: gradingStartRecord, endRecord, ruleIds: [...context.outcomeOwners.keys()],
             })) {
               for (const ruleId of entry.ruleIds) {
                 const keys = sessionEvidence.get(ruleId) ?? [];
@@ -1054,6 +1123,8 @@ export async function orchestrateReflection(
           sessionPath,
           processedAt: now(),
           diaryId: diary.id,
+          sourceAgent: diary.agent,
+          sourceWorkspace: context.workspace,
           deltasGenerated: validatedDeltas.length,
           pendingOutcomes: prior?.pendingOutcomes,
           ...watermarkFields,
@@ -1094,6 +1165,7 @@ export async function orchestrateReflection(
         deltasGenerated: allDeltas.length,
         dryRunDeltas: allDeltas,
         errors,
+        ...backlogSummary(pendingProcessedEntries),
         ...(failedSessions.length > 0 ? { failedSessions } : {}),
       };
     }
@@ -1124,6 +1196,7 @@ export async function orchestrateReflection(
         errors.push(`Auto-outcome preparation failed for ${entry.sessionPath}: ${err?.message || String(err)}`);
         return {
           sessionsProcessed: 0, deltasGenerated: 0, errors, autoOutcome,
+          ...backlogSummary(),
           ...(failedSessions.length > 0 ? { failedSessions } : {}),
         };
       }
@@ -1136,6 +1209,7 @@ export async function orchestrateReflection(
       await processedLog.appendBatch([...pendingRefreshEntries, ...pendingFailureEntries]);
       return {
         sessionsProcessed, deltasGenerated: 0, errors, autoOutcome,
+        ...backlogSummary(),
         ...(failedSessions.length > 0 ? { failedSessions } : {}),
       };
     }
@@ -1608,6 +1682,7 @@ export async function orchestrateReflection(
     if (draftRejected) {
       return {
         sessionsProcessed: 0, deltasGenerated: 0, errors, autoOutcome,
+        ...backlogSummary(),
         ...(failedSessions.length > 0 ? { failedSessions } : {}),
       };
     }
@@ -1618,7 +1693,7 @@ export async function orchestrateReflection(
     await processedLog.load({ budget: { remainingBytes: PENDING_OUTCOME_LIMITS.maxReadBytes } });
     if (recoveredCommits.length > 0) {
       await drainRecoveredOutcomes();
-      return { sessionsProcessed: 0, deltasGenerated: 0, errors, autoOutcome, recoveredCommits };
+      return { sessionsProcessed: 0, deltasGenerated: 0, errors, autoOutcome, recoveredCommits, ...backlogSummary() };
     }
 
     // 6. Persist and apply outcomes from their durable queue. Completion is
@@ -1637,6 +1712,7 @@ export async function orchestrateReflection(
       ...(projectResults.length > 0 ? { projectResults } : {}),
       errors,
       autoOutcome,
+      ...backlogSummary(),
       ...(failedSessions.length > 0 ? { failedSessions } : {}),
     };
   }, lockWait);

@@ -4,12 +4,37 @@ import {
   isSemanticallyBlocked,
   SECRET_PATTERNS,
   sanitize,
+  sanitizeWithBoundaries,
   verifySanitization,
 } from "../src/sanitize.js";
 
 // =============================================================================
 // SECRET_PATTERNS
 // =============================================================================
+describe("sanitizeWithBoundaries", () => {
+  it("maps records through full-context redaction without exposing a secret suffix", () => {
+    const text = "Before SECRET_START private\nmaterial SECRET_END after.";
+    const start = text.indexOf("SECRET_START");
+    const end = text.indexOf("SECRET_END") + "SECRET_END".length;
+    const config = { enabled: true, extraPatterns: [/SECRET_START[\s\S]*?SECRET_END/g] };
+    const result = sanitizeWithBoundaries(text, [0, start, start + 7, end - 3, end, text.length], config);
+    expect(result.text).toBe("Before [REDACTED] after.");
+    expect(result.text).toBe(sanitize(text, config));
+    expect(result.boundaries).toEqual([0, start, start + 10, start + 10, start + 10, result.text.length]);
+    expect(result.text.slice(result.boundaries[2])).toBe(" after.");
+  });
+
+  it("retains end-of-source replacements and empty record boundaries", () => {
+    const result = sanitizeWithBoundaries("abc", [0, 0, 3, 3], { enabled: true, extraPatterns: [/$/g] });
+    expect(result).toEqual({ text: "abc[REDACTED]", boundaries: [0, 0, 13, 13] });
+    expect(sanitizeWithBoundaries("abc", [0, 3], { enabled: false })).toEqual({ text: "abc", boundaries: [0, 3] });
+  });
+
+  it.each([{ boundaries: [-1] }, { boundaries: [4] }, { boundaries: [2, 1] }, { boundaries: [0.5] }])("rejects invalid source boundaries %j", ({ boundaries }) => {
+    expect(() => sanitizeWithBoundaries("abc", boundaries)).toThrow("ordered offsets");
+  });
+});
+
 describe("SECRET_PATTERNS", () => {
   it("is an array", () => {
     expect(Array.isArray(SECRET_PATTERNS)).toBe(true);

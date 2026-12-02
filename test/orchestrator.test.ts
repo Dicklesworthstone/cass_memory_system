@@ -2067,6 +2067,271 @@ describe("orchestrateReflection incomplete session safety (#99)", () => {
 });
 
 // ---------------------------------------------------------------------------
+describe("orchestrateReflection durable whole-record windows", () => {
+  type WindowFixture = {
+    env: TestEnv;
+    sessionPath: string;
+    records: Array<{ role: string; content: string }>;
+    config: Config;
+    entry: () => Promise<ProcessedEntry | undefined>;
+    counts: () => number[];
+  };
+
+  async function withRecordBacklog(run: (fixture: WindowFixture) => Promise<void>) {
+    await withIsolatedHome(async env => {
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createBullet({ id: "b-window111", content: "Inspect the parser diagnostics before changing its grammar." }),
+        createBullet({ id: "b-window222", content: "Check transport frame lengths before decoding their payload." }),
+      ])));
+      const filler = "Explain this verification step. ".repeat(140);
+      const records = [
+        { role: "user", content: `FIRST_WINDOW investigate the parser requirements. ${filler}` },
+        { role: "assistant", content: `// [cass: helpful b-window111] - the parser diagnostics located the problem\n${filler}` },
+        { role: "user", content: `SECOND_WINDOW investigate the transport requirements. ${filler}` },
+        { role: "assistant", content: `// [cass: helpful b-window222] - the frame check identified the invalid payload\n${filler}` },
+      ];
+      const sessionPath = path.join(env.home, "sessions", "bounded.jsonl");
+      writeJsonlSession(sessionPath, records);
+      const config = createTestConfig({
+        playbookPath: env.playbookPath, diaryDir: env.diaryDir, cassPath: "/__missing__/cass",
+        validationEnabled: false, semanticSearchEnabled: false, embeddingModel: "none",
+        maxReflectorIterations: 1, reflectSessionMaxChars: 10_000,
+      });
+      const entry = async () => {
+        const log = new ProcessedLog(expandPath(getProcessedLogPath()));
+        await log.load();
+        return log.get(sessionPath);
+      };
+      const counts = () => ["b-window111", "b-window222"].map(id =>
+        readPlaybook(env.playbookPath).bullets.find((bullet: PlaybookBullet) => bullet.id === id).helpfulCount);
+      await withEnv({ CASS_MEMORY_LLM: "none" }, () => run({ env, sessionPath, records, config, entry, counts }));
+    });
+  }
+
+  test.each([false, true])("drains unchanged source without grading later records early (later failure: %s)", async failLater => {
+    await withRecordBacklog(async f => {
+      const prompts: string[] = [];
+      await withLlmShim({ reflector: prompt => { prompts.push(prompt); return { deltas: [] }; } }, async io => {
+        const first = await orchestrateReflection(f.config, { session: f.sessionPath, io });
+        expect(first.errors).toEqual([]);
+        expect(first.sessionsProcessed).toBe(1);
+        expect(first.pendingSessions).toEqual([{
+          sessionPath: f.sessionPath, processedRecords: 2, totalRecords: 4, pendingRecords: 2,
+        }]);
+        expect(await f.entry()).toMatchObject({ recordCount: 2, totalRecordCount: 4 });
+        expect(prompts.join("\n")).toContain("FIRST_WINDOW");
+        expect(prompts.join("\n")).not.toContain("SECOND_WINDOW");
+        expect(f.counts()).toEqual([1, 0]);
+      });
+      const prior = (await f.entry())!;
+      if (failLater) {
+        await withLlmShim({ reflector: prompt => {
+          expect(prompt).toContain("SECOND_WINDOW");
+          expect(prompt).not.toContain("FIRST_WINDOW");
+          throw new Error("invalid_api_key: transient failure in the next source window");
+        } }, async io => {
+          const failed = await orchestrateReflection(f.config, { maxSessions: 1, io });
+          expect(failed.errors).toHaveLength(1);
+          expect(failed.sessionsProcessed).toBe(0);
+          expect(failed.pendingSessions?.[0]?.pendingRecords).toBe(2);
+        });
+        expect(await f.entry()).toMatchObject({
+          recordCount: 2, totalRecordCount: 4, lastRecordHash: prior.lastRecordHash, status: "failed",
+        });
+        expect(f.counts()).toEqual([1, 0]);
+      }
+      prompts.length = 0;
+      await withLlmShim({ reflector: prompt => { prompts.push(prompt); return { deltas: [] }; } }, async io => {
+        // No transcript append and no working cass index: the durable backlog
+        // itself supplies discovery, even after its timeline entry ages out.
+        const next = await orchestrateReflection(f.config, { maxSessions: 1, io });
+        expect(next.errors).toEqual([]);
+        expect(next.sessionsProcessed).toBe(1);
+        expect(next.pendingSessions).toBeUndefined();
+        expect(await f.entry()).toMatchObject({ recordCount: 4, totalRecordCount: 4 });
+        expect((await f.entry())?.status).toBeUndefined();
+        expect(prompts.join("\n")).toContain("SECOND_WINDOW");
+        expect(prompts.join("\n")).not.toContain("FIRST_WINDOW");
+        expect(f.counts()).toEqual([1, 1]);
+        const callCount = prompts.length;
+        expect((await orchestrateReflection(f.config, { session: f.sessionPath, io })).sessionsProcessed).toBe(0);
+        expect(prompts).toHaveLength(callCount);
+        expect(f.counts()).toEqual([1, 1]);
+      });
+    });
+  });
+
+  test("dry runs leave the cursor intact and forced replay grades only the unseen suffix", async () => {
+    await withRecordBacklog(async f => {
+      await withLlmShim({ reflector: { deltas: [] } }, async io => {
+        await orchestrateReflection(f.config, { session: f.sessionPath, io });
+        const before = readFileSync(f.env.playbookPath, "utf8");
+        const saved = await f.entry();
+        const preview = await orchestrateReflection(f.config, { session: f.sessionPath, dryRun: true, io });
+        expect(preview.errors).toEqual([]);
+        expect(await f.entry()).toEqual(saved);
+        expect(readFileSync(f.env.playbookPath, "utf8")).toBe(before);
+      });
+      const prompts: string[] = [];
+      await withLlmShim({ reflector: prompt => { prompts.push(prompt); return { deltas: [] }; } }, async io => {
+        const replay = await orchestrateReflection(f.config, { session: f.sessionPath, force: true, io });
+        expect(replay.errors).toEqual([]);
+        expect(prompts.join("\n")).toContain("FIRST_WINDOW");
+        expect(prompts.join("\n")).toContain("SECOND_WINDOW");
+        expect(replay.pendingSessions).toBeUndefined();
+        expect(f.counts()).toEqual([1, 1]);
+        expect((await orchestrateReflection(f.config, { session: f.sessionPath, force: true, io })).errors).toEqual([]);
+        expect(f.counts()).toEqual([1, 1]);
+      });
+    });
+  });
+
+  test.each(["boundary changed", "pending tail removed"])("preserves unfinished progress when %s", async change => {
+    await withRecordBacklog(async f => {
+      await withLlmShim({ reflector: { deltas: [] } }, async io => {
+        await orchestrateReflection(f.config, { session: f.sessionPath, io });
+        const saved = (await f.entry())!;
+        const changed = change === "pending tail removed" ? f.records.slice(0, 2)
+          : f.records.map((record, index) => index === 1 ? { ...record, content: "The transcript was replaced with different evidence." } : record);
+        writeJsonlSession(f.sessionPath, changed);
+        const failed = await orchestrateReflection(f.config, { session: f.sessionPath, io });
+        expect(failed.errors[0]).toContain("Unfinished transcript was rewritten");
+        expect(await f.entry()).toMatchObject({
+          status: "failed", recordCount: 2, totalRecordCount: 4, lastRecordHash: saved.lastRecordHash,
+        });
+        expect(f.counts()).toEqual([1, 0]);
+        writeJsonlSession(f.sessionPath, f.records);
+        expect((await orchestrateReflection(f.config, { session: f.sessionPath, io })).errors).toEqual([]);
+        expect((await f.entry())?.recordCount).toBe(4);
+        expect(f.counts()).toEqual([1, 1]);
+      });
+    });
+  });
+
+  test("redacts the complete transcript before slicing at a durable boundary", async () => {
+    await withRecordBacklog(async f => {
+      f.records[1]!.content += "\nBEGIN_WINDOW_SECRET private-head-value";
+      f.records[2]!.content = "private-tail-value END_WINDOW_SECRET\n" + f.records[2]!.content;
+      f.config.sanitization = { ...f.config.sanitization, extraPatterns: ["BEGIN_WINDOW_SECRET[\\s\\S]*?END_WINDOW_SECRET"] };
+      writeJsonlSession(f.sessionPath, f.records);
+      await withLlmShim({ reflector: prompt => {
+        expect(prompt).not.toMatch(/private-head-value|private-tail-value/);
+        return { deltas: [] };
+      } }, async io => {
+        expect((await orchestrateReflection(f.config, { session: f.sessionPath, io })).errors).toEqual([]);
+        expect((await f.entry())?.recordCount).toBe(2);
+        expect((await orchestrateReflection(f.config, { session: f.sessionPath, io })).errors).toEqual([]);
+        expect((await f.entry())?.recordCount).toBe(4);
+        expect(f.counts()).toEqual([1, 1]);
+      });
+    });
+  });
+
+  test.each(["first", "final"] as const)("reflects and grades a short %s record window before advancing its cursor", async position => {
+    await withRecordBacklog(async f => {
+      const annotation = "// [cass: helpful b-window222]";
+      const shortSource = `[assistant] ${annotation}`;
+      expect(shortSource.length).toBeLessThan(50);
+      const oversized = "OVERSIZED_WINDOW_START " + "Inspect every source detail. ".repeat(400) + " OVERSIZED_WINDOW_END";
+      expect(oversized.length).toBeGreaterThan(f.config.reflectSessionMaxChars);
+      const shortRecord = { role: "assistant", content: annotation };
+      const longRecord = { role: "user", content: oversized };
+      writeJsonlSession(f.sessionPath, position === "first" ? [shortRecord, longRecord] : [longRecord, shortRecord]);
+
+      const sources: string[] = [];
+      await withLlmShim({ reflector: prompt => {
+        sources.push(prompt.split("<session_evidence>\n")[1]!.split("\n</session_evidence>")[0]!);
+        return { deltas: [] };
+      } }, async io => {
+        const first = await orchestrateReflection(f.config, { session: f.sessionPath, io });
+        expect(first.errors).toEqual([]);
+        expect(first.sessionsProcessed).toBe(1);
+        expect(first.pendingSessions).toEqual([{
+          sessionPath: f.sessionPath, processedRecords: 1, totalRecords: 2, pendingRecords: 1,
+        }]);
+        expect(await f.entry()).toMatchObject({ recordCount: 1, totalRecordCount: 2 });
+        expect(sources.join("")).toContain(position === "first" ? shortSource : oversized);
+        expect(sources.join("")).not.toContain(position === "first" ? oversized : shortSource);
+        expect(f.counts()).toEqual(position === "first" ? [0, 1] : [0, 0]);
+
+        sources.length = 0;
+        const next = await orchestrateReflection(f.config, { maxSessions: 1, io });
+        expect(next.errors).toEqual([]);
+        expect(next.sessionsProcessed).toBe(1);
+        expect(next.pendingSessions).toBeUndefined();
+        expect(await f.entry()).toMatchObject({ recordCount: 2, totalRecordCount: 2 });
+        expect(sources.join("")).toContain(position === "first" ? oversized : shortSource);
+        expect(sources.join("")).not.toContain(position === "first" ? shortSource : oversized);
+        expect(f.counts()).toEqual([0, 1]);
+        const feedback = readPlaybook(f.env.playbookPath).bullets
+          .find((bullet: PlaybookBullet) => bullet.id === "b-window222").feedbackEvents;
+        expect(feedback).toHaveLength(1);
+        expect(feedback[0].transcriptEvidenceKeys).toHaveLength(1);
+
+        sources.length = 0;
+        expect((await orchestrateReflection(f.config, { session: f.sessionPath, io })).sessionsProcessed).toBe(0);
+        expect(sources).toEqual([]);
+        expect(f.counts()).toEqual([0, 1]);
+      });
+    });
+  });
+
+  test("keeps oversized records complete and makes progress through metadata-only records", async () => {
+    await withRecordBacklog(async f => {
+      const oversized = "OVERSIZED_START " + "Review every source detail. ".repeat(1200) + " OVERSIZED_END";
+      const records = [
+        { type: "session_meta", payload: { cwd: f.env.home } },
+        { role: "user", content: oversized },
+        { type: "session_meta", payload: { cwd: f.env.home } },
+        { role: "user", content: "PENDING_TAIL explain the final independent verification that completed this investigation." },
+      ];
+      writeFileSync(f.sessionPath, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+      const prompts: string[] = [];
+      await withLlmShim({ reflector: prompt => { prompts.push(prompt); return { deltas: [] }; } }, async io => {
+        const first = await orchestrateReflection(f.config, { session: f.sessionPath, io });
+        expect(first.errors).toEqual([]);
+        expect(first.pendingSessions?.[0]).toMatchObject({ processedRecords: 3, totalRecords: 4, pendingRecords: 1 });
+        const source = prompts.map(prompt => prompt.split("<session_evidence>\n")[1]!.split("\n</session_evidence>")[0]!);
+        expect(source.length).toBeGreaterThan(1);
+        expect(source.every(part => part.length <= 20_000)).toBe(true);
+        expect(source.join("")).toContain(oversized);
+        expect(source.join("")).not.toContain("PENDING_TAIL");
+        prompts.length = 0;
+        expect((await orchestrateReflection(f.config, { session: f.sessionPath, io })).errors).toEqual([]);
+        expect(prompts.join("\n")).toContain("PENDING_TAIL");
+        expect((await f.entry())?.recordCount).toBe(4);
+      });
+    });
+  });
+
+  test("recovers a committed window and its pending suffix without repeating feedback or model work", async () => {
+    await withRecordBacklog(async f => {
+      let calls = 0;
+      await withLlmShim({ reflector: () => { calls++; return { deltas: [] }; } }, async io => {
+        const fault = spyOn(ProcessedLog.prototype, "appendCommittedBatch").mockImplementation(async () => {
+          throw new Error("interrupted bounded-window acknowledgement");
+        });
+        try {
+          await expect(orchestrateReflection(f.config, { session: f.sessionPath, io })).rejects.toThrow("interrupted bounded-window acknowledgement");
+        } finally {
+          fault.mockRestore();
+        }
+        expect(calls).toBe(1);
+        const recovered = await orchestrateReflection(f.config, { session: f.sessionPath, io });
+        expect(recovered.errors).toEqual([]);
+        expect(recovered.recoveredCommits).toHaveLength(1);
+        expect(recovered.pendingSessions?.[0]).toMatchObject({ processedRecords: 2, pendingRecords: 2 });
+        expect(calls).toBe(1);
+        expect(f.counts()).toEqual([1, 0]);
+        expect((await orchestrateReflection(f.config, { maxSessions: 1, io })).errors).toEqual([]);
+        expect(calls).toBe(2);
+        expect(f.counts()).toEqual([1, 1]);
+        expect((await f.entry())?.recordCount).toBe(4);
+      });
+    });
+  });
+});
+
 // #85: incremental re-reflection of grown sessions, bounded retry, --force
 // #81: project-scoped rules from the session's workspace
 // ---------------------------------------------------------------------------
@@ -2400,7 +2665,9 @@ describe("orchestrateReflection incremental sessions (#85)", () => {
 
   test("a rewritten transcript is not re-reflected (no double counting)", async () => {
     await withIsolatedHome(async (env) => {
-      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])), "utf-8");
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createBullet({ id: "b-old1", content: "Verify the parser's behavior before changing its grammar." }),
+      ])), "utf-8");
       const sessionPath = path.join(env.home, "sessions", "rewritten.jsonl");
       writeJsonlSession(sessionPath, [
         { role: "user", content: "First version of this session with enough content to reflect." },
@@ -2413,20 +2680,48 @@ describe("orchestrateReflection incremental sessions (#85)", () => {
         validationEnabled: false,
       });
       await withEnv({ CASS_MEMORY_LLM: "none" }, async () => {
-        await withLlmShim({ reflector: { deltas: [] } }, async (io) => {
-          await orchestrateReflection(config, { session: sessionPath, io });
+        let reflectorCalls = 0;
+        await withLlmShim({ reflector: () => { reflectorCalls++; return { deltas: [] }; } }, async (io) => {
+          const first = await orchestrateReflection(config, { session: sessionPath, io });
+          expect(first.errors).toEqual([]);
+          expect(first.sessionsProcessed).toBe(1);
+          expect(readPlaybook(env.playbookPath).bullets[0].helpfulCount).toBe(1);
+          const callsBeforeRewrite = reflectorCalls;
+          const logPath = expandPath(getProcessedLogPath());
+          const beforeLog = readFileSync(logPath, "utf-8");
+          const beforePlaybook = readFileSync(env.playbookPath, "utf-8");
           writeJsonlSession(sessionPath, [
             { role: "user", content: "Completely different history after a compaction rewrite." },
-            { role: "assistant", content: "// [cass: helpful b-old1] - fine" },
-            { role: "user", content: "and one more turn" },
+            // Rewrite the saved boundary itself: the ledger verifies the
+            // last reflected record, not every earlier record in the prefix.
+            { role: "assistant", content: "// [cass: helpful b-old1] - rewritten summary of the earlier observation" },
+            // A long suffix ensures only the rewrite guard can skip this
+            // pass; the complete-short-session noise filter cannot mask it.
+            { role: "user", content: "A new turn after the rewritten history that is long enough to require reflection if the boundary were still intact." },
           ]);
           const outcome = await orchestrateReflection(config, {
             session: sessionPath,
             io,
             dryRun: true,
           });
+          expect(outcome.errors).toEqual([]);
           expect(outcome.sessionsProcessed).toBe(0);
           expect(feedbackDeltas(outcome.dryRunDeltas)).toEqual([]);
+          expect(reflectorCalls).toBe(callsBeforeRewrite);
+          expect(readFileSync(logPath, "utf-8")).toBe(beforeLog);
+          expect(readFileSync(env.playbookPath, "utf-8")).toBe(beforePlaybook);
+
+          const refreshed = await orchestrateReflection(config, { session: sessionPath, io });
+          expect(refreshed.errors).toEqual([]);
+          expect(refreshed.sessionsProcessed).toBe(0);
+          expect(reflectorCalls).toBe(callsBeforeRewrite);
+          expect(readFileSync(env.playbookPath, "utf-8")).toBe(beforePlaybook);
+          const log = new ProcessedLog(logPath);
+          await log.load();
+          expect(log.get(sessionPath)).toMatchObject({ recordCount: 3, totalRecordCount: 3 });
+          const original = readPlaybook(env.playbookPath).bullets[0];
+          expect(original.helpfulCount).toBe(1);
+          expect(original.feedbackEvents).toHaveLength(1);
         });
       });
     });

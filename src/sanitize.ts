@@ -140,7 +140,27 @@ export function compileExtraPatterns(patterns: Array<string | RegExp> = []): Reg
 }
 
 export function sanitize(text: string, config: SanitizationConfig = { enabled: true }): string {
-  if (!config.enabled) return text;
+  return sanitizeWithBoundaries(text, [], config).text;
+}
+
+/**
+ * Redact the complete text before translating source boundaries into output
+ * offsets. A boundary inside a secret follows its entire replacement, so a
+ * later record never receives the unredacted tail of a multiline secret.
+ */
+export function sanitizeWithBoundaries(
+  text: string,
+  boundaries: readonly number[],
+  config: SanitizationConfig = { enabled: true },
+): { text: string; boundaries: number[] } {
+  let previousBoundary = 0;
+  for (const boundary of boundaries) {
+    if (!Number.isSafeInteger(boundary) || boundary < previousBoundary || boundary > text.length) {
+      throw new Error("Sanitization boundaries must be ordered offsets within the source text");
+    }
+    previousBoundary = boundary;
+  }
+  if (!config.enabled) return { text, boundaries: [...boundaries] };
 
   type Redaction = { start: number; end: number; replacement: string };
   const redactions: Redaction[] = [];
@@ -214,11 +234,27 @@ export function sanitize(text: string, config: SanitizationConfig = { enabled: t
   }
   const chunks: string[] = [];
   let offset = 0;
+  let outputLength = 0;
+  let boundaryIndex = 0;
+  const mappedBoundaries: number[] = [];
   for (const redaction of merged) {
-    chunks.push(text.slice(offset, redaction.start), redaction.replacement);
+    const unchanged = text.slice(offset, redaction.start);
+    while (boundaryIndex < boundaries.length && (boundaries[boundaryIndex]! < redaction.start ||
+      (boundaries[boundaryIndex] === redaction.start && redaction.end > redaction.start))) {
+      mappedBoundaries.push(outputLength + boundaries[boundaryIndex++]! - offset);
+    }
+    chunks.push(unchanged, redaction.replacement);
+    outputLength += unchanged.length + redaction.replacement.length;
+    while (boundaryIndex < boundaries.length && boundaries[boundaryIndex]! <= redaction.end) {
+      mappedBoundaries.push(outputLength);
+      boundaryIndex++;
+    }
     offset = redaction.end;
   }
   chunks.push(text.slice(offset));
+  while (boundaryIndex < boundaries.length) {
+    mappedBoundaries.push(outputLength + boundaries[boundaryIndex++]! - offset);
+  }
   const sanitized = chunks.join("");
 
   if (config.auditLog && stats.length > 0) {
@@ -232,7 +268,7 @@ export function sanitize(text: string, config: SanitizationConfig = { enabled: t
     }
   }
 
-  return sanitized;
+  return { text: sanitized, boundaries: mappedBoundaries };
 }
 
 export function verifySanitization(text: string): {

@@ -4,7 +4,7 @@ import { readBoundedFile } from "./input-limits.js";
 import path from "node:path";
 import { promisify } from "node:util";
 import { getSanitizeConfig, loadConfig, loadSourceRedactions } from "./config.js";
-import { compileExtraPatterns, sanitize } from "./sanitize.js";
+import { compileExtraPatterns, sanitize, sanitizeWithBoundaries } from "./sanitize.js";
 import { containsCmSubprocessPayload, isCmSubprocessTranscriptPath } from "./subprocess-tag.js";
 import { normalizeWorkspacePath, workspaceMatches } from "./workspace.js";
 import {
@@ -278,7 +278,7 @@ function joinMessages(entries: any[], options: SessionRenderOptions = {}): strin
 }
 
 /** The request can precede a processed watermark or match a project's redactions. */
-export function isCmSubprocessSession(records: unknown[], sessionPath: string, configuredCwd?: string): boolean {
+export function isCmSubprocessSession(records: readonly unknown[], sessionPath: string, configuredCwd?: string): boolean {
   return isCmSubprocessTranscriptPath(sessionPath, configuredCwd) ||
     records.some(record => containsCmSubprocessPayload(formatSessionEntry(record, {}) ?? ""));
 }
@@ -1691,6 +1691,8 @@ export async function findUnprocessedSessions(
      * failed one whose retry is due, can be selected again.
      */
     classify?: (session: DiscoveredSession) => DiscoveryEligibility;
+    /** Durable source backlogs remain discoverable after the lookback window. */
+    pendingSessions?: DiscoveredSession[];
   },
   cassPath = "cass",
   runner: CassRunner = DEFAULT_CASS_RUNNER,
@@ -1740,13 +1742,23 @@ export async function findUnprocessedSessions(
     return eligibility;
   };
 
+  // A known unfinished transcript does not need to grow or remain in cass's
+  // recent timeline. Apply the ordinary agent, workspace and exclusion policy
+  // to queued work too, and use the same final batch limit.
+  const pendingSessions = options.pendingSessions ?? [];
+  const pendingDue = pendingSessions.filter(session => {
+    const eligibility = eligibilityFor(session);
+    return eligibility === "new" || eligibility === "grown";
+  });
+  if (pendingDue.length >= maxSessions) return pendingDue.slice(0, maxSessions);
+
   // Try timeline first
   const timeline = await cassTimeline(days, cassPath, runner, {
     timeoutSeconds: options.timelineTimeoutSeconds,
   });
   const groups = timeline.groups || [];
 
-  let allSessions: DiscoveredSession[] = [];
+  let allSessions: DiscoveredSession[] = [...pendingSessions];
 
   if (Array.isArray(groups) && groups.length > 0) {
     // Use timeline groups if available. Order oldest-first by start time
@@ -1777,13 +1789,14 @@ export async function findUnprocessedSessions(
       if (a.time === Number.POSITIVE_INFINITY) return 0;
       return a.session.path < b.session.path ? -1 : a.session.path > b.session.path ? 1 : 0;
     });
-    allSessions = timed.map((t) => t.session);
+    allSessions.push(...timed.map((t) => t.session));
   } else {
     // Fallback: use broad search queries to discover recent sessions
     // This works around cass timeline returning empty groups
     const broadQueries = ["the", "and", "to", "is", "a", "for", "that", "in", "on", "with"];
-    const seenPaths = new Set<string>();
-    let dueCount = 0;
+    const seenPaths = new Set(pendingSessions.map(session => session.path));
+    let dueCount = pendingDue.length;
+    let discoveredFallbackHit = false;
 
     for (const query of broadQueries) {
       if (dueCount >= maxSessions) break;
@@ -1796,6 +1809,7 @@ export async function findUnprocessedSessions(
         continue;
       }
       for (const hit of hits) {
+        discoveredFallbackHit = true;
         if (seenPaths.has(hit.source_path)) continue;
         seenPaths.add(hit.source_path);
         const session: DiscoveredSession = { path: hit.source_path, agent: hit.agent };
@@ -1811,7 +1825,7 @@ export async function findUnprocessedSessions(
     // Discovery that could not look is not the same as an archive with nothing
     // new (#78). Surface it so `cm reflect` reports an error instead of
     // silently succeeding with zero sessions night after night.
-    if (timeline.error && allSessions.length === 0) {
+    if (timeline.error && !discoveredFallbackHit && !pendingSessions.some(session => eligibilityFor(session) !== "skip")) {
       throw new Error(
         `cass timeline failed (${timeline.error}) and the fallback search discovered no sessions`,
       );
@@ -1823,7 +1837,10 @@ export async function findUnprocessedSessions(
   // must never take the whole batch from sessions that have not been tried.
   const due: DiscoveredSession[] = [];
   const retries: DiscoveredSession[] = [];
+  const seen = new Set<string>();
   for (const session of allSessions) {
+    if (seen.has(session.path)) continue;
+    seen.add(session.path);
     const s = { ...session, agent: session.agent || "unknown" };
     const eligibility = eligibilityFor(s);
     if (eligibility === "new" || eligibility === "grown") due.push(s);
@@ -1847,6 +1864,42 @@ export function formatSessionRecords(records: unknown[], config: Config, options
   return sanitize(joined, {
     ...sanitizeConfig,
     extraPatterns: compileExtraPatterns(sanitizeConfig.extraPatterns),
+  });
+}
+
+/**
+ * Keep one rendered part per original record, including empty metadata/tool
+ * records. Privacy patterns see the full transcript before any record window
+ * is selected, including patterns that cross a previous processing boundary.
+ * Joining these parts reproduces formatSessionRecords without truncation.
+ */
+export function formatSessionRecordParts(
+  records: readonly unknown[],
+  config: Config,
+  options: SessionRenderOptions = {},
+): string[] {
+  const parts: string[] = [];
+  const boundaries: number[] = [];
+  let length = 0;
+  let hasContent = false;
+  for (const record of records) {
+    const rendered = formatSessionEntry(record, options);
+    const part = rendered ? (hasContent ? "\n" : "") + rendered : "";
+    parts.push(part);
+    length += part.length;
+    boundaries.push(length);
+    if (rendered) hasContent = true;
+  }
+  const sanitization = getSanitizeConfig(config);
+  const sanitized = sanitizeWithBoundaries(parts.join(""), boundaries, {
+    ...sanitization,
+    extraPatterns: compileExtraPatterns(sanitization.extraPatterns),
+  });
+  let start = 0;
+  return sanitized.boundaries.map(end => {
+    const part = sanitized.text.slice(start, end);
+    start = end;
+    return part;
   });
 }
 
