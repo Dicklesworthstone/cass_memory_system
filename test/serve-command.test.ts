@@ -13,6 +13,7 @@ import yaml from "yaml";
 import { CONFIG_INPUT_LIMITS, PLAYBOOK_INPUT_LIMITS } from "../src/input-limits.js";
 import { withFreshWorkspaceCache, workspaceMatches } from "../src/workspace.js";
 import { formatRemoteSessionReference } from "../src/utils.js";
+import { getRemoteProcessedLogPath, ProcessedLog } from "../src/tracking.js";
 
 import {
   __test,
@@ -411,6 +412,9 @@ describe("routeRequest JSON-RPC routing", () => {
         expect(replayFields.limit).toMatchObject({ type: "integer", minimum: 1, maximum: 1000, default: 50 });
         expect(toolNames).toContain("memory_search");
         expect(toolNames).toContain("memory_reflect");
+        const reflectFields = response.result.tools.find((t: any) => t.name === "memory_reflect").inputSchema.properties;
+        expect(reflectFields.destinationWorkspace).toMatchObject({ type: "string", minLength: 1 });
+        expect(reflectFields.session.description).toContain("cass-remote://");
       }
     }, "serve-tools-list");
   });
@@ -1332,6 +1336,115 @@ describe("tool call validation", () => {
 });
 
 describe("successful tool calls", () => {
+  it("memory_reflect learns from SSH into the explicit local destination and keeps remote provenance", async () => {
+    await withTempCassHome(async env => {
+      await withTempGitRepo(async launchRepo => {
+        await withTempGitRepo(async destination => {
+          const sourceWorkspace = path.join(env.home, "remote-project");
+          const sourcePath = path.join(sourceWorkspace, "shared session.jsonl");
+          const reference = formatRemoteSessionReference("agent@peer-a", sourcePath);
+          const remoteWorkspace = formatRemoteSessionReference("agent@peer-a", sourceWorkspace);
+          const learnedContent = "Validate database rollback compatibility with migration fixtures before release.";
+          const requestsPath = path.join(env.home, "reflection-ssh.jsonl");
+          const localCallsPath = path.join(env.home, "unexpected-local-cass");
+          const localCass = await makeCassStub(env.home, 2, "", "local-cass");
+          await writeFile(localCass, `#!${process.execPath}\nimport { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(localCallsPath)}, "called\\n");\nprocess.exit(2);\n`);
+          const snapshot = {
+            path: sourcePath, workspace: sourceWorkspace, agent: "codex",
+            messages: [
+              { role: "user", content: "Inspect CALLER_PRIVATE and DESTINATION_PRIVATE while validating the database migration." },
+              { role: "assistant", content: "Completed the migration and rollback fixtures.\n// [cass: helpful b-aaa111] - The migration check caught a missing index." },
+            ],
+          };
+          const ssh = await makeCassStub(env.home, 0, "", "ssh");
+          await writeFile(ssh, `#!${process.execPath}\nimport { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(requestsPath)}, JSON.stringify(process.argv.slice(2)) + "\\n");\nconsole.log(${JSON.stringify(JSON.stringify(snapshot))});\n`);
+          await writeFile(env.configPath, JSON.stringify(createTestConfig({
+            playbookPath: env.playbookPath, diaryDir: env.diaryDir, cassPath: localCass,
+            validationEnabled: false, semanticSearchEnabled: false, projectRuleRouting: "repo",
+            remoteCass: { enabled: true, hosts: [{ host: "agent@peer-a", label: "Workstation" }] },
+          })));
+          await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook()));
+          for (const [repo, label, pattern] of [
+            [launchRepo, "caller", "CALLER_PRIVATE"],
+            [destination, "destination", "DESTINATION_PRIVATE"],
+          ]) {
+            await mkdir(path.join(repo, ".cass"));
+            await writeFile(path.join(repo, ".cass", "config.json"), JSON.stringify({
+              sanitization: { extraPatterns: [pattern] },
+            }));
+            await writeFile(path.join(repo, ".cass", "playbook.yaml"), yaml.stringify(createTestPlaybook([
+              createTestBullet({ id: "b-aaa111", content: `Review ${label} migration safety`, scope: "workspace" }),
+            ])));
+          }
+          // Same-spelled local source data must never supply remote policy or evidence.
+          await mkdir(path.join(sourceWorkspace, ".cass"), { recursive: true });
+          await writeFile(path.join(sourceWorkspace, ".cass", "config.json"), "{ invalid local source configuration");
+          await writeFile(sourcePath, JSON.stringify({ role: "assistant", cwd: launchRepo, content: "UNRELATED_LOCAL_TRANSCRIPT" }));
+          const launchPath = path.join(launchRepo, ".cass", "playbook.yaml");
+          const launchBefore = await readFile(launchPath, "utf8");
+          const prior = { cwd: process.cwd(), path: process.env.PATH,
+            llm: process.env.CASS_MEMORY_LLM, stubs: process.env.CM_REFLECTOR_STUBS };
+          try {
+            process.chdir(launchRepo);
+            process.env.PATH = `${env.home}${path.delimiter}${prior.path ?? ""}`;
+            process.env.CASS_MEMORY_LLM = "none";
+            process.env.CM_REFLECTOR_STUBS = JSON.stringify([{ deltas: [{
+              type: "add", sourceSession: "/model-invented-session.jsonl",
+              bullet: { content: learnedContent, category: "testing", scope: "workspace" },
+            }] }]);
+            const call = () => routeRequest({
+              jsonrpc: "2.0", id: 1, method: "tools/call",
+              params: { name: "memory_reflect", arguments: { session: reference, destinationWorkspace: destination } },
+            });
+            const response = await call();
+            if (!("result" in response)) throw new Error(JSON.stringify(response));
+            const payload = unwrapToolResult(response.result);
+            expect(response.result.isError).toBeUndefined();
+            expect(response.result.structuredContent).toEqual(payload);
+            expect(payload).toMatchObject({ success: true, errors: [], sessionsProcessed: 1, deltasApplied: 2 });
+            const saved = yaml.parse(await readFile(path.join(destination, ".cass", "playbook.yaml"), "utf8"));
+            expect(saved.bullets.find((bullet: any) => bullet.id === "b-aaa111")).toMatchObject({
+              helpfulCount: 1, feedbackEvents: [expect.objectContaining({ sessionPath: reference })],
+            });
+            expect(saved.bullets.find((bullet: any) => bullet.content === learnedContent)).toMatchObject({
+              scope: "workspace", sourceSessions: [reference],
+            });
+            expect(yaml.parse(await readFile(env.playbookPath, "utf8")).bullets).toEqual([]);
+            expect(await readFile(launchPath, "utf8")).toBe(launchBefore);
+            const ledger = new ProcessedLog(getRemoteProcessedLogPath());
+            await ledger.load();
+            const entry = ledger.get(reference)!;
+            expect(entry).toMatchObject({ sourceWorkspace: remoteWorkspace, recordCount: 2,
+              remoteReflection: { sourceWorkspace: remoteWorkspace, destinationWorkspace: destination } });
+            const diaryText = await readFile(path.join(env.diaryDir, `${entry.diaryId}.json`), "utf8");
+            expect(JSON.parse(diaryText)).toMatchObject({ sessionPath: reference, workspace: remoteWorkspace, agent: "codex" });
+            expect(diaryText).not.toContain("CALLER_PRIVATE");
+            expect(diaryText).not.toContain("DESTINATION_PRIVATE");
+            expect(diaryText).not.toContain("UNRELATED_LOCAL_TRANSCRIPT");
+            const replay = await call();
+            if (!("result" in replay)) throw new Error(JSON.stringify(replay));
+            expect(unwrapToolResult(replay.result)).toMatchObject({ success: true, sessionsProcessed: 0 });
+            expect(yaml.parse(await readFile(path.join(destination, ".cass", "playbook.yaml"), "utf8"))
+              .bullets.find((bullet: any) => bullet.id === "b-aaa111").helpfulCount).toBe(1);
+            const calls = (await readFile(requestsPath, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+            expect(calls).toEqual([0, 1].map(() => ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "agent@peer-a",
+              `'cass' 'export' '--format' 'json' '--' '${sourcePath}'`]));
+            expect(await Bun.file(localCallsPath).exists()).toBe(false);
+            expect(process.cwd()).toBe(launchRepo);
+          } finally {
+            process.chdir(prior.cwd);
+            if (prior.path === undefined) delete process.env.PATH;
+            else process.env.PATH = prior.path;
+            if (prior.llm === undefined) delete process.env.CASS_MEMORY_LLM;
+            else process.env.CASS_MEMORY_LLM = prior.llm;
+            if (prior.stubs === undefined) delete process.env.CM_REFLECTOR_STUBS;
+            else process.env.CM_REFLECTOR_STUBS = prior.stubs;
+          }
+        });
+      });
+    }, "serve-reflect-remote");
+  });
+
   it("memory_reflect applies a requested project's inline feedback without changing the server's project", async () => {
     await withTempCassHome(async (env) => {
       await withTempGitRepo(async (launchRepo) => {
@@ -2830,6 +2943,35 @@ describe("serveCommand host validation", () => {
 });
 
 describe("memory_reflect tool validation", () => {
+  it("requires a local destination for remote sessions before loading configuration", async () => {
+    await withTempCassHome(async env => {
+      await writeFile(env.configPath, "{ invalid config must not be loaded for invalid requests");
+      const remote = formatRemoteSessionReference("peer-a", "/sessions/source.jsonl");
+      const remoteWorkspace = formatRemoteSessionReference("peer-a", "/srv/project");
+      const invalid: Array<[Record<string, unknown>, string]> = [
+        ...[null, 42, {}, [], "", "   "].map(value => [
+          { session: remote, destinationWorkspace: value }, "destinationWorkspace",
+        ] as [Record<string, unknown>, string]),
+        [{ session: remote }, "requires destinationWorkspace"],
+        [{ destinationWorkspace: env.home }, "requires session with a remote reference"],
+        [{ session: "/sessions/local.jsonl", destinationWorkspace: env.home }, "requires session with a remote reference"],
+        [{ session: remote, destinationWorkspace: remoteWorkspace }, "destinationWorkspace must be a local directory"],
+        [{ session: remote, destinationWorkspace: env.home, workspace: env.home }, "Use destinationWorkspace"],
+        [{ workspace: remoteWorkspace }, "workspace must be a local directory"],
+        [{ session: "cass-remote://peer/%ZZ", destinationWorkspace: env.home }, "Invalid remote session reference encoding"],
+      ];
+      for (const [args, message] of invalid) {
+        const response = await routeRequest({
+          jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name: "memory_reflect", arguments: args },
+        });
+        if (!("error" in response)) throw new Error(JSON.stringify(response));
+        expect(response.error.message).toContain(message);
+        expect(response.error.message).not.toContain("config must not be loaded");
+      }
+    }, "serve-reflect-remote-validation");
+  });
+
   it("validates workspace parameter", async () => {
     await withTempCassHome(async () => {
       const response = await routeRequest({

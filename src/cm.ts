@@ -729,7 +729,7 @@ export function createProgram(argv: string[] = process.argv): Command {
     .option("--days <n>", "Lookback days", toInt)
     .option("--max-sessions <n>", "Max sessions to process", toInt)
     .option("--dry-run", "Show proposed changes without applying")
-    .option("--workspace <path>", "Only reflect sessions that ran in this directory (or below)")
+    .option("--workspace <path>", "Filter local session projects and mapped remote destinations to this directory (or below)")
     .option("--destination-workspace <path>", "Local project that receives learning from an explicit remote --session")
     .option("--agent <names>", "Only reflect sessions from these agents (comma-separated: claude,codex)")
     .option("-j, --json", "Output JSON")

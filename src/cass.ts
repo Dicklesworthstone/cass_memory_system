@@ -14,7 +14,9 @@ import {
   type CassTimelineResult,
   type Config,
   DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS,
-  RemoteCassHost,
+  type RemoteCassHost,
+  RemoteCassLearningSchema,
+  RemoteWorkspaceMappingSchema,
 } from "./types.js";
 import { canonicalAgentName, error, expandPath, formatRemoteSessionReference, log, parseRemoteSessionReference, validatePositiveInt, warn } from "./utils.js";
 
@@ -661,6 +663,42 @@ function remoteSessionArgs(
   const target = validateSshTarget(reference.host);
   const remoteCommand = ["cass", ...command, "--", reference.sessionPath].map(shellEscapePosix).join(" ");
   return ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", target, remoteCommand];
+}
+
+/** Remote directories are lexical source-host provenance, never local paths. */
+function remoteWorkspacePath(host: string, workspace: string): string | undefined {
+  const reference = parseRemoteSessionReference(workspace.trim());
+  if (reference && reference.host !== host) {
+    throw new Error(`Remote workspace belongs to '${reference.host}', not '${host}'`);
+  }
+  const parsed = RemoteWorkspaceMappingSchema.shape.remote.safeParse(reference?.sessionPath ?? workspace);
+  return parsed.success ? parsed.data : undefined;
+}
+
+/**
+ * Resolve automatic learning permission separately from remote history access.
+ * The most specific source root wins; its explicit local destination receives
+ * every descendant. A remote suffix never selects an arbitrary local repo.
+ */
+export function resolveRemoteLearningDestination(
+  sessionReference: string,
+  sourceWorkspace: string,
+  config: Config,
+): string | undefined {
+  const reference = parseRemoteSessionReference(sessionReference.trim());
+  if (!reference || !config.remoteCass.enabled) return undefined;
+  const hosts = config.remoteCass.hosts.filter(host => host.host.trim() === reference.host);
+  if (hosts.length > 1) throw new Error(`Remote host '${reference.host}' has ambiguous learning configuration`);
+  const host = hosts[0];
+  if (!host || host.learning?.enabled !== true) return undefined;
+  validateSshTarget(host.host);
+  const learning = RemoteCassLearningSchema.parse(host.learning);
+  const source = remoteWorkspacePath(reference.host, sourceWorkspace);
+  if (!source) return undefined;
+  const matches = learning.workspaceMappings.filter(mapping =>
+    source === mapping.remote || source.startsWith(mapping.remote === "/" ? "/" : `${mapping.remote}/`));
+  matches.sort((a, b) => b.remote.length - a.remote.length);
+  return matches[0] ? normalizeWorkspacePath(matches[0].local) : undefined;
 }
 
 async function sshCassSearch(
@@ -1631,6 +1669,8 @@ export interface DiscoveredSession {
   endedAt?: string;
   /** Session working directory, when cass reported one (search hits do, #81). */
   workspace?: string;
+  /** Verified complete export size when remote timeline growth metadata is absent. */
+  recordCount?: number;
 }
 
 /**
@@ -1935,6 +1975,291 @@ export async function findUnprocessedSessions(
     else if (eligibility === "retry") retries.push(s);
   }
   return [...due, ...retries].slice(0, maxSessions);
+}
+
+export interface RemoteDiscoveredSession extends DiscoveredSession {
+  /** Canonical source-host directory, kept separate from the learning destination. */
+  workspace: string;
+  destinationWorkspace: string;
+}
+
+export interface RemoteSessionDiscoveryResult {
+  sessions: RemoteDiscoveredSession[];
+  errors: Array<{ host: string; message: string }>;
+}
+
+interface RemoteTimelineSession extends DiscoveredSession {
+  host: string;
+  sourcePath: string;
+  startTime: number;
+}
+
+const REMOTE_TIMELINE_MAX_BYTES = 50 * 1024 * 1024;
+const REMOTE_METADATA_LOOKUPS_PER_PASS = 20;
+const REMOTE_METADATA_LOOKUPS_PER_HOST = 5;
+
+/** Read a complete SSH timeline. Failure never invokes local cass or source files. */
+async function remoteTimelineSessions(
+  host: RemoteCassHost,
+  days: number,
+  timeoutSeconds: number,
+  runner: CassRunner,
+): Promise<RemoteTimelineSession[]> {
+  const target = validateSshTarget(host.host);
+  const command = ["cass", "timeline", "--since", `${days}d`, "--json"].map(shellEscapePosix).join(" ");
+  const { stdout } = await runner.execFile(
+    "ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", target, command],
+    { ...transcriptExecOptions(timeoutSeconds), maxBuffer: REMOTE_TIMELINE_MAX_BYTES },
+  );
+  if (Buffer.byteLength(stdout, "utf8") > REMOTE_TIMELINE_MAX_BYTES) {
+    throw new Error("Remote timeline exceeded the 50 MiB output limit");
+  }
+  const parsed: unknown = JSON.parse(stdout);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Remote timeline must be a complete JSON object with groups");
+  }
+  const result = parsed as Record<string, unknown>;
+  const metadata = result._meta as Record<string, unknown> | undefined;
+  if (result.truncated === true || metadata?.truncated === true) {
+    throw new Error("Remote timeline is truncated; discovery cannot acknowledge an incomplete archive");
+  }
+  let groups: unknown[];
+  if (Array.isArray(result.groups)) {
+    groups = result.groups.map(group => {
+      if (!group || typeof group !== "object" || Array.isArray(group)) {
+        throw new Error("Remote timeline contains a malformed group");
+      }
+      return (group as Record<string, unknown>).sessions;
+    });
+  } else if (result.groups && typeof result.groups === "object") {
+    groups = Object.values(result.groups);
+  } else {
+    throw new Error("Remote timeline is missing its groups");
+  }
+
+  const sessions: RemoteTimelineSession[] = [];
+  for (const group of groups) {
+    if (!Array.isArray(group)) throw new Error("Remote timeline contains a malformed session list");
+    for (const row of group) {
+      if (!row || typeof row !== "object" || Array.isArray(row)) {
+        throw new Error("Remote timeline contains a malformed session");
+      }
+      const entry = row as Record<string, unknown>;
+      const sourcePath = entry.path ?? entry.source_path;
+      if (typeof sourcePath !== "string" || !sourcePath.trim() || sourcePath.includes("\0") ||
+          !path.posix.isAbsolute(sourcePath) || parseRemoteSessionReference(sourcePath) ||
+          (entry.path !== undefined && entry.source_path !== undefined && entry.path !== entry.source_path)) {
+        throw new Error("Remote timeline contains an invalid or conflicting source path");
+      }
+      const workspace = extractSessionWorkspace([entry]);
+      const normalizedWorkspace = workspace ? remoteWorkspacePath(target, workspace) : undefined;
+      if (workspace && !normalizedWorkspace) throw new Error(`Remote timeline has an invalid workspace for ${sourcePath}`);
+      const messageCount = entry.messageCount ?? entry.message_count;
+      if (messageCount !== undefined &&
+          (typeof messageCount !== "number" || !Number.isSafeInteger(messageCount) || messageCount < 0)) {
+        throw new Error(`Remote timeline has an invalid message count for ${sourcePath}`);
+      }
+      const start = Date.parse(timelineTimeToIso(entry.startTime ?? entry.start_time ?? entry.started_at ?? entry.created_at));
+      const end = timelineTimeToIso(entry.endTime ?? entry.end_time ?? entry.ended_at);
+      const endedAt = Number.isFinite(Date.parse(end)) ? end : undefined;
+      sessions.push({
+        path: formatRemoteSessionReference(target, sourcePath),
+        sourcePath,
+        host: target,
+        agent: typeof entry.agent === "string" ? entry.agent : "unknown",
+        startTime: Number.isFinite(start) ? start : Number.POSITIVE_INFINITY,
+        ...(normalizedWorkspace ? { workspace: formatRemoteSessionReference(target, normalizedWorkspace) } : {}),
+        ...(typeof messageCount === "number" ? { messageCount } : {}),
+        ...(endedAt ? { endedAt } : {}),
+      });
+    }
+  }
+  if (result.total_sessions !== undefined &&
+      (!Number.isSafeInteger(result.total_sessions) || result.total_sessions !== sessions.length)) {
+    throw new Error("Remote timeline session count disagrees with its complete groups");
+  }
+  return sessions;
+}
+
+/**
+ * Discover remote learning work only for individually opted-in hosts and mapped
+ * source directories. Timeline metadata is a hint: reflection must re-export
+ * and verify the source and frozen destination before publishing any progress.
+ */
+export async function findUnprocessedRemoteSessions(
+  processed: Set<string>,
+  options: Omit<Parameters<typeof findUnprocessedSessions>[1], "pendingSessions"> & {
+    pendingSessions?: Array<DiscoveredSession & { destinationWorkspace?: string }>;
+  },
+  config: Config,
+  runner: CassRunner = DEFAULT_CASS_RUNNER,
+): Promise<RemoteSessionDiscoveryResult> {
+  const errors: RemoteSessionDiscoveryResult["errors"] = [];
+  if (!config.remoteCass.enabled) return { sessions: [], errors };
+  const hosts = new Map<string, RemoteCassHost>();
+  const rejectedHosts = new Set<string>();
+  for (const host of config.remoteCass.hosts) {
+    const target = host.host.trim();
+    if (hosts.has(target) || rejectedHosts.has(target) ||
+        config.remoteCass.hosts.filter(candidate => candidate.host.trim() === target).length > 1) {
+      if (!rejectedHosts.has(target)) errors.push({ host: target, message: "Ambiguous remote host learning configuration" });
+      rejectedHosts.add(target);
+      hosts.delete(target);
+      continue;
+    }
+    if (host.learning?.enabled !== true) continue;
+    try {
+      validateSshTarget(target);
+      const learning = RemoteCassLearningSchema.parse(host.learning);
+      if (learning.workspaceMappings.length > 0) hosts.set(target, { ...host, learning });
+    } catch (err) {
+      errors.push({ host: target, message: `Invalid remote learning configuration: ${normalizeCassErrorMessage(err)}` });
+    }
+  }
+  if (hosts.size === 0) return { sessions: [], errors };
+  const daysCheck = validatePositiveInt(options.days, "days", { min: 1, allowUndefined: true });
+  const days = daysCheck.ok ? daysCheck.value ?? 7 : 7;
+  const maxCheck = validatePositiveInt(options.maxSessions, "maxSessions", { min: 1, allowUndefined: true });
+  const maxSessions = maxCheck.ok ? maxCheck.value ?? 20 : 20;
+  const timeoutCheck = validatePositiveInt(options.timelineTimeoutSeconds ?? config.cassTimelineTimeoutSeconds,
+    "timelineTimeoutSeconds", { min: 1, allowUndefined: true });
+  const timeoutSeconds = timeoutCheck.ok ? timeoutCheck.value ?? DEFAULT_CASS_TIMELINE_TIMEOUT_SECONDS
+    : DEFAULT_CASS_TIMELINE_TIMEOUT_SECONDS;
+  const agentSet = new Set((options.agent ?? "").split(",").map(canonicalAgentName).filter(Boolean));
+  const due: RemoteDiscoveredSession[] = [];
+  const retries: RemoteDiscoveredSession[] = [];
+  const seen = new Set<string>();
+  const eligibilityFor = (session: DiscoveredSession, sourcePath: string): DiscoveryEligibility => {
+    const agent = canonicalAgentName(session.agent);
+    if (isCmSubprocessTranscriptPath(sourcePath, options.cliSubprocessCwd) ||
+        (agentSet.size > 0 && agent && agent !== "unknown" && !agentSet.has(agent)) ||
+        (!options.includeAll && (options.excludePatterns ?? []).some(pattern => sourcePath.toLowerCase().includes(pattern.toLowerCase())))) {
+      return "skip";
+    }
+    return options.classify ? options.classify(session) : processed.has(session.path) ? "skip" : "new";
+  };
+  const admit = (session: RemoteDiscoveredSession, eligibility: DiscoveryEligibility): void => {
+    if (agentSet.size > 0 && !agentSet.has(canonicalAgentName(session.agent))) return;
+    if (options.workspace && !workspaceMatches(options.workspace, session.destinationWorkspace)) return;
+    if (eligibility === "new" || eligibility === "grown") due.push(session);
+    else if (eligibility === "retry") retries.push(session);
+  };
+
+  // Resume known source tails before newer timeline work. Current permission
+  // and mappings still apply; a changed mapping cannot reassign pending work.
+  for (const pending of options.pendingSessions ?? []) {
+    let target = "unknown";
+    try {
+      const reference = parseRemoteSessionReference(pending.path.trim());
+      if (!reference || !hosts.has(reference.host)) continue;
+      target = reference.host;
+      const sessionPath = formatRemoteSessionReference(target, reference.sessionPath);
+      if (seen.has(sessionPath)) continue;
+      seen.add(sessionPath);
+      const workspace = pending.workspace ? remoteWorkspacePath(target, pending.workspace) : undefined;
+      const destination = workspace ? resolveRemoteLearningDestination(sessionPath, workspace, config) : undefined;
+      if (!workspace || !destination) throw new Error("Pending remote session no longer has a mapped source workspace");
+      if (pending.destinationWorkspace && normalizeWorkspacePath(pending.destinationWorkspace) !== destination) {
+        throw new Error("Pending remote session's frozen destination disagrees with the current workspace mapping");
+      }
+      const session: RemoteDiscoveredSession = {
+        ...pending, path: sessionPath, workspace: formatRemoteSessionReference(target, workspace),
+        destinationWorkspace: destination,
+      };
+      admit(session, eligibilityFor(session, reference.sessionPath));
+    } catch (err) {
+      errors.push({ host: target, message: `Pending remote discovery failed: ${normalizeCassErrorMessage(err)}` });
+    }
+  }
+  if (due.length >= maxSessions) return { sessions: due.slice(0, maxSessions), errors };
+
+  const timeline: RemoteTimelineSession[] = [];
+  const queue = [...hosts.values()];
+  let nextHost = 0;
+  // A large configured fleet must not start unbounded SSH subprocesses.
+  await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
+    for (;;) {
+      const host = queue[nextHost++];
+      if (!host) return;
+      try {
+        for (const session of await remoteTimelineSessions(host, days, timeoutSeconds, runner)) timeline.push(session);
+      } catch (err) {
+        errors.push({ host: host.host.trim(), message: `Remote timeline failed: ${normalizeCassErrorMessage(err)}` });
+      }
+    }
+  }));
+  const needsGrowthSnapshot = (session: DiscoveredSession): boolean =>
+    processed.has(session.path) && session.messageCount === undefined && !session.endedAt;
+  timeline.sort((a, b) => {
+    // Rechecking old exports cannot consume all metadata capacity before a
+    // never-processed source has a chance to establish its destination.
+    const probes = Number(needsGrowthSnapshot(a)) - Number(needsGrowthSnapshot(b));
+    if (probes !== 0) return probes;
+    return a.startTime === b.startTime
+      ? a.path < b.path ? -1 : a.path > b.path ? 1 : 0
+      : a.startTime < b.startTime ? -1 : 1;
+  });
+
+  let metadataLookups = 0;
+  const metadataLookupsByHost = new Map<string, number>();
+  const reportedLimits = new Set<string>();
+  for (const candidate of timeline) {
+    if (due.length >= maxSessions) break;
+    if (seen.has(candidate.path)) continue;
+    seen.add(candidate.path);
+    const { host, sourcePath, startTime: _startTime, ...session } = candidate;
+    // Eligibility can rule out an unchanged/retired session before downloading
+    // an export merely to recover metadata missing from older cass timelines.
+    const eligibility = eligibilityFor(session, sourcePath);
+    if (eligibility === "skip") continue;
+    try {
+      let workspace = session.workspace ? remoteWorkspacePath(host, session.workspace) : undefined;
+      const indexedAgent = canonicalAgentName(session.agent);
+      let exportedMetadata = false;
+      if (!workspace || needsGrowthSnapshot(session) ||
+          (agentSet.size > 0 && (!indexedAgent || indexedAgent === "unknown"))) {
+        const hostLookups = metadataLookupsByHost.get(host) ?? 0;
+        if (metadataLookups >= REMOTE_METADATA_LOOKUPS_PER_PASS || hostLookups >= REMOTE_METADATA_LOOKUPS_PER_HOST) {
+          if (!reportedLimits.has(host)) errors.push({ host, message:
+            "Remote timeline lacks workspace, agent, or growth metadata and reached the bounded lookup limit (5 per host, 20 per pass); update cass or reflect the session explicitly with a destination workspace" });
+          reportedLimits.add(host);
+          continue;
+        }
+        metadataLookups++;
+        metadataLookupsByHost.set(host, hostLookups + 1);
+        const snapshot = await cassExportRecordSnapshot(session.path, config.cassPath, runner, config.cassExportTimeoutSeconds, config);
+        if (!snapshot.records || snapshot.malformedLines > 0 || !snapshot.metadata?.workspace) {
+          throw new Error(`Cannot establish source workspace from a complete export of ${session.path}`);
+        }
+        const exportedWorkspace = remoteWorkspacePath(host, snapshot.metadata.workspace);
+        if (!exportedWorkspace) throw new Error(`Remote export has an invalid source workspace for ${session.path}`);
+        if (workspace && workspace !== exportedWorkspace) {
+          throw new Error(`Remote export disagrees with the indexed source workspace for ${session.path}`);
+        }
+        workspace = exportedWorkspace;
+        session.recordCount = snapshot.records.length;
+        exportedMetadata = true;
+        if (snapshot.metadata.agent) {
+          if (indexedAgent && indexedAgent !== "unknown" && indexedAgent !== canonicalAgentName(snapshot.metadata.agent)) {
+            throw new Error(`Remote export disagrees with the indexed agent for ${session.path}`);
+          }
+          session.agent = snapshot.metadata.agent;
+        }
+        if (isCmSubprocessSession(snapshot.records, session.path, options.cliSubprocessCwd)) continue;
+        if (agentSet.size > 0 && !agentSet.has(canonicalAgentName(session.agent))) continue;
+      }
+      const destinationWorkspace = resolveRemoteLearningDestination(session.path, workspace, config);
+      if (!destinationWorkspace) continue;
+      const resolved = { ...session, workspace: formatRemoteSessionReference(host, workspace), destinationWorkspace };
+      // A completed source with no timeline growth signals is initially a
+      // probe. Its verified record count can establish that it is unchanged.
+      admit(resolved, exportedMetadata ? eligibilityFor(resolved, sourcePath) : eligibility);
+    } catch (err) {
+      errors.push({ host, message: `Remote session discovery failed: ${normalizeCassErrorMessage(err)}` });
+    }
+  }
+  errors.sort((a, b) => a.host.localeCompare(b.host) || a.message.localeCompare(b.message));
+  return { sessions: [...due, ...retries].slice(0, maxSessions), errors };
 }
 
 /**

@@ -2143,6 +2143,55 @@ Restore the original destination and policy to resume interrupted work. Remote
 diary creation is also supported with `cm diary "$remote_session" --workspace
 ~/code/project --json`.
 
+To discover and learn remote sessions during ordinary `cm reflect` runs, enable
+learning separately for each host in your **global** configuration and map its
+source projects to local destinations:
+
+```json
+{
+  "remoteCass": {
+    "enabled": true,
+    "hosts": [{
+      "host": "workstation",
+      "learning": {
+        "enabled": true,
+        "workspaceMappings": [{
+          "remote": "/srv/code/api",
+          "local": "~/code/api"
+        }]
+      }
+    }]
+  }
+}
+```
+
+```bash
+cm reflect --days 7 --max-sessions 10 --json
+cm reflect --workspace ~/code/api --agent codex,claude --json
+```
+
+History access alone does not enable learning. A mapping covers its source root
+and descendants; the most specific matching root wins. Every descendant learns
+into that mapping's fixed local destination, so a remote directory suffix cannot
+select an unrelated local repository. `--workspace` filters local session projects
+and mapped remote destinations. Remote source paths remain literal POSIX paths;
+local destinations accept absolute paths or `~/...`.
+
+Local and remote sessions share `--max-sessions`, with new or grown sessions
+ahead of retries and capacity shared between the two sources. Remote backlogs
+remain resumable after their timeline entry ages out. Disabling a host's learning
+stops new discovery; changing a pending session's mapping reports an error and
+preserves its original cursor. The complete export is checked again against the
+discovered source, agent and destination before any model request. Failures on
+one source are reported while other selected sources can still complete.
+
+Older remote timelines without workspace or growth metadata use complete-export
+probes, bounded to five per host and twenty per pass. Reaching this bound is
+reported; update the remote cass indexer or select a session explicitly to proceed.
+`cm onboard mark-done` uses the shared remote ledger to keep skipped sessions out
+of automatic learning. MCP clients can invoke `memory_reflect` with `session` and
+`destinationWorkspace`, or omit both to use the same configured discovery.
+
 #### Semantic Search Settings
 
 | Option | Default | Description |
@@ -2350,7 +2399,7 @@ server does not enable cross-origin browser access with CORS headers.
 | `cm_outcome_apply` | Replay stored outcomes without counting feedback twice | `workspace?: string, sessionId?: string, outcomeId?: string, limit?: number (1–1000, default 50), playbook?: string` |
 | `memory_search` | Search rules with configured semantic/keyword ranking and/or cass history | `query: string, scope?: "playbook" \| "cass" \| "both", limit?: number, days?: number, workspace?: string, language?: string, framework?: string, taskType?: string` |
 | `memory_read` | Open a local or enabled SSH search hit at its exact historical message | `path: string, lineNumber: number, sourceId?: string, conversationId?: number, origin?: object, workspace?: string, sourceWorkspace?: string, contextLines?: number (0–100), maxChars?: number (1–50000)` |
-| `memory_reflect` | Trigger reflection on recent sessions | `days?: number, maxSessions?: number, dryRun?: boolean, workspace?: string, agent?: string, session?: string` |
+| `memory_reflect` | Reflect on recent sessions or an explicit mapped remote source | `days?: number, maxSessions?: number, dryRun?: boolean, workspace?: string, agent?: string, session?: string, destinationWorkspace?: string` |
 | `cm_why` | Explain a rule using its recorded sources, feedback and matching cass history | `bulletId: string, workspace?: string, history?: boolean, verbose?: boolean` |
 | `cm_conflicts` | List directly opposing instructions with clause evidence for scope review | `category?: string, workspace?: string` |
 

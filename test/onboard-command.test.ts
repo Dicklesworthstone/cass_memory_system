@@ -14,7 +14,7 @@ import { onboardCommand } from "../src/commands/onboard.js";
 import { playbookCommand } from "../src/commands/playbook.js";
 import { formatRemoteSessionReference } from "../src/utils.js";
 import { loadOnboardState, markSessionProcessed } from "../src/onboard-state.js";
-import { getProcessedLogPath, ProcessedLog } from "../src/tracking.js";
+import { getProcessedLogPath, getRemoteProcessedLogPath, ProcessedLog } from "../src/tracking.js";
 import { createTestBullet, createTestPlaybook } from "./helpers/factories.js";
 import { withTempGitRepo } from "./helpers/git.js";
 import { makeCassStub, withTempCassHome, type TestEnv } from "./helpers/temp.js";
@@ -182,7 +182,7 @@ else process.exit(2);
         const state = await loadOnboardState();
         expect(state.processedSessions.map(session => session.path)).toEqual([first]);
         expect(state.stats.totalRulesExtracted).toBe(1);
-        const processedLog = new ProcessedLog(getProcessedLogPath());
+        const processedLog = new ProcessedLog(getRemoteProcessedLogPath());
         await processedLog.load();
         expect(processedLog.has(first)).toBe(true);
         expect(processedLog.has(second)).toBe(false);
@@ -393,6 +393,48 @@ else process.exit(2);
       const global = new ProcessedLog(getProcessedLogPath());
       await global.load();
       expect(global.has(sessionPath)).toBe(false);
+      expect(process.cwd()).toBe(projectA);
+    });
+  });
+
+  test("remote completion uses the shared ledger and preserves an existing frozen continuation", async () => {
+    await withProjectOnboarding(async ({ env, projectA, projectB, sessionPath }) => {
+      const skippedReference = formatRemoteSessionReference("peer-a", sessionPath);
+      const reflectedReference = formatRemoteSessionReference("peer-b", sessionPath);
+      const remoteLogPath = getRemoteProcessedLogPath();
+      const sourceWorkspace = formatRemoteSessionReference("peer-b", "/srv/project");
+      const reflected = {
+        sessionPath: reflectedReference, processedAt: "2026-11-01T12:00:00.000Z",
+        deltasGenerated: 2, recordCount: 3, totalRecordCount: 8, lastRecordHash: "saved-boundary",
+        sourceAgent: "codex", sourceWorkspace, diaryId: "existing-remote-diary",
+        remoteReflection: {
+          sourceWorkspace, destinationWorkspace: projectB, globalPlaybookPath: env.playbookPath,
+          repoPlaybookPath: path.join(projectB, ".cass", "playbook.yaml"),
+          projectRoot: projectB, projectRuleRouting: "repo" as const,
+        },
+      };
+      await new ProcessedLog(remoteLogPath).append(reflected);
+
+      const completion = await onboardJson({ markDone: skippedReference, workspace: projectB });
+      expect(completion.success).toBe(true);
+      const before = readFileSync(remoteLogPath, "utf8");
+      // A different caller workspace cannot create another remote marker or
+      // overwrite progress already captured by actual reflection.
+      expect((await onboardJson({ markDone: skippedReference, workspace: projectA })).success).toBe(true);
+      expect((await onboardJson({ markDone: reflectedReference, workspace: projectA })).success).toBe(true);
+      expect(readFileSync(remoteLogPath, "utf8")).toBe(before);
+      const ledger = new ProcessedLog(remoteLogPath);
+      await ledger.load();
+      expect(ledger.get(skippedReference)).toMatchObject({ deltasGenerated: 0 });
+      expect(ledger.get(skippedReference)?.recordCount).toBeUndefined();
+      expect(ledger.get(reflectedReference)).toEqual(reflected);
+      expect(ledger.has(sessionPath)).toBe(false);
+      for (const workspace of [undefined, projectA, projectB]) {
+        const local = new ProcessedLog(getProcessedLogPath(workspace));
+        await local.load();
+        expect(local.has(skippedReference)).toBe(false);
+        expect(local.has(reflectedReference)).toBe(false);
+      }
       expect(process.cwd()).toBe(projectA);
     });
   });

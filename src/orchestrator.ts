@@ -6,9 +6,11 @@ import {
   type DiscoveredSession,
   extractSessionWorkspace,
   findUnprocessedSessions,
+  findUnprocessedRemoteSessions,
   formatSessionRecordParts,
   isCmSubprocessSession,
   readSessionMetadata,
+  resolveRemoteLearningDestination,
 } from "./cass.js";
 import { HOOK_ACTIVE_ENV } from "./commands/hook.js";
 import { getSanitizeConfig, loadConfig } from "./config.js";
@@ -39,7 +41,7 @@ import {
 import { reflectOnSession } from "./reflect.js";
 import {
   discoverPendingOutcomeLogs, PENDING_OUTCOME_LIMITS, PendingOutcomeTargetError, prunePendingOutcomeLog,
-  ReflectionCommit, recoverReflectionCommit, registerPendingOutcomeLog,
+  ReflectionCommit, recoverReflectionCommit, reflectionCommitPendingPath, registerPendingOutcomeLog,
 } from "./reflection-commit.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
 import { buildSemanticDedupIndex, type SemanticDedupIndex } from "./semantic.js";
@@ -84,6 +86,102 @@ import { normalizeWorkspacePath, resolveProjectRoot, sameRuleInterpretation, sam
 
 /** Hook-mode wait for the reflection lock: up to 30 minutes, polled every second. */
 export const HOOK_REFLECTION_LOCK_WAIT = { retries: 1800, delay: 1000 };
+
+type ReflectionSession = DiscoveredSession & { destinationWorkspace?: string };
+interface ReflectionSelection {
+  remote: boolean;
+  sessions: ReflectionSession[];
+}
+
+function reflectionSessionPath(address: string, cwd = process.cwd()): string {
+  const remote = parseRemoteSessionReference(address.trim());
+  return remote ? formatRemoteSessionReference(remote.host, remote.sessionPath)
+    : normalizeWorkspacePath(path.resolve(cwd, expandPath(address.trim())));
+}
+
+function classifyDiscoveredSession(
+  entry: ProcessedEntry | undefined, session: DiscoveredSession,
+  policy: SessionRetryPolicy, remote: boolean, nowMs = Date.now(),
+) {
+  const eligibility = classifySessionForReflection(entry, {
+    messageCount: session.messageCount, endedAt: session.endedAt,
+    sizeBytes: !remote && entry?.recordCount !== undefined && entry.status !== "failed"
+      ? statSizeSync(reflectionSessionPath(session.path)) : undefined,
+  }, policy, nowMs);
+  // Explicit reflection has no timeline counters. Observe the first timeline
+  // baseline through a verified export, which may already contain new turns.
+  if (eligibility === "skip" && remote && entry?.status !== "failed" && entry?.recordCount !== undefined &&
+      ((session.messageCount !== undefined && entry.messageCount === undefined) ||
+       (session.endedAt !== undefined && entry.endedAt === undefined))) return "grown";
+  // Older timelines omit all growth signals. Discovery performs a bounded
+  // complete-export probe, then reclassifies using its distinct record count.
+  if (eligibility === "skip" && remote && entry?.status !== "failed" && entry?.recordCount !== undefined &&
+      session.messageCount === undefined && session.endedAt === undefined &&
+      (session.recordCount === undefined || session.recordCount !== entry.recordCount)) return "grown";
+  return eligibility;
+}
+
+async function discoverReflectionSessions(
+  config: Config, options: ReflectionOptions, processedLog: ProcessedLog,
+  entryFor: (sessionPath: string) => ProcessedEntry | undefined, remote: boolean,
+): Promise<{ sessions: ReflectionSession[]; errors: string[] }> {
+  const retryPolicy: SessionRetryPolicy = {
+    maxFailures: config.sessionRetryMaxFailures ?? 3,
+    cooldownMs: (config.sessionRetryCooldownHours ?? 24) * 60 * 60 * 1000,
+  };
+  const pendingSessions = [...processedLog.getSessionPaths()].flatMap(address => {
+    const entry = processedLog.get(address)!;
+    if (!!parseRemoteSessionReference(address) !== remote) return [];
+    const hasBacklog = entry.recordCount !== undefined && (entry.totalRecordCount ?? entry.recordCount) > entry.recordCount;
+    if (!hasBacklog && !(remote && entry.status === "failed" && entry.remoteReflection)) return [];
+    const sessionPath = reflectionSessionPath(address);
+    const metadata = remote ? {} : readSessionMetadata(sessionPath);
+    return [{
+      path: sessionPath, agent: metadata.agent ?? entry.sourceAgent ?? "unknown",
+      workspace: remote ? entry.remoteReflection?.sourceWorkspace : metadata.workspace ?? entry.sourceWorkspace,
+      ...(entry.remoteReflection ? { destinationWorkspace: entry.remoteReflection.destinationWorkspace } : {}),
+      messageCount: entry.messageCount, endedAt: entry.endedAt,
+    }];
+  });
+  const nowMs = Date.now();
+  const discoveryOptions = {
+    days: options.days || config.sessionLookbackDays, maxSessions: options.maxSessions || 5,
+    agent: options.agent, workspace: options.workspace,
+    excludePatterns: config.sessionExcludePatterns, includeAll: config.sessionIncludeAll,
+    cliSubprocessCwd: config.cliSubprocessCwd, timelineTimeoutSeconds: config.cassTimelineTimeoutSeconds,
+    pendingSessions,
+    classify: (session: DiscoveredSession) => {
+      const sessionPath = reflectionSessionPath(session.path);
+      return classifyDiscoveredSession(entryFor(sessionPath), session, retryPolicy, remote, nowMs);
+    },
+  };
+  if (remote) {
+    const result = await findUnprocessedRemoteSessions(processedLog.getProcessedPaths(), discoveryOptions, config);
+    return { sessions: result.sessions, errors: result.errors.map(error => `Remote discovery (${error.host}): ${error.message}`) };
+  }
+  try {
+    return { sessions: await findUnprocessedSessions(processedLog.getProcessedPaths(), discoveryOptions, config.cassPath), errors: [] };
+  } catch (error) {
+    return { sessions: [], errors: [`Session discovery failed: ${error instanceof Error ? error.message : String(error)}`] };
+  }
+}
+
+function processedSessionLookup(log: ProcessedLog): (sessionPath: string) => ProcessedEntry | undefined {
+  const aliases = new Map<string, string[]>();
+  for (const address of log.getSessionPaths()) {
+    const identity = reflectionSessionPath(address);
+    const known = aliases.get(identity) ?? [];
+    known.push(address);
+    aliases.set(identity, known);
+  }
+  return sessionPath => {
+    const exact = log.get(sessionPath);
+    if (exact) return exact;
+    const known = aliases.get(sessionPath) ?? [];
+    if (known.length > 1) throw new Error(`Multiple historical session aliases refer to ${sessionPath}; reconcile their processed-log records before reflecting`);
+    return known.length ? log.get(known[0]!) : undefined;
+  };
+}
 
 export interface ReflectionOptions {
   days?: number;
@@ -330,6 +428,37 @@ function accumulateCurationResult(
   };
 }
 
+function combineReflectionOutcomes(results: ReflectionOutcome[], errors: string[]): ReflectionOutcome {
+  const combined: ReflectionOutcome = { sessionsProcessed: 0, deltasGenerated: 0, errors: [...errors] };
+  const projects = new Map<string, CurationResult>();
+  for (const result of results) {
+    combined.sessionsProcessed += result.sessionsProcessed;
+    combined.deltasGenerated += result.deltasGenerated;
+    combined.errors.push(...result.errors);
+    if (result.pendingSessions) (combined.pendingSessions ??= []).push(...result.pendingSessions);
+    if (result.failedSessions) (combined.failedSessions ??= []).push(...result.failedSessions);
+    if (result.recoveredCommits) (combined.recoveredCommits ??= []).push(...result.recoveredCommits);
+    if (result.dryRunDeltas) (combined.dryRunDeltas ??= []).push(...result.dryRunDeltas);
+    for (const project of result.projectResults ?? []) {
+      projects.set(project.playbookPath, accumulateCurationResult(projects.get(project.playbookPath), project.result));
+    }
+    for (const key of ["globalResult", "repoResult"] as const) {
+      const next = result[key];
+      if (next) combined[key] = accumulateCurationResult(combined[key], next);
+    }
+    if (result.autoOutcome) {
+      const summary = combined.autoOutcome ??= { outcomesRecorded: 0, feedbackApplied: 0, missingRules: [], inlineFeedbackDeltas: 0 };
+      summary.outcomesRecorded += result.autoOutcome.outcomesRecorded;
+      summary.feedbackApplied += result.autoOutcome.feedbackApplied;
+      summary.inlineFeedbackDeltas += result.autoOutcome.inlineFeedbackDeltas;
+      summary.missingRules = [...new Set([...summary.missingRules, ...result.autoOutcome.missingRules])];
+    }
+  }
+  if (projects.size) combined.projectResults = [...projects].map(([playbookPath, result]) => ({ playbookPath, result }));
+  combined.errors = [...new Set(combined.errors)];
+  return combined;
+}
+
 /**
  * Core logic for the reflection loop.
  * Handles session discovery, LLM reflection, delta validation, splitting, and persistence.
@@ -338,6 +467,71 @@ function accumulateCurationResult(
 export async function orchestrateReflection(
   config: Config,
   options: ReflectionOptions,
+): Promise<ReflectionOutcome> {
+  if (options.session || options.destinationWorkspace !== undefined ||
+      !config.remoteCass.enabled || !config.remoteCass.hosts.some(host => host.learning?.enabled)) {
+    return reflectBatch(config, options);
+  }
+  // Preserve recovery-before-discovery: no SSH request or ledger planning
+  // may delay a frozen commit from the previous invocation.
+  if (await fileExists(reflectionCommitPendingPath(canonicalStoragePath(config.playbookPath)))) {
+    return reflectBatch(config, options, { remote: false, sessions: [] });
+  }
+  // Plan against separate durable ledgers, then share one session budget.
+  // Each selected source is rechecked under its ledger lock before learning.
+  const localLog = new ProcessedLog(expandPath(getProcessedLogPath(options.workspace)));
+  const remoteLog = new ProcessedLog(getRemoteProcessedLogPath());
+  const budget: ProcessedLogReadBudget = { remainingBytes: PENDING_OUTCOME_LIMITS.maxReadBytes };
+  await localLog.load({ budget });
+  await remoteLog.load({ budget });
+  const localEntry = processedSessionLookup(localLog);
+  const remoteEntry = processedSessionLookup(remoteLog);
+  const [local, remote] = await Promise.all([
+    discoverReflectionSessions(config, options, localLog, localEntry, false),
+    discoverReflectionSessions(config, options, remoteLog, remoteEntry, true),
+  ]);
+  const lastAttempt = (ledger: ProcessedLog): number => {
+    let latest = 0;
+    for (const address of ledger.getSessionPaths()) {
+      const entry = ledger.get(address)!;
+      latest = Math.max(latest, Date.parse(entry.processedAt) || 0, Date.parse(entry.lastFailureAt ?? "") || 0);
+    }
+    return latest;
+  };
+  let remoteNext = lastAttempt(remoteLog) <= lastAttempt(localLog);
+  const maximum = options.maxSessions || 5;
+  const selected: Array<{ remote: boolean; session: ReflectionSession }> = [];
+  // New/grown work precedes retries. Alternate sources within each class;
+  // even a one-session budget serves the least recently attempted source.
+  for (const retry of [false, true]) {
+    const localQueue = local.sessions.filter(session => (localEntry(reflectionSessionPath(session.path))?.status === "failed") === retry);
+    const remoteQueue = remote.sessions.filter(session => (remoteEntry(session.path)?.status === "failed") === retry);
+    let localIndex = 0;
+    let remoteIndex = 0;
+    while (selected.length < maximum && (localIndex < localQueue.length || remoteIndex < remoteQueue.length)) {
+      const useRemote = remoteIndex < remoteQueue.length && (remoteNext || localIndex >= localQueue.length);
+      selected.push({ remote: useRemote, session: useRemote ? remoteQueue[remoteIndex++]! : localQueue[localIndex++]! });
+      remoteNext = !useRemote;
+    }
+  }
+  const results: ReflectionOutcome[] = [];
+  const errors = [...local.errors, ...remote.errors];
+  // Empty batches still recover durable commits/outcomes. A recovered commit
+  // returns before any new model request, as in ordinary local reflection.
+  for (const remote of [false, true]) {
+    const result = await reflectBatch(config, options, {
+      remote, sessions: selected.filter(item => item.remote === remote).map(item => item.session),
+    });
+    results.push(result);
+    if (result.recoveredCommits?.length) break;
+  }
+  return combineReflectionOutcomes(results, errors);
+}
+
+async function reflectBatch(
+  config: Config,
+  options: ReflectionOptions,
+  selection?: ReflectionSelection,
 ): Promise<ReflectionOutcome> {
   const explicitRemote = options.session ? parseRemoteSessionReference(options.session.trim()) : undefined;
   if (options.destinationWorkspace !== undefined && !explicitRemote) {
@@ -360,11 +554,7 @@ export async function orchestrateReflection(
   // up watermarks, or creating diary/delta/inline-feedback provenance. Freeze
   // cwd here so relative addresses cannot change meaning during callbacks.
   // Historical provenance is retained as written; its original cwd may be unknown.
-  const sessionPathFor = (address: string): string => {
-    const remote = parseRemoteSessionReference(address.trim());
-    return remote ? formatRemoteSessionReference(remote.host, remote.sessionPath)
-      : normalizeWorkspacePath(path.resolve(runWorkspace, expandPath(address.trim())));
-  };
+  const sessionPathFor = (address: string): string => reflectionSessionPath(address, runWorkspace);
   if (options.destinationWorkspace && parseRemoteSessionReference(options.destinationWorkspace.trim())) {
     throw new Error("Reflection destination must be a local directory");
   }
@@ -374,15 +564,22 @@ export async function orchestrateReflection(
     throw new Error("Reflection destination must be an existing local directory");
   }
   const configWorkspace = normalizeWorkspacePath(options.workspace ?? runWorkspace);
-  const logPath = expandPath(explicitRemote ? getRemoteProcessedLogPath() : getProcessedLogPath(options.workspace));
+  const logPath = expandPath(explicitRemote || selection?.remote ? getRemoteProcessedLogPath() : getProcessedLogPath(options.workspace));
   // Freeze the storage owner once. Directory aliases must share the same
   // journal and lock, while a final-component symlink remains its own atomic
   // replacement destination.
   const globalPath = canonicalStoragePath(config.playbookPath);
   config = { ...config, playbookPath: globalPath };
-  const outcomeConfigs = new Map<string, Promise<Config>>([[configWorkspace, Promise.resolve(config)]]);
-  const configForOutcomeWorkspace = (workspace?: string): Promise<Config> => {
+  const outcomeConfigs = new Map<string, Promise<Config>>();
+  // A remote destination is an independent policy source even when its path
+  // equals the caller/filter. Programmatic callers may supply only global
+  // config. Keep the local shortcut outside the destination cache so a local
+  // batch recovering a remote queue still loads the destination's redactions.
+  const configForOutcomeWorkspace = (workspace?: string, remoteSource = false): Promise<Config> => {
     const owner = normalizeWorkspacePath(workspace ?? configWorkspace);
+    if (!remoteSource && !explicitRemote && !selection?.remote && owner === configWorkspace) {
+      return Promise.resolve(config);
+    }
     let pending = outcomeConfigs.get(owner);
     if (!pending) {
       pending = loadConfig({
@@ -530,7 +727,8 @@ export async function orchestrateReflection(
           attemptedOutcomes.add(id);
           const summary = outcomeSummary();
           try {
-            const outcomeConfig = await configForOutcomeWorkspace(pending.workspace);
+            const remoteSource = !!entry.remoteReflection || !!parseRemoteSessionReference(entry.sessionPath);
+            const outcomeConfig = await configForOutcomeWorkspace(pending.workspace, remoteSource);
             const record = await persistOutcomeRecord(pending, outcomeConfig);
             summary.outcomesRecorded++;
             const feedback = await applyOutcomeFeedback(record, outcomeConfig);
@@ -617,7 +815,7 @@ export async function orchestrateReflection(
     // even when an archived session path has no recognizable agent directory.
     const sourceAgentsBySession = new Map<string, string>();
     // Everything discovery learned per session (growth signals, workspace).
-    const discoveryInfo = new Map<string, DiscoveredSession>();
+    const discoveryInfo = new Map<string, ReflectionSession>();
 
     const retryPolicy: SessionRetryPolicy = {
       maxFailures: config.sessionRetryMaxFailures ?? 3,
@@ -627,63 +825,20 @@ export async function orchestrateReflection(
     if (options.session) {
       sessions = [sessionPathFor(options.session)];
     } else {
-      const nowMs = Date.now();
-      try {
-        const pendingSessions = [...processedLog.getSessionPaths()].flatMap(address => {
-          const entry = processedLog.get(address)!;
-          if (entry.recordCount === undefined || (entry.totalRecordCount ?? entry.recordCount) <= entry.recordCount) return [];
-          const sessionPath = sessionPathFor(address);
-          const metadata = readSessionMetadata(sessionPath);
-          return [{
-            path: sessionPath, agent: metadata.agent ?? entry.sourceAgent ?? "unknown",
-            workspace: metadata.workspace ?? entry.sourceWorkspace,
-            messageCount: entry.messageCount, endedAt: entry.endedAt,
-          }];
-        });
-        const discovered = await findUnprocessedSessions(
-          processedLog.getProcessedPaths(),
-          {
-            days: options.days || config.sessionLookbackDays,
-            maxSessions: options.maxSessions || 5,
-            agent: options.agent,
-            workspace: options.workspace,
-            excludePatterns: config.sessionExcludePatterns,
-            includeAll: config.sessionIncludeAll,
-            cliSubprocessCwd: config.cliSubprocessCwd,
-            timelineTimeoutSeconds: config.cassTimelineTimeoutSeconds,
-            pendingSessions,
-            // #85: a processed session that has grown since, or a failed one
-            // whose retry is due, is selected again.
-            classify: (s) => {
-              const sessionPath = sessionPathFor(s.path);
-              const entry = processedSession(sessionPath);
-              const canResume =
-                entry !== undefined && entry.status !== "failed" && entry.recordCount !== undefined;
-              return classifySessionForReflection(
-                entry,
-                {
-                  messageCount: s.messageCount,
-                  endedAt: s.endedAt,
-                  sizeBytes: canResume ? statSizeSync(sessionPath) : undefined,
-                },
-                retryPolicy,
-                nowMs,
-              );
-            },
-          },
-          config.cassPath,
-        );
-        for (const s of discovered) {
-          const sessionPath = sessionPathFor(s.path);
-          // Discovery can expose the same file through more than one alias.
-          // Keep its first metadata record and process the transcript once.
-          if (discoveryInfo.has(sessionPath)) continue;
-          sessions.push(sessionPath);
-          discoveryInfo.set(sessionPath, s);
+      const found = selection ? { sessions: selection.sessions, errors: [] }
+        : await discoverReflectionSessions(config, options, processedLog, processedSession, false);
+      errors.push(...found.errors);
+      for (const session of found.sessions) {
+        const sessionPath = sessionPathFor(session.path);
+        if (discoveryInfo.has(sessionPath)) continue;
+        if (selection) {
+          // A different invocation may have committed since selection. Use
+          // its current watermark and retry policy under the ledger lock.
+          const eligibility = classifyDiscoveredSession(processedSession(sessionPath), session, retryPolicy, selection.remote);
+          if (eligibility === "skip") continue;
         }
-      } catch (err: any) {
-        errors.push(`Session discovery failed: ${err.message}`);
-        return { sessionsProcessed: 0, deltasGenerated: 0, errors, autoOutcome, ...backlogSummary() };
+        sessions.push(sessionPath);
+        discoveryInfo.set(sessionPath, session);
       }
     }
 
@@ -779,8 +934,14 @@ export async function orchestrateReflection(
       let proposedDeltas: PlaybookDelta[] | undefined;
 
       try {
+        const sessionDestination = remote
+          ? destinationWorkspace ?? discovered?.destinationWorkspace : undefined;
+        if (remote && (!sessionDestination || parseRemoteSessionReference(sessionDestination) ||
+            !fs.statSync(sessionDestination).isDirectory())) {
+          throw new Error("Remote reflection requires an existing local destination directory");
+        }
         if (remote && prior?.remoteReflection) {
-          if (prior.remoteReflection.destinationWorkspace !== destinationWorkspace ||
+          if (prior.remoteReflection.destinationWorkspace !== sessionDestination ||
               prior.remoteReflection.globalPlaybookPath !== globalPath) {
             throw new Error("Remote reflection destination or global playbook changed; resume with the original destination and playbook");
           }
@@ -800,7 +961,7 @@ export async function orchestrateReflection(
         // watermark, sending a diary to a provider, or attributing feedback.
         const outside = !remote && options.workspace && [fileWorkspace, exportedWorkspace, discovered?.workspace]
           .find(workspace => workspace && !workspaceMatches(configWorkspace, workspace));
-        if (outside || (options.workspace && !sessionWorkspace && !options.session)) {
+        if (outside || (!remote && options.workspace && !sessionWorkspace && !options.session)) {
           const reason = outside
             ? `Session workspace ${outside} is outside the requested workspace ${configWorkspace}`
             : `Session no longer has workspace metadata for the requested workspace ${configWorkspace}`;
@@ -829,7 +990,32 @@ export async function orchestrateReflection(
             exportedWorkspace.split("/").includes("..") || exportedWorkspace.includes("\0"))) {
           throw new Error("Remote reflection requires an absolute source workspace in the verified export");
         }
-        const requestedWorkspace = remote ? destinationWorkspace
+        if (remote && selection?.remote) {
+          const mapped = resolveRemoteLearningDestination(sessionPath, exportedWorkspace!, config);
+          if (!mapped || mapped !== sessionDestination) {
+            throw new Error("Verified remote source no longer maps to the selected local destination");
+          }
+          const indexedWorkspace = discovered?.workspace ? parseRemoteSessionReference(discovered.workspace) : undefined;
+          const normalizedSource = path.posix.normalize(exportedWorkspace!).replace(/\/$/, "") || "/";
+          const normalizedIndexed = indexedWorkspace
+            ? path.posix.normalize(indexedWorkspace.sessionPath).replace(/\/$/, "") || "/" : undefined;
+          if (!indexedWorkspace || indexedWorkspace.host !== remote.host || normalizedIndexed !== normalizedSource) {
+            throw new Error("Verified remote source workspace disagrees with discovery provenance");
+          }
+          const exportedAgent = canonicalAgentName(snapshotMetadata?.agent);
+          const indexedAgent = canonicalAgentName(discovered?.agent);
+          if (indexedAgent && indexedAgent !== "unknown" && exportedAgent && exportedAgent !== "unknown" && exportedAgent !== indexedAgent) {
+            throw new Error("Verified remote source agent disagrees with discovery provenance");
+          }
+          const allowedAgents = new Set((options.agent ?? "").split(",").map(canonicalAgentName).filter(Boolean));
+          if (allowedAgents.size && !allowedAgents.has(exportedAgent)) {
+            throw new Error("Verified remote source does not match the requested agent filter");
+          }
+          if (options.workspace && !workspaceMatches(configWorkspace, mapped)) {
+            throw new Error("Verified remote destination is outside the requested workspace");
+          }
+        }
+        const requestedWorkspace = remote ? sessionDestination
           : sessionWorkspace ?? (options.session ? options.workspace : undefined);
         const context = await contextForSession(
           requestedWorkspace ?? (options.session ? runWorkspace : undefined),
@@ -841,7 +1027,7 @@ export async function orchestrateReflection(
           ? formatRemoteSessionReference(remote.host, exportedWorkspace!) : context.workspace;
         const remoteReflection: ProcessedEntry["remoteReflection"] = remote ? {
           sourceWorkspace: sourceWorkspace!,
-          destinationWorkspace: destinationWorkspace!,
+          destinationWorkspace: sessionDestination!,
           globalPlaybookPath: globalPath,
           repoPlaybookPath: context.repoPath ? canonicalStoragePath(context.repoPath) : null,
           projectRoot: projectRoot!,

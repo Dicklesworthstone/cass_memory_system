@@ -455,7 +455,7 @@ const TOOL_DEFS = [
   },
   {
     name: "memory_reflect",
-    description: "Trigger reflection on recent sessions to extract insights",
+    description: "Trigger reflection on recent sessions to extract insights, or learn from one enabled SSH session into an explicit local destination",
     inputSchema: {
       type: "object",
       properties: {
@@ -479,13 +479,18 @@ const TOOL_DEFS = [
         },
         workspace: {
           type: "string",
-          description: "Only reflect sessions that ran in this directory (or below)",
+          description: "Filter local session projects and mapped remote destinations to this directory (or below)",
+        },
+        destinationWorkspace: {
+          type: "string",
+          minLength: 1,
+          description: "Local project that owns learned rules from a remote session; required with a cass-remote:// session and mutually exclusive with workspace",
         },
         agent: {
           type: "string",
           description: "Only reflect sessions from these agents (comma-separated, e.g. claude,codex)",
         },
-        session: { type: "string", description: "Specific session path to reflect on" },
+        session: { type: "string", description: "Specific local session path or canonical cass-remote:// reference to reflect on" },
       },
     },
   },
@@ -1179,10 +1184,31 @@ async function handleToolCall(name: string, args: any): Promise<any> {
         allowUndefined: true,
       });
       if (!sessionCheck.ok) throw new Error(sessionCheck.message);
+      const destinationCheck = validateNonEmptyString(args?.destinationWorkspace, "destinationWorkspace", {
+        allowUndefined: true,
+      });
+      if (!destinationCheck.ok) throw new Error(destinationCheck.message);
       const agentCheck = validateNonEmptyString(args?.agent, "agent", { allowUndefined: true });
       if (!agentCheck.ok) throw new Error(agentCheck.message);
       const workspace = workspaceCheck.value;
       const session = sessionCheck.value;
+      const destinationWorkspace = destinationCheck.value;
+      const remote = session ? parseRemoteSessionReference(session) : undefined;
+      if (workspace && parseRemoteSessionReference(workspace)) {
+        throw new Error("workspace must be a local directory, not a remote source reference");
+      }
+      if (destinationWorkspace && parseRemoteSessionReference(destinationWorkspace)) {
+        throw new Error("destinationWorkspace must be a local directory");
+      }
+      if (destinationWorkspace && !remote) {
+        throw new Error("destinationWorkspace requires session with a remote reference");
+      }
+      if (remote && !destinationWorkspace) {
+        throw new Error("Remote reflection requires destinationWorkspace to select the local owner of learned rules");
+      }
+      if (remote && workspace) {
+        throw new Error("Use destinationWorkspace for a remote session; workspace filters automatic discovery");
+      }
       let outcome: import("../orchestrator.js").ReflectionOutcome;
       try {
         const config = await loadConfig({}, { cwd: workspace });
@@ -1194,6 +1220,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
               maxSessions,
               dryRun,
               workspace,
+              destinationWorkspace,
               ...(agentCheck.value ? { agent: agentCheck.value } : {}),
               session,
             }),

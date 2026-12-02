@@ -79,8 +79,9 @@ async function withIsolatedHome<T>(fn: (env: TestEnv) => Promise<T>): Promise<T>
 
 async function withRemoteReflection<T>(fn: (fixture: {
   env: TestEnv; config: Config; reference: string; destination: string; sourceWorkspace: string;
-  repoPath: string; snapshotPath: string; callsPath: string;
+  repoPath: string; snapshotPath: string; callsPath: string; sourcePath: string;
   writeSnapshot: (messages: unknown[], overrides?: Record<string, unknown>) => void;
+  writeTimeline: (sessions: unknown[]) => void;
 }) => Promise<T>): Promise<T> {
   return withIsolatedHome(async env => {
     const destination = path.join(env.home, "destination");
@@ -112,15 +113,18 @@ async function withRemoteReflection<T>(fn: (fixture: {
     const bin = path.join(env.home, "bin");
     mkdirSync(bin, { recursive: true });
     const snapshotPath = path.join(env.home, "remote-export.json");
+    const timelinePath = path.join(env.home, "remote-timeline.json");
     const callsPath = path.join(env.home, "ssh-calls.jsonl");
-    writeFileSync(path.join(bin, "ssh"), `#!/usr/bin/env bun\nimport fs from "node:fs";\nfs.appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(process.argv.slice(2)) + "\\n");\nprocess.stdout.write(fs.readFileSync(${JSON.stringify(snapshotPath)}, "utf8"));\n`);
+    writeFileSync(timelinePath, JSON.stringify({ groups: [] }));
+    writeFileSync(path.join(bin, "ssh"), `#!/usr/bin/env bun\nimport fs from "node:fs";\nconst args = process.argv.slice(2);\nfs.appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(args) + "\\n");\nprocess.stdout.write(fs.readFileSync(args.at(-1).includes("'timeline'") ? ${JSON.stringify(timelinePath)} : ${JSON.stringify(snapshotPath)}, "utf8"));\n`);
     chmodSync(path.join(bin, "ssh"), 0o755);
     const writeSnapshot = (messages: unknown[], overrides: Record<string, unknown> = {}) => {
       writeFileSync(snapshotPath, JSON.stringify({ source_path: sourcePath, workspace: sourceWorkspace,
         agent: "codex", messages, ...overrides }));
     };
+    const writeTimeline = (sessions: unknown[]) => writeFileSync(timelinePath, JSON.stringify({ groups: [{ sessions }] }));
     return withEnv({ PATH: `${bin}${path.delimiter}${process.env.PATH}`, CASS_MEMORY_LLM: "none" },
-      () => fn({ env, config, reference, destination, sourceWorkspace, repoPath, snapshotPath, callsPath, writeSnapshot }));
+      () => fn({ env, config, reference, destination, sourceWorkspace, repoPath, snapshotPath, callsPath, sourcePath, writeSnapshot, writeTimeline }));
   });
 }
 
@@ -137,6 +141,7 @@ describe("remote reflection destination and recovery", () => {
             scope: "workspace", workspace: "/invented-project", scopeKey: null, kind: null, type: null, isNegative: null, tags: null }, reason: "Observed successful procedure" }] } } as any;
         },
       };
+      process.chdir(destination);
       const result = await orchestrateReflection(config, { session: reference, destinationWorkspace: destination, io });
       expect(result.errors).toEqual([]);
       expect(result.sessionsProcessed).toBe(1);
@@ -244,6 +249,243 @@ describe("remote reflection destination and recovery", () => {
         const ledger = new ProcessedLog(getRemoteProcessedLogPath());
         await ledger.load();
         expect(ledger.get(reference)?.recordCount).toBeUndefined();
+      });
+    });
+  });
+});
+
+describe("automatic reflection across mapped remote hosts", () => {
+  async function enableLearning(config: Config, env: TestEnv, sourceWorkspace: string, destination: string) {
+    config.cassPath = await makeCassStub(env.home, { timeline: '{"groups":[]}', search: "[]" });
+    config.remoteCass.hosts[0]!.learning = { enabled: true, workspaceMappings: [{ remote: sourceWorkspace, local: destination }] };
+    writeFileSync(env.configPath, JSON.stringify(config));
+  }
+
+  test("history access alone never starts remote learning", async () => {
+    await withRemoteReflection(async ({ config, env, callsPath, writeSnapshot, writeTimeline, sourcePath, sourceWorkspace }) => {
+      config.cassPath = await makeCassStub(env.home, { timeline: '{"groups":[]}', search: "[]" });
+      writeSnapshot([{ role: "user", content: "This remote session must stay unread until automatic learning is separately enabled." }]);
+      writeTimeline([{ path: sourcePath, workspace: sourceWorkspace, agent: "codex", message_count: 1 }]);
+      const outcome = await orchestrateReflection(config, {});
+      expect(outcome.errors).toEqual([]);
+      expect(outcome.sessionsProcessed).toBe(0);
+      expect(existsSync(callsPath)).toBe(false);
+      expect(existsSync(getRemoteProcessedLogPath())).toBe(false);
+    });
+  });
+
+  test("resumes an old remote backlog using its mapped destination from another cwd", async () => {
+    await withRemoteReflection(async ({ config, env, reference, destination, sourceWorkspace, sourcePath, repoPath, writeSnapshot, writeTimeline }) => {
+      await enableLearning(config, env, sourceWorkspace, destination);
+      const bullet = createBullet({ id: "b-remote123", content: "Check the deployment before release.", scope: "workspace" });
+      writeFileSync(repoPath, yaml.stringify(createTestPlaybook([bullet])));
+      writeSnapshot([
+        { role: "assistant", content: "First procedure worked. ".repeat(600) + " // [cass: helpful b-remote123]" },
+        { role: "assistant", content: "Second procedure worked. ".repeat(600) + " // [cass: helpful b-remote123]" },
+      ]);
+      writeTimeline([{ path: sourcePath, workspace: sourceWorkspace, agent: "codex", message_count: 2 }]);
+      await withLlmShim({ reflector: { deltas: [] } }, async io => {
+        const first = await orchestrateReflection(config, { workspace: destination, maxSessions: 1, io });
+        expect(first.errors).toEqual([]);
+        expect(first.sessionsProcessed).toBe(1);
+        expect(first.pendingSessions?.[0]?.processedRecords).toBe(1);
+        writeTimeline([]); // The original timeline entry has aged out.
+        const otherCwd = path.join(env.home, "other-cwd");
+        mkdirSync(otherCwd);
+        process.chdir(otherCwd);
+        const next = await orchestrateReflection(config, { maxSessions: 1, io });
+        expect(next.errors).toEqual([]);
+        expect(next.sessionsProcessed).toBe(1);
+        expect(next.pendingSessions).toBeUndefined();
+        expect((await loadPlaybook(repoPath)).bullets[0]!.feedbackEvents).toHaveLength(2);
+        const ledger = new ProcessedLog(getRemoteProcessedLogPath());
+        await ledger.load();
+        expect(ledger.get(reference)?.recordCount).toBe(2);
+        expect(ledger.get(reference)?.remoteReflection?.destinationWorkspace).toBe(destination);
+      });
+    });
+  });
+
+  test("shares a one-session budget between local and remote sources without starving either", async () => {
+    await withRemoteReflection(async ({ config, env, reference, destination, sourceWorkspace, sourcePath, writeSnapshot, writeTimeline }) => {
+      await enableLearning(config, env, sourceWorkspace, destination);
+      const localPath = path.join(env.home, "local.jsonl");
+      writeJsonlSession(localPath, [{ role: "user", content: "A local coding session also has important deployment lessons to learn alongside remote work." }]);
+      config.cassPath = await makeCassStub(env.home, { timeline: JSON.stringify({ groups: [{ sessions: [{ path: localPath, agent: "codex", message_count: 1 }] }] }), search: "[]" }, "cass-local");
+      writeFileSync(env.configPath, JSON.stringify(config));
+      writeSnapshot([
+        { role: "user", content: "Remote first source part. ".repeat(600) },
+        { role: "assistant", content: "Remote second source part. ".repeat(600) },
+      ]);
+      writeTimeline([{ path: sourcePath, workspace: sourceWorkspace, agent: "codex", message_count: 2 }]);
+      await withLlmShim({ reflector: { deltas: [] } }, async io => {
+        const first = await orchestrateReflection(config, { maxSessions: 1, io });
+        expect(first.errors).toEqual([]);
+        expect(first.sessionsProcessed).toBe(1);
+        expect(first.pendingSessions?.[0]?.sessionPath).toBe(reference);
+        const second = await orchestrateReflection(config, { maxSessions: 1, io });
+        expect(second.errors).toEqual([]);
+        expect(second.sessionsProcessed).toBe(1);
+        const localLog = new ProcessedLog(getProcessedLogPath());
+        await localLog.load();
+        expect(localLog.has(localPath)).toBe(true);
+        const remoteLog = new ProcessedLog(getRemoteProcessedLogPath());
+        await remoteLog.load();
+        expect(remoteLog.get(reference)?.recordCount).toBe(1);
+        expect((await orchestrateReflection(config, { maxSessions: 1, io })).sessionsProcessed).toBe(1);
+        expect((await orchestrateReflection(config, { maxSessions: 1, io })).sessionsProcessed).toBe(0);
+      });
+    });
+  });
+
+  test("continues remote work when local cass fails and reports the failed source", async () => {
+    await withRemoteReflection(async ({ config, env, destination, sourceWorkspace, sourcePath, writeSnapshot, writeTimeline }) => {
+      await enableLearning(config, env, sourceWorkspace, destination);
+      config.cassPath = "/__missing__/cass";
+      writeSnapshot([{ role: "user", content: "Learn the remote recovery procedure even if the local archive is temporarily unavailable." }]);
+      writeTimeline([{ path: sourcePath, workspace: sourceWorkspace, agent: "codex", message_count: 1 }]);
+      await withLlmShim({ reflector: { deltas: [] } }, async io => {
+        const result = await orchestrateReflection(config, { io });
+        expect(result.sessionsProcessed).toBe(1);
+        expect(result.errors.some(error => error.includes("Session discovery failed"))).toBe(true);
+        expect(result.errors.some(error => error.includes("Failed to process cass-remote"))).toBe(false);
+      });
+    });
+  });
+
+  test("automatic discovery establishes counters after explicit reflection and learns appended records", async () => {
+    await withRemoteReflection(async ({ config, env, reference, destination, sourceWorkspace, sourcePath, writeSnapshot, writeTimeline }) => {
+      await enableLearning(config, env, sourceWorkspace, destination);
+      const records = [{ role: "user", content: "This session was first selected explicitly before any timeline growth counters were available." }];
+      writeSnapshot(records);
+      await withLlmShim({ reflector: { deltas: [] } }, async io => {
+        expect((await orchestrateReflection(config, { session: reference, destinationWorkspace: destination, io })).sessionsProcessed).toBe(1);
+        const initial = new ProcessedLog(getRemoteProcessedLogPath());
+        await initial.load();
+        expect(initial.get(reference)?.messageCount).toBeUndefined();
+        records.push({ role: "assistant", content: "A later turn contains a new deployment safeguard that automatic reflection must not silently lose." });
+        writeSnapshot(records);
+        writeTimeline([{ path: sourcePath, workspace: sourceWorkspace, agent: "codex", message_count: 2 }]);
+        const result = await orchestrateReflection(config, { io });
+        expect(result.errors).toEqual([]);
+        expect(result.sessionsProcessed).toBe(1);
+        const after = new ProcessedLog(getRemoteProcessedLogPath());
+        await after.load();
+        expect(after.get(reference)?.recordCount).toBe(2);
+        expect(after.get(reference)?.messageCount).toBe(2);
+        expect((await orchestrateReflection(config, { io })).sessionsProcessed).toBe(0);
+      });
+    });
+  });
+
+  test("metadata-poor remote timelines use complete record probes to find appended work", async () => {
+    await withRemoteReflection(async ({ config, env, reference, destination, sourceWorkspace, sourcePath, writeSnapshot, writeTimeline }) => {
+      await enableLearning(config, env, sourceWorkspace, destination);
+      const records = [{ role: "user", content: "The older remote timeline omits message counts, but complete source records remain available." }];
+      writeSnapshot(records);
+      writeTimeline([{ path: sourcePath, workspace: sourceWorkspace, agent: "codex" }]);
+      await withLlmShim({ reflector: { deltas: [] } }, async io => {
+        expect((await orchestrateReflection(config, { io })).sessionsProcessed).toBe(1);
+        expect((await orchestrateReflection(config, { io })).sessionsProcessed).toBe(0);
+        records.push({ role: "assistant", content: "An appended source record must be learned despite the absence of indexed growth counters." });
+        writeSnapshot(records);
+        const appended = await orchestrateReflection(config, { io });
+        expect(appended.errors).toEqual([]);
+        expect(appended.sessionsProcessed).toBe(1);
+        const ledger = new ProcessedLog(getRemoteProcessedLogPath());
+        await ledger.load();
+        expect(ledger.get(reference)?.recordCount).toBe(2);
+        expect(ledger.get(reference)?.messageCount).toBeUndefined();
+      });
+    });
+  });
+
+  test("identical paths on two hosts contribute independent evidence to the mapped project", async () => {
+    await withRemoteReflection(async ({ config, env, reference, destination, sourceWorkspace, sourcePath, repoPath, writeSnapshot, writeTimeline }) => {
+      await enableLearning(config, env, sourceWorkspace, destination);
+      config.remoteCass.hosts[1]!.learning = { enabled: true, workspaceMappings: [{ remote: sourceWorkspace, local: destination }] };
+      writeFileSync(env.configPath, JSON.stringify(config));
+      writeFileSync(repoPath, yaml.stringify(createTestPlaybook([createBullet({ id: "b-remote123", scope: "workspace", content: "Validate deployments before releasing the service." })])));
+      writeSnapshot([{ role: "assistant", content: "The deployment verification prevented a bad release. // [cass: helpful b-remote123]" }]);
+      writeTimeline([{ path: sourcePath, workspace: sourceWorkspace, agent: "codex", message_count: 1 }]);
+      await withLlmShim({ reflector: { deltas: [] } }, async io => {
+        const result = await orchestrateReflection(config, { maxSessions: 2, io });
+        expect(result.errors).toEqual([]);
+        expect(result.sessionsProcessed).toBe(2);
+        const feedback = (await loadPlaybook(repoPath)).bullets[0]!.feedbackEvents;
+        expect(feedback).toHaveLength(2);
+        expect(feedback.map(event => event.sessionPath).sort()).toEqual([reference, formatRemoteSessionReference("peer-b", sourcePath)].sort());
+        expect(new Set(feedback.flatMap(event => event.transcriptEvidenceKeys ?? [])).size).toBe(2);
+        expect((await orchestrateReflection(config, { io })).sessionsProcessed).toBe(0);
+      });
+    });
+  });
+
+  test("recovers a frozen remote commit before any automatic SSH discovery or provider request", async () => {
+    await withRemoteReflection(async ({ config, env, reference, destination, sourceWorkspace, callsPath, writeSnapshot }) => {
+      await enableLearning(config, env, sourceWorkspace, destination);
+      writeSnapshot([{ role: "user", content: "A previously prepared remote learning commit must finish even when its archive becomes unavailable." }]);
+      await withLlmShim({ reflector: { deltas: [] } }, async io => {
+        const fault = spyOn(ProcessedLog.prototype, "appendCommittedBatch").mockImplementation(async () => {
+          throw new Error("injected remote ledger interruption");
+        });
+        try {
+          await expect(orchestrateReflection(config, { session: reference, destinationWorkspace: destination, io }))
+            .rejects.toThrow("injected remote ledger interruption");
+        } finally { fault.mockRestore(); }
+        expect(existsSync(reflectionCommitPendingPath(env.playbookPath))).toBe(true);
+        const callsBefore = readFileSync(callsPath, "utf8");
+        const never: LLMIO = { generateObject: async () => { throw new Error("Unexpected provider request during recovery"); } };
+        const recovered = await orchestrateReflection(config, { io: never });
+        expect(recovered.errors).toEqual([]);
+        expect(recovered.sessionsProcessed).toBe(0);
+        expect(recovered.recoveredCommits).toHaveLength(1);
+        expect(readFileSync(callsPath, "utf8")).toBe(callsBefore);
+        const ledger = new ProcessedLog(getRemoteProcessedLogPath());
+        await ledger.load();
+        expect(ledger.get(reference)?.recordCount).toBe(1);
+      });
+    });
+  });
+
+  test.each(["workspace", "agent", "mapping"])("rechecks verified %s before provider delivery or progress", async mismatch => {
+    await withRemoteReflection(async ({ config, env, reference, destination, sourceWorkspace, sourcePath, writeSnapshot, writeTimeline }) => {
+      await enableLearning(config, env, sourceWorkspace, destination);
+      const actualWorkspace = mismatch === "workspace" ? `${sourceWorkspace}/other` : mismatch === "mapping" ? "/unmapped-source" : sourceWorkspace;
+      writeSnapshot([{ role: "user", content: "Untrusted discovery hints must not establish the final learning destination or attribution." }],
+        { workspace: actualWorkspace, ...(mismatch === "agent" ? { agent: "claude" } : {}) });
+      writeTimeline([{ path: sourcePath, workspace: sourceWorkspace, agent: "codex", message_count: 1 }]);
+      let calls = 0;
+      const io: LLMIO = { generateObject: async () => { calls++; return { object: { deltas: [] } } as any; } };
+      const result = await orchestrateReflection(config, { io });
+      expect(result.sessionsProcessed).toBe(0);
+      expect(result.errors.join(" ")).toContain(mismatch === "mapping" ? "no longer maps" : "disagrees with discovery provenance");
+      expect(calls).toBe(0);
+      const ledger = new ProcessedLog(getRemoteProcessedLogPath());
+      await ledger.load();
+      expect(ledger.get(reference)?.recordCount).toBeUndefined();
+    });
+  });
+
+  test("disabled consent and remapped pending work preserve the original cursor and destination", async () => {
+    await withRemoteReflection(async ({ config, env, reference, destination, sourceWorkspace, sourcePath, callsPath, writeSnapshot, writeTimeline }) => {
+      await enableLearning(config, env, sourceWorkspace, destination);
+      writeSnapshot([{ role: "user", content: "First remote part. ".repeat(800) }, { role: "assistant", content: "Pending remote part. ".repeat(800) }]);
+      writeTimeline([{ path: sourcePath, workspace: sourceWorkspace, agent: "codex", message_count: 2 }]);
+      await withLlmShim({ reflector: { deltas: [] } }, async io => {
+        expect((await orchestrateReflection(config, { maxSessions: 1, io })).sessionsProcessed).toBe(1);
+        const before = readFileSync(getRemoteProcessedLogPath(), "utf8");
+        const callsBefore = readFileSync(callsPath, "utf8");
+        config.remoteCass.hosts[0]!.learning!.enabled = false;
+        expect((await orchestrateReflection(config, { io })).sessionsProcessed).toBe(0);
+        expect(readFileSync(callsPath, "utf8")).toBe(callsBefore);
+        config.remoteCass.hosts[0]!.learning!.enabled = true;
+        config.remoteCass.hosts[0]!.learning!.workspaceMappings[0]!.local = env.home;
+        const remapped = await orchestrateReflection(config, { io });
+        expect(remapped.sessionsProcessed).toBe(0);
+        expect(remapped.errors.join(" ")).toContain("frozen destination");
+        expect(readFileSync(getRemoteProcessedLogPath(), "utf8")).toBe(before);
+        expect(remapped.pendingSessions?.some(session => session.sessionPath === reference && session.processedRecords === 1)).toBe(true);
       });
     });
   });
@@ -4641,6 +4883,78 @@ describe("orchestrateReflection durable outcome recovery", () => {
       expect(recorded.task).not.toContain("RUN_PRIVATE");
       if (owner === "recorded project") expect(recorded.task).not.toContain("TARGET_PRIVATE");
       expect(process.cwd()).toBe(env.home);
+    });
+  });
+
+  test("reloads tightened remote destination privacy during local-first automatic outcome recovery", async () => {
+    await withRemoteReflection(async ({ config, reference, destination, sourceWorkspace, repoPath, env }) => {
+      const ruleId = "b-remoteprivacy";
+      writeFileSync(repoPath, yaml.stringify(createTestPlaybook([createBullet({
+        id: ruleId, content: "Verify exported records before delivering their feedback.",
+        scope: "workspace", helpfulCount: 0, feedbackEvents: [],
+      })])));
+      config.cassPath = await makeCassStub(env.home, { timeline: '{"groups":[]}', search: "[]" });
+      config.remoteCass.hosts[0]!.learning = {
+        enabled: true, workspaceMappings: [{ remote: sourceWorkspace, local: destination }],
+      };
+      writeFileSync(env.configPath, JSON.stringify(config));
+      const prepared = await prepareOutcome({
+        sessionId: reference, workspace: destination, outcome: "success", rulesUsed: [ruleId],
+        task: "Verified RECOVERY_DESTINATION_SECRET before deployment.",
+      }, config);
+      expect(prepared.task).toContain("RECOVERY_DESTINATION_SECRET");
+      expect(prepared.ruleTargets).toEqual([{ ruleId, playbookPath: repoPath }]);
+      const logPath = getRemoteProcessedLogPath();
+      await new ProcessedLog(logPath).append({
+        sessionPath: reference, processedAt: prepared.recordedAt, deltasGenerated: 0,
+        recordCount: 1, totalRecordCount: 1, pendingOutcomes: [prepared],
+        remoteReflection: {
+          sourceWorkspace: formatRemoteSessionReference("peer-a", sourceWorkspace),
+          destinationWorkspace: destination, globalPlaybookPath: env.playbookPath,
+          repoPlaybookPath: repoPath, projectRoot: destination, projectRuleRouting: "repo",
+        },
+      });
+      // The durable queue predates this stricter destination policy. The
+      // supplied config still contains only the caller/global privacy rules.
+      writeFileSync(path.join(destination, ".cass", "config.json"), JSON.stringify({
+        projectRuleRouting: "repo",
+        sanitization: { extraPatterns: ["DESTINATION_PRIVATE", "RECOVERY_DESTINATION_SECRET"] },
+      }));
+      expect(config.sanitization.extraPatterns).not.toContain("RECOVERY_DESTINATION_SECRET");
+      process.chdir(destination);
+      let providerCalls = 0;
+      const io: LLMIO = { generateObject: async () => {
+        providerCalls++;
+        throw new Error("Queued outcome recovery must not call the provider");
+      } };
+
+      const recovered = await orchestrateReflection(config, { workspace: destination, io });
+      expect(recovered.errors).toEqual([]);
+      expect(recovered.sessionsProcessed).toBe(0);
+      expect(recovered.autoOutcome?.outcomesRecorded).toBe(1);
+      expect(recovered.autoOutcome?.feedbackApplied).toBe(1);
+      const recordedText = readFileSync(prepared.path, "utf8");
+      const records = recordedText.trim().split("\n").map(line => JSON.parse(line));
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({ id: prepared.id, recordedAt: prepared.recordedAt });
+      expect(records[0].task).toContain("Verified ");
+      expect(records[0].task).not.toContain("RECOVERY_DESTINATION_SECRET");
+      expect(records[0].task).toContain("[REDACTED]");
+      const saved = readPlaybook(repoPath);
+      expect(saved.bullets[0].helpfulCount).toBe(1);
+      expect(saved.bullets[0].feedbackEvents).toHaveLength(1);
+      const ledger = new ProcessedLog(logPath);
+      await ledger.load();
+      expect(ledger.get(reference)?.pendingOutcomes).toEqual([]);
+      expect(ledger.get(reference)?.recordCount).toBe(1);
+
+      const savedPlaybook = readFileSync(repoPath, "utf8");
+      const again = await orchestrateReflection(config, { workspace: destination, io });
+      expect(again.errors).toEqual([]);
+      expect(again.autoOutcome).toBeUndefined();
+      expect(readFileSync(prepared.path, "utf8")).toBe(recordedText);
+      expect(readFileSync(repoPath, "utf8")).toBe(savedPlaybook);
+      expect(providerCalls).toBe(0);
     });
   });
 

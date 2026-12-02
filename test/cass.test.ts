@@ -12,15 +12,20 @@ import {
   cassSessionReference,
   cassNeedsIndex,
   cassTimeline,
+  findUnprocessedRemoteSessions,
   findUnprocessedSessions,
   handleCassUnavailable,
+  isCmSubprocessSession,
+  resolveRemoteLearningDestination,
   safeCassSearch,
   safeCassSearchWithDegraded,
 } from "../src/cass.js";
+import { RemoteCassConfigSchema, type RemoteCassHost } from "../src/types.js";
 import { createTestConfig } from "./helpers/factories.js";
 import { formatRemoteSessionReference } from "../src/utils.js";
 import { withTempGitRepo } from "./helpers/git.js";
 import { writeFileInDir } from "./helpers/temp.js";
+import { slugifyProjectDir } from "../src/subprocess-tag.js";
 
 function createCassRunnerStub(opts: {
   versionOk?: boolean;
@@ -1226,5 +1231,373 @@ describe("sessionInWorkspace", () => {
     const { sessionInWorkspace } = await import("../src/cass.js");
     expect(sessionInWorkspace({ path: "/x.jsonl", agent: "a", workspace: "/srv/app/api" }, "/srv/app")).toBe(true);
     expect(sessionInWorkspace({ path: "/x.jsonl", agent: "a", workspace: "/srv/other" }, "/srv/app")).toBe(false);
+  });
+});
+
+describe("automatic remote reflection discovery", () => {
+  const host = (target: string, local = "/mapped/project"): RemoteCassHost => ({
+    host: target,
+    label: "Shared display label",
+    learning: { enabled: true, workspaceMappings: [{ remote: "/srv/project", local }] },
+  });
+  const row = (sourcePath: string, time = 1, workspace: string | undefined = "/srv/project") => ({
+    source_path: sourcePath, agent: "claude_code", message_count: 3,
+    started_at: Date.UTC(2026, 10, 1, time), ended_at: Date.UTC(2026, 10, 1, time, 10),
+    ...(workspace ? { workspace } : {}),
+  });
+  const timeline = (sessions: unknown[]) => ({ groups: { "2026-11-01": sessions }, total_sessions: sessions.length });
+
+  function sshRunner(
+    timelines: Record<string, unknown>,
+    exportResult?: (target: string, command: string) => unknown,
+  ) {
+    const calls: Array<{ file: string; args: string[]; options?: Parameters<CassRunner["execFile"]>[2] }> = [];
+    const runner: CassRunner = {
+      ...createCassRunnerStub({}),
+      execFile: async (file, args, options) => {
+        calls.push({ file, args, options });
+        if (file !== "ssh") throw new Error("Unexpected local execution: " + file);
+        const target = args[4];
+        const command = args[5];
+        const result = command.includes("'timeline'") ? timelines[target] : exportResult?.(target, command);
+        if (result instanceof Error) throw result;
+        if (result === undefined) throw new Error("Unexpected SSH request to " + target + ": " + command);
+        return { stdout: typeof result === "string" ? result : JSON.stringify(result), stderr: "" };
+      },
+    };
+    return { runner, calls };
+  }
+
+  it("requires separate learning consent and explicit stable workspace mappings", async () => {
+    expect(RemoteCassConfigSchema.parse({ enabled: true, hosts: [{ host: "peer" }] }).hosts[0].learning).toBeUndefined();
+    expect(RemoteCassConfigSchema.parse({ hosts: [{ host: "peer", learning: {} }] }).hosts[0].learning?.enabled).toBe(false);
+    for (const mapping of [
+      { remote: "relative/project", local: "/mapped/project" },
+      { remote: "~/project", local: "/mapped/project" },
+      { remote: "/srv/project/../other", local: "/mapped/project" },
+      { remote: "/srv/project/./sub", local: "/mapped/project" },
+      { remote: "/srv/project", local: "relative/project" },
+      { remote: "/srv/project", local: formatRemoteSessionReference("peer", "/srv/project") },
+    ]) {
+      expect(RemoteCassConfigSchema.safeParse({ hosts: [{ host: "peer", learning: {
+        enabled: true, workspaceMappings: [mapping],
+      } }] }).success).toBe(false);
+    }
+    expect(RemoteCassConfigSchema.safeParse({ hosts: [{ host: "peer", learning: { enabled: true } }] }).success).toBe(false);
+    expect(RemoteCassConfigSchema.safeParse({ hosts: [{ host: "peer", learning: {
+      enabled: true, workspaceMappings: [
+        { remote: "/srv/project", local: "/one" }, { remote: "/srv//project/", local: "/two" },
+      ],
+    } }] }).success).toBe(false);
+
+    const { runner, calls } = sshRunner({});
+    for (const remoteCass of [
+      { enabled: false, hosts: [host("peer")] },
+      { enabled: true, hosts: [{ host: "peer" }] },
+      { enabled: true, hosts: [{ ...host("peer"), learning: { enabled: false, workspaceMappings: [] } }] },
+    ]) {
+      const result = await findUnprocessedRemoteSessions(new Set(), { includeAll: true }, createTestConfig({ remoteCass }), runner);
+      expect(result).toEqual({ sessions: [], errors: [] });
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it("maps the most specific source root to a fixed destination without copying remote suffixes", () => {
+    const config = createTestConfig({ remoteCass: { enabled: true, hosts: [{
+      ...host("peer"), learning: { enabled: true, workspaceMappings: [
+        { remote: "/srv/project", local: "/mapped/project" },
+        { remote: "/srv/project/vendor", local: "/mapped/dependency" },
+      ] },
+    }, host("other", "/mapped/other")] } });
+    const reference = formatRemoteSessionReference("peer", "/archive/session.jsonl");
+    expect(resolveRemoteLearningDestination(reference, "/srv/project/src/deep", config)).toBe("/mapped/project");
+    expect(resolveRemoteLearningDestination(reference, "/srv/project/vendor/src", config)).toBe("/mapped/dependency");
+    expect(resolveRemoteLearningDestination(reference, "/srv/project-other", config)).toBeUndefined();
+    expect(resolveRemoteLearningDestination(reference, "/srv/project/../other", config)).toBeUndefined();
+    expect(resolveRemoteLearningDestination(reference, formatRemoteSessionReference("peer", "/srv/project/src"), config)).toBe("/mapped/project");
+    expect(() => resolveRemoteLearningDestination(reference, formatRemoteSessionReference("other", "/srv/project"), config)).toThrow("belongs to");
+    expect(resolveRemoteLearningDestination(formatRemoteSessionReference("label-only", "/archive/s"), "/srv/project", config)).toBeUndefined();
+    config.remoteCass.hosts.push(host("peer", "/ambiguous"));
+    expect(() => resolveRemoteLearningDestination(reference, "/srv/project", config)).toThrow("ambiguous");
+  });
+
+  it("keeps identical paths on different hosts distinct and orders work deterministically before the shared limit", async () => {
+    const { runner, calls } = sshRunner({
+      "peer-b": timeline([row("/archive/retry.jsonl", 1), row("/archive/same.jsonl", 3)]),
+      "peer-a": { groups: [{ date: "2026-11-01", sessions: [
+        { path: "/archive/same.jsonl", agent: "claude", workspace: "/srv/project", messageCount: 4, startTime: "2026-11-01T02:00:00Z" },
+        { path: "/archive/late.jsonl", agent: "claude", workspace: "/srv/project", startTime: "2026-11-01T04:00:00Z" },
+      ] }] },
+    });
+    const config = createTestConfig({ remoteCass: { enabled: true, hosts: [host("peer-b"), host("peer-a")] } });
+    const result = await findUnprocessedRemoteSessions(new Set(["/archive/same.jsonl"]), {
+      maxSessions: 3, days: 14, timelineTimeoutSeconds: 45,
+      classify: session => session.path.includes("retry") ? "retry" : "new",
+    }, config, runner);
+    expect(result.errors).toEqual([]);
+    expect(result.sessions.map(session => session.path)).toEqual([
+      formatRemoteSessionReference("peer-a", "/archive/same.jsonl"),
+      formatRemoteSessionReference("peer-b", "/archive/same.jsonl"),
+      formatRemoteSessionReference("peer-a", "/archive/late.jsonl"),
+    ]);
+    expect(result.sessions[0]).toMatchObject({
+      workspace: formatRemoteSessionReference("peer-a", "/srv/project"),
+      destinationWorkspace: "/mapped/project", messageCount: 4,
+    });
+    expect(calls).toHaveLength(2);
+    for (const call of calls) {
+      expect(call.file).toBe("ssh");
+      expect(call.args.slice(0, 4)).toEqual(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]);
+      expect(call.args[5]).toBe("'cass' 'timeline' '--since' '14d' '--json'");
+      expect(call.options).toEqual({ timeout: 45_000, killSignal: "SIGKILL", maxBuffer: 50 * 1024 * 1024 });
+    }
+  });
+
+  it("filters by source agent and path but applies --workspace only to the mapped local destination", async () => {
+    const { runner } = sshRunner({ peer: timeline([
+      { ...row("/archive/codex.jsonl", 1), agent: "codex" },
+      row("/archive/prompt_suggestion.jsonl", 2),
+      row("/archive/unmapped.jsonl", 3, "/srv/other"),
+      row("/archive/vendor.jsonl", 4, "/srv/project/vendor/src"),
+      row("/archive/valid.jsonl", 5, "/srv/project/src"),
+    ]) });
+    const config = createTestConfig({ remoteCass: { enabled: true, hosts: [{
+      ...host("peer"), learning: { enabled: true, workspaceMappings: [
+        { remote: "/srv/project", local: "/mapped/project" },
+        { remote: "/srv/project/vendor", local: "/mapped/dependency" },
+      ] },
+    }] } });
+    const result = await findUnprocessedRemoteSessions(new Set(), {
+      agent: " CLAUDE ", workspace: "/mapped/project", maxSessions: 1, excludePatterns: ["prompt_suggestion"],
+    }, config, runner);
+    expect(result.errors).toEqual([]);
+    expect(result.sessions.map(session => session.path)).toEqual([formatRemoteSessionReference("peer", "/archive/valid.jsonl")]);
+  });
+
+  it("resumes old pending source tails without asking the recent timeline", async () => {
+    const { runner, calls } = sshRunner({});
+    const config = createTestConfig({ remoteCass: { enabled: true, hosts: [host("peer")] } });
+    const sessionPath = formatRemoteSessionReference("peer", "/archive/old.jsonl");
+    const pending = { path: sessionPath, agent: "claude", messageCount: 100,
+      workspace: formatRemoteSessionReference("peer", "/srv/project"), destinationWorkspace: "/mapped/project" };
+    const result = await findUnprocessedRemoteSessions(new Set([sessionPath]), {
+      days: 1, maxSessions: 1, pendingSessions: [pending], classify: () => "grown",
+    }, config, runner);
+    expect(result).toEqual({ sessions: [pending], errors: [] });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("preserves pending work when a host is offline and rejects changed destinations before timeline admission", async () => {
+    const { runner } = sshRunner({ peer: new Error("SSH host unavailable") });
+    const config = createTestConfig({ remoteCass: { enabled: true, hosts: [host("peer")] } });
+    const pending = { path: formatRemoteSessionReference("peer", "/archive/old.jsonl"), agent: "claude",
+      workspace: formatRemoteSessionReference("peer", "/srv/project"), destinationWorkspace: "/mapped/project" };
+    const result = await findUnprocessedRemoteSessions(new Set(), { pendingSessions: [pending] }, config, runner);
+    expect(result.sessions).toEqual([pending]);
+    expect(result.errors[0].message).toContain("SSH host unavailable");
+    const changed = createTestConfig({ remoteCass: { enabled: true, hosts: [host("peer", "/mapped/elsewhere")] } });
+    const available = sshRunner({ peer: timeline([row("/archive/old.jsonl")]) });
+    const refused = await findUnprocessedRemoteSessions(new Set(), { pendingSessions: [pending] }, changed, available.runner);
+    expect(refused.sessions).toEqual([]);
+    expect(refused.errors[0].message).toContain("frozen destination");
+    changed.remoteCass.hosts[0].learning!.enabled = false;
+    const callsBefore = available.calls.length;
+    const optedOut = await findUnprocessedRemoteSessions(new Set(), { pendingSessions: [pending] }, changed, available.runner);
+    expect(optedOut.sessions).toEqual([]);
+    expect(available.calls).toHaveLength(callsBefore);
+  });
+
+  it("reports each failed or incomplete host while retaining valid work from another host", async () => {
+    for (const invalid of [
+      new Error("SSH authentication failed"), "[INFO] partial\n" + JSON.stringify(timeline([])),
+      { groups: {}, truncated: true }, { groups: {}, _meta: { truncated: true } },
+      { groups: {}, total_sessions: 2 }, { groups: { today: null } },
+      { groups: [{ sessions: [null] }] }, { other: [] },
+      timeline([{ ...row("/archive/a.jsonl"), path: "/archive/b.jsonl" }]),
+      timeline([{ ...row("/archive/a.jsonl"), message_count: -1 }]),
+    ]) {
+      const { runner, calls } = sshRunner({ good: timeline([row("/archive/good.jsonl")]), bad: invalid });
+      const config = createTestConfig({ remoteCass: { enabled: true, hosts: [host("bad"), host("good")] } });
+      const result = await findUnprocessedRemoteSessions(new Set(), {}, config, runner);
+      expect(result.sessions.map(session => session.path)).toEqual([formatRemoteSessionReference("good", "/archive/good.jsonl")]);
+      expect(result.errors).toHaveLength(1);
+      expect(result.errors[0].host).toBe("bad");
+      expect(calls.every(call => call.file === "ssh" && call.args[5].includes("'timeline'"))).toBe(true);
+    }
+  });
+
+  it("refuses ambiguous host policies and unsafe SSH targets without making network calls", async () => {
+    const { runner, calls } = sshRunner({});
+    const config = createTestConfig({ remoteCass: { enabled: true, hosts: [
+      host("-oProxyCommand=malicious"), host("duplicate", "/one"), host("duplicate", "/two"),
+    ] } });
+    const result = await findUnprocessedRemoteSessions(new Set(), {}, config, runner);
+    expect(result.sessions).toEqual([]);
+    expect(result.errors).toHaveLength(2);
+    expect(result.errors.some(error => error.message.includes("Ambiguous"))).toBe(true);
+    expect(result.errors.some(error => error.message.includes("Invalid remote"))).toBe(true);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("queries the whole configured fleet with no more than four SSH requests in flight", async () => {
+    const hosts = Array.from({ length: 9 }, (_, index) => host("peer-" + index));
+    let active = 0;
+    let peak = 0;
+    const visited: string[] = [];
+    const runner: CassRunner = {
+      ...createCassRunnerStub({}),
+      execFile: async (file, args) => {
+        expect(file).toBe("ssh");
+        visited.push(args[4]);
+        peak = Math.max(peak, ++active);
+        await Promise.resolve();
+        active--;
+        return { stdout: JSON.stringify(timeline([row("/archive/same.jsonl")])), stderr: "" };
+      },
+    };
+    const result = await findUnprocessedRemoteSessions(new Set(), {}, createTestConfig({ remoteCass: { enabled: true, hosts } }), runner);
+    expect(result.errors).toEqual([]);
+    expect(result.sessions).toHaveLength(9);
+    expect(new Set(visited).size).toBe(9);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(4);
+  });
+
+  it("never reads a local transcript whose pathname collides with a remote source", async () => {
+    await withTempGitRepo(async repo => {
+      const localFile = path.join(repo, "session.jsonl");
+      await writeFileInDir(repo, "session.jsonl", JSON.stringify({ cwd: "/unmapped/local", agent: "codex" }) + "\n");
+      await writeFileInDir(repo, ".cass/config.json", "{ malformed local policy");
+      const { runner } = sshRunner({ peer: timeline([row(localFile)]) });
+      const config = createTestConfig({ remoteCass: { enabled: true, hosts: [host("peer")] } });
+      const result = await findUnprocessedRemoteSessions(new Set(), {}, config, runner);
+      expect(result.errors).toEqual([]);
+      expect(result.sessions[0]).toMatchObject({
+        path: formatRemoteSessionReference("peer", localFile), agent: "claude_code",
+        workspace: formatRemoteSessionReference("peer", "/srv/project"), destinationWorkspace: "/mapped/project",
+      });
+    });
+  });
+
+  it("recovers missing timeline workspace and agent only through complete verified remote snapshots", async () => {
+    const missing = { ...row("/archive/legacy.jsonl"), workspace: undefined, agent: "unknown" };
+    const { runner, calls } = sshRunner({ peer: timeline([missing]) }, () => ({
+      source_path: "/archive/legacy.jsonl", workspace: "/srv/project/src", agent: "claude",
+      messages: [{ role: "user", content: "The remote project contains important session evidence." }],
+    }));
+    const config = createTestConfig({ remoteCass: { enabled: true, hosts: [host("peer")] } });
+    const result = await findUnprocessedRemoteSessions(new Set(), { agent: "claude" }, config, runner);
+    expect(result.errors).toEqual([]);
+    expect(result.sessions[0]).toMatchObject({ agent: "claude", recordCount: 1, destinationWorkspace: "/mapped/project",
+      workspace: formatRemoteSessionReference("peer", "/srv/project/src") });
+    expect(calls).toHaveLength(2);
+    expect(calls[1].args[5]).toBe("'cass' 'export' '--format' 'json' '--' '/archive/legacy.jsonl'");
+  });
+
+  it("reports unverified metadata and refuses exports that contradict known source provenance", async () => {
+    const config = createTestConfig({ remoteCass: { enabled: true, hosts: [host("peer")] } });
+    for (const snapshot of [
+      new Error("SSH export failed"), { messages: [], truncated: true },
+      { source_path: "/different/session.jsonl", workspace: "/srv/project", messages: [] },
+      { messages: [{ role: "user", content: "No source workspace was recorded." }] },
+    ]) {
+      const { runner, calls } = sshRunner({ peer: timeline([{ ...row("/archive/legacy.jsonl"), workspace: undefined }]) }, () => snapshot);
+      const result = await findUnprocessedRemoteSessions(new Set(), {}, config, runner);
+      expect(result.sessions).toEqual([]);
+      expect(result.errors[0].message).toContain("Cannot establish source workspace");
+      expect(calls).toHaveLength(2);
+      expect(calls.every(call => call.file === "ssh")).toBe(true);
+    }
+    const contradictory = sshRunner({ peer: timeline([{ ...row("/archive/legacy.jsonl"), agent: "unknown" }]) }, () => ({
+      workspace: "/srv/project/different", agent: "claude", messages: [],
+    }));
+    const result = await findUnprocessedRemoteSessions(new Set(), { agent: "claude" }, config, contradictory.runner);
+    expect(result.sessions).toEqual([]);
+    expect(result.errors[0].message).toContain("disagrees with the indexed source workspace");
+  });
+
+  it("reclassifies completed metadata-poor sources using a verified record count without manufacturing message counts", async () => {
+    const unchanged = formatRemoteSessionReference("peer", "/archive/unchanged.jsonl");
+    const grown = formatRemoteSessionReference("peer", "/archive/grown.jsonl");
+    const observations: Array<{ path: string; records?: number; messages?: number }> = [];
+    const { runner, calls } = sshRunner({ peer: timeline([
+      { ...row("/archive/unchanged.jsonl", 1), message_count: undefined, ended_at: "not a timestamp" },
+      { ...row("/archive/grown.jsonl", 2), message_count: undefined, ended_at: undefined },
+    ]) }, (_target, command) => ({
+      workspace: "/srv/project",
+      messages: Array.from({ length: command.includes("grown.jsonl") ? 3 : 2 },
+        () => ({ role: "assistant", content: "A complete source record." })),
+    }));
+    const result = await findUnprocessedRemoteSessions(new Set([unchanged, grown]), {
+      classify: session => {
+        observations.push({ path: session.path, records: session.recordCount, messages: session.messageCount });
+        return session.recordCount === 2 ? "skip" : "grown";
+      },
+    }, createTestConfig({ remoteCass: { enabled: true, hosts: [host("peer")] } }), runner);
+    expect(result.errors).toEqual([]);
+    expect(result.sessions.map(session => session.path)).toEqual([grown]);
+    expect(result.sessions[0].recordCount).toBe(3);
+    expect(result.sessions[0].messageCount).toBeUndefined();
+    expect(observations.filter(observation => observation.path === unchanged).map(observation => observation.records)).toEqual([undefined, 2]);
+    expect(observations.filter(observation => observation.path === grown).map(observation => observation.records)).toEqual([undefined, 3]);
+    expect(observations.every(observation => observation.messages === undefined)).toBe(true);
+    expect(calls.filter(call => call.args[5].includes("'export'"))).toHaveLength(2);
+  });
+
+  it("discovers new metadata-poor work before old completed probes consume the lookup budget", async () => {
+    const old = Array.from({ length: 8 }, (_, index) => "/archive/old-" + index + ".jsonl");
+    const { runner, calls } = sshRunner({ peer: timeline([
+      ...old.map((source, index) => ({ ...row(source, index + 1), message_count: undefined, ended_at: undefined })),
+      { ...row("/archive/new.jsonl", 10), workspace: undefined, message_count: undefined, ended_at: undefined },
+    ]) }, () => ({ workspace: "/srv/project", messages: [{ role: "user", content: "Fresh source evidence." }] }));
+    const result = await findUnprocessedRemoteSessions(new Set(old.map(source => formatRemoteSessionReference("peer", source))), {
+      maxSessions: 1,
+      classify: session => session.path.includes("new.jsonl") ? "new" : session.recordCount === undefined ? "grown" : "skip",
+    }, createTestConfig({ remoteCass: { enabled: true, hosts: [host("peer")] } }), runner);
+    expect(result.errors).toEqual([]);
+    expect(result.sessions.map(session => session.path)).toEqual([formatRemoteSessionReference("peer", "/archive/new.jsonl")]);
+    const exports = calls.filter(call => call.args[5].includes("'export'"));
+    expect(exports).toHaveLength(1);
+    expect(exports[0].args[5]).toContain("/archive/new.jsonl");
+  });
+
+  it("bounds metadata exports per host and per pass, and does not re-export already processed sessions", async () => {
+    const hosts = Array.from({ length: 6 }, (_, index) => host("peer-" + index));
+    const timelines = Object.fromEntries(hosts.map(({ host: target }) => [target, timeline(
+      Array.from({ length: 8 }, (_, index) => ({ ...row("/archive/" + index + ".jsonl", index + 1), workspace: undefined })),
+    )]));
+    const { runner, calls } = sshRunner(timelines, () => ({ workspace: "/unmapped", messages: [] }));
+    const config = createTestConfig({ remoteCass: { enabled: true, hosts } });
+    const result = await findUnprocessedRemoteSessions(new Set(), {}, config, runner);
+    const exports = calls.filter(call => call.args[5].includes("'export'"));
+    expect(exports).toHaveLength(20);
+    for (const { host: target } of hosts) expect(exports.filter(call => call.args[4] === target).length).toBeLessThanOrEqual(5);
+    expect(result.sessions).toEqual([]);
+    expect(result.errors.length).toBeGreaterThan(0);
+    expect(result.errors.every(error => error.message.includes("bounded lookup limit"))).toBe(true);
+
+    const singleHost = sshRunner({ "peer-0": timelines["peer-0"] }, () => ({ workspace: "/unmapped", messages: [] }));
+    const limited = await findUnprocessedRemoteSessions(new Set(), {}, createTestConfig({ remoteCass: { enabled: true, hosts: [hosts[0]] } }), singleHost.runner);
+    expect(singleHost.calls.filter(call => call.args[5].includes("'export'"))).toHaveLength(5);
+    expect(limited.errors).toHaveLength(1);
+    expect(limited.errors[0].message).toContain("bounded lookup limit");
+
+    const processed = new Set(Array.from({ length: 7 }, (_, index) => formatRemoteSessionReference("peer-0", "/archive/" + index + ".jsonl")));
+    const remaining = sshRunner({ "peer-0": timelines["peer-0"] }, () => ({ workspace: "/srv/project", messages: [] }));
+    const resumed = await findUnprocessedRemoteSessions(processed, {}, createTestConfig({ remoteCass: { enabled: true, hosts: [hosts[0]] } }), remaining.runner);
+    expect(resumed.errors).toEqual([]);
+    expect(resumed.sessions.map(session => session.path)).toEqual([formatRemoteSessionReference("peer-0", "/archive/7.jsonl")]);
+    expect(remaining.calls.filter(call => call.args[5].includes("'export'"))).toHaveLength(1);
+  });
+
+  it("excludes cm subprocess paths inside canonical remote references even with includeAll", async () => {
+    const subprocessCwd = "/remote/home/.cass-memory/llm-subprocess-cwd";
+    const subprocessPath = "/remote/home/.claude/projects/" + slugifyProjectDir(subprocessCwd) + "/session.jsonl";
+    expect(isCmSubprocessSession([], formatRemoteSessionReference("peer", subprocessPath), subprocessCwd)).toBe(true);
+    expect(isCmSubprocessSession([], formatRemoteSessionReference("peer", "/archive/user.jsonl"), subprocessCwd)).toBe(false);
+    const { runner } = sshRunner({ peer: timeline([row(subprocessPath), row("/archive/user.jsonl", 2)]) });
+    const result = await findUnprocessedRemoteSessions(new Set(), { includeAll: true, cliSubprocessCwd: subprocessCwd },
+      createTestConfig({ remoteCass: { enabled: true, hosts: [host("peer")] } }), runner);
+    expect(result.sessions.map(session => session.path)).toEqual([formatRemoteSessionReference("peer", "/archive/user.jsonl")]);
   });
 });

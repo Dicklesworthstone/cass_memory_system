@@ -1,4 +1,5 @@
 import { z } from "zod";
+import path from "node:path";
 import { CONFIG_INPUT_LIMITS, PLAYBOOK_INPUT_LIMITS, TRUSTED_PLAYBOOK_INPUT_CEILING } from "./input-limits.js";
 import { DEFAULT_CLI_SUBPROCESS_CWD, isValidCliSubprocessCwd } from "./subprocess-tag.js";
 
@@ -393,6 +394,35 @@ export type CrossAgentConfig = z.infer<typeof CrossAgentConfigSchema>;
 // REMOTE CASS (OPTIONAL) — SSH-BASED REMOTE HISTORY
 // ============================================================================
 
+export const RemoteWorkspaceMappingSchema = z.object({
+  /** Literal source-host root. Never expand it using the local HOME or filesystem. */
+  remote: z.string().trim().min(1).refine(
+    value => value.startsWith("/") && !value.includes("\\") && !value.includes("\0") &&
+      !value.split("/").some(part => part === "." || part === ".."),
+    "Expected an absolute POSIX remote workspace without traversal segments",
+  ).transform(value => path.posix.normalize(value).replace(/\/$/, "") || "/"),
+  /** Every source directory below remote learns into this explicit local destination. */
+  local: z.string().trim().min(1).refine(
+    value => !value.includes("\0") &&
+      (path.isAbsolute(value) || value === "~" || value.startsWith("~/")),
+    "Expected an absolute local destination workspace or ~/path",
+  ),
+});
+
+export const RemoteCassLearningSchema = z.object({
+  /** History access alone never authorizes automatic learning. */
+  enabled: z.boolean().default(false),
+  workspaceMappings: z.array(RemoteWorkspaceMappingSchema)
+    .max(CONFIG_INPUT_LIMITS.maxArrayLength).default([]),
+}).refine(
+  learning => new Set(learning.workspaceMappings.map(mapping => mapping.remote)).size ===
+    learning.workspaceMappings.length,
+  "Each remote workspace root may have only one destination mapping",
+).refine(
+  learning => !learning.enabled || learning.workspaceMappings.length > 0,
+  "Automatic remote learning requires at least one explicit workspace mapping",
+);
+
 export const RemoteCassHostSchema = z.object({
   /**
    * SSH target (typically a Host alias from ~/.ssh/config).
@@ -401,6 +431,8 @@ export const RemoteCassHostSchema = z.object({
   host: z.string().min(1),
   /** Optional display label (defaults to host). */
   label: z.string().min(1).optional(),
+  /** Explicit opt-in and source-to-destination ownership for automatic reflection. */
+  learning: RemoteCassLearningSchema.optional(),
 });
 export type RemoteCassHost = z.infer<typeof RemoteCassHostSchema>;
 

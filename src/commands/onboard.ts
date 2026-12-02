@@ -55,7 +55,7 @@ import { createProgress, type ProgressReporter } from "../progress.js";
 import { compileExtraPatterns } from "../sanitize.js";
 import { findSimilarBulletsSemantic, resolveSemanticEnabled } from "../semantic.js";
 import { containsCmSubprocessPayload, isCmSubprocessTranscriptPath } from "../subprocess-tag.js";
-import { getProcessedLogPath, ProcessedLog, PROCESSED_LOG_RECOVERY_MAX_BYTES } from "../tracking.js";
+import { getProcessedLogPath, getRemoteProcessedLogPath, ProcessedLog, PROCESSED_LOG_RECOVERY_MAX_BYTES } from "../tracking.js";
 import { type CassHitOrigin, type CassTimelineGroup, type Config, DegradedCassSchema, ErrorCode, type Playbook } from "../types.js";
 import {
   canonicalAgentName,
@@ -862,8 +862,10 @@ export async function onboardCommand(
     const state = await markSessionProcessed(sessionPath, 0, { skipped: true });
     const entry = getProcessedSession(state, sessionPath)!;
 
-    // Also mark as processed in the reflection log to prevent future auto-reflection
-    const logPath = expandPath(getProcessedLogPath(selectedWorkspace));
+    // Remote learning shares one ledger across local workspaces. Record an
+    // explicit skip there so a later discovery run cannot learn it again.
+    const logPath = expandPath(parseRemoteSessionReference(sessionPath)
+      ? getRemoteProcessedLogPath() : getProcessedLogPath(selectedWorkspace));
     await withLock(logPath, async () => {
       const processedLog = new ProcessedLog(logPath);
       await processedLog.load({ budget: { remainingBytes: PROCESSED_LOG_RECOVERY_MAX_BYTES } });
