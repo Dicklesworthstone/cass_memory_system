@@ -1,9 +1,10 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import { isIP } from "node:net";
+import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { safeCassSearchWithDegraded } from "../cass.js";
-import { loadConfig } from "../config.js";
+import { readSessionWorkspace, safeCassSearchWithDegraded } from "../cass.js";
+import { getSanitizeConfig, loadConfig, loadSourceRedactions } from "../config.js";
 import { loadAllDiaries } from "../diary.js";
 import { applyOutcomeFeedback, loadOutcomes, recordOutcome, replayOutcomeLog, scoreImplicitFeedback } from "../outcome.js";
 import { findBulletConflicts } from "../curate.js";
@@ -14,8 +15,10 @@ import {
   loadMergedPlaybookWithSources,
 } from "../playbook.js";
 import { analyzeScoreDistribution, getEffectiveScore, isStale } from "../scoring.js";
+import { compileExtraPatterns, sanitize, type SanitizationConfig } from "../sanitize.js";
 import { type Config, type ContextResult, type CurationResult, ErrorCode, type PlaybookBullet } from "../types.js";
 import {
+  expandPath,
   extractKeywords,
   getVersion,
   log,
@@ -496,7 +499,7 @@ const RESOURCE_DEFS = [
   {
     uri: "cm://diary",
     name: "Diary",
-    description: "Recent diary entries",
+    description: "Recent diary entries with current and source sanitization policies applied",
     mimeType: "application/json",
   },
   {
@@ -1265,6 +1268,76 @@ function buildError(
   return { jsonrpc: "2.0", id, error: { code, message, data } };
 }
 
+/** Redact values, not serialized JSON: custom patterns must not corrupt its structure. */
+function sanitizeResourceStrings(value: unknown, policy: SanitizationConfig): unknown {
+  if (typeof value === "string") return sanitize(value, policy);
+  if (Array.isArray(value)) return value.map(item => sanitizeResourceStrings(item, policy));
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, sanitizeResourceStrings(item, policy)]));
+  }
+  return value;
+}
+
+async function readDiaryResource(config: Config): Promise<unknown[]> {
+  const diaries = (await loadAllDiaries(config.diaryDir)).slice(0, 50);
+  const sanitization = getSanitizeConfig(config);
+  if (!sanitization.enabled || diaries.length === 0) return diaries;
+
+  const policyError = "Diary resource unavailable: source sanitization policy could not be verified";
+  const compilePatterns = (raw: Array<string | RegExp>): RegExp[] => {
+    const patterns = [...new Set(raw.map(pattern => typeof pattern === "string" ? pattern.trim() : pattern))]
+      .filter(pattern => typeof pattern !== "string" || pattern.length > 0);
+    const compiled = compileExtraPatterns(patterns);
+    if (compiled.length !== patterns.length) throw new Error(policyError);
+    return compiled;
+  };
+  const currentPatterns = compilePatterns(sanitization.extraPatterns ?? []);
+  // Cache only within this read: source policies may change while the MCP
+  // server is running, including after these legacy entries were written.
+  const sourcePolicies = new Map<string, RegExp[]>();
+  const sourcePatterns = async (workspace: string): Promise<RegExp[]> => {
+    const cached = sourcePolicies.get(workspace);
+    if (cached) return cached;
+    try {
+      const patterns = compilePatterns(await loadSourceRedactions(workspace));
+      sourcePolicies.set(workspace, patterns);
+      return patterns;
+    } catch {
+      // No partial array or private paths/patterns in the protocol error.
+      throw new Error(policyError);
+    }
+  };
+  // Strictly check the current checkout too: normal configuration loading
+  // can fall back past a malformed repo config, which is unsafe for export.
+  currentPatterns.push(...await sourcePatterns(process.cwd()));
+  const sessionWorkspaces = new Map<string, string | undefined>();
+  const recordedWorkspace = (sessionPath: string): string | undefined => {
+    const localPath = expandPath(sessionPath);
+    if (!path.isAbsolute(localPath)) return undefined;
+    if (!sessionWorkspaces.has(localPath)) {
+      sessionWorkspaces.set(localPath, readSessionWorkspace(localPath));
+    }
+    return sessionWorkspaces.get(localPath);
+  };
+  const exported: unknown[] = [];
+  for (const diary of diaries) {
+    const workspaces = new Set([diary.workspace, recordedWorkspace(diary.sessionPath)]);
+    for (const related of diary.relatedSessions) {
+      // Legacy entries without origin metadata are local. An absolute path
+      // on a remote host must never authorize a read on this machine.
+      if (related.origin?.kind !== "remote") workspaces.add(recordedWorkspace(related.sessionPath));
+    }
+    const patterns = [...currentPatterns];
+    for (const workspace of workspaces) {
+      if (workspace) patterns.push(...await sourcePatterns(workspace));
+    }
+    // All identified sources protect the complete derived diary, since its
+    // summary and learnings can mix evidence from several projects.
+    exported.push(sanitizeResourceStrings(diary, { ...sanitization, extraPatterns: patterns }));
+  }
+  return exported;
+}
+
 async function handleResourceRead(uri: string): Promise<{ uri: string; mimeType: string; data: unknown }> {
   const config = await loadConfig();
   switch (uri) {
@@ -1284,8 +1357,7 @@ async function handleResourceRead(uri: string): Promise<{ uri: string; mimeType:
       return { uri, mimeType: "application/json", data: playbook };
     }
     case "cm://diary": {
-      const diaries = await loadAllDiaries(config.diaryDir);
-      return { uri, mimeType: "application/json", data: diaries.slice(0, 50) };
+      return { uri, mimeType: "application/json", data: await readDiaryResource(config) };
     }
     case "cm://outcomes": {
       const outcomes = await loadOutcomes(config, 50);

@@ -2310,10 +2310,18 @@ never grant authority to modify another playbook.
 
 | URI | Purpose |
 |-----|---------|
-| `cm://playbook` | Current playbook state |
-| `cm://diary` | Recent diary entries |
+| `cm://playbook` | Active rules applicable to the server's current workspace |
+| `cm://diary` | Recent diary entries with current and source redactions applied |
 | `cm://outcomes` | Session outcomes |
 | `cm://stats` | Playbook health metrics |
+
+The playbook resource uses the same workspace applicability rules as context
+retrieval, including portable repository rules. Retired, deprecated, blocked,
+and unrelated workspace rules are excluded. Diary reads reapply sanitization
+to stored entries using the current policy and every identified local source
+project's redactions. If a source policy cannot be read or compiled, the entire
+read returns an error. Explicitly disabling sanitization in the current config
+is honored. These reads leave persisted playbooks and diaries unchanged.
 
 ### MCP Client Configuration
 

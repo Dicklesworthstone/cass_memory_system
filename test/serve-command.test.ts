@@ -23,7 +23,7 @@ import {
 } from "../src/commands/serve.js";
 import { makeCassStub, withTempCassHome } from "./helpers/temp.js";
 import { withTempGitRepo } from "./helpers/git.js";
-import { createTestBullet, createTestConfig, createTestPlaybook } from "./helpers/factories.js";
+import { createTestBullet, createTestConfig, createTestDiary, createTestPlaybook } from "./helpers/factories.js";
 
 const {
   buildError,
@@ -1984,6 +1984,197 @@ describe("resource read operations", () => {
       expect((await readResource()).bullets).toEqual([]);
       expect(await readFile(env.playbookPath, "utf-8")).toBe(contents);
     }, "serve-resource-refresh");
+  });
+
+  async function writeSourcePolicy(directory: string, extraPatterns: string[]) {
+    await mkdir(path.join(directory, ".git"), { recursive: true });
+    await mkdir(path.join(directory, ".cass"), { recursive: true });
+    await writeFile(path.join(directory, ".cass", "config.json"), JSON.stringify({
+      sanitization: { extraPatterns },
+    }));
+  }
+
+  it("exports only active applicable playbook rules and preserves portable repository rules", async () => {
+    await withTempCassHome(async (env) => withTempGitRepo(async (repo) => {
+      const cwd = process.cwd();
+      const repoDir = path.join(repo, ".cass");
+      await mkdir(repoDir, { recursive: true });
+      const global = createTestPlaybook([
+        createTestBullet({ id: "global", content: "Keep the global development rule" }),
+        createTestBullet({ id: "owned", content: "Apply the project-specific convention", scope: "workspace", workspace: repo }),
+        createTestBullet({ id: "foreign", content: "Another project's convention", scope: "workspace", workspace: path.join(env.home, "other") }),
+        createTestBullet({ id: "unowned", content: "Unattributed workspace rule", scope: "workspace" }),
+        createTestBullet({ id: "retired", state: "retired" }),
+        createTestBullet({ id: "deprecated", deprecated: true }),
+        createTestBullet({ id: "maturity", maturity: "deprecated" }),
+        createTestBullet({ id: "blocked", content: "Forbidden obsolete instruction" }),
+      ]);
+      const local = createTestPlaybook([
+        createTestBullet({ id: "portable", content: "Portable project testing convention", scope: "workspace" }),
+      ]);
+      await writeFile(env.playbookPath, yaml.stringify(global));
+      const localPath = path.join(repoDir, "playbook.yaml");
+      await writeFile(localPath, yaml.stringify(local));
+      await writeFile(path.join(repoDir, "blocked.log"), JSON.stringify({
+        id: "blocked-decision", content: "Forbidden obsolete instruction", reason: "unsafe",
+        forgottenAt: new Date().toISOString(),
+      }) + "\n");
+      try {
+        process.chdir(repo);
+        const response = await routeRequest({
+          jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri: "cm://playbook" },
+        });
+        expect("result" in response).toBe(true);
+        if (!("result" in response)) return;
+        expect(response.result.data.bullets.map((bullet: any) => bullet.id)).toEqual(["global", "owned", "portable"]);
+        expect(JSON.parse(response.result.contents[0].text)).toEqual(response.result.data);
+        expect(await readFile(env.playbookPath, "utf8")).toBe(yaml.stringify(global));
+        expect(await readFile(localPath, "utf8")).toBe(yaml.stringify(local));
+      } finally {
+        process.chdir(cwd);
+      }
+    }), "serve-resource-applicability");
+  });
+
+  it("reapplies current and every known local source policy to legacy diary exports without rewriting them", async () => {
+    await withTempCassHome(async (env) => {
+      const cwd = process.cwd();
+      const workspaces = ["diary-source", "recorded-source", "related-source"].map(name => path.join(env.home, name));
+      const secrets = ["CURRENT_PRIVATE", "DIARY_PRIVATE", "RECORDED_PRIVATE", "RELATED_PRIVATE"];
+      for (let i = 0; i < workspaces.length; i++) await writeSourcePolicy(workspaces[i], [secrets[i + 1]]);
+      await writeFile(env.configPath, JSON.stringify({ sanitization: { extraPatterns: [secrets[0]] } }));
+      const sessionPath = path.join(env.home, "primary.jsonl");
+      const relatedPath = path.join(env.home, "related.jsonl");
+      await writeFile(sessionPath, JSON.stringify({ type: "session_meta", payload: { cwd: workspaces[1] } }));
+      await writeFile(relatedPath, JSON.stringify({ cwd: workspaces[2] }));
+      const bearer = "Bearer " + "R".repeat(24);
+      const text = [...secrets, "ADDED_PRIVATE", bearer].join(" ");
+      const diary = createTestDiary({
+        id: "legacy", sessionPath, workspace: workspaces[0],
+        accomplishments: [text], decisions: [text], challenges: [text], preferences: [text],
+        keyLearnings: [text], tags: [text], searchAnchors: [text],
+        relatedSessions: [{ sessionPath: relatedPath, agent: "codex", relevanceScore: 1, snippet: text }],
+      });
+      const file = path.join(env.diaryDir, "legacy.json");
+      const original = JSON.stringify(diary);
+      await writeFile(file, original);
+      try {
+        process.chdir(env.home);
+        const read = () => routeRequest({
+          jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri: "cm://diary" },
+        });
+        const response = await read();
+        expect("result" in response).toBe(true);
+        if (!("result" in response)) return;
+        expect(response.result.data).toHaveLength(1);
+        const exported = JSON.stringify(response.result.data);
+        for (const secret of [...secrets, bearer]) expect(exported).not.toContain(secret);
+        expect(exported).toContain("ADDED_PRIVATE");
+        expect(JSON.parse(response.result.contents[0].text)).toEqual(response.result.data);
+        await writeSourcePolicy(workspaces[2], [secrets[3], "ADDED_PRIVATE"]);
+        const refreshed = await read();
+        expect("result" in refreshed).toBe(true);
+        if ("result" in refreshed) expect(JSON.stringify(refreshed.result.data)).not.toContain("ADDED_PRIVATE");
+        expect(await readFile(file, "utf8")).toBe(original);
+      } finally {
+        process.chdir(cwd);
+      }
+    }, "serve-resource-source-redactions");
+  });
+
+  for (const [id, content] of [
+    ["malformed", "{"],
+    ["invalid-regex", JSON.stringify({ sanitization: { extraPatterns: ["["] } })],
+    ["unsafe-regex", JSON.stringify({ sanitization: { extraPatterns: ["(a+)+"] } })],
+    ["unreadable", undefined],
+  ] as const) {
+    it(`rejects the complete diary resource when a source policy is ${id}`, async () => {
+      await withTempCassHome(async (env) => {
+        const cwd = process.cwd();
+        const workspace = path.join(env.home, "private-source");
+        await mkdir(path.join(workspace, ".git"), { recursive: true });
+        await mkdir(path.join(workspace, ".cass"), { recursive: true });
+        const policy = path.join(workspace, ".cass", "config.json");
+        if (content === undefined) await mkdir(policy);
+        else await writeFile(policy, content);
+        const relatedPath = path.join(env.home, "related.jsonl");
+        await writeFile(relatedPath, JSON.stringify({ cwd: workspace }));
+        await writeFile(path.join(env.diaryDir, "private.json"), JSON.stringify(createTestDiary({
+          id: "private", sessionPath: path.join(env.home, "missing-primary.jsonl"),
+          relatedSessions: [{ sessionPath: relatedPath, origin: { kind: "local" }, agent: "codex", relevanceScore: 1, snippet: "Private related evidence" }],
+        })));
+        await writeFile(path.join(env.diaryDir, "good.json"), JSON.stringify(createTestDiary({
+          id: "good", sessionPath: path.join(env.home, "good.jsonl"), accomplishments: ["Safe local summary"],
+        })));
+        try {
+          process.chdir(env.home);
+          const response = await routeRequest({
+            jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri: "cm://diary" },
+          });
+          expect(response).toEqual({
+            jsonrpc: "2.0", id: 1,
+            error: { code: -32603, message: "Diary resource unavailable: source sanitization policy could not be verified", data: undefined },
+          });
+        } finally {
+          process.chdir(cwd);
+        }
+      }, `serve-resource-failed-policy-${id}`);
+    });
+  }
+
+  it("never treats remote diary session paths as authority to read local source policies", async () => {
+    await withTempCassHome(async (env) => {
+      const cwd = process.cwd();
+      const remoteCollision = path.join(env.home, "remote-collision");
+      await writeSourcePolicy(remoteCollision, ["REMOTE_ONLY_PRIVATE"]);
+      const relatedPath = path.join(env.home, "same-path-on-another-machine.jsonl");
+      await writeFile(relatedPath, JSON.stringify({ cwd: remoteCollision }));
+      await writeFile(env.configPath, JSON.stringify({ sanitization: { extraPatterns: ["CURRENT_PRIVATE"] } }));
+      await writeFile(path.join(env.diaryDir, "remote.json"), JSON.stringify(createTestDiary({
+        id: "remote", sessionPath: path.join(env.home, "primary-missing.jsonl"),
+        relatedSessions: [{ sessionPath: relatedPath, origin: { kind: "remote", host: "archive-host" }, agent: "codex", relevanceScore: 1,
+          snippet: "CURRENT_PRIVATE REMOTE_ONLY_PRIVATE" }],
+      })));
+      try {
+        process.chdir(env.home);
+        const response = await routeRequest({
+          jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri: "cm://diary" },
+        });
+        expect("result" in response).toBe(true);
+        if ("result" in response) {
+          expect(response.result.data).toHaveLength(1);
+          const related = response.result.data[0].relatedSessions[0];
+          expect(related.snippet).toBe("[REDACTED] REMOTE_ONLY_PRIVATE");
+          expect(related.origin).toEqual({ kind: "remote", host: "archive-host" });
+        }
+      } finally {
+        process.chdir(cwd);
+      }
+    }, "serve-resource-remote-provenance");
+  });
+
+  it("honors explicitly disabled sanitization without consulting broken source policies", async () => {
+    await withTempCassHome(async (env) => {
+      const cwd = process.cwd();
+      const workspace = path.join(env.home, "source");
+      await writeSourcePolicy(workspace, ["PRIVATE_VALUE"]);
+      await writeFile(path.join(workspace, ".cass", "config.json"), "{");
+      await writeFile(env.configPath, JSON.stringify({ sanitization: { enabled: false } }));
+      const diary = createTestDiary({
+        id: "disabled", workspace, sessionPath: path.join(env.home, "missing.jsonl"), accomplishments: ["PRIVATE_VALUE"],
+      });
+      await writeFile(path.join(env.diaryDir, "disabled.json"), JSON.stringify(diary));
+      try {
+        process.chdir(env.home);
+        const response = await routeRequest({
+          jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri: "cm://diary" },
+        });
+        expect("result" in response).toBe(true);
+        if ("result" in response) expect(response.result.data).toEqual([diary]);
+      } finally {
+        process.chdir(cwd);
+      }
+    }, "serve-resource-disabled-redaction");
   });
 
   it("reads cm://playbook resource", async () => {
