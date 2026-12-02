@@ -6,6 +6,7 @@ import { CM_SUBPROCESS_PAYLOAD_BEGIN } from "../src/subprocess-tag.js";
 import type { CassHit, NewBulletData, PlaybookDelta } from "../src/types.js";
 import { collectValidationEvidence, evidenceCountGate, formatValidationEvidence, groundValidatorVerdict, normalizeValidatorVerdict, validateDelta } from "../src/validate.js";
 import { VALIDATOR_EVIDENCE_CHARS } from "../src/llm.js";
+import { formatRemoteSessionReference } from "../src/utils.js";
 import { createTestConfig } from "./helpers/factories.js";
 import { withTempDir } from "./helpers/temp.js";
 
@@ -68,6 +69,46 @@ describe("validate.ts evidence gate", () => {
     const prompt = formatValidationEvidence(selected.hits);
     expect(prompt.length).toBeLessThanOrEqual(VALIDATOR_EVIDENCE_CHARS);
     for (const hit of selected.hits) expect(prompt).toContain(hit.snippet);
+  });
+
+  it("excludes every page of a remote proposing transcript without excluding another host or local namesake", async () => {
+    const sourcePath = "/archive/shared session.jsonl";
+    const sourceHost = "learner@primary";
+    const hit = (source_path: string, snippet: string, line_number = 1) =>
+      ({ source_path, line_number, snippet, agent: "codex" });
+    const primary = [
+      ...Array.from({ length: 7 }, (_, index) => hit(sourcePath, `successfully tested self ${index}`, index + 1)),
+      hit("/archive/independent.jsonl", "successfully tested a separate primary session"),
+    ];
+    const remoteOffsets: number[] = [];
+    const runner = createCassRunnerForSearch("");
+    runner.execFile = async (file, args) => {
+      if (file !== "ssh") {
+        const offset = args.includes("--offset") ? Number(args[args.indexOf("--offset") + 1]) : 0;
+        return { stdout: JSON.stringify(offset === 0 ? [hit(sourcePath, "successfully tested the local namesake")] : []), stderr: "" };
+      }
+      const offset = Number(/'--offset' '(\d+)'/.exec(args[5])?.[1] ?? 0);
+      if (args[4] === sourceHost) remoteOffsets.push(offset);
+      const all = args[4] === sourceHost ? primary : [hit(sourcePath, "successfully tested the other remote host")];
+      return { stdout: JSON.stringify(all.slice(offset, offset + 5)), stderr: "" };
+    };
+    const config = createTestConfig({ remoteCass: {
+      enabled: true, hosts: [{ host: sourceHost, label: "Archive" }, { host: "second", label: "Archive" }],
+    } });
+    const { hits, gate } = await collectValidationEvidence("Validate persisted record counts", config, runner, {
+      type: "add", reason: "test", sourceSession: formatRemoteSessionReference(sourceHost, sourcePath),
+      bullet: { category: "testing", content: "Validate persisted record counts" },
+    });
+    expect(remoteOffsets).toEqual([0, 5]);
+    expect(gate).toMatchObject({ sessionCount: 3, successCount: 3 });
+    expect(hits.map(item => item.snippet)).toEqual([
+      "successfully tested the local namesake",
+      "successfully tested the other remote host",
+      "successfully tested a separate primary session",
+    ]);
+    expect(hits.find(item => item.snippet.includes("other remote"))?.origin).toMatchObject({
+      kind: "remote", host: "Archive", sshTarget: "second",
+    });
   });
 
   it("normalizes REFINE verdict to ACCEPT_WITH_CAUTION", () => {
@@ -699,6 +740,46 @@ describe("validateDelta — auto-draft bypass (Finding A, #54)", () => {
     expect(result.gate?.suggestedState).toBe("active");
     expect(result.result?.supportingEvidence.map(item => item.sessionPath)).toEqual(hits.map(hit => hit.source_path));
     expect(result.result?.confidence).toBe(0.9);
+  });
+
+  it("does not promote a remote lesson using its own transcript as the fifth supporting session", async () => {
+    const sourceHost = "author@archive";
+    const sourcePath = "/sessions/proposal.jsonl";
+    const sourceSession = formatRemoteSessionReference(sourceHost, sourcePath);
+    const snippets = ["self", "local", "other host", "independent one", "independent two"]
+      .map(name => `Tests caught the regression in ${name}; the release works correctly.`);
+    const hit = (source_path: string, snippet: string) =>
+      ({ source_path, line_number: 1, agent: "codex", snippet });
+    const runner = createCassRunnerForSearch("");
+    runner.execFile = async (file, args) => {
+      const hits = file !== "ssh" ? [hit(sourcePath, snippets[1])]
+        : args[4] === sourceHost ? [hit(sourcePath, snippets[0]),
+          hit("/sessions/independent-one.jsonl", snippets[3]), hit("/sessions/independent-two.jsonl", snippets[4])]
+        : [hit(sourcePath, snippets[2])];
+      return { stdout: JSON.stringify(hits), stderr: "" };
+    };
+    let prompt = "";
+    const io: any = {
+      generateObject: async (options: { prompt: string }) => {
+        prompt = options.prompt;
+        const supporting = [...prompt.matchAll(/Evidence \[(\d+)\]\nSession: [^\n]*\nSnippet: "([^\n]*)"/g)]
+          .map(match => `[${match[1]}] ${match[2]}`);
+        return { object: {
+          verdict: "ACCEPT", confidence: 0.95, reason: "Every supplied transcript supports testing",
+          evidence: { supporting, contradicting: [] }, suggestedRefinement: null,
+        } };
+      },
+    };
+    const config = createTestConfig({ validationEnabled: true, remoteCass: {
+      enabled: true, hosts: [{ host: sourceHost, label: "Archive" }, { host: "second", label: "Archive" }],
+    } });
+    const result = await validateDelta({ ...createAddDelta("Always run tests before deployment"), sourceSession },
+      config, runner, io);
+    expect(result.valid).toBe(true);
+    expect(result.gate).toMatchObject({ sessionCount: 4, successCount: 4, suggestedState: "draft" });
+    expect(result.result?.supportingEvidence).toHaveLength(4);
+    expect(prompt).not.toContain(snippets[0]);
+    for (const snippet of snippets.slice(1)) expect(prompt).toContain(snippet);
   });
 });
 

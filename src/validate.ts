@@ -9,7 +9,7 @@ import {
   type PlaybookDelta,
   type ValidationResult,
 } from "./types.js";
-import { extractKeywords, now } from "./utils.js";
+import { extractKeywords, now, parseRemoteSessionReference } from "./utils.js";
 import { normalizeWorkspacePath, workspaceMatches } from "./workspace.js";
 
 // --- Verdict Normalization ---
@@ -95,7 +95,16 @@ export async function collectValidationEvidence(
   const pageSize = searchConfig.remoteCass?.enabled && searchConfig.remoteCass.hosts.length ? 5 : 20;
   const bySession = new Map<string, Map<string, CassHit>>();
   const excluded = new Set<string>();
-  if (proposal?.sourceSession?.trim()) excluded.add(normalizeWorkspacePath(proposal.sourceSession));
+  if (proposal?.sourceSession?.trim()) {
+    // Reflection preserves SSH provenance in a host-qualified reference.
+    // Match cassSessionKey's identity, not a local path made from that URI:
+    // the proposing transcript can never corroborate its own lesson, while
+    // an equal pathname on another machine remains independent evidence.
+    const remote = parseRemoteSessionReference(proposal.sourceSession.trim());
+    excluded.add(remote
+      ? JSON.stringify(["remote", remote.host, remote.sessionPath])
+      : normalizeWorkspacePath(proposal.sourceSession));
+  }
   const seenPages = new Set<string>();
   let evidence: CassHit[] = [];
   const historyIssues: string[] = [];
