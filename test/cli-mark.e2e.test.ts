@@ -4,9 +4,9 @@
  * Tests the `cm mark` command for recording user feedback on playbook bullets.
  * Uses isolated temp directories to avoid affecting the real system.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { execSync } from "node:child_process";
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import fs, { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import yaml from "yaml";
@@ -14,7 +14,7 @@ import yaml from "yaml";
 import { generateContextResult } from "../src/commands/context.js";
 import { markCommand, recordFeedback } from "../src/commands/mark.js";
 import { __test as serveTest } from "../src/commands/serve.js";
-import { createEmptyPlaybook, findBullet, loadPlaybook, savePlaybook } from "../src/playbook.js";
+import { createEmptyPlaybook, findBullet, loadPlaybook, mergeImportedBullet, savePlaybook, scrubFeedbackFromSessions } from "../src/playbook.js";
 import { Playbook } from "../src/types.js";
 import { createTestBullet, createTestConfig } from "./helpers/index.js";
 
@@ -719,6 +719,251 @@ describe("E2E: CLI mark command", () => {
       } finally {
         process.env.HOME = originalHome;
       }
+    });
+  });
+});
+
+describe("explicit feedback request identity", () => {
+  async function receiptFile(cassMemoryDir: string): Promise<string> {
+    const directory = path.join(cassMemoryDir, "feedback", "requests");
+    const receipts = (await readdir(directory)).filter(name => name.endsWith(".json"));
+    expect(receipts).toHaveLength(1);
+    return path.join(directory, receipts[0]);
+  }
+
+  async function interruptMark(target: string, write: () => Promise<unknown>, afterRename = false): Promise<void> {
+    const rename = fs.rename;
+    const failure = spyOn(fs, "rename").mockImplementation(async (source, destination) => {
+      if (String(destination) !== target) return rename(source, destination);
+      if (afterRename) await rename(source, destination);
+      throw new Error("injected feedback publication interruption");
+    });
+    try {
+      await expect(write()).rejects.toThrow("injected feedback publication interruption");
+    } finally {
+      failure.mockRestore();
+    }
+  }
+
+  it("concurrent retries cannot turn one harmful observation into retirement or an inverse", async () => {
+    await withFeedbackWorkspace(async ({ repo, repoCassDir, cassMemoryDir }) => {
+      const target = path.join(repoCassDir, "playbook.yaml");
+      await writeRule(target, "Keep mutable request state globally");
+      const flags = { harmful: true, workspace: repo, session: "/sessions/observed-once", requestId: "delivery-1" };
+      const replies = await Promise.all(Array.from({ length: 6 }, () => recordFeedback("shared-rule", flags)));
+      expect(replies.every(reply => JSON.stringify(reply) === JSON.stringify(replies[0]))).toBe(true);
+      const saved = await loadPlaybook(target);
+      expect(saved.bullets).toHaveLength(1);
+      expect(saved.bullets[0]).toMatchObject({ harmfulCount: 1, helpfulCount: 0, deprecated: false, maturity: "candidate" });
+      expect(saved.bullets[0].feedbackEvents).toHaveLength(1);
+      expect(saved.bullets[0].feedbackEvents[0].feedbackRequestId).toMatch(/^fr1:[0-9a-f]{64}$/);
+      const receipt = JSON.parse(await readFile(await receiptFile(cassMemoryDir), "utf8"));
+      expect(receipt.complete).toBe(true);
+      expect(JSON.stringify(receipt)).not.toContain(flags.session);
+      expect(JSON.stringify(receipt)).not.toContain(flags.requestId);
+    });
+  });
+
+  it("different IDs and calls without IDs remain independent even in the same session", async () => {
+    await withFeedbackWorkspace(async ({ repoCassDir }) => {
+      const target = path.join(repoCassDir, "playbook.yaml");
+      await writeRule(target, "Validate request boundaries");
+      for (const requestId of ["first", "second", "third", undefined, undefined]) {
+        await recordFeedback("shared-rule", { helpful: true, session: "/sessions/shared", requestId });
+      }
+      const saved = (await loadPlaybook(target)).bullets[0];
+      expect(saved.helpfulCount).toBe(5);
+      expect(saved.feedbackEvents).toHaveLength(5);
+      expect(new Set(saved.feedbackEvents.flatMap(event => event.feedbackRequestId ?? [])).size).toBe(3);
+    });
+  });
+
+  it("rejects conflicting use of one request ID without changing either rule", async () => {
+    await withFeedbackWorkspace(async ({ repoCassDir }) => {
+      const target = path.join(repoCassDir, "playbook.yaml");
+      const playbook = createEmptyPlaybook();
+      playbook.bullets = [createTestBullet({ id: "first-rule" }), createTestBullet({ id: "second-rule" })];
+      await savePlaybook(playbook, target);
+      const flags = { helpful: true, session: "/sessions/first", reason: "Saved a retry", requestId: "single-observation" };
+      await recordFeedback("first-rule", flags);
+      const before = await readFile(target);
+      for (const [id, changed] of [
+        ["second-rule", flags],
+        ["first-rule", { ...flags, helpful: false, harmful: true }],
+        ["first-rule", { ...flags, session: "/sessions/other" }],
+        ["first-rule", { ...flags, reason: "A different observation" }],
+      ] as const) {
+        await expect(recordFeedback(id, changed)).rejects.toThrow("different feedback request");
+      }
+      expect(await readFile(target)).toEqual(before);
+    });
+  });
+
+  it("CLI retries after a process restart return the original result without new feedback", async () => {
+    await withFeedbackWorkspace(async ({ repo, repoCassDir }) => {
+      const target = path.join(repoCassDir, "playbook.yaml");
+      await writeRule(target, "Test schema migrations before deployment");
+      const run = () => Bun.spawnSync([
+        process.execPath, path.join(import.meta.dir, "..", "src", "cm.ts"),
+        "mark", "shared-rule", "--helpful", "--request-id", "cli-delivery", "--workspace", repo, "--json",
+      ], { cwd: repo, stdout: "pipe", stderr: "pipe" });
+      const first = run();
+      const second = run();
+      expect(first.exitCode).toBe(0);
+      expect(second.exitCode).toBe(0);
+      expect(JSON.parse(second.stdout.toString()).data).toEqual(JSON.parse(first.stdout.toString()).data);
+      expect((await loadPlaybook(target)).bullets[0].helpfulCount).toBe(1);
+    });
+  });
+
+  it("MCP advertises request IDs and applies repeat tool calls once", async () => {
+    await withFeedbackWorkspace(async ({ repo, repoCassDir }) => {
+      const target = path.join(repoCassDir, "playbook.yaml");
+      await writeRule(target, "Check the actual failing request");
+      const args = { bulletId: "shared-rule", helpful: true, workspace: repo, requestId: "mcp-delivery" };
+      const first = await callMcpTool("cm_feedback", args);
+      expect(await callMcpTool("cm_feedback", args)).toEqual(first);
+      expect((await loadPlaybook(target)).bullets[0].feedbackEvents).toHaveLength(1);
+      const listed = await serveTest.routeRequest({ jsonrpc: "2.0", id: 3, method: "tools/list" });
+      if ("error" in listed) throw new Error(listed.error.message);
+      const feedback = (listed.result as any).tools.find((tool: any) => tool.name === "cm_feedback");
+      expect(feedback.inputSchema.properties.requestId).toMatchObject({ type: "string", minLength: 1, maxLength: 256 });
+    });
+  });
+
+  for (const afterRename of [false, true]) {
+    it(`recovers an interruption ${afterRename ? "after" : "before"} playbook replacement without losing newer feedback`, async () => {
+      await withFeedbackWorkspace(async ({ repoCassDir, cassMemoryDir }) => {
+        const target = path.join(repoCassDir, "playbook.yaml");
+        await writeRule(target, "Wait for asynchronous persistence");
+        const flags = { harmful: true, requestId: "interrupted-delivery" };
+        await interruptMark(target, () => recordFeedback("shared-rule", flags), afterRename);
+        const pending = JSON.parse(await readFile(await receiptFile(cassMemoryDir), "utf8"));
+        expect(pending.complete).toBe(false);
+        expect((await loadPlaybook(target)).bullets[0].harmfulCount).toBe(afterRename ? 1 : 0);
+        await recordFeedback("shared-rule", { helpful: true, session: "/sessions/newer-observation" });
+        const response = await recordFeedback("shared-rule", flags);
+        expect(response).toEqual(pending.result);
+        expect(await recordFeedback("shared-rule", flags)).toEqual(response);
+        const saved = (await loadPlaybook(target)).bullets[0];
+        expect(saved).toMatchObject({ helpfulCount: 1, harmfulCount: 1 });
+        expect(saved.feedbackEvents).toHaveLength(2);
+        expect(saved.feedbackEvents.find(event => event.feedbackRequestId)?.timestamp).toBe(pending.timestamp);
+      });
+    });
+  }
+
+  it("re-establishes a pending receipt's durability before every attempted mark", async () => {
+    await withFeedbackWorkspace(async ({ repoCassDir, cassMemoryDir }) => {
+      const target = path.join(repoCassDir, "playbook.yaml");
+      const receipts = path.join(cassMemoryDir, "feedback", "requests");
+      await writeRule(target, "Keep identity durable before publishing feedback");
+      const flags = { helpful: true, requestId: "uncertain-receipt" };
+      const rename = fs.rename;
+      const interruption = spyOn(fs, "rename").mockImplementation(async (source, destination) => {
+        await rename(source, destination);
+        if (path.dirname(String(destination)) === receipts && String(destination).endsWith(".json")) {
+          // The rename is visible, but its directory flush has not run.
+          throw new Error("injected receipt durability failure");
+        }
+      });
+      try {
+        for (let retry = 0; retry < 2; retry++) {
+          await expect(recordFeedback("shared-rule", flags)).rejects.toThrow("receipt durability failure");
+          const saved = (await loadPlaybook(target)).bullets[0];
+          expect(saved.helpfulCount).toBe(0);
+          expect(saved.feedbackEvents).toHaveLength(0);
+        }
+      } finally {
+        interruption.mockRestore();
+      }
+      const pending = JSON.parse(await readFile(await receiptFile(cassMemoryDir), "utf8"));
+      expect(pending.complete).toBe(false);
+      expect(await recordFeedback("shared-rule", flags)).toEqual(pending.result);
+      expect((await loadPlaybook(target)).bullets[0].helpfulCount).toBe(1);
+    });
+  });
+
+  it("pending requests stay with the original global owner when a new repository override appears", async () => {
+    await withFeedbackWorkspace(async ({ repoCassDir, cassMemoryDir }) => {
+      const globalPath = path.join(cassMemoryDir, "playbook.yaml");
+      const repoPath = path.join(repoCassDir, "playbook.yaml");
+      await writeRule(globalPath, "Preserve the original global instruction");
+      const flags = { helpful: true, requestId: "owner-before-shadow" };
+      await interruptMark(globalPath, () => recordFeedback("shared-rule", flags));
+      await writeRule(repoPath, "Do not attribute the older observation to this new instruction");
+      await recordFeedback("shared-rule", flags);
+      expect((await loadPlaybook(globalPath)).bullets[0].helpfulCount).toBe(1);
+      expect((await loadPlaybook(repoPath)).bullets[0].helpfulCount).toBe(0);
+    });
+  });
+
+  it("does not replay a pending mark onto a changed instruction or an unauthorized path", async () => {
+    await withFeedbackWorkspace(async ({ dir, repoCassDir, cassMemoryDir }) => {
+      const target = path.join(repoCassDir, "playbook.yaml");
+      await writeRule(target, "The original instruction");
+      const flags = { helpful: true, requestId: "frozen-definition" };
+      await interruptMark(target, () => recordFeedback("shared-rule", flags));
+      const receiptPath = await receiptFile(cassMemoryDir);
+      const receipt = JSON.parse(await readFile(receiptPath, "utf8"));
+      const replacement = await loadPlaybook(target);
+      replacement.bullets[0].content = "An incompatible replacement instruction";
+      await savePlaybook(replacement, target);
+      await expect(recordFeedback("shared-rule", flags)).rejects.toThrow("different instruction");
+      expect((await loadPlaybook(target)).bullets[0].helpfulCount).toBe(0);
+
+      const outside = path.join(dir, "unrelated-playbook.yaml");
+      await writeRule(outside, "An unrelated owner's instruction");
+      const before = await readFile(outside);
+      await writeFile(receiptPath, JSON.stringify({ ...receipt, playbookPath: outside }));
+      await expect(recordFeedback("shared-rule", flags)).rejects.toThrow("does not belong");
+      expect(await readFile(outside)).toEqual(before);
+    });
+  });
+
+  it("scrubbed marks remain retracted during pending replay and later import", async () => {
+    await withFeedbackWorkspace(async ({ repoCassDir, cassMemoryDir }) => {
+      const target = path.join(repoCassDir, "playbook.yaml");
+      await writeRule(target, "Prefer evidence over repeated delivery");
+      const flags = { helpful: true, session: "/sessions/remove-this-observation", requestId: "retracted-delivery" };
+      await interruptMark(target, () => recordFeedback("shared-rule", flags), true);
+      const receipt = JSON.parse(await readFile(await receiptFile(cassMemoryDir), "utf8"));
+      const original = (await loadPlaybook(target)).bullets[0];
+      const scrubbed = await loadPlaybook(target);
+      const config = createTestConfig();
+      scrubFeedbackFromSessions(scrubbed, session => session === flags.session, config);
+      await savePlaybook(scrubbed, target);
+      expect(await recordFeedback("shared-rule", flags)).toEqual(receipt.result);
+      const replayed = await loadPlaybook(target);
+      expect(replayed.bullets[0].feedbackEvents).toHaveLength(0);
+      expect(replayed.bullets[0].helpfulCount).toBe(0);
+      // Import/re-serialization may alter delivery metadata; request identity
+      // and the user's correction must still survive that transformation.
+      original.feedbackEvents[0].timestamp = new Date().toISOString();
+      expect(mergeImportedBullet(replayed.bullets[0], original, config)).toBe(0);
+      expect(replayed.bullets[0].feedbackEvents).toHaveLength(0);
+    });
+  });
+
+  it("invalid request IDs and corrupt receipts fail without adding feedback", async () => {
+    await withFeedbackWorkspace(async ({ repoCassDir, cassMemoryDir }) => {
+      const target = path.join(repoCassDir, "playbook.yaml");
+      await writeRule(target, "Validate the observation's identity");
+      for (const requestId of ["", " \t ", "x".repeat(257), 42, null]) {
+        await expect(recordFeedback("shared-rule", { helpful: true, requestId: requestId as any })).rejects.toThrow("requestId");
+        const response = await serveTest.routeRequest({
+          jsonrpc: "2.0", id: 4, method: "tools/call",
+          params: { name: "cm_feedback", arguments: { bulletId: "shared-rule", helpful: true, requestId } },
+        });
+        expect("error" in response).toBe(true);
+      }
+      expect((await loadPlaybook(target)).bullets[0].helpfulCount).toBe(0);
+      const flags = { helpful: true, requestId: "durable-delivery" };
+      await recordFeedback("shared-rule", flags);
+      await writeFile(await receiptFile(cassMemoryDir), "{unfinished receipt");
+      const before = await readFile(target);
+      await expect(recordFeedback("shared-rule", flags)).rejects.toThrow();
+      expect(await readFile(target)).toEqual(before);
     });
   });
 });

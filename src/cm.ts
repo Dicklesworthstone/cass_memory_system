@@ -188,6 +188,7 @@ export function createProgram(argv: string[] = process.argv): Command {
     )
     .option("--session <path>", "Associated session path")
     .option("--workspace <path>", "Workspace used to retrieve the rule (defaults to cwd)")
+    .option("--request-id <id>", "Stable submission ID; reuse after a lost response to avoid duplicate feedback")
     .option("-j, --json", "Output JSON")
     .addHelpText("after", () =>
       formatCommandExamples([

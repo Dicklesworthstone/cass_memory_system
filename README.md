@@ -1277,6 +1277,9 @@ cm mark b-xyz789 --harmful --reason "Caused regression"
 # Attribute feedback to the same project used for context retrieval
 cm mark b-8f3a2c --helpful --workspace ~/code/api
 
+# Retry this exact submission safely after a lost response
+cm mark b-8f3a2c --helpful --workspace ~/code/api --request-id review-42-rule-1
+
 # Record session outcome (positional: status, rules)
 cm outcome success b-8f3a2c,b-def456
 cm outcome failure b-x7k9p1 --summary "Auth approach failed"
@@ -1300,6 +1303,14 @@ cm undo b-xyz789 --feedback
 # Check sessions for rule violations
 cm audit --days 30
 ```
+
+For automated feedback, supply `--request-id` (or `requestId` to MCP
+`cm_feedback`) and reuse it with the same workspace, rule, polarity, session and
+reason when retrying. The durable receipt returns the original result without
+adding feedback again, including after a restart or interrupted save. Reusing
+the ID with a different submission is rejected. A new ID records a new
+observation; omitting the ID keeps each call independent. Later retraction or
+archival does not make an acknowledged submission apply again.
 
 ### System Commands (Setup & Diagnostics)
 
@@ -2299,7 +2310,7 @@ server does not enable cross-origin browser access with CORS headers.
 | Tool | Purpose | Parameters |
 |------|---------|------------|
 | `cm_context` | Get relevant rules + history for a task | `task: string, limit?: number, top?: number (deprecated), minScore?: number (0–10 relevance), history?: number, days?: number, workspace?: string, language?: string, framework?: string, taskType?: string, maxTokens?: number, sessionId?: string, logContext?: boolean` |
-| `cm_feedback` | Record helpful/harmful feedback | `bulletId: string, helpful?: boolean, harmful?: boolean, reason?: string, session?: string, workspace?: string` |
+| `cm_feedback` | Record helpful/harmful feedback; reuse a request ID for safe retries | `bulletId: string, helpful?: boolean, harmful?: boolean, reason?: string, session?: string, workspace?: string, requestId?: string` |
 | `cm_outcome` | Record a session outcome and apply implicit feedback | `sessionId: string, outcome: "success" \| "failure" \| "mixed" \| "partial", rulesUsed?: string[], workspace?: string, apply?: boolean (default true)` |
 | `cm_outcome_apply` | Replay stored outcomes without counting feedback twice | `workspace?: string, sessionId?: string, outcomeId?: string, limit?: number (1–1000, default 50), playbook?: string` |
 | `memory_search` | Search rules with configured semantic/keyword ranking and/or cass history | `query: string, scope?: "playbook" \| "cass" \| "both", limit?: number, days?: number, workspace?: string, language?: string, framework?: string, taskType?: string` |

@@ -70,6 +70,9 @@ export const FeedbackEventSchema = z.object({
   decayedValue: z.number().optional(),
   // Stable identity for replaying a persisted outcome after partial failure.
   outcomeId: z.string().optional(),
+  // Explicit feedback submissions keep their identity through retries,
+  // imports and retractions independently of their delivery timestamp.
+  feedbackRequestId: z.string().regex(/^fr1:[0-9a-f]{64}$/).optional(),
   // Source records consumed by automatic transcript grading, independently
   // of the outcome UUID, processing workspace, or inferred verdict.
   transcriptEvidenceKeys: z.array(TranscriptEvidenceKeySchema).min(1).max(PLAYBOOK_INPUT_LIMITS.maxArrayLength).optional(),

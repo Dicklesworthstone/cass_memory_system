@@ -1599,7 +1599,9 @@ export function reconcileFeedbackInversions(
 // --- Playbook Import Merge ---
 
 function feedbackIdentity(event: FeedbackEvent): string {
-  return event.outcomeId
+  return event.feedbackRequestId
+    ? JSON.stringify(["feedback-request", event.feedbackRequestId])
+    : event.outcomeId
     ? JSON.stringify([event.outcomeId])
     : event.transcriptEvidenceKeys
       ? JSON.stringify(["transcript", [...new Set(event.transcriptEvidenceKeys)].sort()])

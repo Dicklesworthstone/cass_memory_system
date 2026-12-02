@@ -357,11 +357,12 @@ const TOOL_DEFS = [
   },
   {
     name: "cm_feedback",
-    description: "Record helpful/harmful feedback for a rule",
+    description: "Record helpful/harmful feedback for a rule. Reuse requestId after a lost response to avoid counting the same observation twice.",
     inputSchema: {
       type: "object",
       properties: {
         bulletId: { type: "string" },
+        requestId: { type: "string", minLength: 1, maxLength: 256, description: "Stable ID for one feedback submission in this workspace; omit for an independent observation every call" },
         helpful: { type: "boolean" },
         harmful: { type: "boolean" },
         reason: { type: "string" },
@@ -919,6 +920,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       const workspace = validateNonEmptyString(args?.workspace, "workspace", { allowUndefined: true });
       if (!workspace.ok) throw new Error(workspace.message);
       const result = await recordFeedback(args.bulletId, {
+        requestId: args.requestId,
         helpful,
         harmful,
         reason: reason.value,
