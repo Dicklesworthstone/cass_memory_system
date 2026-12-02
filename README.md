@@ -2282,6 +2282,7 @@ server does not enable cross-origin browser access with CORS headers.
 | `cm_outcome` | Record a session outcome and apply implicit feedback | `sessionId: string, outcome: "success" \| "failure" \| "mixed" \| "partial", rulesUsed?: string[], workspace?: string, apply?: boolean (default true)` |
 | `cm_outcome_apply` | Replay stored outcomes without counting feedback twice | `workspace?: string, sessionId?: string, outcomeId?: string, limit?: number (1–1000, default 50), playbook?: string` |
 | `memory_search` | Search rules with configured semantic/keyword ranking and/or cass history | `query: string, scope?: "playbook" \| "cass" \| "both", limit?: number, days?: number, workspace?: string, language?: string, framework?: string, taskType?: string` |
+| `memory_read` | Open a local search hit at its exact historical message | `path: string, lineNumber: number, sourceId?: string, conversationId?: number, origin?: object, workspace?: string, sourceWorkspace?: string, contextLines?: number (0–100), maxChars?: number (1–50000)` |
 | `memory_reflect` | Trigger reflection on recent sessions | `days?: number, maxSessions?: number, dryRun?: boolean, workspace?: string, agent?: string, session?: string` |
 | `cm_why` | Explain a rule using its recorded sources, feedback and matching cass history | `bulletId: string, workspace?: string, history?: boolean, verbose?: boolean` |
 | `cm_conflicts` | List directly opposing instructions with clause evidence for scope review | `category?: string, workspace?: string` |
@@ -2304,6 +2305,29 @@ The result's `semanticMode` reports whether semantic scoring ran;
 without usable embeddings retain their lexical scores, and the result limit
 is applied after combining those matches. Explicit semantic opt-outs remain
 keyword-only.
+
+To inspect a historical match, call `memory_read` with the hit's `path`,
+`lineNumber`, `sourceId`, `conversationId`, and `origin`, plus its `workspace`
+as `sourceWorkspace`. Pass the same caller `workspace` used for search. The
+reader resolves the indexed message through cass, including archived sessions
+whose original files are gone. `lineNumber` is a message coordinate, so it must
+not be treated as a physical JSONL line.
+
+The response identifies `coordinateSpace: "message_index"`, the exact target
+with `isTarget: true`, and neighboring messages in their original order.
+`contextLines` requests up to 5 messages on each side by default (maximum 100).
+`maxChars` bounds the total returned content (default 20,000; maximum 50,000),
+giving the target priority. `truncated` and `omittedMessages` report clipping.
+Complete decoded messages are sanitized using the current caller and known
+source policies before applying that budget; an unverifiable source policy
+returns an error.
+
+This reader requires cass's canonical `expand --message-index` support. Older
+cass versions return an actionable upgrade result, and ambiguous or missing
+targets return explicit failures. Remote origins and remote path references
+currently return `REMOTE_UNSUPPORTED`; they never open a similarly named local
+file. Failed reads retain their `degraded` details in both MCP content and
+`structuredContent`, with `isError: true`.
 
 Use `cm why <id> --workspace <project>` to inspect the same rule from another
 directory. Diary evidence comes from the rule's recorded sources. The optional

@@ -2079,6 +2079,239 @@ describe("successful tool calls", () => {
   });
 });
 
+describe("memory_read evidence tools", () => {
+  const archivedMessages = () => [
+    {
+      line: 4, message_index: 4, coordinate_space: "message_index",
+      content_source: "archive", message_id: 104, conversation_id: 41,
+      source_id: "local", role: "assistant", content: "Earlier explanation",
+      is_target: false, highlighted: false,
+    },
+    {
+      line: 7, message_index: 7, coordinate_space: "message_index",
+      content_source: "archive", message_id: 107, conversation_id: 41,
+      source_id: "local", role: "user",
+      content: "Target BEGIN_PRIVATE\nDO_NOT_EXPOSE\nEND_PRIVATE answer.",
+      is_target: true, highlighted: true,
+    },
+  ];
+
+  async function installEvidenceStub(
+    env: TestEnv,
+    options: {
+      messages?: Array<Record<string, unknown>>;
+      exitCode?: number;
+      stderr?: string;
+      extraPatterns?: string[];
+    } = {},
+  ) {
+    const cassPath = await makeCassStub(env.home, { expand: "[]" });
+    const marker = path.join(env.home, "cass-read-calls");
+    const quote = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'";
+    // printf preserves JSON escapes, including multiline message content.
+    await writeFile(cassPath, [
+      "#!/bin/sh",
+      "printf '%s\\n' called >> " + quote(marker),
+      "if [ \"$1\" = \"expand\" ]; then",
+      "  printf '%s\\n' " + quote(JSON.stringify(options.messages ?? archivedMessages())),
+      ...(options.stderr ? ["  printf '%s\\n' " + quote(options.stderr) + " >&2"] : []),
+      "  exit " + (options.exitCode ?? 0),
+      "fi",
+      "exit 0",
+      "",
+    ].join("\n"));
+    await writeFile(env.configPath, JSON.stringify({
+      cassPath,
+      semanticSearchEnabled: false,
+      sanitization: { extraPatterns: options.extraPatterns ?? [] },
+    }));
+    return { marker, sessionPath: path.join(env.home, "archived-session.jsonl") };
+  }
+
+  const read = (args: Record<string, unknown>) => routeRequest({
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "memory_read", arguments: args },
+  });
+
+  function payload(response: Awaited<ReturnType<typeof routeRequest>>) {
+    expect("result" in response).toBe(true);
+    if (!("result" in response)) throw new Error(JSON.stringify(response));
+    const data = unwrapToolResult(response.result);
+    expect(response.result.structuredContent).toEqual(data);
+    return { data, isError: response.result.isError };
+  }
+
+  it("advertises the search-to-message contract and bounded read options", async () => {
+    const response = await routeRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    if (!("result" in response)) throw new Error(JSON.stringify(response));
+    const tool = response.result.tools.find((entry: any) => entry.name === "memory_read");
+    expect(tool).toBeDefined();
+    expect(tool.inputSchema.required).toEqual(["path", "lineNumber"]);
+    expect(tool.inputSchema.properties.lineNumber).toMatchObject({
+      type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER,
+    });
+    expect(tool.inputSchema.properties.contextLines).toMatchObject({
+      type: "integer", minimum: 0, maximum: 100, default: 5,
+    });
+    expect(tool.inputSchema.properties.maxChars).toMatchObject({
+      type: "integer", minimum: 1, maximum: 50000, default: 20000,
+    });
+    expect(tool.inputSchema.properties.conversationId.type).toBe("integer");
+    expect(tool.inputSchema.properties.sourceWorkspace.type).toBe("string");
+  });
+
+  it("memory_search preserves message identity and source workspace without fabricating legacy IDs", async () => {
+    await withTempCassHome(async (env) => {
+      const sessionPath = path.join(env.home, "archived-session.jsonl");
+      const legacyPath = path.join(env.home, "legacy-session.jsonl");
+      const cassPath = await makeCassStub(env.home, { search: JSON.stringify([
+        {
+          source_path: sessionPath, line_number: 7, source_id: "local",
+          conversation_id: 41, workspace: env.home, agent: "codex",
+          snippet: "needle in history", score: 2,
+        },
+        {
+          source_path: legacyPath, line_number: 1, source_id: null,
+          conversation_id: null, workspace: env.home, agent: "claude",
+          snippet: "needle in older history", score: 1,
+        },
+      ]) });
+      await writeFile(env.configPath, JSON.stringify({ cassPath, semanticSearchEnabled: false }));
+      const response = await routeRequest({
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "needle", scope: "cass", workspace: env.home } },
+      });
+      const result = payload(response);
+      expect(result.isError).toBeUndefined();
+      expect(result.data.cass.find((hit: any) => hit.path === sessionPath)).toMatchObject({
+        path: sessionPath, lineNumber: 7, sourceId: "local", conversationId: 41,
+        workspace: env.home, origin: { kind: "local" },
+      });
+      const legacy = result.data.cass.find((hit: any) => hit.path === legacyPath);
+      expect(legacy.lineNumber).toBe(1);
+      expect(legacy).not.toHaveProperty("sourceId");
+      expect(legacy).not.toHaveProperty("conversationId");
+    }, "serve-read-search-identities");
+  });
+
+  it("returns the exact archived message with sanitized content and MCP payload parity", async () => {
+    await withTempCassHome(async (env) => {
+      const { sessionPath } = await installEvidenceStub(env, {
+        extraPatterns: ["BEGIN_PRIVATE\\n[^\\n]+\\nEND_PRIVATE"],
+      });
+      expect(await Bun.file(sessionPath).exists()).toBe(false);
+      const result = payload(await read({
+        path: sessionPath, lineNumber: 7, sourceId: "local", conversationId: 41,
+        origin: { kind: "local" }, workspace: env.home, sourceWorkspace: env.home,
+        contextLines: 1, maxChars: 4000,
+      }));
+      expect(result.isError).toBeUndefined();
+      expect(result.data).toMatchObject({
+        success: true, sessionPath, coordinateSpace: "message_index",
+        lineNumber: 7, sourceId: "local", conversationId: 41, origin: { kind: "local" },
+        range: { startMessageIndex: 4, endMessageIndex: 7 },
+        truncated: false, omittedMessages: 0,
+      });
+      expect(result.data.messages.map((message: any) => message.messageIndex)).toEqual([4, 7]);
+      const targets = result.data.messages.filter((message: any) => message.isTarget);
+      expect(targets).toHaveLength(1);
+      expect(targets[0]).toMatchObject({ messageIndex: 7, messageId: 107, role: "user" });
+      expect(targets[0].content).toContain("[REDACTED]");
+      expect(JSON.stringify(result.data)).not.toContain("DO_NOT_EXPOSE");
+    }, "serve-read-archived-message");
+  });
+
+  it("rejects invalid coordinates and budgets before executing cass", async () => {
+    await withTempCassHome(async (env) => {
+      const { sessionPath, marker } = await installEvidenceStub(env);
+      for (const invalid of [
+        { path: "" }, { lineNumber: undefined }, { lineNumber: 0 }, { lineNumber: 1.5 },
+        { lineNumber: Number.MAX_SAFE_INTEGER + 1 }, { contextLines: -1 },
+        { contextLines: 101 }, { maxChars: 0 }, { maxChars: 50001 },
+        { conversationId: 0 }, { sourceId: null }, { sourceWorkspace: 17 },
+        { origin: { kind: "invalid" } },
+      ]) {
+        const result = payload(await read({
+          path: sessionPath, lineNumber: 7, workspace: env.home, ...invalid,
+        }));
+        expect(result.isError).toBe(true);
+        expect(result.data).toMatchObject({ success: false, degraded: { reason: "INVALID_INPUT" } });
+      }
+      expect(await Bun.file(marker).exists()).toBe(false);
+    }, "serve-read-invalid-input");
+  });
+
+  it("rejects remote identities and remote references without invoking local cass", async () => {
+    await withTempCassHome(async (env) => {
+      const { sessionPath, marker } = await installEvidenceStub(env);
+      for (const remote of [
+        { origin: { kind: "remote", host: "build-box", sshTarget: "agent@build-box" } },
+        { sourceId: "remote-build-box" },
+        { path: "cass-remote://build-box/sessions/test.jsonl" },
+        { path: "build-box:/sessions/test.jsonl" },
+      ]) {
+        const result = payload(await read({
+          path: sessionPath, lineNumber: 7, workspace: env.home, ...remote,
+        }));
+        expect(result.isError).toBe(true);
+        expect(result.data).toMatchObject({
+          success: false, degraded: { reason: "REMOTE_UNSUPPORTED", retryable: false },
+        });
+        expect(result.data.messages).toBeUndefined();
+      }
+      expect(await Bun.file(marker).exists()).toBe(false);
+    }, "serve-read-remote-origin");
+  });
+
+  for (const failure of [
+    { name: "missing exact target", reason: "INVALID_RESPONSE", exitCode: 0, stderr: "" },
+    { name: "missing archived evidence", reason: "NOT_FOUND", exitCode: 4, stderr: "RAW_TRANSCRIPT_SECRET" },
+    { name: "unsupported canonical reader", reason: "UPGRADE_REQUIRED", exitCode: 2, stderr: "unknown option --message-index RAW_TRANSCRIPT_SECRET" },
+  ]) {
+    it("preserves actionable errors for " + failure.name, async () => {
+      await withTempCassHome(async (env) => {
+        const { sessionPath } = await installEvidenceStub(env, {
+          messages: [archivedMessages()[0]],
+          exitCode: failure.exitCode, stderr: failure.stderr,
+        });
+        const result = payload(await read({
+          path: sessionPath, lineNumber: 7, sourceId: "local", conversationId: 41,
+          workspace: env.home, contextLines: 1,
+        }));
+        expect(result.isError).toBe(true);
+        expect(result.data).toMatchObject({ success: false, degraded: { reason: failure.reason } });
+        expect(result.data.degraded.message).toEqual(expect.any(String));
+        expect(result.data.degraded.suggestedFix.length).toBeGreaterThan(0);
+        expect(result.data.messages).toBeUndefined();
+        expect(JSON.stringify(result.data)).not.toContain("RAW_TRANSCRIPT_SECRET");
+      }, "serve-read-actionable-error");
+    });
+  }
+
+  it("shares cass admission and reports a retryable busy response without running a queued read", async () => {
+    await withTempCassHome(async (env) => {
+      const { sessionPath, marker } = await installEvidenceStub(env);
+      const controller = new CassAdmissionController(1, 1, 25);
+      const release = await controller.acquire();
+      setAdmissionController(controller);
+      try {
+        const response = await read({ path: sessionPath, lineNumber: 7, workspace: env.home });
+        expect("error" in response).toBe(true);
+        if (!("error" in response)) throw new Error(JSON.stringify(response));
+        expect(response.error).toMatchObject({
+          code: __test.MCP_BUSY_ERROR_CODE,
+          data: { retryable: true, reason: "queue_timeout", inFlight: 1, queued: 0 },
+        });
+        expect(controller.metrics().totalRejectedTimeout).toBe(1);
+        expect(await Bun.file(marker).exists()).toBe(false);
+      } finally {
+        release();
+        resetAdmissionController();
+      }
+    }, "serve-read-admission");
+  });
+});
+
 describe("resource read operations", () => {
   it("hydrates only active applicable rules, preserving repository ownership and stored history", async () => {
     await withTempCassHome(async (env) => {

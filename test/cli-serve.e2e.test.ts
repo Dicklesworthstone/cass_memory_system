@@ -7,7 +7,7 @@
  */
 import { describe, expect, it, spyOn } from "bun:test";
 import { spawn } from "node:child_process";
-import fs, { mkdir, open, readFile, rename, stat, writeFile } from "node:fs/promises";
+import fs, { chmod, mkdir, open, readFile, rename, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
@@ -236,6 +236,82 @@ describe("E2E: CLI serve command", () => {
         await stopServeProcess(proc);
       }
     }, "serve-resource-contract");
+  });
+  it("searches then reads canonical session evidence over HTTP with caller and source redactions", async () => {
+    await withTempCassHome(async (env) => {
+      const workspace = path.join(env.home, "source-project");
+      await mkdir(path.join(workspace, ".git"), { recursive: true });
+      await mkdir(path.join(workspace, ".cass"), { recursive: true });
+      await writeFile(path.join(workspace, ".cass", "config.json"), JSON.stringify({
+        sanitization: { extraPatterns: ["SOURCE_PRIVATE", "BEGIN_PRIVATE[\\s\\S]*?END_PRIVATE"] },
+      }));
+      const sessionPath = path.join(env.home, "session.jsonl");
+      // A search coordinate addresses the canonical archive, not line seven
+      // of this physical source. It must survive the complete HTTP round trip.
+      await writeFile(sessionPath, JSON.stringify({ type: "session_meta", payload: { cwd: workspace } }) + "\n");
+      const cassPath = path.join(env.home, "cass");
+      const cassOutputs = {
+        search: [{
+          source_path: sessionPath, line_number: 7, source_id: "local", conversation_id: 41,
+          agent: "codex", workspace, snippet: "Parser failure has supporting evidence", score: 1,
+        }],
+        expand: [
+          { line: 4, message_index: 4, message_id: 104, conversation_id: 41, source_id: "local",
+            coordinate_space: "message_index", content_source: "archive", role: "assistant",
+            is_target: false, highlighted: false, content: "Checked the parser's locking behavior." },
+          { line: 7, message_index: 7, message_id: 107, conversation_id: 41, source_id: "local",
+            coordinate_space: "message_index", content_source: "archive", role: "user",
+            is_target: true, highlighted: true,
+            content: "Canonical evidence: the parser must await the lock.\nBEGIN_PRIVATE\nmultiline_source_secret\nEND_PRIVATE\nSOURCE_PRIVATE CALLER_PRIVATE" },
+        ],
+      };
+      // Preserve JSON escape sequences exactly, including multiline content;
+      // shell echo may interpret them before cass's JSON decoder sees them.
+      await writeFile(cassPath, [
+        "#!" + process.execPath,
+        "const outputs = " + JSON.stringify(cassOutputs) + ";",
+        "const output = outputs[process.argv[2]];",
+        "if (output) process.stdout.write(JSON.stringify(output));",
+      ].join("\n"));
+      await chmod(cassPath, 0o755);
+      await writeFile(env.configPath, JSON.stringify({
+        cassPath, semanticSearchEnabled: false, sanitization: { extraPatterns: ["CALLER_PRIVATE"] },
+      }));
+      const { proc, baseUrl } = await startServeProcess(env.home, { CASS_PATH: cassPath });
+      try {
+        await waitForServer(baseUrl);
+        const call = (name: string, args: object) => postJson(baseUrl, {
+          jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
+        });
+        const searched = await call("memory_search", { query: "parser failure", scope: "cass" });
+        const [hit] = searched.payload.result.structuredContent.cass;
+        expect(hit).toMatchObject({
+          path: sessionPath, lineNumber: 7, sourceId: "local", conversationId: 41, workspace,
+          origin: { kind: "local" },
+        });
+        const read = await call("memory_read", {
+          path: hit.path, lineNumber: hit.lineNumber, sourceId: hit.sourceId,
+          conversationId: hit.conversationId, origin: hit.origin, sourceWorkspace: hit.workspace,
+          contextLines: 1, maxChars: 4000,
+        });
+        expect(read.payload.error).toBeUndefined();
+        expect(read.payload.result.structuredContent).toMatchObject({ success: true });
+        expect(read.payload.result.isError).not.toBe(true);
+        const evidence = read.payload.result.structuredContent;
+        expect(evidence).toMatchObject({ coordinateSpace: "message_index", sourceId: "local", conversationId: 41 });
+        expect(evidence.messages.map((message: { messageIndex: number }) => message.messageIndex)).toEqual([4, 7]);
+        const target = evidence.messages.find((message: { isTarget: boolean }) => message.isTarget);
+        expect(target).toMatchObject({ messageIndex: 7, messageId: 107, role: "user" });
+        expect(target.content).toContain("the parser must await the lock");
+        const text = JSON.stringify(evidence);
+        for (const secret of ["CALLER_PRIVATE", "SOURCE_PRIVATE", "multiline_source_secret"]) {
+          expect(text).not.toContain(secret);
+        }
+        expect(JSON.parse(read.payload.result.content[0].text)).toEqual(evidence);
+      } finally {
+        await stopServeProcess(proc);
+      }
+    }, "serve-history-roundtrip");
   });
 });
 

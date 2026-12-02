@@ -1261,6 +1261,116 @@ export async function cassExportRecordSnapshot(
 
 // --- Expand ---
 
+export const CASS_MESSAGE_CONTEXT_MAX = 100;
+export const CASS_MESSAGE_WINDOW_MAX_BYTES = 40 * 1024 * 1024;
+
+export interface CassMessageRequest {
+  sessionPath: string;
+  messageIndex: number;
+  contextMessages?: number;
+  sourceId?: string;
+  conversationId?: number;
+}
+
+export interface CassExpandedMessage {
+  messageIndex: number;
+  messageId: number;
+  role: string;
+  content: string;
+  isTarget: boolean;
+}
+
+export type CassMessageReadFailure = "INVALID_INPUT" | "CASS_UNAVAILABLE" | "UPGRADE_REQUIRED"
+  | "READ_FAILED" | "NOT_FOUND" | "AMBIGUOUS_SESSION" | "TIMEOUT" | "OUTPUT_LIMIT" | "INVALID_RESPONSE";
+
+/** A classified failure without cass stderr or transcript fragments in its message. */
+export class CassMessageReadError extends Error {
+  constructor(readonly reason: CassMessageReadFailure) {
+    super(reason);
+    this.name = "CassMessageReadError";
+  }
+}
+
+/**
+ * Read exact indexed messages, never physical file lines. Returned content is
+ * decoded but UNSANITIZED: callers must redact complete messages before display.
+ * Older cass versions and ambiguous identities fail; there is no file fallback.
+ */
+export async function cassExpandMessages(
+  request: CassMessageRequest,
+  cassPath = "cass",
+  runner: CassRunner = DEFAULT_CASS_RUNNER,
+  timeoutSeconds = DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS,
+): Promise<{ sourceId: string; conversationId: number; messages: CassExpandedMessage[] }> {
+  const sourceId = request.sourceId ?? "local";
+  const context = request.contextMessages ?? 5;
+  const positive = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+  if (typeof request.sessionPath !== "string" || !request.sessionPath.trim() || request.sessionPath.includes("\0") ||
+    !positive(request.messageIndex) || !Number.isSafeInteger(context) || context < 0 || context > CASS_MESSAGE_CONTEXT_MAX ||
+    typeof sourceId !== "string" || !sourceId.trim() || sourceId !== sourceId.trim() || sourceId.includes("\0") ||
+    (request.conversationId !== undefined && !positive(request.conversationId)) ||
+    !positive(timeoutSeconds) || timeoutSeconds > DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS) {
+    throw new CassMessageReadError("INVALID_INPUT");
+  }
+  const args = ["expand", "--message-index", String(request.messageIndex), "-C", String(context), "--source", sourceId];
+  if (request.conversationId !== undefined) args.push("--conversation-id", String(request.conversationId));
+  args.push("--robot", "--", request.sessionPath);
+  let stdout: string;
+  try {
+    ({ stdout } = await runner.execFile(expandPath(cassPath), args, {
+      ...transcriptExecOptions(timeoutSeconds), maxBuffer: CASS_MESSAGE_WINDOW_MAX_BYTES,
+    }));
+  } catch (err: any) {
+    const diagnostic = `${err?.message ?? ""} ${err?.stderr ?? ""}`.toLowerCase();
+    const reason: CassMessageReadFailure = err?.code === "ENOENT" ? "CASS_UNAVAILABLE"
+      : err?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "OUTPUT_LIMIT"
+      : err?.code === "ETIMEDOUT" || err?.killed || err?.signal === "SIGKILL" ? "TIMEOUT"
+      : /unexpected argument|unknown option|unrecognized option|unrecognised option/.test(diagnostic) ? "UPGRADE_REQUIRED"
+      : /ambiguous.source|multiple archived conversations/.test(diagnostic) ? "AMBIGUOUS_SESSION"
+      : err?.code === CASS_EXIT_CODES.NOT_FOUND || /line.not.found|no archived message|no archived conversation/.test(diagnostic) ? "NOT_FOUND"
+      : "READ_FAILED";
+    throw new CassMessageReadError(reason);
+  }
+  if (Buffer.byteLength(stdout, "utf8") > CASS_MESSAGE_WINDOW_MAX_BYTES) throw new CassMessageReadError("OUTPUT_LIMIT");
+
+  let rows: unknown;
+  try {
+    rows = JSON.parse(stdout);
+  } catch {
+    throw new CassMessageReadError("INVALID_RESPONSE");
+  }
+  if (!Array.isArray(rows) || rows.length === 0 || rows.length > 2 * context + 1) {
+    throw new CassMessageReadError("INVALID_RESPONSE");
+  }
+  const messages: CassExpandedMessage[] = [];
+  const messageIds = new Set<number>();
+  let conversationId = request.conversationId;
+  let targetPosition = -1;
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || Array.isArray(row) ||
+      row.coordinate_space !== "message_index" || row.content_source !== "archive" ||
+      row.source_id !== sourceId || !positive(row.conversation_id) ||
+      !positive(row.message_index) || !positive(row.message_id) || row.line !== row.message_index ||
+      typeof row.role !== "string" || typeof row.content !== "string" ||
+      row.is_target !== (row.message_index === request.messageIndex) ||
+      (row.highlighted !== undefined && row.highlighted !== row.is_target)) {
+      throw new CassMessageReadError("INVALID_RESPONSE");
+    }
+    conversationId ??= row.conversation_id;
+    if (row.conversation_id !== conversationId || messageIds.has(row.message_id) ||
+      (messages.length > 0 && row.message_index <= messages[messages.length - 1].messageIndex)) {
+      throw new CassMessageReadError("INVALID_RESPONSE");
+    }
+    messageIds.add(row.message_id);
+    if (row.is_target) targetPosition = messages.length;
+    messages.push({ messageIndex: row.message_index, messageId: row.message_id, role: row.role, content: row.content, isTarget: row.is_target });
+  }
+  if (targetPosition < 0 || targetPosition > context || messages.length - targetPosition - 1 > context || !positive(conversationId)) {
+    throw new CassMessageReadError("INVALID_RESPONSE");
+  }
+  return { sourceId, conversationId, messages };
+}
+
 export async function cassExpand(
   sessionPath: string,
   lineNumber: number,

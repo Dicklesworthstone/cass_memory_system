@@ -6,6 +6,7 @@ import { performance } from "node:perf_hooks";
 import { readSessionWorkspace, safeCassSearchWithDegraded } from "../cass.js";
 import { getSanitizeConfig, loadConfig, loadSourceRedactions } from "../config.js";
 import { loadAllDiaries } from "../diary.js";
+import { readHistoryEvidence } from "../history-evidence.js";
 import { applyOutcomeFeedback, loadOutcomes, recordOutcome, replayOutcomeLog, scoreImplicitFeedback } from "../outcome.js";
 import { findBulletConflicts } from "../curate.js";
 import {
@@ -47,7 +48,7 @@ import { withFreshWorkspaceCache } from "../workspace.js";
 //
 // A single shared `cm serve` instance can be hit by several MCP clients at once.
 // CASS-backed tool calls (cm_context, memory_search with cass scope,
-// memory_reflect) all contend on one `cassPath` and can block each other past
+// memory_read, memory_reflect) all contend on one `cassPath` and can block each other past
 // client timeouts while a resumable CASS backfill is running (#61). The
 // controller below caps how many run concurrently and bounds/queues the rest,
 // returning a retryable "busy" error instead of letting callers hang.
@@ -420,6 +421,34 @@ const TOOL_DEFS = [
         taskType: { type: "string", description: "Exact scopeKey for task-scoped playbook rules" },
       },
       required: ["query"],
+    },
+  },
+  {
+    name: "memory_read",
+    description: "Read the exact local historical message returned by memory_search, with nearby complete messages sanitized before truncation. Pass the search hit's path, lineNumber, sourceId, conversationId, origin, and workspace as sourceWorkspace. Remote references return an explicit unsupported result.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", minLength: 1, description: "Session path returned by memory_search" },
+        lineNumber: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Canonical message coordinate returned by memory_search; not a physical file line" },
+        contextLines: { type: "integer", minimum: 0, maximum: 100, default: 5, description: "Neighboring messages to request on each side of the target" },
+        sourceId: { type: "string", minLength: 1, default: "local", description: "Exact sourceId from the search hit; this reader currently supports local archives" },
+        conversationId: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Exact conversationId from the search hit; resolves duplicate indexed paths" },
+        origin: {
+          type: "object",
+          properties: {
+            kind: { type: "string", enum: ["local", "remote"] },
+            host: { type: "string", minLength: 1 },
+            sshTarget: { type: "string", minLength: 1 },
+          },
+          required: ["kind"],
+          description: "Origin returned by search; remote paths are never opened locally",
+        },
+        workspace: { type: "string", minLength: 1, description: "Caller workspace used to load configuration and sanitization policy" },
+        sourceWorkspace: { type: "string", minLength: 1, description: "Workspace recorded in the search hit; adds its current source sanitization policy" },
+        maxChars: { type: "integer", minimum: 1, maximum: 50000, default: 20000, description: "Total returned message content budget; the target receives priority" },
+      },
+      required: ["path", "lineNumber"],
     },
   },
   {
@@ -1096,6 +1125,10 @@ async function handleToolCall(name: string, args: any): Promise<any> {
         }
         result.cass = history.hits.slice(0, limit).map((h) => ({
           path: h.source_path,
+          lineNumber: h.line_number,
+          ...(h.source_id != null ? { sourceId: h.source_id } : {}),
+          ...(h.conversation_id != null ? { conversationId: h.conversation_id } : {}),
+          ...(h.workspace != null ? { workspace: h.workspace } : {}),
           agent: h.agent,
           origin: h.origin,
           score: h.score,
@@ -1104,6 +1137,21 @@ async function handleToolCall(name: string, args: any): Promise<any> {
         }));
       }
 
+      return result;
+    }
+    case "memory_read": {
+      const result = await withCassAdmission("memory_read", () => readHistoryEvidence({
+        sessionPath: args?.path,
+        lineNumber: args?.lineNumber,
+        contextLines: args?.contextLines,
+        sourceId: args?.sourceId,
+        conversationId: args?.conversationId,
+        origin: args?.origin,
+        workspace: args?.workspace,
+        sourceWorkspace: args?.sourceWorkspace,
+        maxChars: args?.maxChars,
+      }));
+      if (!result.success) throw new ToolExecutionError({ ...result });
       return result;
     }
     case "memory_reflect": {

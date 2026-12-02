@@ -648,6 +648,10 @@ export const CassSearchHitSchema = z
     score: z.number().optional(),
     created_at: z.union([z.string(), z.number()]).nullable().optional(),
     origin: CassHitOriginSchema.optional(),
+    // Search line numbers address indexed messages. Retain their archive
+    // identity so a follow-up cannot select a different conversation or host.
+    source_id: z.string().nullish(),
+    conversation_id: z.number().nullish(),
   })
   .transform((data) => ({
     ...data,

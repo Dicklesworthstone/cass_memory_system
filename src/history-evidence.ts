@@ -1,0 +1,267 @@
+import path from "node:path";
+import {
+  CASS_MESSAGE_CONTEXT_MAX,
+  CassMessageReadError,
+  cassExpandMessages,
+  handleCassUnavailable,
+  readSessionWorkspace,
+  type CassExpandedMessage,
+  type CassMessageReadFailure,
+  type CassRunner,
+} from "./cass.js";
+import { getSanitizeConfig, loadConfig, loadSourceRedactions } from "./config.js";
+import { compileExtraPatterns, sanitize, type SanitizationConfig } from "./sanitize.js";
+import { type CassHitOrigin, type Config, DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS } from "./types.js";
+import { expandPath } from "./utils.js";
+
+export const HISTORY_EVIDENCE_MAX_CHARS = 50_000;
+
+export interface HistoryEvidenceInput {
+  sessionPath: string;
+  /** The canonical one-based message index returned as a search hit's line_number. */
+  lineNumber: number;
+  /** Number of actual neighboring messages on each side, including sparse indices. */
+  contextLines?: number;
+  sourceId?: string;
+  conversationId?: number;
+  origin?: CassHitOrigin;
+  workspace?: string;
+  sourceWorkspace?: string;
+  maxChars?: number;
+}
+
+export type HistoryEvidenceFailure = CassMessageReadFailure | "REMOTE_UNSUPPORTED" | "SOURCE_POLICY_UNAVAILABLE";
+
+export type HistoryEvidenceResult = {
+  success: true;
+  sessionPath: string;
+  origin: { kind: "local" };
+  sourceId: "local";
+  conversationId: number;
+  coordinateSpace: "message_index";
+  lineNumber: number;
+  contextLines: number;
+  messages: Array<CassExpandedMessage & { truncated: boolean }>;
+  range: { startMessageIndex: number; endMessageIndex: number };
+  truncated: boolean;
+  omittedMessages: number;
+} | {
+  success: false;
+  degraded: {
+    reason: HistoryEvidenceFailure;
+    message: string;
+    suggestedFix: string[];
+    retryable: boolean;
+  };
+};
+
+const FAILURES: Record<HistoryEvidenceFailure, { message: string; suggestedFix: string[]; retryable?: boolean }> = {
+  INVALID_INPUT: {
+    message: "The history evidence request has invalid coordinates or limits.",
+    suggestedFix: ["Use a local memory_search hit's path, lineNumber, sourceId and conversationId.", "Use contextLines from 0 to 100 and maxChars from 1 to 50000."],
+  },
+  REMOTE_UNSUPPORTED: {
+    message: "Canonical history evidence reads currently support the local cass archive only.",
+    suggestedFix: ["For a configured SSH session reference, use cm onboard read <cass-remote://reference>.", "Otherwise read the session on its source host; do not substitute a matching local path."],
+  },
+  SOURCE_POLICY_UNAVAILABLE: {
+    message: "The complete source redaction policy could not be loaded safely.",
+    suggestedFix: ["Check the caller and source repositories' sanitization configuration and file permissions, then retry."],
+  },
+  CASS_UNAVAILABLE: {
+    message: "The cass executable is unavailable.",
+    suggestedFix: ["Install cass and verify the configured cassPath."],
+  },
+  UPGRADE_REQUIRED: {
+    message: "This cass installation does not support canonical archive message reads.",
+    suggestedFix: ["Upgrade cass to a version supporting expand --message-index, --source and --conversation-id, then repeat the search and read."],
+  },
+  READ_FAILED: {
+    message: "Cass could not read the requested archived evidence.",
+    suggestedFix: ["Run cass health and repeat memory_search before retrying the returned coordinates."],
+    retryable: true,
+  },
+  NOT_FOUND: {
+    message: "The requested archived conversation or message was not found.",
+    suggestedFix: ["Refresh the cass index and repeat memory_search; use the new hit's exact coordinates."],
+  },
+  AMBIGUOUS_SESSION: {
+    message: "The path identifies more than one archived conversation.",
+    suggestedFix: ["Repeat memory_search and include the hit's sourceId and conversationId in memory_read."],
+  },
+  TIMEOUT: {
+    message: "The bounded cass evidence read timed out.",
+    suggestedFix: ["Retry with fewer contextLines and check cass health."],
+    retryable: true,
+  },
+  OUTPUT_LIMIT: {
+    message: "The archived message window exceeds the evidence read input limit.",
+    suggestedFix: ["Retry with fewer contextLines."],
+  },
+  INVALID_RESPONSE: {
+    message: "Cass returned evidence whose archive identity or message coordinates could not be verified.",
+    suggestedFix: ["Upgrade cass and repeat memory_search; include the returned sourceId and conversationId."],
+  },
+};
+
+function failure(reason: HistoryEvidenceFailure): HistoryEvidenceResult {
+  const details = FAILURES[reason];
+  return {
+    success: false,
+    degraded: { reason, message: details.message, suggestedFix: [...details.suggestedFix], retryable: details.retryable === true },
+  };
+}
+
+/** Keep the output budget in UTF-16 characters without leaving a broken surrogate pair. */
+function boundedPrefix(text: string, limit: number): string {
+  let end = Math.min(text.length, limit);
+  if (end > 0 && end < text.length) {
+    const last = text.charCodeAt(end - 1);
+    const next = text.charCodeAt(end);
+    if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--;
+  }
+  return text.slice(0, end);
+}
+
+/**
+ * Follow a local search hit into complete decoded archive messages. Policies are
+ * combined before sanitization, and only sanitized messages enter the output budget.
+ */
+export async function readHistoryEvidence(
+  input: HistoryEvidenceInput,
+  config?: Config,
+  runner?: CassRunner,
+): Promise<HistoryEvidenceResult> {
+  if (!input || typeof input !== "object") return failure("INVALID_INPUT");
+  const origin = input.origin;
+  if (origin !== undefined && (!origin || typeof origin !== "object" ||
+    !["local", "remote"].includes(origin.kind) ||
+    (origin.host !== undefined && (typeof origin.host !== "string" || !origin.host.trim())))) {
+    return failure("INVALID_INPUT");
+  }
+  if (input.sourceId !== undefined && (typeof input.sourceId !== "string" ||
+    !input.sourceId || input.sourceId !== input.sourceId.trim() || input.sourceId.includes("\0"))) {
+    return failure("INVALID_INPUT");
+  }
+  // Remote provenance never authorizes opening an identically named local file.
+  if (origin?.kind === "remote" || (input.sourceId !== undefined && input.sourceId !== "local")) {
+    return failure("REMOTE_UNSUPPORTED");
+  }
+  if (typeof input.sessionPath !== "string" || !input.sessionPath.trim() || input.sessionPath.includes("\0")) {
+    return failure("INVALID_INPUT");
+  }
+  const absolutePath = path.isAbsolute(input.sessionPath);
+  const localDrivePath = absolutePath && /^[a-z]:[\\/]/i.test(input.sessionPath);
+  if (!localDrivePath && (/^[a-z][a-z\d+.-]*:\/\//i.test(input.sessionPath) ||
+    (!absolutePath && /^[^/\\]+:.+/.test(input.sessionPath)))) {
+    return failure("REMOTE_UNSUPPORTED");
+  }
+  const contextLines = input.contextLines === undefined ? 5 : input.contextLines;
+  const maxChars = input.maxChars === undefined ? 20_000 : input.maxChars;
+  if (!Number.isSafeInteger(input.lineNumber) || input.lineNumber < 1 ||
+    !Number.isSafeInteger(contextLines) || contextLines < 0 || contextLines > CASS_MESSAGE_CONTEXT_MAX ||
+    !Number.isSafeInteger(maxChars) || maxChars < 1 || maxChars > HISTORY_EVIDENCE_MAX_CHARS ||
+    (input.conversationId !== undefined && (!Number.isSafeInteger(input.conversationId) || input.conversationId < 1)) ||
+    [input.workspace, input.sourceWorkspace].some(value =>
+      value !== undefined && (typeof value !== "string" || !value.trim() || value.includes("\0")))) {
+    return failure("INVALID_INPUT");
+  }
+
+  // Retain the archive's lexical path identity; realpath would select a different archive key.
+  const sessionPath = expandPath(input.sessionPath);
+  let resolvedConfig: Config;
+  let sanitization: SanitizationConfig;
+  try {
+    const callerWorkspace = process.cwd();
+    const workspace = input.workspace ? path.resolve(expandPath(input.workspace)) : callerWorkspace;
+    resolvedConfig = config ?? await loadConfig({}, { cwd: workspace });
+    sanitization = getSanitizeConfig(resolvedConfig);
+    if (sanitization.enabled !== false) {
+      const currentPatterns = sanitization.extraPatterns ?? [];
+      if (!Array.isArray(currentPatterns) || !currentPatterns.every(pattern => typeof pattern === "string")) {
+        return failure("SOURCE_POLICY_UNAVAILABLE");
+      }
+      const patterns = new Set(currentPatterns.map(pattern => pattern.trim()).filter(Boolean));
+      // Metadata is a local filesystem lookup, independent of the lexical key
+      // used to identify this session in the archive.
+      const recordedWorkspace = readSessionWorkspace(path.resolve(sessionPath));
+      const sourceWorkspaces = new Set([callerWorkspace, workspace, input.sourceWorkspace, recordedWorkspace]);
+      for (const sourceWorkspace of sourceWorkspaces) {
+        if (!sourceWorkspace) continue;
+        for (const pattern of await loadSourceRedactions(sourceWorkspace)) patterns.add(pattern);
+      }
+      const extraPatterns = [...patterns];
+      if (compileExtraPatterns(extraPatterns).length !== extraPatterns.length) {
+        return failure("SOURCE_POLICY_UNAVAILABLE");
+      }
+      sanitization = { ...sanitization, extraPatterns };
+    }
+  } catch {
+    return failure("SOURCE_POLICY_UNAVAILABLE");
+  }
+
+  const readMessages = (cassPath: string) => cassExpandMessages({
+      sessionPath,
+      messageIndex: input.lineNumber,
+      contextMessages: contextLines,
+      sourceId: "local",
+      conversationId: input.conversationId,
+    }, cassPath, runner, Math.min(
+      resolvedConfig.cassExportTimeoutSeconds,
+      DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS,
+    ));
+  let window: Awaited<ReturnType<typeof cassExpandMessages>>;
+  try {
+    window = await readMessages(resolvedConfig.cassPath);
+  } catch (error) {
+    if (!(error instanceof CassMessageReadError) || error.reason !== "CASS_UNAVAILABLE") {
+      return failure(error instanceof CassMessageReadError ? error.reason : "READ_FAILED");
+    }
+    // Search discovers common cass installations too. Retry only a missing
+    // executable; archive identity, timeout and policy failures are terminal.
+    try {
+      const availability = await handleCassUnavailable({ cassPath: resolvedConfig.cassPath }, runner);
+      if (availability.fallbackMode !== "none" || !availability.resolvedCassPath) return failure("CASS_UNAVAILABLE");
+      window = await readMessages(availability.resolvedCassPath);
+    } catch (retryError) {
+      return failure(retryError instanceof CassMessageReadError ? retryError.reason : "READ_FAILED");
+    }
+  }
+
+  // A custom policy may span any part of a message, including beyond the output
+  // budget. Decode and sanitize each complete message before selecting its prefix.
+  const messages = window.messages.map(message => ({
+    ...message,
+    role: sanitize(message.role, sanitization),
+    content: sanitize(message.content, sanitization),
+  }));
+  const targetIndex = messages.findIndex(message => message.isTarget);
+  const priority = messages.map((_, index) => index).sort((left, right) =>
+    Math.abs(left - targetIndex) - Math.abs(right - targetIndex) || left - right);
+  const retained = new Map<number, CassExpandedMessage & { truncated: boolean }>();
+  let remaining = maxChars;
+  for (const index of priority) {
+    const message = messages[index];
+    if (!message.isTarget && remaining === 0 && message.content.length > 0) continue;
+    const content = boundedPrefix(message.content, remaining);
+    const role = boundedPrefix(message.role, 64);
+    remaining -= content.length;
+    retained.set(index, { ...message, role, content, truncated: content.length < message.content.length || role.length < message.role.length });
+  }
+  const selected = [...retained.entries()].sort(([left], [right]) => left - right).map(([, message]) => message);
+  const omittedMessages = messages.length - selected.length;
+  return {
+    success: true,
+    sessionPath,
+    origin: { kind: "local" },
+    sourceId: "local",
+    conversationId: window.conversationId,
+    coordinateSpace: "message_index",
+    lineNumber: input.lineNumber,
+    contextLines,
+    messages: selected,
+    range: { startMessageIndex: selected[0].messageIndex, endMessageIndex: selected[selected.length - 1].messageIndex },
+    truncated: omittedMessages > 0 || selected.some(message => message.truncated),
+    omittedMessages,
+  };
+}
