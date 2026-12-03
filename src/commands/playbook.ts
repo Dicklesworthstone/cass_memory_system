@@ -908,6 +908,30 @@ export async function playbookCommand(
       };
       const isActive = (b: PlaybookBullet) =>
         !(b.deprecated || b.maturity === "deprecated" || b.state === "retired");
+      // Lifecycle links and validation receipts bind exact rule IDs. Collapsing
+      // either endpoint into a same-text rule would orphan retirement history
+      // or prevent a later feedback correction from withdrawing its warning.
+      // Inspect both sides before merging so file order and partial imports
+      // cannot change which identities survive.
+      const identityBoundIds = new Set<string>();
+      for (const bullets of [existingPlaybook.bullets, importedBullets]) {
+        for (const bullet of bullets) {
+          if (bullet.replacedBy) {
+            identityBoundIds.add(bullet.id);
+            identityBoundIds.add(bullet.replacedBy);
+          }
+          if (bullet.feedbackInversion) {
+            identityBoundIds.add(bullet.id);
+            identityBoundIds.add(bullet.feedbackInversion.sourceId);
+          }
+          for (const record of bullet.validationHistory ?? []) {
+            for (const replaced of record.replacedRules ?? []) {
+              identityBoundIds.add(bullet.id);
+              identityBoundIds.add(replaced.id);
+            }
+          }
+        }
+      }
       const byHash = new Map<string, PlaybookBullet[]>();
       const indexBullet = (bullet: PlaybookBullet): void => {
         if (!isActive(bullet)) return;
@@ -921,6 +945,8 @@ export async function playbookCommand(
         // import cannot infer which repository an omitted workspace meant.
         allowImplicitWorkspace: Boolean(flags.repo),
       });
+      const canMergeContent = (a: PlaybookBullet, b: PlaybookBullet): boolean =>
+        !identityBoundIds.has(a.id) && !identityBoundIds.has(b.id) && compatibleRule(a, b);
       for (const b of existingPlaybook.bullets) {
         if (existingIds.has(b.id)) duplicateIds.add(b.id);
         existingIds.add(b.id);
@@ -966,14 +992,14 @@ export async function playbookCommand(
           existingIds.add(bullet.id);
           added++;
         } else {
-          const exact = byHash.get(ruleTextKey(bullet.content))?.find((b) => compatibleRule(b, bullet));
+          const exact = byHash.get(ruleTextKey(bullet.content))?.find((b) => canMergeContent(b, bullet));
           const similar =
             exact ??
             (tokenize(bullet.content).length >= MIN_TOKENS_FOR_SIMILAR_MERGE
               ? existingPlaybook.bullets.find(
                   (b) =>
                     isActive(b) &&
-                    compatibleRule(b, bullet) &&
+                    canMergeContent(b, bullet) &&
                     tokenize(b.content).length >= MIN_TOKENS_FOR_SIMILAR_MERGE &&
                     jaccardSimilarity(b.content, bullet.content) >= threshold &&
                     // "Mock X" and "Never mock X" overlap almost entirely.

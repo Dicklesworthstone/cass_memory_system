@@ -7,7 +7,7 @@ import path from "node:path";
 import yaml from "yaml";
 import { playbookCommand } from "../src/commands/playbook.js";
 import { PLAYBOOK_INPUT_LIMITS } from "../src/input-limits.js";
-import { applyFeedbackInversion, retractFeedbackEvent } from "../src/playbook.js";
+import { applyFeedbackInversion, findFeedbackInversion, loadPlaybook, retractFeedbackEvent } from "../src/playbook.js";
 import { createTestBullet, createTestConfig, createTestPlaybook, createTestValidationRecord } from "./helpers/factories.js";
 import { withTempCassHome, withTempDir } from "./helpers/temp.js";
 
@@ -730,6 +730,137 @@ describe("playbook import command", () => {
           type: "anti-pattern", state: "retired", deprecated: true, replacedBy: rule.id,
         });
       }
+    });
+  });
+
+  it.each([false, true])("preserves imported warning identities and their corrections (reverse order: %s)", async reverse => {
+    await withTempCassHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      const source = createTestBullet({
+        id: "b-linked-import-source",
+        content: "Share mutable process state between independent request handlers",
+        state: "active", harmfulCount: 3,
+        feedbackEvents: Array.from({ length: 3 }, (_, index) => ({
+          type: "harmful" as const, timestamp: new Date().toISOString(), sessionPath: `failure-${index}`,
+        })),
+      });
+      const incoming = createTestPlaybook([source]);
+      const inversion = applyFeedbackInversion(incoming, source, config)!;
+      const warning = incoming.bullets.find(bullet => bullet.id === inversion.antiPatternId)!;
+      const independent = createTestBullet({
+        ...warning, id: "b-independent-warning", feedbackInversion: undefined,
+      });
+      await savePlaybookToPath(createTestPlaybook([independent]), env.playbookPath);
+      const importFile = path.join(env.home, "linked-warning.json");
+      await writeFile(importFile, JSON.stringify({
+        bullets: reverse ? [...incoming.bullets].reverse() : incoming.bullets,
+      }));
+      const capture = captureConsole();
+      try {
+        await playbookCommand("import", [importFile], { json: true });
+        const result = JSON.parse(capture.logs.join("\n"));
+        expect(result.success).toBe(true);
+        expect(result.data.added).toBe(2);
+        expect(result.data.merged).toBe(0);
+      } finally {
+        capture.restore();
+      }
+      const imported = await loadPlaybook(env.playbookPath);
+      const importedSource = imported.bullets.find(bullet => bullet.id === source.id)!;
+      expect(imported.bullets).toHaveLength(3);
+      expect(findFeedbackInversion(imported, importedSource)?.id).toBe(warning.id);
+      expect(imported.bullets.find(bullet => bullet.id === warning.id)?.feedbackInversion)
+        .toEqual(warning.feedbackInversion);
+
+      // A later correction must withdraw this exact generated warning while
+      // leaving the independently owned warning with the same text intact.
+      const corrected = structuredClone(source);
+      retractFeedbackEvent(corrected, corrected.feedbackEvents.pop()!);
+      corrected.harmfulCount = 2;
+      const correctionFile = path.join(env.home, "linked-correction.json");
+      await writeFile(correctionFile, JSON.stringify({ bullets: [corrected] }));
+      const correctionCapture = captureConsole();
+      try {
+        await playbookCommand("import", [correctionFile], { json: true });
+        expect(JSON.parse(correctionCapture.logs.join("\n")).success).toBe(true);
+      } finally {
+        correctionCapture.restore();
+      }
+      const saved = await loadPlaybook(env.playbookPath);
+      expect(saved.bullets.find(bullet => bullet.id === source.id)).toMatchObject({
+        harmfulCount: 2, state: "active", deprecated: false,
+      });
+      expect(saved.bullets.find(bullet => bullet.id === warning.id)).toMatchObject({
+        state: "retired", deprecated: true, replacedBy: source.id,
+      });
+      expect(saved.bullets.find(bullet => bullet.id === independent.id)).toMatchObject({
+        state: "active", deprecated: false,
+      });
+      expect(saved.bullets.find(bullet => bullet.id === independent.id)?.feedbackInversion).toBeUndefined();
+    });
+  });
+
+  it("preserves a replacement referenced by an earlier partial import", async () => {
+    await withTempCassHome(async env => {
+      const successor = createTestBullet({
+        id: "b-delayed-successor", content: "Check transaction boundaries before retrying failed database writes",
+        state: "active",
+      });
+      const predecessor = createTestBullet({
+        id: "b-existing-predecessor", state: "retired", deprecated: true, maturity: "deprecated",
+        replacedBy: successor.id, deprecationReason: "Replaced with independently validated guidance",
+      });
+      const duplicate = createTestBullet({ ...successor, id: "b-unrelated-copy" });
+      await savePlaybookToPath(createTestPlaybook([predecessor, duplicate]), env.playbookPath);
+      const input = path.join(env.home, "delayed-successor.json");
+      await writeFile(input, JSON.stringify({ bullets: [successor] }));
+      const capture = captureConsole();
+      try {
+        await playbookCommand("import", [input], { json: true });
+        expect(JSON.parse(capture.logs.join("\n")).data.added).toBe(1);
+      } finally {
+        capture.restore();
+      }
+      const saved = await loadPlaybook(env.playbookPath);
+      expect(saved.bullets).toHaveLength(3);
+      const retained = saved.bullets.find(bullet => bullet.id === predecessor.id)!;
+      expect(saved.bullets.find(bullet => bullet.id === retained.replacedBy)?.content).toBe(successor.content);
+    });
+  });
+
+  it("keeps independent imports separate from a validation-linked rule with the same text", async () => {
+    await withTempCassHome(async env => {
+      const source = createTestBullet({
+        id: "b-validated-source", content: "Check transaction boundaries before retrying failed database writes",
+        state: "active",
+      });
+      const validation = createTestValidationRecord({
+        replacedRules: [{
+          id: source.id,
+          rule: { content: source.content, scope: source.scope, kind: source.kind,
+            type: source.type, isNegative: source.isNegative },
+        }],
+      });
+      const successor = createTestBullet({
+        id: "b-validated-successor", content: validation.rule.content,
+        state: "active", validationHistory: [validation],
+      });
+      await savePlaybookToPath(createTestPlaybook([source, successor]), env.playbookPath);
+      const input = path.join(env.home, "independent-copy.json");
+      await writeFile(input, JSON.stringify({ bullets: [{ ...source, id: "b-independent-copy" }] }));
+      const capture = captureConsole();
+      try {
+        await playbookCommand("import", [input], { json: true });
+        const result = JSON.parse(capture.logs.join("\n"));
+        expect(result.data.added).toBe(1);
+        expect(result.data.merged).toBe(0);
+      } finally {
+        capture.restore();
+      }
+      const saved = await loadPlaybook(env.playbookPath);
+      expect(saved.bullets).toHaveLength(3);
+      expect(saved.bullets.find(bullet => bullet.id === successor.id)?.validationHistory?.[0].replacedRules)
+        .toEqual(validation.replacedRules);
     });
   });
 
