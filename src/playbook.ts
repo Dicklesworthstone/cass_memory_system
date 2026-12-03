@@ -1418,6 +1418,12 @@ export function findBullet(playbook: Playbook, id: string): PlaybookBullet | und
   return playbook.bullets.find((b) => b.id === id);
 }
 
+/** Private archive excerpts are exposed through source-aware why, not generic rule output. */
+export function omitPrivateValidationHistory(bullet: PlaybookBullet): Omit<PlaybookBullet, "validationHistory"> {
+  const { validationHistory: _history, ...details } = bullet;
+  return details;
+}
+
 type PartialBulletData = Partial<z.infer<typeof PlaybookBulletSchema>> & {
   content: string;
   category: string;

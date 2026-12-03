@@ -12,10 +12,13 @@ import path from "node:path";
 import yaml from "yaml";
 
 import { projectCommand } from "../src/commands/project.js";
+import { whyCommand } from "../src/commands/why.js";
+import { snapshotRuleDefinition } from "../src/playbook.js";
 import {
   createTestBullet,
   createTestFeedbackEvent,
   createTestPlaybook,
+  createTestValidationRecord,
 } from "./helpers/factories.js";
 import { withTempCassHome } from "./helpers/temp.js";
 import { withTempGitRepo } from "./helpers/git.js";
@@ -313,6 +316,56 @@ describe("project command - Unit Tests", () => {
       });
     });
   });
+
+  for (const format of ["raw", "json", "yaml"] as const) {
+    test(`omits private validation history from ${format} stdout and file exports while retaining explanations`, async () => {
+      await withTempCassHome(async (env) => {
+        await withCwd(env.home, async () => {
+          const rule = createTestBullet({ id: "b-project-private", content: "Check transaction boundaries before retries.",
+            state: "active", sourceSessions: ["/sessions/proposing.jsonl"] });
+          const record = createTestValidationRecord({ rule: snapshotRuleDefinition(rule),
+            reason: "PRIVATE_VALIDATION justification", evidence: [{ sessionPath: "/sessions/independent.jsonl",
+              lineNumber: 17, snippet: "PRIVATE_VALIDATION archive excerpt", supports: true, confidence: 1 }] });
+          rule.validationHistory = [record];
+          const stored = yaml.stringify(createTestPlaybook([rule]));
+          writeFileSync(env.playbookPath, stored);
+          writeFileSync(env.configPath, JSON.stringify({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+            sanitization: { extraPatterns: ["PRIVATE_VALIDATION"] } }));
+
+          const parse = (text: string) => format === "yaml" ? yaml.parse(text) : JSON.parse(text);
+          const assertPublic = (text: string) => {
+            const exported = parse(text);
+            expect(exported.bullets).toHaveLength(1);
+            expect(exported.bullets[0]).toMatchObject({ id: rule.id, content: rule.content, sourceSessions: rule.sourceSessions });
+            expect(exported.bullets[0]).not.toHaveProperty("validationHistory");
+            expect(text).not.toContain("PRIVATE_VALIDATION");
+            expect(text).not.toContain(record.evidence[0].sessionPath);
+          };
+          const envelope = await captureConsoleLog(() => projectCommand({ format, json: true }));
+          const payload = JSON.parse(envelope.output) as JsonEnvelope<{ format: string; content: string }>;
+          expect(payload.success).toBe(true);
+          assertPublic(payload.data!.content);
+
+          const raw = await captureConsoleLog(() => projectCommand({ format }));
+          assertPublic(raw.output);
+          const exportedPath = path.join(env.home, `project-export.${format}`);
+          const saved = await captureConsoleLog(() => projectCommand({ format, output: exportedPath, json: true }));
+          expect(JSON.parse(saved.output).success).toBe(true);
+          assertPublic(readFileSync(exportedPath, "utf8"));
+
+          const explanation = await captureConsoleLog(() => whyCommand(rule.id, { json: true, history: false }));
+          const why = JSON.parse(explanation.output);
+          expect(why.success).toBe(true);
+          expect(why.data.validationHistory).toMatchObject({ total: 1, omitted: 0 });
+          expect(why.data.validationHistory.records[0].evidence[0]).toMatchObject({
+            sessionPath: record.evidence[0].sessionPath, lineNumber: 17, snippet: "[REDACTED] archive excerpt",
+          });
+          expect(readFileSync(env.playbookPath, "utf8")).toBe(stored);
+          expect(rule.validationHistory).toEqual([record]);
+        });
+      });
+    });
+  }
 
   test("refuses to overwrite an existing --output without --force (JSON mode)", async () => {
     await withEnvAsync({ CASS_MEMORY_CLI_NAME: "cm" }, async () => {

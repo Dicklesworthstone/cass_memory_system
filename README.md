@@ -2487,8 +2487,10 @@ records still show their available sources; no history is fabricated for them.
 Use `cm why <id> --no-history` to inspect recorded evidence without searching
 cass again. Current caller, selected-project, and recorded local source redactions
 protect explanations on every read, including in a long-running MCP server.
-Private validation excerpts are omitted from generic playbook get/list output
-and portable exports. `cm playbook scrub` removes a validation record when its
+Private validation excerpts are omitted from generic playbook get/list and
+repeated-add responses, the MCP `cm://playbook` resource, and portable exports
+(including `cm project --format raw`, `json`, or `yaml`). These projections leave
+the stored evidence intact for `why`. `cm playbook scrub` removes a validation record when its
 proposing session or any cited session matches the selected source pattern.
 
 To link a briefing to an outcome, call `cm_context` with `logContext: true` and a

@@ -3,7 +3,7 @@ import { lstat, readFile } from "node:fs/promises";
 import { withLock } from "../lock.js";
 import { loadConfig } from "../config.js";
 import { icon } from "../output.js";
-import { exportToAgentsMd, exportToClaudeMd, loadMergedPlaybookWithSources } from "../playbook.js";
+import { exportToAgentsMd, exportToClaudeMd, loadMergedPlaybookWithSources, omitPrivateValidationHistory } from "../playbook.js";
 import {
   bulletAppliesToNamedScopes, bulletAppliesToWorkspace, type NamedScopeFilters,
   parseNamedScopeFilters, resolveWorkspaceFilter,
@@ -207,13 +207,14 @@ export async function projectCommand(flags: NamedScopeFilters & {
     const sources = await loadMergedPlaybookWithSources(config, { cwd: workspace });
     const format = formatCheck.value;
     const rawFormat = format === "raw" || format === "json" || format === "yaml";
-    // Unfiltered raw exports are used as complete playbook dumps.
+    // Unfiltered raw exports preserve the complete rule inventory. Private
+    // validation excerpts remain available through source-aware why output.
     const filterWorkspace = !rawFormat || selectedWorkspace.value !== undefined;
     const playbook = {
       ...sources.playbook,
       bullets: sources.playbook.bullets.filter((b) =>
         (!filterWorkspace || bulletAppliesToWorkspace(b, workspace, sources))
-        && bulletAppliesToNamedScopes(b, namedScopes)),
+        && bulletAppliesToNamedScopes(b, namedScopes)).map(omitPrivateValidationHistory),
     };
     const showCounts = flags.showCounts !== false; // default true
 

@@ -14,6 +14,7 @@ import { CONFIG_INPUT_LIMITS, PLAYBOOK_INPUT_LIMITS } from "../src/input-limits.
 import { withFreshWorkspaceCache, workspaceMatches } from "../src/workspace.js";
 import { formatRemoteSessionReference } from "../src/utils.js";
 import { getRemoteProcessedLogPath, ProcessedLog } from "../src/tracking.js";
+import { snapshotRuleDefinition } from "../src/playbook.js";
 
 import {
   __test,
@@ -25,7 +26,7 @@ import {
 } from "../src/commands/serve.js";
 import { makeCassStub, withTempCassHome, type TestEnv } from "./helpers/temp.js";
 import { withTempGitRepo } from "./helpers/git.js";
-import { createTestBullet, createTestConfig, createTestDiary, createTestPlaybook } from "./helpers/factories.js";
+import { createTestBullet, createTestConfig, createTestDiary, createTestPlaybook, createTestValidationRecord } from "./helpers/factories.js";
 
 const {
   buildError,
@@ -2463,6 +2464,56 @@ describe("memory_read evidence tools", () => {
 });
 
 describe("resource read operations", () => {
+  it("omits private validation history from playbook resources while preserving source-aware explanations", async () => {
+    await withTempCassHome(async env => {
+      const source = path.join(env.home, "private-source");
+      await mkdir(path.join(source, ".git"), { recursive: true });
+      await mkdir(path.join(source, ".cass"), { recursive: true });
+      await writeFile(path.join(source, ".cass", "config.json"), JSON.stringify({
+        sanitization: { extraPatterns: ["PRIVATE_VALIDATION"] },
+      }));
+      const session = path.join(env.home, "source.jsonl");
+      await writeFile(session, JSON.stringify({ type: "session_meta", payload: { cwd: source } }) + "\n");
+      const bullet = createTestBullet({ id: "b-resource-private", content: "Check transaction boundaries before retries.",
+        state: "active", sourceSessions: [session] });
+      const record = createTestValidationRecord({ rule: snapshotRuleDefinition(bullet), sourceSession: session,
+        sourceWorkspace: source, reason: "PRIVATE_VALIDATION justification",
+        evidence: [{ sessionPath: "/archive/independent.jsonl", lineNumber: 29, workspace: source,
+          snippet: "PRIVATE_VALIDATION archive excerpt", supports: true, confidence: 1 }] });
+      bullet.validationHistory = [record];
+      const legacy = createTestBullet({ id: "b-resource-legacy", content: "Keep a recovery copy.", state: "active" });
+      const stored = yaml.stringify(createTestPlaybook([bullet, legacy]));
+      await writeFile(env.playbookPath, stored);
+      await writeFile(env.configPath, JSON.stringify(createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir })));
+      const cwd = process.cwd();
+      try {
+        process.chdir(env.home);
+        const response = await routeRequest({ jsonrpc: "2.0", id: 1, method: "resources/read",
+          params: { uri: "cm://playbook" } });
+        if (!("result" in response)) throw new Error(JSON.stringify(response));
+        const resource = response.result;
+        expect(resource.data.bullets).toHaveLength(2);
+        expect(resource.data.bullets[0]).toMatchObject({ id: bullet.id, content: bullet.content, sourceSessions: [session] });
+        for (const exported of resource.data.bullets) expect(exported).not.toHaveProperty("validationHistory");
+        expect(JSON.parse(resource.contents[0].text)).toEqual(resource.data);
+        expect(JSON.stringify(resource)).not.toContain("PRIVATE_VALIDATION");
+        expect(JSON.stringify(resource)).not.toContain(record.evidence[0].sessionPath);
+
+        const explained = await routeRequest({ jsonrpc: "2.0", id: 2, method: "tools/call",
+          params: { name: "cm_why", arguments: { bulletId: bullet.id, history: false } } });
+        if (!("result" in explained)) throw new Error(JSON.stringify(explained));
+        const why = unwrapToolResult(explained.result);
+        expect(why.validationHistory).toMatchObject({ total: 1, omitted: 0 });
+        expect(why.validationHistory.records[0].evidence[0]).toMatchObject({ sessionPath: record.evidence[0].sessionPath,
+          lineNumber: 29, snippet: "[REDACTED] archive excerpt" });
+        expect(await readFile(env.playbookPath, "utf8")).toBe(stored);
+        expect(bullet.validationHistory).toEqual([record]);
+      } finally {
+        process.chdir(cwd);
+      }
+    }, "serve-resource-private-validation");
+  });
+
   it("hydrates only active applicable rules, preserving repository ownership and stored history", async () => {
     await withTempCassHome(async (env) => {
       await withTempGitRepo(async (repo) => {

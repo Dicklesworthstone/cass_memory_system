@@ -6,6 +6,7 @@ import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import yaml from "yaml";
 import { playbookCommand } from "../src/commands/playbook.js";
+import { loadPlaybook } from "../src/playbook.js";
 import { createTestBullet, createTestConfig, createTestPlaybook, createTestValidationRecord } from "./helpers/factories.js";
 import { withTempDir } from "./helpers/temp.js";
 
@@ -124,6 +125,46 @@ describe("playbook get command", () => {
       expect(output).not.toContain("validationHistory");
       expect(output).not.toContain(record.evidence[0].snippet);
       expect(output).not.toContain(record.evidence[0].sessionPath);
+    });
+  });
+
+  it("omits private validation history from an idempotent add receipt without changing storage", async () => {
+    await withTempDir("playbook-add-history-output", async dir => {
+      const playbookPath = path.join(dir, "playbook.yaml");
+      const session = path.join(dir, "source-session.jsonl");
+      const record = createTestValidationRecord();
+      const bullet = createTestBullet({
+        id: "b-existing-extraction",
+        content: "Verify retry boundaries before changing database transactions.",
+        category: "testing",
+        sourceSessions: [session],
+        validationHistory: [record],
+      });
+      await savePlaybookToPath(createTestPlaybook([bullet]), playbookPath);
+      const { mkdir } = await import("node:fs/promises");
+      await mkdir(path.join(dir, ".cass-memory"), { recursive: true });
+      await writeFile(path.join(dir, ".cass-memory", "config.json"), JSON.stringify(createTestConfig({ playbookPath })));
+      process.env.HOME = dir;
+
+      const capture = captureConsole();
+      try {
+        await playbookCommand("add", [bullet.content], { category: bullet.category, session, json: true });
+      } finally {
+        capture.restore();
+      }
+
+      const output = capture.logs.join("\n");
+      const result = JSON.parse(output);
+      expect(result.success).toBe(true);
+      expect(result.data.alreadyAdded).toBe(true);
+      expect(result.data.bullet.id).toBe(bullet.id);
+      expect(result.data.bullet.content).toBe(bullet.content);
+      expect(result.data.bullet.validationHistory).toBeUndefined();
+      expect(output).not.toContain(record.evidence[0].snippet);
+      expect(output).not.toContain(record.evidence[0].sessionPath);
+      const stored = await loadPlaybook(playbookPath);
+      expect(stored.bullets).toHaveLength(1);
+      expect(stored.bullets[0].validationHistory).toEqual([record]);
     });
   });
 

@@ -40,6 +40,7 @@ import {
   loadPlaybook,
   mergeImportedBullet,
   normalizeImportedFeedback,
+  omitPrivateValidationHistory,
   reconcileFeedbackInversions,
   recoverTrustedPlaybookLimits,
   repairPlaybookEmbeddings,
@@ -258,10 +259,9 @@ function findSimilarIds(bullets: PlaybookBullet[], targetId: string, maxSuggesti
 // Strip non-portable fields from bullet for export
 function prepareBulletForExport(bullet: PlaybookBullet): Partial<PlaybookBullet> {
   // Create a copy without source session paths (not portable)
-  const exported: Partial<PlaybookBullet> = { ...bullet };
+  const exported: Partial<PlaybookBullet> = omitPrivateValidationHistory(bullet);
   delete exported.sourceSessions; // Not portable between systems
   delete exported.sourceAgents; // Not portable/privacy sensitive
-  delete exported.validationHistory; // Contains private archive excerpts and source coordinates
   return exported;
 }
 
@@ -1107,7 +1107,7 @@ export async function playbookCommand(
 
       // Detailed archive excerpts are available through why's source-aware
       // sanitization, not incidental full-rule serialization.
-      const { validationHistory: _history, ...details } = bullet;
+      const details = omitPrivateValidationHistory(bullet);
       printJsonResult(
         command,
         {
@@ -1160,7 +1160,7 @@ export async function playbookCommand(
     const wantsJson = isJsonOutput(normalizedFlags);
     const wantsToon = isToonOutput(normalizedFlags);
     if (wantsJson || wantsToon) {
-      const summaries = bullets.map(({ validationHistory: _history, ...bullet }) => bullet);
+      const summaries = bullets.map(omitPrivateValidationHistory);
       printStructuredResult(command, { bullets: summaries }, normalizedFlags, { startedAtMs });
     } else {
       const style = getOutputStyle();
@@ -1313,7 +1313,8 @@ export async function playbookCommand(
         }
         if (flags.json) {
           printJsonResult(command, {
-            bullet: previous, alreadyAdded: true, target: flags.repo ? "repo" : "global", targetPath,
+            bullet: omitPrivateValidationHistory(previous), alreadyAdded: true,
+            target: flags.repo ? "repo" : "global", targetPath,
           }, { startedAtMs });
         } else {
           console.log(chalk.dim(`Already extracted from this session: ${previous.id}`));

@@ -14,6 +14,7 @@ import {
   isAntiPattern,
   loadMergedPlaybook,
   loadMergedPlaybookWithSources,
+  omitPrivateValidationHistory,
 } from "../playbook.js";
 import { analyzeScoreDistribution, getEffectiveScore, isStale } from "../scoring.js";
 import { compileExtraPatterns, sanitize, type SanitizationConfig } from "../sanitize.js";
@@ -1437,7 +1438,7 @@ async function handleResourceRead(uri: string): Promise<{ uri: string; mimeType:
         ...sources.playbook,
         bullets: getActiveBullets(sources.playbook).filter((bullet) =>
           bulletAppliesToWorkspace(bullet, workspace, sources),
-        ),
+        ).map(omitPrivateValidationHistory),
       };
       return { uri, mimeType: "application/json", data: playbook };
     }
