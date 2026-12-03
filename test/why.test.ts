@@ -15,9 +15,12 @@ import yaml from "yaml";
 import { buildWhyResult, whyCommand } from "../src/commands/why.js";
 import { __test as serveTest } from "../src/commands/serve.js";
 import { loadConfig } from "../src/config.js";
+import { snapshotRuleDefinition } from "../src/playbook.js";
 import type { DiaryEntry, Playbook, PlaybookBullet } from "../src/types.js";
 import { formatRemoteSessionReference, normalizeSearchPointer } from "../src/utils.js";
 import { makeCassStub, type TestEnv, withTempCassHome } from "./helpers/temp.js";
+import { createTestValidationRecord } from "./helpers/factories.js";
+import { withTempGitRepo } from "./helpers/git.js";
 
 // Helper to create a test bullet with known properties
 function createTestBullet(overrides: Partial<PlaybookBullet> = {}): PlaybookBullet {
@@ -936,6 +939,162 @@ describe("why read-time privacy", () => {
       const config = await loadConfig({ sanitization: { enabled: false, extraPatterns: [], auditLog: false, auditLevel: "off" } });
       const result = await buildWhyResult(bullet, config, false, false);
       expect(result.bullet.content).toBe("PRIVATE_TEXT");
+    });
+  });
+});
+
+describe("why stored validation history", () => {
+  function policyWorkspace(env: TestEnv, name: string, patterns: string[]): string {
+    const workspace = join(env.home, name);
+    mkdirSync(join(workspace, ".git"), { recursive: true });
+    mkdirSync(join(workspace, ".cass"), { recursive: true });
+    writeFileSync(join(workspace, ".cass", "config.json"), JSON.stringify({ sanitization: { extraPatterns: patterns } }));
+    return workspace;
+  }
+
+  function sourceSession(env: TestEnv, name: string, workspace: string): string {
+    const file = join(env.home, `${name}.jsonl`);
+    writeFileSync(file, JSON.stringify({ type: "session_meta", payload: { cwd: workspace } }) + "\n");
+    return file;
+  }
+
+  test("CLI and MCP expose saved validation for a portable repository rule with exact remote coordinates", async () => {
+    await withTempCassHome(async env => {
+      await withTempGitRepo(async workspace => {
+        const bullet = { ...createTestBullet({ content: "Review the transaction boundaries before retrying." }), scope: "workspace" as const };
+        const coincident = policyWorkspace(env, "remote-workspace", []);
+        writeFileSync(join(coincident, ".cass", "config.json"), "malformed local policy that remote paths must never read");
+        const record = createTestValidationRecord({
+          rule: snapshotRuleDefinition({ ...bullet, workspace }),
+          sourceSession: formatRemoteSessionReference("peer-a", "/sessions/proposal.jsonl"),
+          sourceWorkspace: formatRemoteSessionReference("peer-a", coincident),
+          evidence: ["peer-a", "peer-b"].map((sshTarget, index) => ({
+            sessionPath: "/remote/archive/../session.jsonl", lineNumber: 17,
+            host: "Build server", origin: { kind: "remote" as const, host: "Build server", sshTarget },
+            sourceId: `source-${index}`, conversationId: 81 + index, workspace: coincident,
+            snippet: "The original transaction check prevented duplicate writes.", supports: index === 0, confidence: 0.95,
+          })),
+        });
+        record.evidence.push({ sessionPath: "/remote/host-only.jsonl", lineNumber: 2, host: "host-only-peer",
+          workspace: coincident, snippet: "Remote metadata without an origin object still identifies a remote source.",
+          supports: true, confidence: 1 });
+        bullet.validationHistory = [record];
+        await setupTestEnv(env, [createTestBullet({ id: bullet.id, content: "Unrelated global rule" })]);
+        mkdirSync(join(workspace, ".cass"), { recursive: true });
+        writeFileSync(join(workspace, ".cass", "playbook.yaml"), yaml.stringify(createTestPlaybook([bullet])));
+        let capture = captureConsole();
+        let data: any;
+        try {
+          await whyCommand(bullet.id, { json: true, workspace, history: false });
+          data = parseJsonSuccessData(capture.logs.join(""));
+        } finally {
+          capture.restore();
+        }
+        expect(data.bullet.content).toBe(bullet.content);
+        expect(data.history).toBeUndefined();
+        expect(data.validationHistory).toEqual({ total: 1, omitted: 0, records: [{ ...record, matchesCurrentRule: true }] });
+        const response = await serveTest.routeRequest({ jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name: "cm_why", arguments: { bulletId: bullet.id, workspace, history: false } } });
+        if (!("result" in response)) throw new Error("Expected an MCP explanation");
+        const tool = response.result as { content: Array<{ text: string }> };
+        const mcp = JSON.parse(tool.content[0].text);
+        expect(mcp.validationHistory).toEqual(data.validationHistory);
+        expect(mcp.validationHistory.records[0].evidence.slice(0, 2).map((entry: any) => entry.origin.sshTarget)).toEqual(["peer-a", "peer-b"]);
+        capture = captureConsole();
+        try {
+          await whyCommand(bullet.id, { workspace, history: false });
+          const text = capture.logs.join("\n");
+          expect(text).toContain("Validation history (1 of 1)");
+          expect(text).toContain("ACCEPT_WITH_CAUTION");
+          expect(text).toContain("Current instruction");
+          expect(text).toContain("Supports [peer-a]: /remote/archive/../session.jsonl:17");
+          expect(text).toContain("Contradicts [peer-b]");
+          expect(text).toContain(record.reason);
+        } finally {
+          capture.restore();
+        }
+      });
+    });
+  });
+
+  test("marks changed definitions historical before redaction and reports disabled validation without inventing evidence", async () => {
+    await withTempCassHome(async env => {
+      const bullet = createTestBullet({ content: "Use CURRENT_A", helpfulCount: 4 });
+      const previous = createTestValidationRecord({ rule: snapshotRuleDefinition({ ...bullet, content: "Use CURRENT_B" }), reason: "CURRENT_B succeeded" });
+      const disabled = createTestValidationRecord({ rule: snapshotRuleDefinition(bullet), method: "disabled", verdict: undefined,
+        confidence: undefined, evidence: [], reason: "Validation disabled in config", validatedAt: "2026-02-01T00:00:00Z" });
+      bullet.validationHistory = [previous, disabled];
+      await setupTestEnv(env, [bullet]);
+      const config = await loadConfig({ sanitization: { enabled: true, extraPatterns: ["CURRENT_[AB]"], auditLog: false, auditLevel: "off" } });
+      const result = await buildWhyResult(bullet, config, false, false);
+      const records = result.validationHistory?.records;
+      expect(records?.[0]).toMatchObject({ method: "disabled", matchesCurrentRule: true, evidence: [] });
+      expect(records?.[0].verdict).toBeUndefined();
+      expect(records?.[0].confidence).toBeUndefined();
+      expect(records?.[1].matchesCurrentRule).toBe(false);
+      expect(records?.[1].rule.content).toBe(result.bullet.content);
+      expect(records?.[1].reason).toBe("[REDACTED] succeeded");
+      expect(result.currentStatus.helpfulCount).toBe(4);
+      expect(bullet.validationHistory[0].reason).toBe("CURRENT_B succeeded");
+      expect(bullet.validationHistory[0].rule.content).toBe("Use CURRENT_B");
+    });
+  });
+
+  test("hidden validations and independent citation sources protect every displayed receipt", async () => {
+    await withTempCassHome(async env => {
+      const declaredSource = policyWorkspace(env, "proposal-declared", ["PROPOSAL_DECLARED"]);
+      const recordedSource = policyWorkspace(env, "proposal-recorded", ["PROPOSAL_RECORDED"]);
+      const declaredEvidence = policyWorkspace(env, "evidence-declared", ["EVIDENCE_DECLARED"]);
+      const recordedEvidence = policyWorkspace(env, "evidence-recorded", ["EVIDENCE_RECORDED"]);
+      const source = sourceSession(env, "proposal", recordedSource);
+      const evidence = sourceSession(env, "independent", recordedEvidence);
+      const privateText = "PROPOSAL_DECLARED PROPOSAL_RECORDED EVIDENCE_DECLARED EVIDENCE_RECORDED";
+      const bullet = createTestBullet({ content: `Validate ${privateText}` });
+      bullet.validationHistory = Array.from({ length: 11 }, (_, index) => createTestValidationRecord({
+        validatedAt: `2026-01-${String(index + 1).padStart(2, "0")}T00:00:00Z`,
+        rule: snapshotRuleDefinition(bullet), reason: privateText, historyIssues: [`History ${privateText}`],
+        ...(index === 0 ? { sourceSession: source, sourceWorkspace: declaredSource } : {}),
+        evidence: [{ sessionPath: index === 0 ? evidence : "/sessions/another", snippet: privateText, supports: true, confidence: 1,
+          ...(index === 0 ? { workspace: declaredEvidence } : {}) }],
+      }));
+      await setupTestEnv(env, [bullet]);
+      const config = await loadConfig();
+      const result = await buildWhyResult(bullet, config, false, false);
+      expect(result.validationHistory?.total).toBe(11);
+      expect(result.validationHistory?.omitted).toBe(1);
+      expect(result.validationHistory?.records).toHaveLength(10);
+      expect(result.validationHistory?.records[0].validatedAt).toBe("2026-01-11T00:00:00Z");
+      for (const secret of privateText.split(" ")) expect(JSON.stringify(result)).not.toContain(secret);
+      expect(result.validationHistory?.records[0].rule.content).toContain("[REDACTED]");
+      expect(result.validationHistory?.records[0].evidence[0].snippet).toContain("[REDACTED]");
+      expect(result.validationHistory?.records[0].historyIssues?.[0]).toContain("[REDACTED]");
+      expect((await buildWhyResult(bullet, config, true, false)).validationHistory?.omitted).toBe(0);
+      writeFileSync(join(declaredEvidence, ".cass", "config.json"), "invalid EVIDENCE_DECLARED policy");
+      await expect(buildWhyResult(bullet, config, false, false)).rejects.toThrow("source sanitization policy");
+    });
+  });
+
+  test("history search retains navigation coordinates for hosts sharing a path and label", async () => {
+    await withTempCassHome(async env => {
+      const bullet = createTestBullet({ content: "Investigate database retry boundaries" });
+      await setupTestEnv(env, [bullet]);
+      const hits = ["peer-a", "peer-b"].map((sshTarget, index) => ({
+        source_path: "/remote/../same.jsonl", line_number: 7, agent: "codex", snippet: "Evidence from the remote archive", score: 1,
+        origin: { kind: "remote" as const, host: "Shared label", sshTarget }, source_id: `archive-${index}`, conversation_id: index + 8, workspace: "/remote/workspace",
+      }));
+      const stub = await makeCassStub(env.home, { search: JSON.stringify(hits) });
+      const config = await loadConfig({ cassPath: stub });
+      const previous = process.env.CASS_PATH;
+      process.env.CASS_PATH = stub;
+      try {
+        const result = await buildWhyResult(bullet, config, false, true);
+        expect(result.history?.hits).toEqual(hits.map(hit => ({ sessionPath: hit.source_path, line: hit.line_number,
+          agent: hit.agent, snippet: hit.snippet, origin: hit.origin, sourceId: hit.source_id,
+          conversationId: hit.conversation_id, workspace: hit.workspace })));
+      } finally {
+        if (previous === undefined) delete process.env.CASS_PATH;
+        else process.env.CASS_PATH = previous;
+      }
     });
   });
 });

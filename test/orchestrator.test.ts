@@ -19,7 +19,7 @@ import { withLock } from "../src/lock.js";
 import type { LLMIO } from "../src/llm.js";
 import { orchestrateReflection, type ReflectionOptions } from "../src/orchestrator.js";
 import { prepareOutcome } from "../src/outcome.js";
-import { archiveRetiredPlaybook, loadPlaybook, repairPlaybookEmbeddings } from "../src/playbook.js";
+import { archiveRetiredPlaybook, loadPlaybook, repairPlaybookEmbeddings, validationMatchesRule } from "../src/playbook.js";
 import { pendingOutcomeRegistryPath, reflectionCommitPendingPath } from "../src/reflection-commit.js";
 import { slugifyProjectDir, tagCmSubprocessPrompt } from "../src/subprocess-tag.js";
 import { getProcessedLogPath, getRemoteProcessedLogPath, ProcessedLog } from "../src/tracking.js";
@@ -166,6 +166,18 @@ describe("remote reflection destination and recovery", () => {
       const diary = JSON.parse(readFileSync(path.join(env.diaryDir, `${entry.diaryId}.json`), "utf8"));
       expect(diary.workspace).toBe(formatRemoteSessionReference("peer-a", sourceWorkspace));
       expect(diary.sessionPath).toBe(reference);
+      expect(learned.validationHistory).toHaveLength(1);
+      expect(learned.validationHistory?.[0]).toMatchObject({
+        method: "disabled", sourceSession: reference, sourceDiaryId: entry.diaryId,
+        sourceWorkspace: formatRemoteSessionReference("peer-a", sourceWorkspace),
+        rule: { content: learned.content, scope: "workspace", workspace: destination,
+          kind: learned.kind, type: learned.type, isNegative: learned.isNegative },
+        reason: "Validation disabled in config", suggestedState: "draft", evidence: [],
+      });
+      expect(validationMatchesRule(learned.validationHistory![0]!, learned, {
+        repoRoot: destination, repoBulletIds: new Set([learned.id]),
+      })).toBe(true);
+      expect(learned).toMatchObject({ state: "draft", helpfulCount: 0, feedbackEvents: [] });
     });
   });
 
@@ -3321,9 +3333,22 @@ describe("orchestrateReflection project-scoped rules (#81)", () => {
           expect(validatorCalls[0]).toContain(foreignFailures[0].snippet);
         });
       });
-      expect(readPlaybook(env.playbookPath).bullets).toMatchObject([
+      const saved = await loadPlaybook(env.playbookPath);
+      expect(saved.bullets).toMatchObject([
         { content: "Refresh invoice fixtures before running a local migration.", workspace: repo, state: "draft" },
       ]);
+      const ledger = new ProcessedLog(expandPath(getProcessedLogPath()));
+      await ledger.load();
+      const learned = saved.bullets[0]!;
+      expect(learned.validationHistory).toHaveLength(1);
+      expect(learned.validationHistory?.[0]).toMatchObject({
+        method: "history", sourceSession: session, sourceDiaryId: ledger.get(session)?.diaryId,
+        sourceWorkspace: repo, suggestedState: "draft", evidence: [],
+        rule: { content: learned.content, scope: "workspace", workspace: repo },
+      });
+      expect(learned.validationHistory?.[0]?.verdict).toBeUndefined();
+      expect(validationMatchesRule(learned.validationHistory![0]!, learned)).toBe(true);
+      expect(learned).toMatchObject({ helpfulCount: 0, feedbackEvents: [] });
     });
   });
 
@@ -3343,7 +3368,7 @@ describe("orchestrateReflection project-scoped rules (#81)", () => {
       ]);
       const hits = Array.from({ length: 5 }, (_, index) => ({
         source_path: path.join(env.home, `prior-${index}.jsonl`), workspace: project,
-        line_number: 1, agent: "stub",
+        line_number: index + 7, agent: "stub", source_id: "local", conversation_id: index + 70,
         snippet: `Migration ${index + 1}: verified transaction boundaries before retrying database writes, ran the invoice fixture checker before migration, and used the legacy archival command for stale rows. All checks completed successfully.`,
       }));
       const cassPath = await makeCassStub(env.home, { search: JSON.stringify(hits) });
@@ -3384,12 +3409,121 @@ describe("orchestrateReflection project-scoped rules (#81)", () => {
           expect(validatorRules).toEqual([globalText, projectText, retiredText]);
         });
       });
-      const global: PlaybookBullet[] = readPlaybook(env.playbookPath).bullets;
-      const local: PlaybookBullet[] = readPlaybook(repoPath).bullets;
+      const global = (await loadPlaybook(env.playbookPath)).bullets;
+      const local = (await loadPlaybook(repoPath)).bullets;
       const active = { state: "active", maturity: "candidate", lastValidatedAt: expect.any(String), helpfulCount: 0, feedbackEvents: [] };
       expect(global.find(b => b.content === globalText)).toMatchObject(active);
       expect(local.find(b => b.content === projectText)).toMatchObject(active);
       expect(global.filter(b => b.content === retiredText)).toMatchObject([{ id: "b-retired111", state: "retired" }]);
+      expect(global.find(b => b.id === "b-retired111")?.validationHistory).toBeUndefined();
+      const ledger = new ProcessedLog(expandPath(getProcessedLogPath()));
+      await ledger.load();
+      const sourceDiaryId = ledger.get(session)?.diaryId;
+      expect(sourceDiaryId).toBeDefined();
+      const diary = JSON.parse(readFileSync(path.join(env.diaryDir, `${sourceDiaryId}.json`), "utf8"));
+      expect(diary.sessionPath).toBe(session);
+      for (const [bullet, scope] of [
+        [global.find(b => b.content === globalText)!, "global"],
+        [local.find(b => b.content === projectText)!, "workspace"],
+      ] as const) {
+        expect(bullet.validationHistory).toHaveLength(1);
+        const record = bullet.validationHistory![0]!;
+        expect(record).toMatchObject({
+          method: "history", sourceSession: session, sourceDiaryId, sourceWorkspace: project,
+          verdict: "ACCEPT", confidence: 0.95, suggestedState: "active",
+          rule: { content: bullet.content, scope, kind: bullet.kind, type: bullet.type, isNegative: bullet.isNegative },
+          reason: "Five independent migrations explicitly followed this instruction and passed their checks.",
+        });
+        expect(record.rule.workspace).toBe(scope === "workspace" ? project : undefined);
+        expect(record.evidence).toEqual(hits.map(hit => ({
+          sessionPath: hit.source_path, lineNumber: hit.line_number, snippet: hit.snippet,
+          origin: { kind: "local" }, sourceId: hit.source_id, conversationId: hit.conversation_id,
+          workspace: project, supports: true, confidence: 1,
+        })));
+        expect(validationMatchesRule(record, bullet, { repoRoot: project, repoBulletIds: new Set(local.map(b => b.id)) })).toBe(true);
+      }
+    });
+  });
+
+  test("persists the evaluated instruction when grounded refinement changes the learned rule", async () => {
+    await withIsolatedHome(async (env) => {
+      const project = makeGitRepo(path.join(env.home, "refined-project"));
+      const repoPath = path.join(project, ".cass", "playbook.yaml");
+      mkdirSync(path.dirname(repoPath), { recursive: true });
+      writeFileSync(repoPath, yaml.stringify(createTestPlaybook([])));
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+      const session = path.join(env.home, "sessions", "refinement.jsonl");
+      writeJsonlSession(session, [{ role: "user", cwd: project,
+        content: "Review the invoice migration failure and learn which archived fixtures actually need refreshing." }]);
+      const proposed = "Always refresh every archived invoice fixture before a migration.";
+      const refined = "Refresh only invoice fixtures required by the migration.";
+      const hit = {
+        source_path: path.join(env.home, "earlier-migration.jsonl"), workspace: project,
+        source_id: "local", conversation_id: 91, line_number: 4, agent: "codex",
+        snippet: "Refreshing every archived invoice fixture failed with unrelated references; refreshing only required invoice fixtures resolved the issue.",
+      };
+      const cassPath = await makeCassStub(env.home, { search: JSON.stringify([hit]) });
+      const config = createTestConfig({
+        playbookPath: env.playbookPath, diaryDir: env.diaryDir, cassPath, projectRuleRouting: "repo",
+        validationEnabled: true, maxReflectorIterations: 1,
+      });
+      writeFileSync(env.configPath, JSON.stringify(config));
+      await withEnv({ CASS_MEMORY_LLM: "none", CM_FORCE_CASS_SEARCH: "1" }, async () => {
+        await withLlmShim({ reflector: { deltas: [
+          { type: "add", bullet: { content: proposed, category: "migrations", scope: "workspace" } },
+        ] } }, async io => {
+          let validations = 0;
+          const validatingIO: LLMIO = {
+            ...io,
+            generateObject: async <T>(request: any) => {
+              if (!request.prompt.includes("<proposed_rule>")) return io.generateObject<T>(request);
+              validations++;
+              expect(request.prompt).toContain(`<proposed_rule>\n${proposed}`);
+              return { object: {
+                verdict: "REFINE", confidence: 0.9,
+                reason: "The archived counterexample limits the instruction to required fixtures.",
+                evidence: { supporting: [], contradicting: [`[1] ${hit.snippet}`] },
+                suggestedRefinement: refined,
+              } as T };
+            },
+          };
+          const result = await orchestrateReflection(config, { session, io: validatingIO });
+          expect(result.errors).toEqual([]);
+          expect(result.sessionsProcessed).toBe(1);
+          const saved = await loadPlaybook(repoPath);
+          expect(saved.bullets).toHaveLength(1);
+          const learned = saved.bullets[0]!;
+          expect(learned).toMatchObject({ content: refined, scope: "workspace", state: "draft",
+            helpfulCount: 0, harmfulCount: 0, feedbackEvents: [] });
+          expect(learned.validationHistory).toHaveLength(1);
+          const record = learned.validationHistory![0]!;
+          const ledger = new ProcessedLog(expandPath(getProcessedLogPath()));
+          await ledger.load();
+          expect(record).toMatchObject({
+            sourceSession: session, sourceDiaryId: ledger.get(session)?.diaryId, sourceWorkspace: project,
+            method: "history", verdict: "ACCEPT_WITH_CAUTION", suggestedState: "draft",
+            rule: { content: proposed, scope: "workspace", workspace: project },
+          });
+          expect(record.confidence).toBeCloseTo(0.72);
+          expect(record.evidence).toEqual([{
+            sessionPath: hit.source_path, lineNumber: hit.line_number, origin: { kind: "local" },
+            sourceId: hit.source_id, conversationId: hit.conversation_id, workspace: project,
+            snippet: hit.snippet, supports: false, confidence: 1,
+          }]);
+          expect(validationMatchesRule(record, learned, {
+            repoRoot: project, repoBulletIds: new Set([learned.id]),
+          })).toBe(false);
+
+          // Re-running the same observation neither duplicates its history nor
+          // turns an unchanged source transcript into another helpful vote.
+          const replay = await orchestrateReflection(config, { session, force: true, io: validatingIO });
+          expect(replay.errors).toEqual([]);
+          expect(validations).toBe(2);
+          const repeated = (await loadPlaybook(repoPath)).bullets[0]!;
+          expect(repeated.validationHistory).toEqual(learned.validationHistory);
+          expect(repeated).toMatchObject({ id: learned.id, state: "draft", helpfulCount: 0, feedbackEvents: [] });
+        });
+      });
     });
   });
 

@@ -17,15 +17,17 @@ import {
   icon,
   wrapText,
 } from "../output.js";
-import { loadMergedPlaybookWithSources } from "../playbook.js";
+import { loadMergedPlaybookWithSources, type MergedPlaybookWithSources, validationMatchesRule } from "../playbook.js";
 import { getEffectiveScore } from "../scoring.js";
 import { compileExtraPatterns, sanitize } from "../sanitize.js";
 import {
   type Config,
+  type CassHitOrigin,
   type DiaryEntry,
   ErrorCode,
   type ErrorCodeType,
   type PlaybookBullet,
+  type RuleValidationRecord,
 } from "../types.js";
 import { readSessionWorkspace, safeCassSearchWithDegraded } from "../cass.js";
 import {
@@ -58,6 +60,10 @@ interface WhyHistory {
     agent: string;
     timestamp?: string;
     snippet: string;
+    origin?: CassHitOrigin;
+    sourceId?: string;
+    conversationId?: number;
+    workspace?: string;
   }>;
   /** Why history could not be searched (cass missing, index missing, timeout). */
   unavailable?: string;
@@ -97,12 +103,22 @@ interface WhyResult {
     effectiveness: string;
   };
   history?: WhyHistory;
+  validationHistory?: {
+    total: number;
+    omitted: number;
+    records: Array<RuleValidationRecord & { matchesCurrentRule: boolean }>;
+  };
 }
 
 class WhyPolicyError extends Error {
   constructor() {
     super("Rule explanation unavailable: source sanitization policy could not be verified");
   }
+}
+
+function isRemoteValidationEvidence(evidence: RuleValidationRecord["evidence"][number]): boolean {
+  return evidence.origin?.kind === "remote" || (!evidence.origin && Boolean(evidence.host)) ||
+    /^cass-remote:/i.test(evidence.sessionPath.trim());
 }
 
 /** A derived rule can mix several projects; every known source protects its complete explanation. */
@@ -134,6 +150,16 @@ async function explanationSanitization(
     };
     for (const source of bullet.sourceSessions) addSession(source);
     for (const entry of feedback) addSession(entry.sessionPath);
+    for (const record of bullet.validationHistory ?? []) {
+      addSession(record.sourceSession);
+      if (!/^cass-remote:/i.test(record.sourceSession.trim())) addWorkspace(record.sourceWorkspace);
+      if (record.rule.scope === "workspace") addWorkspace(record.rule.workspace);
+      for (const evidence of record.evidence) {
+        if (isRemoteValidationEvidence(evidence)) continue;
+        addWorkspace(evidence.workspace);
+        addSession(evidence.sessionPath);
+      }
+    }
     for (const diary of diaries) {
       // Older/imported remote diaries may carry a bare remote workspace.
       // Its absolute spelling is not permission to inspect a local checkout.
@@ -189,6 +215,10 @@ async function searchHistoryEvidence(
       line: h.line_number,
       agent: h.agent,
       ...(h.timestamp ? { timestamp: h.timestamp } : {}),
+      ...(h.origin ? { origin: h.origin } : {}),
+      ...(h.source_id != null ? { sourceId: h.source_id } : {}),
+      ...(h.conversation_id != null ? { conversationId: h.conversation_id } : {}),
+      ...(h.workspace ? { workspace: h.workspace } : {}),
       snippet: truncate(redact(h.snippet).replace(/\s+/g, " ").trim(), 240),
     })),
     ...(result.degraded
@@ -227,7 +257,7 @@ export async function whyCommand(bulletId: string, flags: WhyFlags = {}): Promis
     return;
   }
 
-  const { resolved, config, workspace } = await lookupWhyBullet(needle, flags.workspace);
+  const { resolved, config, workspace, sources } = await lookupWhyBullet(needle, flags.workspace);
   if ("error" in resolved) {
     reportError(resolved.error, {
       code: resolved.code,
@@ -243,7 +273,7 @@ export async function whyCommand(bulletId: string, flags: WhyFlags = {}): Promis
 
   let result: WhyResult;
   try {
-    result = await buildWhyResult(bullet, config, flags.verbose, flags.history !== false, workspace);
+    result = await buildWhyResult(bullet, config, flags.verbose, flags.history !== false, workspace, sources);
   } catch (error) {
     if (!(error instanceof WhyPolicyError)) throw error;
     reportError(error.message, { code: ErrorCode.CONFIG_INVALID, json: flags.json, command, startedAtMs });
@@ -265,7 +295,7 @@ export async function lookupWhyBullet(needle: string, selectedWorkspace?: string
   const bullets = workspace
     ? sources.playbook.bullets.filter((b) => bulletAppliesToWorkspace(b, workspace, sources))
     : sources.playbook.bullets;
-  return { config, workspace, resolved: resolveWhyBullet(bullets, needle) };
+  return { config, workspace, sources, resolved: resolveWhyBullet(bullets, needle) };
 }
 
 /**
@@ -314,6 +344,7 @@ export async function buildWhyResult(
   verbose?: boolean,
   includeHistory = true,
   workspace?: string,
+  sources?: Pick<MergedPlaybookWithSources, "repoRoot" | "repoBulletIds">,
 ): Promise<WhyResult> {
   const score = getEffectiveScore(bullet, config);
   const sourceSessions = bullet.sourceSessions || [];
@@ -327,6 +358,12 @@ export async function buildWhyResult(
   const sessionRefs: string[] = [];
   const diaryDir = path.resolve(expandPath(config.diaryDir));
   const references = new Set([...sourceSessions, ...feedback.flatMap(event => event.sessionPath ? [event.sessionPath] : [])]);
+  for (const record of bullet.validationHistory ?? []) {
+    references.add(record.sourceSession);
+    for (const evidence of record.evidence) {
+      if (!isRemoteValidationEvidence(evidence)) references.add(evidence.sessionPath);
+    }
+  }
   for (const sessionPath of references) {
     // Look up diaries by session path. If the value is a diary id or direct
     // diary JSON file under diaryDir, load it directly.
@@ -398,9 +435,24 @@ export async function buildWhyResult(
   const history = includeHistory
     ? await searchHistoryEvidence(bullet, { ...config, sanitization }, verbose ? 10 : 5, workspace, redact)
     : undefined;
+  const savedValidation = [...(bullet.validationHistory ?? [])]
+    .sort((a, b) => b.validatedAt.localeCompare(a.validatedAt));
+  const records = savedValidation.slice(0, verbose ? 20 : 10).map(record => ({
+    ...record,
+    // Compute against the actual instruction before two different secrets can both become [REDACTED].
+    matchesCurrentRule: validationMatchesRule(record, bullet, sources),
+    rule: { ...record.rule, content: redact(record.rule.content),
+      ...(record.rule.scopeKey !== undefined ? { scopeKey: redact(record.rule.scopeKey) } : {}) },
+    reason: redact(record.reason),
+    evidence: record.evidence.map(evidence => ({ ...evidence, snippet: redact(evidence.snippet) })),
+    ...(record.historyIssues ? { historyIssues: record.historyIssues.map(redact) } : {}),
+  }));
 
   return {
     ...(history ? { history } : {}),
+    ...(savedValidation.length > 0 ? { validationHistory: {
+      total: savedValidation.length, omitted: savedValidation.length - records.length, records,
+    } } : {}),
     bullet: {
       id: bullet.id,
       content: redact(bullet.content),
@@ -529,6 +581,45 @@ function printWhyResult(result: WhyResult, verbose?: boolean): void {
       }
     }
     console.log(chalk.gray(`  ${h.command}`));
+    console.log("");
+  }
+
+  if (result.validationHistory) {
+    const validation = result.validationHistory;
+    console.log(chalk.bold(`Validation history (${validation.records.length} of ${validation.total})`));
+    console.log(divider);
+    for (const record of validation.records) {
+      const verdict = record.verdict ?? (record.method === "disabled" ? "DISABLED" : "SKIPPED");
+      const definition = record.matchesCurrentRule ? "Current instruction" : "Earlier or different instruction";
+      const confidence = record.confidence === undefined ? "" : ` • confidence ${Math.round(record.confidence * 100)}%`;
+      console.log(chalk.cyan(`  ${record.validatedAt} • ${verdict} • ${record.method}${confidence}`));
+      console.log(chalk.dim(`    ${definition} • suggested ${record.suggestedState}`));
+      if (!record.matchesCurrentRule || verbose) {
+        for (const line of wrapText(truncate(record.rule.content, verbose ? 600 : 240), wrapWidth - 2)) {
+          console.log(chalk.gray(`    Evaluated: ${line}`));
+        }
+      }
+      for (const line of wrapText(truncate(record.reason, verbose ? 600 : 300), wrapWidth - 2)) {
+        console.log(`    ${line}`);
+      }
+      console.log(chalk.dim(`    Proposed from ${record.sourceSession} (diary ${record.sourceDiaryId})`));
+      for (const evidence of record.evidence) {
+        const target = evidence.origin?.sshTarget ?? evidence.origin?.host ?? evidence.host;
+        const host = isRemoteValidationEvidence(evidence) && target ? ` [${target}]` : "";
+        const line = evidence.lineNumber === undefined ? "" : `:${evidence.lineNumber}`;
+        const polarity = evidence.supports ? "Supports" : "Contradicts";
+        console.log(chalk.cyan(`    ${polarity}${host}: ${evidence.sessionPath}${line}`));
+        for (const excerpt of wrapText(truncate(evidence.snippet, verbose ? 1000 : 300), wrapWidth - 4)) {
+          console.log(chalk.gray(`      ${excerpt}`));
+        }
+      }
+      for (const issue of record.historyIssues ?? []) {
+        for (const line of wrapText(truncate(issue, verbose ? 600 : 240), wrapWidth - 2)) {
+          console.log(chalk.yellow(`    History limitation: ${line}`));
+        }
+      }
+    }
+    if (validation.omitted > 0) console.log(chalk.dim(`  ${validation.omitted} older validation record(s) omitted.`));
     console.log("");
   }
 

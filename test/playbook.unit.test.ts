@@ -6,17 +6,86 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   addBullet,
+  appendValidationHistory,
   createEmptyPlaybook,
   loadMergedPlaybook,
   loadPlaybook,
+  mergeImportedBullet,
   removeFromBlockedLog,
   savePlaybook,
+  scrubFeedbackFromSessions,
+  sessionPathMatcher,
+  snapshotRuleDefinition,
+  validationMatchesRule,
 } from "../src/playbook.js";
-import { createTestBullet, createTestConfig } from "./helpers/factories.js";
+import { formatRemoteSessionReference } from "../src/utils.js";
+import { createTestBullet, createTestConfig, createTestValidationRecord } from "./helpers/factories.js";
 
 function tempFile(name: string) {
   return path.join(os.tmpdir(), `cm-playbook-${Date.now()}-${name}.yaml`);
 }
+
+describe("stored rule validation history", () => {
+  test("round trips all grounded observations without granting feedback, and deduplicates import retries", async () => {
+    const playbook = createEmptyPlaybook();
+    const bullet = addBullet(playbook, { content: "Check transaction boundaries.", category: "database" }, "/sessions/proposal");
+    const record = createTestValidationRecord({ rule: snapshotRuleDefinition(bullet),
+      evidence: Array.from({ length: 40 }, (_, index) => ({
+        sessionPath: `/remote/../sessions/${Math.floor(index / 2)}.jsonl`, lineNumber: 12,
+        snippet: `Exact excerpt ${Math.floor(index / 2)}`, supports: index % 2 === 0, confidence: 1,
+        origin: { kind: "remote", host: "Build server", sshTarget: "worker-a" },
+        sourceId: "archive-a", conversationId: Math.floor(index / 2) + 1, workspace: "/project",
+      })) });
+    expect(appendValidationHistory(bullet, [record])).toBe(1);
+    record.evidence[0].snippet = "Changed caller-owned input";
+    expect(bullet.validationHistory![0].evidence[0].snippet).toBe("Exact excerpt 0");
+    const file = tempFile("validation-history");
+    await savePlaybook(playbook, file);
+    const saved = (await loadPlaybook(file)).bullets[0];
+    expect(saved.validationHistory).toEqual(bullet.validationHistory);
+    const repeated = structuredClone(saved);
+    repeated.validationHistory![0].validatedAt = "2026-02-15T12:00:00.000Z";
+    expect(mergeImportedBullet(saved, repeated, createTestConfig())).toBe(0);
+    expect(saved.validationHistory).toHaveLength(1);
+    expect(saved.feedbackEvents).toEqual([]);
+    expect(saved.helpfulCount).toBe(0);
+    expect(saved.state).toBe("draft");
+    expect(saved.maturity).toBe("candidate");
+  });
+
+  test("compares the evaluated instruction and owning project, not only the rule ID", () => {
+    const bullet = createTestBullet({ scope: "workspace", workspace: undefined });
+    const record = createTestValidationRecord({ rule: snapshotRuleDefinition({ ...bullet, workspace: "/project-a" }) });
+    const sources = { repoRoot: "/project-a", repoBulletIds: new Set([bullet.id]) };
+    expect(validationMatchesRule(record, bullet, sources)).toBe(true);
+    expect(validationMatchesRule(record, bullet, { ...sources, repoRoot: "/project-b" })).toBe(false);
+    expect(validationMatchesRule(record, { ...bullet, content: "Different instruction" }, sources)).toBe(false);
+    expect(validationMatchesRule(record, { ...bullet, isNegative: true }, sources)).toBe(false);
+    expect(validationMatchesRule(record, { ...bullet, kind: "project_convention" }, sources)).toBe(false);
+    const language = createTestBullet({ scope: "language", scopeKey: "python" });
+    const languageRecord = createTestValidationRecord({ rule: snapshotRuleDefinition(language) });
+    expect(validationMatchesRule(languageRecord, { ...language, scopeKey: "typescript" })).toBe(false);
+  });
+
+  test("scrubs independent remote citations by host without changing votes or removing other hosts", () => {
+    const playbook = createEmptyPlaybook();
+    const bullet = addBullet(playbook, { content: "Check transaction boundaries.", category: "database" }, "/sessions/proposal");
+    const evidence = createTestValidationRecord().evidence[0];
+    const records = ["worker-a", "worker-b"].map(sshTarget => createTestValidationRecord({
+      evidence: [{ ...evidence, origin: { kind: "remote", host: "Same label", sshTarget } }],
+    }));
+    appendValidationHistory(bullet, records);
+    const result = scrubFeedbackFromSessions(playbook,
+      sessionPathMatcher(formatRemoteSessionReference("worker-a", evidence.sessionPath)), createTestConfig());
+    expect(result).toMatchObject({ bulletsTouched: 1, eventsRemoved: 0, sourcesRemoved: 0, validationRecordsRemoved: 1 });
+    expect(bullet.validationHistory).toEqual([records[1]]);
+    expect(bullet.helpfulCount).toBe(0);
+    expect(bullet.feedbackEvents).toEqual([]);
+    const second = scrubFeedbackFromSessions(playbook, sessionPathMatcher(records[1].sourceSession), createTestConfig());
+    expect(second.validationRecordsRemoved).toBe(1);
+    expect(bullet.validationHistory).toEqual([]);
+  });
+});
 
 describe("playbook.ts CRUD and loading", () => {
   test("createEmptyPlaybook produces schema with metadata and no bullets", () => {

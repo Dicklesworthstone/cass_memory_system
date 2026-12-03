@@ -820,6 +820,60 @@ describe("groundValidatorVerdict", () => {
     ]);
   });
 
+  it("retains exact archive coordinates when hosts share a label and path", () => {
+    const sourcePath = "/sessions/archive/../shared session.jsonl";
+    const remote: CassHit[] = ["reader@first", "reader@second"].map((sshTarget, index) => ({
+      ...hits[0]!, source_path: sourcePath, line_number: index + 42,
+      origin: { kind: "remote", host: "Archive", sshTarget },
+      source_id: `archive-${index}`, conversation_id: index + 70,
+      workspace: `/remote/project-${index}`,
+    }));
+    const raw = verdict([`[1] ${snippet}`, `[2] ${snippet}`]);
+    // Model-supplied coordinates are untrusted, even for a valid quotation.
+    const forged = raw.evidence.map(citation => ({
+      ...citation, sessionPath: "/invented/session.jsonl", lineNumber: 999,
+      host: "Forged", origin: { kind: "remote" as const, host: "Forged", sshTarget: "attacker" },
+      sourceId: "invented-source", conversationId: 999, workspace: "/invented/project",
+    }));
+    const { result, suggestedState } = groundValidatorVerdict({ ...raw, evidence: forged }, remote);
+    expect(suggestedState).toBe("draft");
+    expect(result.evidence).toEqual(remote.map(hit => ({
+      sessionPath: sourcePath, snippet, supports: true, lineNumber: hit.line_number,
+      host: "Archive", origin: hit.origin, sourceId: hit.source_id ?? undefined,
+      conversationId: hit.conversation_id ?? undefined, workspace: hit.workspace,
+    })));
+    expect(result.evidence[0]?.origin).not.toBe(remote[0]?.origin);
+  });
+
+  it("preserves local coordinates without fabricating absent archive identifiers", () => {
+    const local: CassHit = {
+      ...hits[0]!, source_path: "/sessions/branch/../local.jsonl", line_number: 23,
+      origin: { kind: "local" }, workspace: "/work/current-project",
+    };
+    const { result } = groundValidatorVerdict(verdict([`[1] ${snippet}`]), [local]);
+    expect(result.evidence).toEqual([{
+      sessionPath: local.source_path, snippet, supports: true, lineNumber: 23,
+      origin: { kind: "local" }, workspace: "/work/current-project",
+    }]);
+    for (const key of ["host", "sourceId", "conversationId"]) {
+      expect(Object.hasOwn(result.evidence[0]!, key)).toBe(false);
+    }
+
+    const legacy = groundValidatorVerdict(verdict([`[1] ${snippet}`]), [hits[0]!]);
+    expect(legacy.result.evidence).toEqual([{
+      sessionPath: hits[0]!.source_path, snippet, supports: true, lineNumber: 1,
+    }]);
+  });
+
+  it("omits optional archive IDs that cannot identify a message", () => {
+    for (const conversation_id of [null, undefined, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      const hit = { ...hits[0]!, source_id: null, conversation_id };
+      const { result } = groundValidatorVerdict(verdict([`[1] ${snippet}`]), [hit]);
+      expect(Object.hasOwn(result.evidence[0]!, "sourceId")).toBe(false);
+      expect(Object.hasOwn(result.evidence[0]!, "conversationId")).toBe(false);
+    }
+  });
+
   it("does not promote fabricated, mismatched, or out-of-range citations", () => {
     for (const invalid of ["[1] A fabricated successful result", `[6] ${snippet}`, "Tests caught"]) {
       const quotes = hits.map((hit, index) => `[${index + 1}] ${hit.snippet}`);

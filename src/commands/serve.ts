@@ -884,12 +884,12 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       if (!id.ok) throw new Error(id.message);
       const selected = validateNonEmptyString(args.workspace, "workspace", { allowUndefined: true });
       if (!selected.ok) throw new Error(selected.message);
-      const { config, workspace, resolved } = await lookupWhyBullet(id.value, selected.value);
+      const { config, workspace, sources, resolved } = await lookupWhyBullet(id.value, selected.value);
       if ("error" in resolved) {
         throw new Error(resolved.hint ? `${resolved.error}. ${resolved.hint}` : resolved.error);
       }
       const history = args.history !== false;
-      const explain = () => buildWhyResult(resolved.bullet, config, Boolean(args.verbose), history, workspace);
+      const explain = () => buildWhyResult(resolved.bullet, config, Boolean(args.verbose), history, workspace, sources);
       return history ? withCassAdmission("cm_why", explain) : explain();
     }
     case "cm_conflicts": {

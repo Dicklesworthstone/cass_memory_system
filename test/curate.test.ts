@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "bun:test";
 import { curatePlaybook } from "../src/curate";
-import { getActiveBullets, retractFeedbackEvent } from "../src/playbook";
+import { getActiveBullets, retractFeedbackEvent, snapshotRuleDefinition, validationMatchesRule } from "../src/playbook";
 import { hashContent } from "../src/utils";
 import type { Config, Playbook, PlaybookBullet, PlaybookDelta } from "../src/types";
 import {
@@ -8,6 +8,7 @@ import {
   createTestBullet,
   createTestConfig,
   createTestPlaybook,
+  createTestValidationRecord,
   daysAgo,
 } from "./helpers/factories";
 
@@ -55,6 +56,42 @@ describe("curatePlaybook", () => {
       expect(result.playbook.bullets).toHaveLength(1);
       expect(result.playbook.bullets[0].content).toBe("Always use TypeScript strict mode");
       expect(result.playbook.bullets[0].category).toBe("typescript");
+    });
+
+    it("accepts validation history only through trusted orchestration and never counts it as feedback", () => {
+      const record = createTestValidationRecord();
+      const delta: PlaybookDelta = { type: "add", sourceSession: record.sourceSession, reason: "Learned procedure",
+        bullet: { ...record.rule, category: "database", validationHistory: [record] } };
+      const untrusted = curatePlaybook(emptyPlaybook, [delta], config).playbook.bullets[0];
+      expect(untrusted.validationHistory).toBeUndefined();
+      const trusted = curatePlaybook(createTestPlaybook(), [delta], config, undefined,
+        { validationRecords: new Map([[delta, record]]) }).playbook.bullets[0];
+      expect(trusted.validationHistory).toEqual([record]);
+      expect(trusted.helpfulCount).toBe(0);
+      expect(trusted.feedbackEvents).toEqual([]);
+      expect(trusted.state).toBe("draft");
+      expect(validationMatchesRule(record, trusted)).toBe(true);
+    });
+
+    it("retains new validation observations when duplicate feedback is already consumed", () => {
+      const record = createTestValidationRecord();
+      const bullet = createTestBullet({ ...record.rule, sourceSessions: [record.sourceSession], helpfulCount: 0, feedbackEvents: [] });
+      const playbook = createTestPlaybook([bullet]);
+      const delta: PlaybookDelta = { type: "add", sourceSession: record.sourceSession, reason: "Learned procedure",
+        bullet: { ...record.rule, category: "database" } };
+      const first = curatePlaybook(playbook, [delta], config, undefined, { validationRecords: new Map([[delta, record]]) });
+      expect(first.applied).toBe(1);
+      expect(bullet.validationHistory).toEqual([record]);
+      const replay = { ...record, validatedAt: "2026-02-16T00:00:00.000Z" };
+      curatePlaybook(playbook, [delta], config, undefined, { validationRecords: new Map([[delta, replay]]) });
+      expect(bullet.validationHistory).toHaveLength(1);
+      expect(bullet.helpfulCount).toBe(0);
+      expect(bullet.feedbackEvents).toEqual([]);
+      const refined = { ...delta, bullet: { ...delta.bullet, content: "Check migration boundaries before retrying writes in production." } };
+      const result = curatePlaybook(createTestPlaybook(), [refined], config, undefined,
+        { validationRecords: new Map([[refined, record]]) }).playbook.bullets[0];
+      expect(snapshotRuleDefinition(result).content).toBe(refined.bullet.content);
+      expect(validationMatchesRule(record, result)).toBe(false);
     });
 
     it("reinforces exact duplicate content with helpful feedback", () => {

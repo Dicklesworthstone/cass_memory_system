@@ -29,6 +29,7 @@ import {
   persistOutcomeRecord,
 } from "./outcome.js";
 import {
+  appendValidationHistory,
   findBullet,
   getActiveBullets,
   isFeedbackRetired,
@@ -37,6 +38,7 @@ import {
   mergePlaybooks,
   recordReflectionRun,
   resolveRepoPlaybookPath,
+  snapshotRuleDefinition,
 } from "./playbook.js";
 import { reflectOnSession } from "./reflect.js";
 import {
@@ -62,6 +64,7 @@ import {
   type PlaybookBullet,
   type PlaybookDelta,
   type ProcessedEntry,
+  type RuleValidationRecord,
 } from "./types.js";
 import {
   canonicalAgentName,
@@ -866,6 +869,7 @@ async function reflectBatch(
     const pendingRefreshEntries: ProcessedEntry[] = [];
     const pendingFailureEntries: ProcessedEntry[] = [];
     const deltaProvenance = new Map<PlaybookDelta, { sessionPath: string; context: ReflectionContext }>();
+    const validationRecords = new Map<PlaybookDelta, RuleValidationRecord>();
     const completedProposals = new Map<string, PlaybookDelta[]>();
     const sessionInlineFeedbackCounts = new Map<string, number>();
     const feedbackEvidence = new Map<string, Map<string, string[]>>();
@@ -1246,9 +1250,28 @@ async function reflectBatch(
               delete delta.bullet.workspace;
             }
           }
+          const evaluatedRule = delta.type === "add" ? snapshotRuleDefinition(delta.bullet) : undefined;
           const validation = await validateDelta(delta, sessionConfig, undefined, options.io);
           if (validation.valid) {
             if (delta.type === "add") {
+              if (evaluatedRule) {
+                const result = validation.result;
+                validationRecords.set(delta, {
+                  validatedAt: now(),
+                  sourceSession: sessionPath,
+                  sourceDiaryId: diary.id,
+                  ...(diary.workspace ? { sourceWorkspace: diary.workspace } : {}),
+                  rule: evaluatedRule,
+                  method: validation.gate ? "history" : sessionConfig.validationEnabled ? "skipped" : "disabled",
+                  ...(result ? { verdict: result.verdict, confidence: result.confidence } : {}),
+                  suggestedState: validation.gate?.suggestedState === "active" ? "active" : "draft",
+                  reason: result?.reason ?? validation.gate?.reason ??
+                    validation.decisionLog?.at(-1)?.reason ?? "Validation was not performed",
+                  evidence: [...(result?.supportingEvidence ?? []), ...(result?.contradictingEvidence ?? [])],
+                  ...(validation.gate?.historyIssues?.length
+                    ? { historyIssues: [...validation.gate.historyIssues] } : {}),
+                });
+              }
               // The reflector schema excludes state. Only the independent
               // evidence gate can approve an active initial state.
               if (validation.gate?.suggestedState === "active") {
@@ -1631,7 +1654,10 @@ async function reflectBatch(
           if (rejectBlockedText(target, "add", delta.bullet.content)) continue;
           if (target === repoPlaybook) {
             const { workspace: _workspace, ...bullet } = delta.bullet;
-            repoDeltas.push({ ...delta, bullet });
+            const routed = { ...delta, bullet };
+            const record = validationRecords.get(delta);
+            if (record) validationRecords.set(routed, record);
+            repoDeltas.push(routed);
           } else globalDeltas.push(delta);
           continue;
         }
@@ -1655,6 +1681,7 @@ async function reflectBatch(
           feedbackAttribution,
           sourceAgentsBySession,
           useValidatedState: true,
+          validationRecords,
         }));
       }
 
@@ -1664,6 +1691,7 @@ async function reflectBatch(
           feedbackAttribution,
           sourceAgentsBySession,
           useValidatedState: true,
+          validationRecords,
           allowImplicitWorkspace: true,
         }));
       }
@@ -1790,6 +1818,7 @@ async function reflectBatch(
         replacement.sourceAgents = [...new Set([
           ...replacement.sourceAgents, ...sources.flatMap(bullet => bullet.sourceAgents),
         ])];
+        appendValidationHistory(replacement, sources.flatMap(bullet => bullet.validationHistory ?? []));
         replacement.tags = [...new Set([...replacement.tags, ...sources.flatMap(bullet => bullet.tags)])];
         replacement.updatedAt = now();
         const deprecations: PlaybookDelta[] = sources

@@ -8,7 +8,7 @@ import yaml from "yaml";
 import { playbookCommand } from "../src/commands/playbook.js";
 import { PLAYBOOK_INPUT_LIMITS } from "../src/input-limits.js";
 import { applyFeedbackInversion, retractFeedbackEvent } from "../src/playbook.js";
-import { createTestBullet, createTestConfig, createTestPlaybook } from "./helpers/factories.js";
+import { createTestBullet, createTestConfig, createTestPlaybook, createTestValidationRecord } from "./helpers/factories.js";
 import { withTempCassHome, withTempDir } from "./helpers/temp.js";
 
 // Helper to capture console output
@@ -190,13 +190,14 @@ describe("playbook export command", () => {
     });
   });
 
-  it("strips sourceSessions for portability", async () => {
+  it("strips private source sessions and validation excerpts for portability", async () => {
     await withTempDir("playbook-export", async (dir) => {
       const playbookPath = path.join(dir, "playbook.yaml");
       const bullets = [
         createTestBullet({
           id: "b-with-sessions",
           sourceSessions: ["/home/user/.claude/sessions/s1.jsonl", "/home/user/.cursor/s2.jsonl"],
+          validationHistory: [createTestValidationRecord()],
         }),
       ];
       const playbook = createTestPlaybook(bullets);
@@ -221,6 +222,8 @@ describe("playbook export command", () => {
       expect(payload.success).toBe(true);
       const parsed = payload.data;
       expect(parsed.bullets[0].sourceSessions).toBeUndefined();
+      expect(parsed.bullets[0].validationHistory).toBeUndefined();
+      expect(capture.logs.join("\n")).not.toContain("/sessions/independent.jsonl");
     });
   });
 });

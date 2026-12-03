@@ -17,7 +17,7 @@ import {
   readBoundedFile,
 } from "./input-limits.js";
 import { withLock } from "./lock.js";
-import { isAntiPattern, normalizeWorkspacePath, resolveProjectRoot } from "./workspace.js";
+import { isAntiPattern, normalizeWorkspacePath, resolveProjectRoot, sameRuleScope } from "./workspace.js";
 import { formatMaturityIcon, iconPrefix } from "./output.js";
 import { calculateMaturityState, FEEDBACK_DEPRECATION_REASON, getDecayedCounts, getEffectiveScore, isStale, updateFeedbackMaturity } from "./scoring.js";
 import {
@@ -34,6 +34,8 @@ import {
   PlaybookMetadataSchema,
   PlaybookSchema,
   type PlaybookStats,
+  type RuleValidationRecord,
+  RuleValidationRecordSchema,
 } from "./types.js";
 import {
   atomicWrite,
@@ -41,6 +43,7 @@ import {
   expandPath,
   extractAgentFromPath,
   fileExists,
+  formatRemoteSessionReference,
   generateBulletId,
   hashContent,
   jaccardSimilarity,
@@ -91,6 +94,7 @@ function storedPlaybookSchema(limits: InputLimits) {
       .max(limits.maxArrayLength).optional(),
     sourceSessions: z.array(z.string()).max(limits.maxArrayLength).default([]),
     sourceAgents: z.array(z.string()).max(limits.maxArrayLength).default([]),
+    validationHistory: z.array(RuleValidationRecordSchema).max(limits.maxArrayLength).optional(),
     tags: z.array(z.string()).max(limits.maxArrayLength).default([]),
     embedding: z.array(z.number()).max(limits.maxArrayLength).optional(),
   }).passthrough();
@@ -1250,6 +1254,50 @@ export function ruleWorkspace(
   return sources?.repoBulletIds.has(bullet.id) ? sources.repoRoot ?? undefined : undefined;
 }
 
+/** Freeze the instruction that was actually evaluated, before any refinement. */
+export function snapshotRuleDefinition(data: NewBulletData): RuleValidationRecord["rule"] {
+  return {
+    content: data.content,
+    scope: data.scope || "global",
+    ...(data.scopeKey !== undefined ? { scopeKey: data.scopeKey } : {}),
+    ...(data.workspace !== undefined ? { workspace: data.workspace } : {}),
+    kind: data.kind || "workflow_rule",
+    type: data.type || "rule",
+    isNegative: data.isNegative || false,
+  };
+}
+
+export function validationMatchesRule(
+  record: RuleValidationRecord,
+  bullet: PlaybookBullet,
+  sources?: Pick<MergedPlaybookWithSources, "repoRoot" | "repoBulletIds">,
+): boolean {
+  const rule = record.rule;
+  return rule.content === bullet.content && rule.kind === bullet.kind &&
+    rule.type === bullet.type && rule.isNegative === bullet.isNegative &&
+    sameRuleScope(rule, { ...bullet, workspace: ruleWorkspace(bullet, sources) });
+}
+
+/** Preserve observations across retries and consolidation without changing confidence. */
+export function appendValidationHistory(bullet: PlaybookBullet, records: readonly RuleValidationRecord[]): number {
+  if (records.length === 0) return 0;
+  const identity = (record: RuleValidationRecord): string => {
+    const { validatedAt: _time, ...observation } = RuleValidationRecordSchema.parse(record);
+    return crypto.createHash("sha256").update(JSON.stringify(observation)).digest("hex");
+  };
+  const history = bullet.validationHistory ?? [];
+  const known = new Set(history.map(identity));
+  const added: RuleValidationRecord[] = [];
+  for (const record of records) {
+    const key = identity(record);
+    if (known.has(key)) continue;
+    known.add(key);
+    added.push(structuredClone(record));
+  }
+  if (added.length > 0) bullet.validationHistory = [...history, ...added];
+  return added.length;
+}
+
 export async function loadMergedPlaybook(
   config: Config,
   options: { cwd?: string } = {},
@@ -1697,6 +1745,7 @@ export function mergeImportedBullet(
   const union = (a: string[] = [], b: string[] = []) => Array.from(new Set([...a, ...b]));
   existing.sourceSessions = union(existing.sourceSessions, incoming.sourceSessions);
   existing.sourceAgents = union(existing.sourceAgents, incoming.sourceAgents);
+  appendValidationHistory(existing, incoming.validationHistory ?? []);
   existing.tags = union(existing.tags, incoming.tags);
   if (!existing.reasoning && incoming.reasoning) existing.reasoning = incoming.reasoning;
   if (!existing.searchPointer && incoming.searchPointer) existing.searchPointer = incoming.searchPointer;
@@ -1737,6 +1786,7 @@ export interface ScrubbedBulletReport {
   preview: string;
   removedEvents: number;
   removedSources: number;
+  removedValidations?: number;
   remainingEvents: number;
   helpfulCount: { before: number; after: number };
   harmfulCount: { before: number; after: number };
@@ -1752,6 +1802,7 @@ export interface ScrubResult {
   bulletsTouched: number;
   eventsRemoved: number;
   sourcesRemoved: number;
+  validationRecordsRemoved?: number;
   bullets: ScrubbedBulletReport[];
   /** Unchanged warnings whose generating harmful evidence was removed. */
   withdrawnInverseIds?: string[];
@@ -1787,7 +1838,26 @@ export function scrubFeedbackFromSessions(
     const keptSources = sources.filter((s) => !matches(s));
     const removedEvents = removedFeedback.length;
     const removedSources = sources.length - keptSources.length;
-    if (removedEvents === 0 && removedSources === 0) continue;
+    // A citation can name an independent session absent from sourceSessions.
+    // Remove the whole observation so its reason and rule snapshot cannot
+    // retain text derived from an explicitly scrubbed source.
+    const history = bullet.validationHistory ?? [];
+    const keptValidations = history.filter(record => !matches(record.sourceSession) &&
+      !record.evidence.some(evidence => {
+        if (matches(evidence.sessionPath)) return true;
+        const host = evidence.origin?.sshTarget ?? evidence.origin?.host ?? evidence.host;
+        const remote = evidence.origin?.kind === "remote" || (!evidence.origin && !!evidence.host);
+        if (!remote || host === undefined) return false;
+        try {
+          return matches(formatRemoteSessionReference(host, evidence.sessionPath));
+        } catch {
+          // Imported records may contain a display label without a navigable
+          // SSH target; their raw source path remains scrubbable.
+          return false;
+        }
+      }));
+    const removedValidations = history.length - keptValidations.length;
+    if (removedEvents === 0 && removedSources === 0 && removedValidations === 0) continue;
 
     const before = {
       helpful: bullet.helpfulCount || 0,
@@ -1802,6 +1872,7 @@ export function scrubFeedbackFromSessions(
     for (const event of removedFeedback) retractFeedbackEvent(bullet, event);
     bullet.feedbackEvents = keptEvents;
     bullet.sourceSessions = keptSources;
+    if (removedValidations > 0) bullet.validationHistory = keptValidations;
     if (removedEvents > 0) {
       bullet.helpfulCount = keptEvents.filter((e) => e.type === "helpful").length;
       bullet.harmfulCount = keptEvents.filter((e) => e.type === "harmful").length;
@@ -1816,11 +1887,15 @@ export function scrubFeedbackFromSessions(
     result.bulletsTouched++;
     result.eventsRemoved += removedEvents;
     result.sourcesRemoved += removedSources;
+    if (removedValidations > 0) {
+      result.validationRecordsRemoved = (result.validationRecordsRemoved ?? 0) + removedValidations;
+    }
     result.bullets.push({
       id: bullet.id,
       preview: truncate(bullet.content.trim().replace(/\s+/g, " "), 100),
       removedEvents,
       removedSources,
+      ...(removedValidations > 0 ? { removedValidations } : {}),
       remainingEvents: keptEvents.length,
       helpfulCount: { before: before.helpful, after: bullet.helpfulCount || 0 },
       harmfulCount: { before: before.harmful, after: bullet.harmfulCount || 0 },

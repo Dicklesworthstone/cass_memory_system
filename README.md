@@ -190,7 +190,7 @@ Proposed rule: "Always check token expiry before auth debugging"
     ↓
 Evidence gate: Search cass for sessions where this applied
     ↓
-Result: 5 sessions found, 4 successful outcomes → ACCEPT
+Result: 5 independent sessions explicitly support this instruction → ACTIVE
 ```
 
 Rules without historical evidence are flagged as candidates until proven.
@@ -200,6 +200,13 @@ CM-generated transcripts. Workspace rules use evidence from the source project.
 Global rules can also use configured remote histories. The evidence gate and model
 judge the same search results within `validationLookbackDays`. Automatic verdicts
 from `cm validate --json` include the snippets that led to the decision.
+
+Newly reflected rules also retain their validation history: the exact instruction
+evaluated, source session and diary, verdict and reason, and grounded archive
+citations. Citations keep their original path and line, source/conversation IDs
+when available, and the actual SSH target for remote evidence. A disabled or
+skipped check is recorded explicitly; it does not invent a successful validation.
+Repeated observations are deduplicated and these records add no helpful votes.
 
 ### Graceful Degradation
 
@@ -2455,6 +2462,21 @@ Failed reads retain their `degraded` details in both MCP content and
 Use `cm why <id> --workspace <project>` to inspect the same rule from another
 directory. Diary evidence comes from the rule's recorded sources. The optional
 history search looks for additional matches within the selected workspace.
+
+For newly reflected rules, `cm why <id> --json` and MCP `cm_why` include
+`validationHistory` with `total`, `omitted`, and `records`. The latest 10 records
+are shown by default, or 20 with `--verbose`. Each record's `matchesCurrentRule`
+indicates whether it evaluated the current wording and scope. Edits, refinements,
+and merges retain the original evaluated instruction, so an older verdict is
+not presented as validation of different advice. Existing rules without saved
+records still show their available sources; no history is fabricated for them.
+
+Use `cm why <id> --no-history` to inspect recorded evidence without searching
+cass again. Current caller, selected-project, and recorded local source redactions
+protect explanations on every read, including in a long-running MCP server.
+Private validation excerpts are omitted from generic playbook get/list output
+and portable exports. `cm playbook scrub` removes a validation record when its
+proposing session or any cited session matches the selected source pattern.
 
 To link a briefing to an outcome, call `cm_context` with `logContext: true` and a
 `sessionId`. Then call `cm_outcome` with the same `workspace` and

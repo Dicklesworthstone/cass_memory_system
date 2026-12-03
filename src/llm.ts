@@ -21,7 +21,7 @@ import {
   resolveCliSubprocessCwd,
   tagCmSubprocessPrompt,
 } from "./subprocess-tag.js";
-import type { Config, DiaryEntry, LLMProvider } from "./types.js";
+import type { Config, DiaryEntry, LLMProvider, ValidationEvidence } from "./types.js";
 import { DEFAULT_ANTHROPIC_MODEL } from "./types.js";
 import { buildDiaryInput, truncateForContext, warn } from "./utils.js";
 
@@ -1895,7 +1895,7 @@ export interface ValidatorResult {
   verdict: "ACCEPT" | "REJECT" | "REFINE" | "ACCEPT_WITH_CAUTION";
   confidence: number;
   reason: string;
-  evidence: Array<{ sessionPath: string; snippet: string; supports: boolean; lineNumber?: number; host?: string }>;
+  evidence: Array<Omit<ValidationEvidence, "confidence">>;
   suggestedRefinement?: string;
 }
 

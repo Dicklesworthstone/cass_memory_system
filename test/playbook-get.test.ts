@@ -6,7 +6,7 @@ import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import yaml from "yaml";
 import { playbookCommand } from "../src/commands/playbook.js";
-import { createTestBullet, createTestConfig, createTestPlaybook } from "./helpers/factories.js";
+import { createTestBullet, createTestConfig, createTestPlaybook, createTestValidationRecord } from "./helpers/factories.js";
 import { withTempDir } from "./helpers/temp.js";
 
 // Helper to capture console output
@@ -98,6 +98,32 @@ describe("playbook get command", () => {
       const output = capture.logs.join("\n");
       expect(output).toContain("BULLET: b-test123");
       expect(output).toContain("proven");
+    });
+  });
+
+  it.each(["get", "list"])("keeps private archive excerpts out of generic %s output", async action => {
+    await withTempDir("playbook-history-output", async dir => {
+      const playbookPath = path.join(dir, "playbook.yaml");
+      const record = createTestValidationRecord();
+      await savePlaybookToPath(createTestPlaybook([
+        createTestBullet({ id: "b-private-history", validationHistory: [record] }),
+      ]), playbookPath);
+      const { mkdir } = await import("node:fs/promises");
+      await mkdir(path.join(dir, ".cass-memory"), { recursive: true });
+      await writeFile(path.join(dir, ".cass-memory", "config.json"), JSON.stringify(createTestConfig({ playbookPath })));
+      process.env.HOME = dir;
+      const capture = captureConsole();
+      try {
+        await playbookCommand(action, action === "get" ? ["b-private-history"] : [], { json: true });
+      } finally {
+        capture.restore();
+      }
+      const output = capture.logs.join("\n");
+      expect(JSON.parse(output).success).toBe(true);
+      expect(output).toContain("b-private-history");
+      expect(output).not.toContain("validationHistory");
+      expect(output).not.toContain(record.evidence[0].snippet);
+      expect(output).not.toContain(record.evidence[0].sessionPath);
     });
   });
 

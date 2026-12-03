@@ -297,6 +297,12 @@ export function groundValidatorVerdict(
         sessionPath: hit.source_path, snippet: hit.snippet, supports: citation.supports,
         lineNumber: hit.line_number,
         ...(hit.origin?.kind === "remote" ? { host: hit.origin.host } : {}),
+        // Coordinates come only from the quoted archive hit, never the model.
+        ...(hit.origin ? { origin: { ...hit.origin } } : {}),
+        ...(hit.source_id != null ? { sourceId: hit.source_id } : {}),
+        ...(typeof hit.conversation_id === "number" && Number.isSafeInteger(hit.conversation_id) && hit.conversation_id > 0
+          ? { conversationId: hit.conversation_id } : {}),
+        ...(hit.workspace !== undefined ? { workspace: hit.workspace } : {}),
       });
     }
   }

@@ -261,6 +261,7 @@ function prepareBulletForExport(bullet: PlaybookBullet): Partial<PlaybookBullet>
   const exported: Partial<PlaybookBullet> = { ...bullet };
   delete exported.sourceSessions; // Not portable between systems
   delete exported.sourceAgents; // Not portable/privacy sensitive
+  delete exported.validationHistory; // Contains private archive excerpts and source coordinates
   return exported;
 }
 
@@ -1104,11 +1105,14 @@ export async function playbookCommand(
       const ageMs = Date.now() - new Date(bullet.createdAt).getTime();
       const ageDays = Math.floor(ageMs / (1000 * 60 * 60 * 24));
 
+      // Detailed archive excerpts are available through why's source-aware
+      // sanitization, not incidental full-rule serialization.
+      const { validationHistory: _history, ...details } = bullet;
       printJsonResult(
         command,
         {
           bullet: {
-            ...bullet,
+            ...details,
             effectiveScore,
             decayedHelpful: decayedCounts.decayedHelpful,
             decayedHarmful: decayedCounts.decayedHarmful,
@@ -1156,7 +1160,8 @@ export async function playbookCommand(
     const wantsJson = isJsonOutput(normalizedFlags);
     const wantsToon = isToonOutput(normalizedFlags);
     if (wantsJson || wantsToon) {
-      printStructuredResult(command, { bullets }, normalizedFlags, { startedAtMs });
+      const summaries = bullets.map(({ validationHistory: _history, ...bullet }) => bullet);
+      printStructuredResult(command, { bullets: summaries }, normalizedFlags, { startedAtMs });
     } else {
       const style = getOutputStyle();
       const cli = getCliName();
@@ -1667,6 +1672,7 @@ async function handleScrub(
     bulletsTouched: reports.reduce((n, r) => n + r.bulletsTouched, 0),
     eventsRemoved: reports.reduce((n, r) => n + r.eventsRemoved, 0),
     sourcesRemoved: reports.reduce((n, r) => n + r.sourcesRemoved, 0),
+    validationRecordsRemoved: reports.reduce((n, r) => n + (r.validationRecordsRemoved ?? 0), 0),
     // Candidates for removal: reported, never deleted implicitly.
     noRemainingFeedback,
     noRemainingSources,
@@ -1695,6 +1701,9 @@ async function handleScrub(
         `${r.eventsRemoved} feedback event(s) and ${r.sourcesRemoved} source session(s) removed from ${r.bulletsTouched} bullet(s)`,
     );
     if (r.backupPath) console.log(chalk.gray(`  Backup: ${r.backupPath}`));
+    if (r.validationRecordsRemoved) {
+      console.log(chalk.gray(`  Removed ${r.validationRecordsRemoved} validation record(s) citing those sessions.`));
+    }
     if (r.withdrawnInverseIds?.length) {
       console.log(chalk.gray(`  Withdrew derived warnings: ${r.withdrawnInverseIds.join(" ")}`));
     }

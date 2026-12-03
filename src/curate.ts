@@ -1,5 +1,5 @@
 import path from "node:path";
-import { addBullet, applyFeedbackInversion, createFeedbackAppender, deprecateBullet, findBullet, getActiveBullets, isAntiPattern, isFeedbackRetired, type MergedPlaybookWithSources, ruleWorkspace, SCORE_FEEDBACK_DEPRECATION_REASON } from "./playbook.js";
+import { addBullet, appendValidationHistory, applyFeedbackInversion, createFeedbackAppender, deprecateBullet, findBullet, getActiveBullets, isAntiPattern, isFeedbackRetired, type MergedPlaybookWithSources, ruleWorkspace, SCORE_FEEDBACK_DEPRECATION_REASON } from "./playbook.js";
 import { checkForDemotion, checkForPromotion, getDecayedCounts } from "./scoring.js";
 import { cosineSimilarity, type SemanticDedupIndex } from "./semantic.js";
 import type {
@@ -11,6 +11,7 @@ import type {
   Playbook,
   PlaybookBullet,
   PlaybookDelta,
+  RuleValidationRecord,
 } from "./types.js";
 import {
   extractAgentFromPath,
@@ -804,6 +805,8 @@ export function curatePlaybook(
     feedbackAttribution?: FeedbackAttribution;
     /** Agent identity from each source diary, independent of the model's proposed rule. */
     sourceAgentsBySession?: ReadonlyMap<string, string>;
+    /** Grounded validator output supplied by orchestration, never model-authored deltas. */
+    validationRecords?: ReadonlyMap<PlaybookDelta, RuleValidationRecord>;
   } = {},
 ): CurationResult {
   // Use context playbook (merged) for dedup checks if available, otherwise target
@@ -906,12 +909,15 @@ export function curatePlaybook(
     details?: Record<string, unknown>,
   ): boolean => {
     const sourceSession = delta.sourceSession || undefined;
+    const record = options.validationRecords?.get(delta);
+    const recordedValidation = record ? appendValidationHistory(bullet, [record]) > 0 : false;
+    if (recordedValidation) bullet.updatedAt = now();
     if (judgedRules.get(sourceSession ?? "")?.has(bullet.id) ||
         options.feedbackAttribution?.judgedRules?.get(sourceSession ?? "")?.has(bullet.id)) {
       logDecision(decisionLog, "dedup", "skipped", "Rule-specific feedback takes precedence over duplicate reinforcement", {
         bulletId: bullet.id, content: delta.bullet.content.slice(0, 100), details,
       });
-      return false;
+      return recordedValidation;
     }
     // Original record keys distinguish new occurrences from a replay. Without
     // them, retain the conservative session-level check against both the
@@ -930,7 +936,7 @@ export function curatePlaybook(
       logDecision(decisionLog, "dedup", "skipped", "Duplicate insight's transcript evidence was already consumed or retracted", {
         bulletId: bullet.id, content: delta.bullet.content.slice(0, 100), details,
       });
-      return false;
+      return recordedValidation;
     }
     const addedProvenance = sourceSession !== undefined && !sourceAlreadyKnown;
     if (addedProvenance) {
@@ -948,7 +954,7 @@ export function curatePlaybook(
           content: delta.bullet.content.slice(0, 100),
           details,
         });
-      return addedProvenance;
+      return addedProvenance || recordedValidation;
     }
 
     bullet.helpfulCount++;
@@ -1161,6 +1167,8 @@ export function curatePlaybook(
           newBullet.state = "active";
           newBullet.lastValidatedAt = newBullet.createdAt;
         }
+        const validationRecord = options.validationRecords?.get(delta);
+        if (validationRecord) appendValidationHistory(newBullet, [validationRecord]);
 
         if (typeof delta.reason === "string" && delta.reason.trim()) {
           newBullet.reasoning = delta.reason.trim();
@@ -1439,6 +1447,7 @@ export function curatePlaybook(
         }
         merged.sourceSessions = [...new Set([...merged.sourceSessions, ...bulletsToMerge.flatMap((b) => b.sourceSessions)])];
         merged.sourceAgents = [...new Set([...merged.sourceAgents, ...bulletsToMerge.flatMap((b) => b.sourceAgents)])];
+        appendValidationHistory(merged, bulletsToMerge.flatMap(b => b.validationHistory ?? []));
         merged.tags = [...new Set([...merged.tags, ...bulletsToMerge.flatMap((b) => b.tags)])];
         merged.updatedAt = now();
 

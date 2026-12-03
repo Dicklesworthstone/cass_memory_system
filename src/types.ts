@@ -84,6 +84,54 @@ export type FeedbackEvent = z.infer<typeof FeedbackEventSchema>;
 // PLAYBOOK BULLET
 // ============================================================================
 
+export const CassHitOriginSchema = z.object({
+  kind: z.enum(["local", "remote"]),
+  host: z.string().min(1).optional(),
+  /** Configured SSH target; host may be a human-readable display label. */
+  sshTarget: z.string().min(1).optional(),
+});
+export type CassHitOrigin = z.infer<typeof CassHitOriginSchema>;
+
+export const ValidationEvidenceSchema = z.object({
+  sessionPath: z.string(),
+  lineNumber: z.number().optional(),
+  host: z.string().optional(),
+  origin: CassHitOriginSchema.optional(),
+  sourceId: z.string().optional(),
+  conversationId: z.number().int().positive().optional(),
+  workspace: z.string().optional(),
+  snippet: z.string(),
+  supports: z.boolean(),
+  confidence: z.number(),
+});
+export type ValidationEvidence = z.infer<typeof ValidationEvidenceSchema>;
+
+/** A historical observation, never an additional helpful vote or promotion. */
+export const RuleValidationRecordSchema = z.object({
+  validatedAt: z.string(),
+  sourceSession: z.string(),
+  sourceDiaryId: z.string(),
+  sourceWorkspace: z.string().optional(),
+  rule: z.object({
+    content: z.string(),
+    scope: BulletScopeEnum,
+    scopeKey: z.string().optional(),
+    workspace: z.string().optional(),
+    kind: BulletKindEnum,
+    type: BulletTypeEnum,
+    isNegative: z.boolean(),
+  }),
+  method: z.enum(["history", "disabled", "skipped"]),
+  verdict: z.enum(["ACCEPT", "REJECT", "REFINE", "ACCEPT_WITH_CAUTION"]).optional(),
+  confidence: z.number().min(0).max(1).optional(),
+  suggestedState: z.enum(["draft", "active"]),
+  reason: z.string(),
+  // The validator supplies at most twenty excerpts, each with two possible polarities.
+  evidence: z.array(ValidationEvidenceSchema).max(40),
+  historyIssues: z.array(z.string()).optional(),
+});
+export type RuleValidationRecord = z.infer<typeof RuleValidationRecordSchema>;
+
 export const PlaybookBulletSchema = z.object({
   id: z.string(),
   scope: BulletScopeEnum.default("global"),
@@ -130,6 +178,7 @@ export const PlaybookBulletSchema = z.object({
   sourceSessions: z.array(z.string()).max(PLAYBOOK_INPUT_LIMITS.maxArrayLength).default([]),
   sourceAgents: z.array(z.string()).max(PLAYBOOK_INPUT_LIMITS.maxArrayLength).default([]),
   reasoning: z.string().optional(),
+  validationHistory: z.array(RuleValidationRecordSchema).max(PLAYBOOK_INPUT_LIMITS.maxArrayLength).optional(),
   tags: z.array(z.string()).max(PLAYBOOK_INPUT_LIMITS.maxArrayLength).default([]),
   embedding: z.array(z.number()).max(PLAYBOOK_INPUT_LIMITS.maxArrayLength).optional(),
   effectiveScore: z.number().optional(),
@@ -290,14 +339,6 @@ export type EmbeddingCache = z.infer<typeof EmbeddingCacheSchema>;
 // ============================================================================
 // RELATED SESSION
 // ============================================================================
-
-export const CassHitOriginSchema = z.object({
-  kind: z.enum(["local", "remote"]),
-  host: z.string().min(1).optional(),
-  /** Configured SSH target; host may be a human-readable display label. */
-  sshTarget: z.string().min(1).optional(),
-});
-export type CassHitOrigin = z.infer<typeof CassHitOriginSchema>;
 
 export const RelatedSessionSchema = z.object({
   sessionPath: z.string(),
@@ -947,16 +988,6 @@ export const EvidenceGateResultSchema = z.object({
   failureCount: z.number(),
 });
 export type EvidenceGateResult = z.infer<typeof EvidenceGateResultSchema>;
-
-export const ValidationEvidenceSchema = z.object({
-  sessionPath: z.string(),
-  lineNumber: z.number().optional(),
-  host: z.string().optional(),
-  snippet: z.string(),
-  supports: z.boolean(),
-  confidence: z.number(),
-});
-export type ValidationEvidence = z.infer<typeof ValidationEvidenceSchema>;
 
 export const ValidationResultSchema = z.object({
   delta: PlaybookDeltaSchema.optional(),

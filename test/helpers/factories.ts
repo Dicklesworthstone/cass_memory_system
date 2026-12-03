@@ -6,6 +6,7 @@ import {
   type Playbook,
   type PlaybookBullet,
   PlaybookBulletSchema,
+  type RuleValidationRecord,
 } from "../../src/types.js";
 import { generateBulletId, generateDiaryId, now } from "../../src/utils.js";
 
@@ -16,6 +17,25 @@ export function daysAgo(days: number): string {
   const date = new Date();
   date.setDate(date.getDate() - days);
   return date.toISOString();
+}
+
+export function createTestValidationRecord(overrides: Partial<RuleValidationRecord> = {}): RuleValidationRecord {
+  return {
+    validatedAt: "2026-01-15T12:00:00.000Z",
+    sourceSession: "/sessions/proposing.jsonl",
+    sourceDiaryId: "diary-source",
+    rule: { content: "Verify migration boundaries before retrying database writes.",
+      scope: "global", kind: "workflow_rule", type: "rule", isNegative: false },
+    method: "history",
+    verdict: "ACCEPT_WITH_CAUTION",
+    confidence: 0.7,
+    suggestedState: "draft",
+    reason: "One independent session supports the exact instruction.",
+    evidence: [{ sessionPath: "/sessions/independent.jsonl", lineNumber: 42,
+      snippet: "Verified transaction boundaries before retrying; the migration completed successfully.",
+      supports: true, confidence: 1 }],
+    ...overrides,
+  };
 }
 
 export function createTestConfig(overrides: Partial<Config> = {}): Config {
