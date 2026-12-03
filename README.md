@@ -665,7 +665,8 @@ cat > rules.json << 'EOF'
 [
   {"content": "Always run tests before committing", "category": "testing"},
   {"content": "Check token expiry before auth debugging", "category": "debugging"},
-  {"content": "AVOID: Mocking entire modules in tests", "category": "testing"}
+  {"content": "AVOID: Mocking entire modules in tests", "category": "testing", "antiPattern": true},
+  {"content": "Use a context manager when opening files", "category": "workflow", "scope": "language", "scopeKey": "python"}
 ]
 EOF
 
@@ -680,6 +681,18 @@ cm playbook add --file rules.json --session /path/to/session.jsonl
 ```
 
 The `--session` flag stores the session path on each added rule so `cm why` can trace its source. Successful single and batch adds accumulate in the session's progress count. Marking the session done preserves that count.
+
+Batch entries can set `scope` to `language`, `framework`, or `task` with an exact
+`scopeKey`. Selectors are trimmed, must be nonempty, and have a 1,000-character
+limit. Identical text with different selectors remains separate, including when
+replaying the same extraction session. `--check --strict` compares potential
+duplicates within the same applicability and rule interpretation.
+
+Omitting both fields uses the destination default: `global`, or `workspace` with
+`--repo`. The `--repo` flag chooses storage; a named rule stored there also stays
+limited to that repository. Explicit `workspace` scope requires `--repo`, and
+batch entries cannot supply an arbitrary workspace path. Invalid or incomplete
+scope metadata is reported as an entry error instead of becoming global advice.
 
 ### Template Output for Rich Context
 

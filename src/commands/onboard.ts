@@ -159,6 +159,17 @@ const EXAMPLE_RULES = [
   },
 ];
 
+// These examples are directly accepted by `playbook add --file`, so agents
+// can preserve applicability without translating a separate template shape.
+const SCOPED_EXAMPLE_RULES = [
+  { content: "When opening files in Python, use a context manager so handles close after exceptions.",
+    category: "workflow", scope: "language", scopeKey: "python" },
+  { content: "When testing Django database behavior, isolate each test with the framework's transaction fixtures.",
+    category: "testing", scope: "framework", scopeKey: "django" },
+  { content: "Before deploying a database migration, verify the rollback plan against a staging snapshot.",
+    category: "workflow", scope: "task", scopeKey: "deployment" },
+];
+
 interface SessionInventory {
   groups: CassTimelineGroup[];
   cassPath: string;
@@ -636,6 +647,15 @@ You are analyzing a coding session to extract reusable rules for the playbook.
 - Include **context** about when the rule applies
 - For anti-patterns, prefix with "AVOID:" or "PITFALL:"
 
+## Applicability and Storage
+
+- Preserve language, framework, or task restrictions with \`scope\` and the exact \`scopeKey\`.
+- Named scopes are \`language\`, \`framework\`, and \`task\`; each requires a nonempty selector of at most 1000 characters. Do not turn a specific lesson into global advice.
+- Omit both fields for the existing default: global when adding normally, or workspace when adding with \`--repo\`.
+- \`--repo\` chooses the destination playbook. Named rules stored there remain limited to that repository as well as their selector.
+- Explicit \`workspace\` scope requires \`--repo\`. Do not include a workspace path in a batch entry.
+- Set \`antiPattern: true\` when extracting a pitfall so its interpretation is preserved.
+
 ## Categories to Use
 
 ${RULE_CATEGORIES.map((c) => `- ${c}`).join("\n")}
@@ -651,6 +671,8 @@ ${EXAMPLE_RULES.map((e) => `- [${e.category}] "${e.rule}"`).join("\n")}
 \`\`\`bash
 # Create rules.json with extracted rules:
 # [{"content": "Rule 1...", "category": "debugging"}, {"content": "Rule 2...", "category": "testing"}]
+# Named applicability example:
+# ${JSON.stringify(SCOPED_EXAMPLE_RULES[0])}
 
 cm playbook add --file rules.json --session /path/to/session.jsonl --check
 \`\`\`
@@ -1335,9 +1357,15 @@ export async function onboardCommand(
           suggestedFocus,
         },
         extractionFormat: {
-          schema: { content: "string", category: "string" },
+          schema: {
+            content: "string", category: "string", antiPattern: "boolean (optional)",
+            scope: "global | workspace | language | framework | task (optional)",
+            scopeKey: "string (required for language, framework, or task)",
+          },
+          applicability: "Omit scope and scopeKey for the destination default (global, or workspace with --repo). Named selectors must be nonempty and at most 1000 characters. Workspace scope requires --repo; workspace paths are not accepted in batch entries.",
           categories: [...RULE_CATEGORIES],
           examples: EXAMPLE_RULES,
+          scopedExamples: SCOPED_EXAMPLE_RULES,
         },
         sessionContent: content,
       };

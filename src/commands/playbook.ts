@@ -19,6 +19,7 @@ import {
   splitDirectiveClauses,
 } from "../curate.js";
 import { withLock } from "../lock.js";
+import { VALIDATOR_SCOPE_KEY_CHARS } from "../llm.js";
 import { markSessionProcessed, normalizeSessionPath } from "../onboard-state.js";
 import {
   formatKv,
@@ -85,7 +86,7 @@ import {
   truncate,
   validateOneOf,
 } from "../utils.js";
-import { sameRuleInterpretation, sameRuleScope } from "../workspace.js";
+import { ruleScopeKey, sameRuleInterpretation, sameRuleScope, type RuleScope } from "../workspace.js";
 
 /** Very short rules ("Use Node 18" / "Use Node 20") only merge on exact text. */
 const MIN_TOKENS_FOR_SIMILAR_MERGE = 4;
@@ -283,13 +284,27 @@ const BatchRuleSchema = z.object({
   content: z.string().min(1),
   category: z.string().optional(),
   antiPattern: z.boolean().optional(),
+  scope: z.enum(["global", "workspace", "language", "framework", "task"]).optional(),
+  scopeKey: z.string().trim().min(1).max(VALIDATOR_SCOPE_KEY_CHARS).optional(),
+  // Workspace ownership comes from the destination repository, not an
+  // untrusted path in a batch. Use --repo for workspace-scoped extractions.
+  workspace: z.never().optional(),
+}).superRefine((rule, context) => {
+  const named = rule.scope === "language" || rule.scope === "framework" || rule.scope === "task";
+  if (named && rule.scopeKey === undefined) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ["scopeKey"],
+      message: `scopeKey is required for ${rule.scope} scope` });
+  } else if (!named && rule.scopeKey !== undefined) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ["scopeKey"],
+      message: "scopeKey requires a language, framework, or task scope" });
+  }
 });
 
 type BatchRule = z.infer<typeof BatchRuleSchema>;
 
 interface BatchAddResult {
   success: boolean;
-  added: Array<{ id: string; content: string; category: string; validation?: ValidationResult }>;
+  added: Array<{ id: string; content: string; category: string; scope: PlaybookBullet["scope"]; scopeKey?: string; validation?: ValidationResult }>;
   skipped: Array<{ content: string; reason: string; validation?: ValidationResult }>;
   failed: Array<{ content: string; error: string }>;
   summary: { total: number; succeeded: number; skipped: number; failed: number };
@@ -299,8 +314,10 @@ interface BatchAddResult {
 // a session's pre-receipt count. Replaying those rules must not credit them again.
 const ONBOARD_ID_PREFIX = "b-onboard-";
 
-function extractionKey(category: string, content: string, antiPattern: boolean): string {
-  return JSON.stringify([category, content, antiPattern]);
+function extractionKey(category: string, content: string, antiPattern: boolean, applicability: RuleScope): string {
+  // This index covers one physical playbook, so two implicit workspace scopes
+  // have the same owner. Keep every named scope and selector independent.
+  return JSON.stringify([category, content, antiPattern, ruleScopeKey(applicability) ?? "implicit-workspace"]);
 }
 
 function manualRuleKind(antiPattern: boolean) {
@@ -310,26 +327,31 @@ function manualRuleKind(antiPattern: boolean) {
 }
 
 function indexSessionExtractions(
-  playbook: Playbook, sourceSession: string, scope: "global" | "workspace",
+  playbook: Playbook, sourceSession: string,
 ): Map<string, PlaybookBullet> {
   const existing = new Map<string, PlaybookBullet>();
   if (sourceSession === "manual-cli") return existing;
   for (const bullet of playbook.bullets) {
-    if (bullet.scope !== scope || bullet.scopeKey || bullet.workspace ||
-        !bullet.sourceSessions.includes(sourceSession)) continue;
+    if (!bullet.sourceSessions.includes(sourceSession)) continue;
     const expected = manualRuleKind(bullet.isNegative);
     if (bullet.kind === expected.kind && bullet.type === expected.type) {
-      existing.set(extractionKey(bullet.category, bullet.content, bullet.isNegative), bullet);
+      existing.set(extractionKey(bullet.category, bullet.content, bullet.isNegative, bullet), bullet);
     }
   }
   return existing;
+}
+
+/** Similarity is meaningful only within the instruction's applicability and polarity. */
+function validationPeers(playbook: Playbook, proposal: RuleScope & ReturnType<typeof manualRuleKind>): Playbook {
+  return { ...playbook, bullets: playbook.bullets.filter(bullet =>
+    sameRuleScope(bullet, proposal, { allowImplicitWorkspace: true }) && sameRuleInterpretation(bullet, proposal)) };
 }
 
 async function handleBatchAdd(
   config: Awaited<ReturnType<typeof loadConfig>>,
   flags: { file?: string; category?: string; antiPattern?: boolean; check?: boolean; strict?: boolean; repo?: boolean },
   targetPath: string,
-  scope: "global" | "workspace",
+  defaultScope: "global" | "workspace",
   sourceSession: string,
 ): Promise<BatchAddResult> {
   const result: BatchAddResult = {
@@ -389,19 +411,22 @@ async function handleBatchAdd(
   // download the model behind the back of a user who opted out. Resolved once
   // for the whole batch.
   const semanticEnabled = flags.check ? (await resolveSemanticEnabled(config)).enabled : false;
+  const ruleSchema = BatchRuleSchema.refine(rule => rule.scope !== "workspace" || flags.repo === true, {
+    path: ["scope"], message: "Workspace scope requires --repo so its owning repository is known",
+  });
 
   // Process rules within a single lock
   await withLock(targetPath, async () => {
     const { loadPlaybook } = await import("../playbook.js");
     const playbook = await loadPlaybook(targetPath);
-    const existing = indexSessionExtractions(playbook, sourceSession, scope);
+    const existing = indexSessionExtractions(playbook, sourceSession);
     const creditedIds = new Set<string>();
 
     for (let i = 0; i < rules.length; i++) {
       const raw = rules[i];
 
       // Validate schema
-      const validated = BatchRuleSchema.safeParse(raw);
+      const validated = ruleSchema.safeParse(raw);
       if (!validated.success) {
         if (result.failed.length < MAX_IMPORT_DIAGNOSTICS) {
           const content =
@@ -422,7 +447,10 @@ async function handleBatchAdd(
       // Use per-rule category or fall back to flag category or "general"
       const category = rule.category || flags.category || "general";
       const antiPattern = rule.antiPattern ?? flags.antiPattern ?? false;
-      const key = extractionKey(category, rule.content, antiPattern);
+      const applicability = { scope: rule.scope ?? defaultScope,
+        ...(rule.scopeKey === undefined ? {} : { scopeKey: rule.scopeKey }) };
+      const proposal = { ...applicability, ...manualRuleKind(antiPattern) };
+      const key = extractionKey(category, rule.content, antiPattern, applicability);
       const previous = existing.get(key);
       if (previous) {
         result.skipped.push({
@@ -436,7 +464,7 @@ async function handleBatchAdd(
       // Validate if --check flag is set
       let validation: ValidationResult | undefined;
       if (flags.check) {
-        validation = await validateRule(rule.content, category, playbook, {
+        validation = await validateRule(rule.content, category, validationPeers(playbook, proposal), {
           skipSimilarity: !semanticEnabled,
           model: config.embeddingModel,
           config,
@@ -461,8 +489,7 @@ async function handleBatchAdd(
             id: sourceSession === "manual-cli" ? undefined : ONBOARD_ID_PREFIX + randomUUID(),
             content: rule.content,
             category,
-            scope,
-            ...manualRuleKind(antiPattern),
+            ...proposal,
           },
           sourceSession,
           config.scoring.decayHalfLifeDays,
@@ -476,6 +503,7 @@ async function handleBatchAdd(
           id: bullet.id,
           content: rule.content,
           category,
+          ...applicability,
           validation,
         });
         result.summary.succeeded++;
@@ -1305,8 +1333,9 @@ export async function playbookCommand(
       const { loadPlaybook } = await import("../playbook.js");
       const playbook = await loadPlaybook(targetPath);
       const category = flags.category || "general";
-      const previous = indexSessionExtractions(playbook, sourceSession, scope)
-        .get(extractionKey(category, content, flags.antiPattern ?? false));
+      const proposal = { scope, ...manualRuleKind(flags.antiPattern ?? false) } as const;
+      const previous = indexSessionExtractions(playbook, sourceSession)
+        .get(extractionKey(category, content, flags.antiPattern ?? false, proposal));
       if (sessionPath && previous) {
         if (previous.id.startsWith(ONBOARD_ID_PREFIX)) {
           await markSessionProcessed(sessionPath, [previous.id]);
@@ -1325,7 +1354,7 @@ export async function playbookCommand(
       // Validate if --check flag is set
       let validation: ValidationResult | undefined;
       if (flags.check) {
-        validation = await validateRule(content, category, playbook, {
+        validation = await validateRule(content, category, validationPeers(playbook, proposal), {
           // Same posture gate as the batch path above (#75).
           skipSimilarity: !(await resolveSemanticEnabled(config)).enabled,
           model: config.embeddingModel,
@@ -1359,8 +1388,7 @@ export async function playbookCommand(
           id: sessionPath ? ONBOARD_ID_PREFIX + randomUUID() : undefined,
           content,
           category,
-          scope,
-          ...manualRuleKind(flags.antiPattern ?? false),
+          ...proposal,
         },
         sourceSession,
         config.scoring.decayHalfLifeDays,

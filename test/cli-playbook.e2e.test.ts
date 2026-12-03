@@ -11,6 +11,7 @@ import path from "node:path";
 import yaml from "yaml";
 import { recordFeedback } from "../src/commands/mark.js";
 import { playbookCommand } from "../src/commands/playbook.js";
+import { __test as serve } from "../src/commands/serve.js";
 import { onboardCommand } from "../src/commands/onboard.js";
 import { undoCommand } from "../src/commands/undo.js";
 import { loadConfig } from "../src/config.js";
@@ -124,6 +125,170 @@ describe("Manual session extraction", () => {
         expect(await getOnboardProgress()).toMatchObject({ sessionsProcessed: 1, rulesExtracted: 2 });
       } finally {
         capture.restore();
+      }
+    });
+  });
+});
+
+describe("Batch named applicability", () => {
+  async function searchRules(query: string, workspace: string, selectors: Record<string, string> = {}) {
+    const response = await serve.routeRequest({
+      jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "memory_search", arguments: { query, scope: "playbook", workspace, ...selectors } },
+    });
+    if ("error" in response) throw new Error(response.error.message);
+    return JSON.parse(response.result.content[0].text).playbook as Array<{ id: string }>;
+  }
+
+  it("preserves named applicability through storage, session replay, and scoped retrieval", async () => {
+    await withTempCassHome(async env => {
+      await writeFile(env.configPath, JSON.stringify({ semanticSearchEnabled: false }));
+      const content = "Use bounded retries for transient service failures.";
+      const rules = [
+        { content, scope: "language", scopeKey: " python " },
+        { content, scope: "language", scopeKey: "rust" },
+        { content, scope: "framework", scopeKey: "django" },
+        { content, scope: "task", scopeKey: "deployment" },
+      ];
+      const file = path.join(env.home, "scoped-rules.json");
+      const session = path.join(env.home, "session.jsonl");
+      await writeFile(file, JSON.stringify(rules));
+      const capture = captureConsole();
+      try {
+        await playbookCommand("add", [], { file, session, json: true });
+        const added = JSON.parse(capture.logs.at(-1)!).data;
+        expect(added.summary).toEqual({ total: 4, succeeded: 4, skipped: 0, failed: 0 });
+        expect(added.added.map((rule: { scope: string; scopeKey: string }) => [rule.scope, rule.scopeKey]))
+          .toEqual(rules.map(rule => [rule.scope, rule.scopeKey.trim()]));
+        await playbookCommand("add", [], { file, session, json: true });
+        expect(JSON.parse(capture.logs.at(-1)!).data.summary)
+          .toEqual({ total: 4, succeeded: 0, skipped: 4, failed: 0 });
+        const saved = await loadPlaybook(env.playbookPath);
+        expect(saved.bullets.map(rule => [rule.scope, rule.scopeKey]))
+          .toEqual(rules.map(rule => [rule.scope, rule.scopeKey.trim()]));
+        expect(saved.bullets.every(rule => rule.sourceSessions.includes(session))).toBe(true);
+        expect(await getOnboardProgress()).toMatchObject({ sessionsProcessed: 1, rulesExtracted: 4 });
+        const matching = await searchRules(content, env.home,
+          { language: "python", framework: "unrelated", taskType: "unrelated" });
+        expect(matching.map(rule => rule.id)).toEqual([saved.bullets[0].id]);
+        expect(await searchRules(content, env.home,
+          { language: "javascript", framework: "unrelated", taskType: "unrelated" })).toEqual([]);
+
+        // The old default remains a distinct global extraction, including on retry.
+        await playbookCommand("add", [content], { session, json: true });
+        const global = JSON.parse(capture.logs.at(-1)!).data.bullet;
+        expect(global.scope).toBe("global");
+        await playbookCommand("add", [content], { session, json: true });
+        expect(JSON.parse(capture.logs.at(-1)!).data).toMatchObject({ alreadyAdded: true, bullet: { id: global.id } });
+        expect(await getOnboardProgress()).toMatchObject({ sessionsProcessed: 1, rulesExtracted: 5 });
+      } finally {
+        capture.restore();
+      }
+    });
+  });
+
+  it("rejects invalid named applicability instead of broadening it into global advice", async () => {
+    await withTempCassHome(async env => {
+      const invalid = [
+        { scope: "language" },
+        { scope: "language", scopeKey: "  " },
+        { scope: "language", scopeKey: "x".repeat(1001) },
+        { scope: "framework", scopeKey: null },
+        { scope: "unknown", scopeKey: "python" },
+        { scopeKey: "python" },
+        { scope: "global", scopeKey: "python" },
+        { scope: "workspace" },
+        { scope: "workspace", workspace: env.home },
+      ];
+      const file = path.join(env.home, "invalid-scopes.json");
+      await writeFile(file, JSON.stringify([
+        ...invalid.map((selectors, index) => ({ content: `Invalid scoped rule ${index}`, ...selectors })),
+        { content: "Keep an explicit rollback plan before applying database schema changes." },
+      ]));
+      const capture = captureConsole();
+      try {
+        await playbookCommand("add", [], { file, json: true });
+        const result = JSON.parse(capture.logs.at(-1)!).data;
+        expect(result.success).toBe(false);
+        expect(result.summary).toEqual({ total: 10, succeeded: 1, skipped: 0, failed: 9 });
+        expect(result.failed).toHaveLength(9);
+        const stored = await loadPlaybook(env.playbookPath);
+        expect(stored.bullets).toHaveLength(1);
+        expect(stored.bullets[0].scope).toBe("global");
+        expect(stored.bullets[0].scopeKey).toBeUndefined();
+      } finally {
+        capture.restore();
+      }
+    });
+  });
+
+  it("keeps named applicability in the selected repo and preserves workspace defaults", async () => {
+    await withTempCassHome(async env => {
+      await withTempGitRepo(async repo => {
+        const cwd = process.cwd();
+        await writeFile(env.configPath, JSON.stringify({ semanticSearchEnabled: false }));
+        const content = "Use bounded retries for transient service failures.";
+        const file = path.join(env.home, "repo-scopes.json");
+        const session = path.join(env.home, "session.jsonl");
+        await writeFile(file, JSON.stringify([
+          { content, scope: "language", scopeKey: "python" },
+          { content: "Review database migrations before publishing a deployment." },
+        ]));
+        const capture = captureConsole();
+        try {
+          process.chdir(repo);
+          await playbookCommand("add", [], { file, session, repo: true, json: true });
+          expect(JSON.parse(capture.logs.at(-1)!).data.summary.succeeded).toBe(2);
+          const saved = await loadPlaybook(path.join(repo, ".cass", "playbook.yaml"));
+          expect(saved.bullets.map(rule => [rule.scope, rule.scopeKey]))
+            .toEqual([["language", "python"], ["workspace", undefined]]);
+          expect((await loadPlaybook(env.playbookPath)).bullets).toHaveLength(0);
+          const local = await searchRules(content, repo, { language: "python" });
+          expect(local.map(rule => rule.id)).toContain(saved.bullets[0].id);
+          expect(await searchRules(content, env.home, { language: "python" })).toEqual([]);
+          await playbookCommand("add", [], { file, session, repo: true, json: true });
+          expect(JSON.parse(capture.logs.at(-1)!).data.summary.skipped).toBe(2);
+          expect(await getOnboardProgress()).toMatchObject({ sessionsProcessed: 1, rulesExtracted: 2 });
+        } finally {
+          process.chdir(cwd);
+          capture.restore();
+        }
+      });
+    });
+  });
+
+  it("limits strict similarity checks to the same applicability and interpretation", async () => {
+    await withTempCassHome(async env => {
+      let embeddingRequests = 0;
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async request => {
+        const { input } = await request.json() as { input: string | string[] };
+        embeddingRequests++;
+        return Response.json({ embeddings: (Array.isArray(input) ? input : [input]).map(() => [1, 0]) });
+      } });
+      const capture = captureConsole();
+      try {
+        await writeFile(env.configPath, JSON.stringify({ semanticSearchEnabled: true,
+          embeddingBackend: "ollama", embeddingModel: "batch-scope-fixture", ollamaBaseUrl: `http://127.0.0.1:${server.port}` }));
+        const content = "When debugging asynchronous code, always check for unhandled promise rejections.";
+        const rules = [
+          { scope: "language", scopeKey: "python" },
+          { scope: "language", scopeKey: "rust" },
+          { scope: "language", scopeKey: "python", antiPattern: true },
+          { scope: "framework", scopeKey: "django" },
+          { scope: "task", scopeKey: "deployment" },
+          { scope: "language", scopeKey: "python" },
+        ];
+        const file = path.join(env.home, "strict-scopes.json");
+        await writeFile(file, JSON.stringify(rules.map(rule => ({ content, category: "debugging", ...rule }))));
+        await playbookCommand("add", [], { file, check: true, strict: true, json: true });
+        const result = JSON.parse(capture.logs.at(-1)!).data;
+        expect(result.summary).toEqual({ total: 6, succeeded: 5, skipped: 1, failed: 0 });
+        expect(result.skipped[0].validation.warnings).toContainEqual(expect.objectContaining({ type: "similarity" }));
+        expect(embeddingRequests).toBeGreaterThan(0);
+        expect((await loadPlaybook(env.playbookPath)).bullets).toHaveLength(5);
+      } finally {
+        capture.restore();
+        server.stop(true);
       }
     });
   });

@@ -121,6 +121,35 @@ async function onboardJson(options: Parameters<typeof onboardCommand>[0]) {
 }
 
 describe("project-aware onboarding", () => {
+  test("named applicability guidance survives the onboarding template and batch authoring workflow", async () => {
+    await withProjectOnboarding(async ({ env, projectB, sessionPath }) => {
+      const result = await onboardJson({ read: sessionPath, workspace: projectB, template: true });
+      expect(result.success).toBe(true);
+      expect(result.data.extractionFormat.schema).toMatchObject({
+        scope: "global | workspace | language | framework | task (optional)",
+        scopeKey: "string (required for language, framework, or task)",
+        antiPattern: "boolean (optional)",
+      });
+      const examples = result.data.extractionFormat.scopedExamples;
+      expect(examples.map((rule: { scope: string }) => rule.scope)).toEqual(["language", "framework", "task"]);
+      const file = path.join(env.home, "template-scopes.json");
+      writeFileSync(file, JSON.stringify(examples));
+      const capture = captureConsole();
+      try {
+        await playbookCommand("add", [], { file, session: sessionPath, json: true });
+        const added = JSON.parse(capture.logs.at(-1)!).data;
+        expect(added.summary).toEqual({ total: 3, succeeded: 3, skipped: 0, failed: 0 });
+        expect(added.added.map((rule: { scope: string; scopeKey: string }) => [rule.scope, rule.scopeKey]))
+          .toEqual(examples.map((rule: { scope: string; scopeKey: string }) => [rule.scope, rule.scopeKey]));
+      } finally {
+        capture.restore();
+      }
+      const prompt = await onboardJson({ prompt: true });
+      expect(prompt.data.extractionPrompt).toContain('"scope":"language","scopeKey":"python"');
+      expect(prompt.data.extractionPrompt).toContain("--repo");
+    });
+  });
+
   test("remote sampling, reading and progress keep the host through the complete onboarding workflow", async () => {
     await withProjectOnboarding(async ({ env, projectA, projectB, sessionPath }) => {
       mkdirSync(path.dirname(sessionPath), { recursive: true });
