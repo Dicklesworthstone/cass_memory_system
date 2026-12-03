@@ -7,8 +7,8 @@
 
 import path from "node:path";
 import chalk from "chalk";
-import { loadConfig } from "../config.js";
-import { findDiaryBySession, loadDiary } from "../diary.js";
+import { getSanitizeConfig, loadConfig, loadSourceRedactions } from "../config.js";
+import { findDiariesBySessions, loadDiary } from "../diary.js";
 import {
   formatKv,
   formatRule,
@@ -19,6 +19,7 @@ import {
 } from "../output.js";
 import { loadMergedPlaybookWithSources } from "../playbook.js";
 import { getEffectiveScore } from "../scoring.js";
+import { compileExtraPatterns, sanitize } from "../sanitize.js";
 import {
   type Config,
   type DiaryEntry,
@@ -26,7 +27,7 @@ import {
   type ErrorCodeType,
   type PlaybookBullet,
 } from "../types.js";
-import { safeCassSearchWithDegraded } from "../cass.js";
+import { readSessionWorkspace, safeCassSearchWithDegraded } from "../cass.js";
 import {
   cassSearchCommand,
   expandPath,
@@ -98,6 +99,63 @@ interface WhyResult {
   history?: WhyHistory;
 }
 
+class WhyPolicyError extends Error {
+  constructor() {
+    super("Rule explanation unavailable: source sanitization policy could not be verified");
+  }
+}
+
+/** A derived rule can mix several projects; every known source protects its complete explanation. */
+async function explanationSanitization(
+  bullet: PlaybookBullet,
+  config: Config,
+  diaries: Iterable<DiaryEntry>,
+  feedback: PlaybookBullet["feedbackEvents"],
+  workspace?: string,
+) {
+  const sanitization = getSanitizeConfig(config);
+  if (!sanitization.enabled) return sanitization;
+  try {
+    const patterns = new Set(sanitization.extraPatterns.map(pattern => pattern.trim()).filter(Boolean));
+    const workspaces = new Set<string>([process.cwd()]);
+    const addWorkspace = (source?: string) => {
+      // Host-qualified provenance never authorizes local filesystem access.
+      if (source && !/^cass-remote:/i.test(source.trim())) workspaces.add(source);
+    };
+    addWorkspace(workspace);
+    addWorkspace(bullet.workspace);
+    const seenSessions = new Set<string>();
+    const addSession = (session?: string) => {
+      if (!session || /^cass-remote:/i.test(session.trim())) return;
+      const local = expandPath(session);
+      if (!path.isAbsolute(local) || seenSessions.has(local)) return;
+      seenSessions.add(local);
+      addWorkspace(readSessionWorkspace(local));
+    };
+    for (const source of bullet.sourceSessions) addSession(source);
+    for (const entry of feedback) addSession(entry.sessionPath);
+    for (const diary of diaries) {
+      // Older/imported remote diaries may carry a bare remote workspace.
+      // Its absolute spelling is not permission to inspect a local checkout.
+      if (!/^cass-remote:/i.test(diary.sessionPath.trim())) addWorkspace(diary.workspace);
+      addSession(diary.sessionPath);
+      for (const related of diary.relatedSessions) {
+        if (related.origin?.kind !== "remote") addSession(related.sessionPath);
+      }
+    }
+    // No cross-request cache: a long-lived MCP server must see tightened policies immediately.
+    for (const source of workspaces) {
+      for (const pattern of await loadSourceRedactions(source)) patterns.add(pattern);
+    }
+    const extraPatterns = [...patterns];
+    if (compileExtraPatterns(extraPatterns).length !== extraPatterns.length) throw new WhyPolicyError();
+    return { ...sanitization, extraPatterns };
+  } catch {
+    // Never include private paths, malformed config contents or regex patterns in the protocol error.
+    throw new WhyPolicyError();
+  }
+}
+
 /**
  * Run the rule's search pointer (written by the reflector as "the cass query
  * that finds the evidence for this rule") against history. Falls back to the
@@ -107,11 +165,12 @@ async function searchHistoryEvidence(
   bullet: PlaybookBullet,
   config: Config,
   limit: number,
-  workspace?: string,
+  workspace: string | undefined,
+  redact: (text: string) => string,
 ): Promise<WhyHistory | undefined> {
-  const pointer = normalizeSearchPointer(bullet.searchPointer);
+  const pointer = redact(normalizeSearchPointer(redact(bullet.searchPointer ?? "")));
   const source: WhyHistory["source"] = pointer ? "searchPointer" : "content";
-  const query = pointer || bullet.content;
+  const query = pointer || redact(bullet.content);
   const cassQuery = buildCassHistoryQuery(query);
   if (!cassQuery) return undefined;
   const days = config.validationLookbackDays;
@@ -130,10 +189,10 @@ async function searchHistoryEvidence(
       line: h.line_number,
       agent: h.agent,
       ...(h.timestamp ? { timestamp: h.timestamp } : {}),
-      snippet: truncate(h.snippet.replace(/\s+/g, " ").trim(), 240),
+      snippet: truncate(redact(h.snippet).replace(/\s+/g, " ").trim(), 240),
     })),
     ...(result.degraded
-      ? { unavailable: result.degraded.message || result.degraded.reason }
+      ? { unavailable: redact(result.degraded.message || result.degraded.reason) }
       : {}),
   };
 }
@@ -182,7 +241,14 @@ export async function whyCommand(bulletId: string, flags: WhyFlags = {}): Promis
   }
   const bullet = resolved.bullet;
 
-  const result = await buildWhyResult(bullet, config, flags.verbose, flags.history !== false, workspace);
+  let result: WhyResult;
+  try {
+    result = await buildWhyResult(bullet, config, flags.verbose, flags.history !== false, workspace);
+  } catch (error) {
+    if (!(error instanceof WhyPolicyError)) throw error;
+    reportError(error.message, { code: ErrorCode.CONFIG_INVALID, json: flags.json, command, startedAtMs });
+    return;
+  }
 
   if (flags.json) {
     printJsonResult(command, result, { startedAtMs });
@@ -251,17 +317,22 @@ export async function buildWhyResult(
 ): Promise<WhyResult> {
   const score = getEffectiveScore(bullet, config);
   const sourceSessions = bullet.sourceSessions || [];
+  const feedback = [...(bullet.feedbackEvents || [])]
+    .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+    .slice(0, verbose ? 20 : 8);
 
-  // Collect evidence from source sessions
-  const sessionDetails: WhyResult["sourceSessions"] = [];
-  const linkedDiaries = new Map<string, DiaryEntry>();
+  // Resolve all provenance before applying the display limit: a hidden source
+  // can still have contributed private text to the rule or its reasoning.
+  const sourceDiaries = new Map<string, DiaryEntry>();
+  const sessionRefs: string[] = [];
   const diaryDir = path.resolve(expandPath(config.diaryDir));
-  for (const sessionPath of sourceSessions.slice(0, verbose ? 10 : 5)) {
+  const references = new Set([...sourceSessions, ...feedback.flatMap(event => event.sessionPath ? [event.sessionPath] : [])]);
+  for (const sessionPath of references) {
     // Look up diaries by session path. If the value is a diary id or direct
     // diary JSON file under diaryDir, load it directly.
     let diary: DiaryEntry | null = null;
     const ref = (sessionPath || "").trim();
-    if (ref) {
+    if (ref && !/^cass-remote:/i.test(ref)) {
       const looksLikeId = !ref.includes("/") && !ref.includes("\\");
       if (looksLikeId) {
         const filename = ref.endsWith(".json") ? ref : `${ref}.json`;
@@ -277,62 +348,69 @@ export async function buildWhyResult(
         if (isDiaryFile) {
           diary = await loadDiary(resolved, config);
         }
-        if (!diary) {
-          diary = await findDiaryBySession(ref, config.diaryDir);
-        }
       }
     }
-
+    if (diary) sourceDiaries.set(sessionPath, diary);
+    else sessionRefs.push(sessionPath);
+  }
+  for (const [ref, diary] of await findDiariesBySessions(sessionRefs, config.diaryDir)) sourceDiaries.set(ref, diary);
+  const sanitization = await explanationSanitization(bullet, config, sourceDiaries.values(), feedback, workspace);
+  const policy = { ...sanitization, extraPatterns: compileExtraPatterns(sanitization.extraPatterns) };
+  const redact = (text: string) => sanitize(text, policy);
+  const sessionDetails: WhyResult["sourceSessions"] = [];
+  const linkedDiaries = new Map<string, DiaryEntry>();
+  for (const sessionPath of sourceSessions.slice(0, verbose ? 10 : 5)) {
+    const diary = sourceDiaries.get(sessionPath);
     if (diary) linkedDiaries.set(diary.id, diary);
+    const snippet = diary?.keyLearnings?.[0] || diary?.accomplishments?.[0];
     sessionDetails.push({
       path: sessionPath,
       date: diary?.timestamp?.slice(0, 10) || null,
-      snippet: diary?.keyLearnings?.[0] || diary?.accomplishments?.[0] || null,
+      snippet: snippet ? redact(snippet) : null,
     });
   }
 
   // A nearby timestamp alone does not tie a diary to the rule.
   const diaryEntries = [...linkedDiaries.values()].slice(0, 5).map((d) => ({
     date: d.timestamp.slice(0, 10),
-    content: d.keyLearnings?.[0] || d.accomplishments?.[0] || "Session recorded",
+    content: redact(d.keyLearnings?.[0] || d.accomplishments?.[0] || "Session recorded"),
   }));
 
   // Feedback history
-  const feedbackHistory = [...(bullet.feedbackEvents || [])]
-    .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
-    .slice(0, verbose ? 20 : 8)
+  const feedbackHistory = feedback
     .map((e) => ({
       type: e.type,
       timestamp: e.timestamp,
       sessionPath: e.sessionPath,
-      reason: e.reason,
-      context: e.context,
+      reason: e.reason ? redact(e.reason) : undefined,
+      context: e.context ? redact(e.context) : undefined,
     }));
 
   // Extract evidence from bullet tags/reasoning
   const evidence: string[] = [];
-  if (bullet.reasoning) {
+  const reasoning = bullet.reasoning ? redact(bullet.reasoning) : null;
+  if (reasoning) {
     // Extract quoted phrases from reasoning
-    const quotes = bullet.reasoning.match(/"[^"]+"/g) || [];
+    const quotes = reasoning.match(/"[^"]+"/g) || [];
     evidence.push(...quotes.map((q) => q.replace(/"/g, "")));
   }
 
   const history = includeHistory
-    ? await searchHistoryEvidence(bullet, config, verbose ? 10 : 5, workspace)
+    ? await searchHistoryEvidence(bullet, { ...config, sanitization }, verbose ? 10 : 5, workspace, redact)
     : undefined;
 
   return {
     ...(history ? { history } : {}),
     bullet: {
       id: bullet.id,
-      content: bullet.content,
-      category: bullet.category || "uncategorized",
+      content: redact(bullet.content),
+      category: redact(bullet.category || "uncategorized"),
       maturity: bullet.maturity || "candidate",
       score: Number(score.toFixed(2)),
       createdAt: bullet.createdAt,
       daysAgo: daysSince(bullet.createdAt),
     },
-    reasoning: bullet.reasoning || null,
+    reasoning,
     sourceSessions: sessionDetails,
     evidence,
     diaryEntries,

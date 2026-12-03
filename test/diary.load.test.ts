@@ -2,10 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DEFAULT_CONFIG } from "../src/config.js";
-import { findDiaryBySession, loadAllDiaries, loadDiary } from "../src/diary.js";
+import { findDiariesBySessions, findDiaryBySession, loadAllDiaries, loadDiary } from "../src/diary.js";
+import { getProcessedLogPath } from "../src/tracking.js";
 import type { DiaryEntry } from "../src/types.js";
 import { formatRemoteSessionReference } from "../src/utils.js";
 import { withTempDir } from "./helpers/index.js";
+import { withTempCassHome } from "./helpers/temp.js";
 
 const makeDiary = (overrides: Partial<DiaryEntry>): DiaryEntry => ({
   id: overrides.id ?? "d-1",
@@ -100,6 +102,49 @@ describe("diary loading", () => {
 
       const notFound = await findDiaryBySession("/other/path.jsonl", cfg.diaryDir);
       expect(notFound).toBeNull();
+    });
+  });
+
+  test("batch lookup preserves ledger precedence, verifies stale entries and refreshes every request", async () => {
+    await withTempCassHome(async env => {
+      const session = path.join(env.home, "original.jsonl");
+      const staleSession = path.join(env.home, "stale.jsonl");
+      const workspaceSession = path.join(env.home, "workspace.jsonl");
+      const remote = formatRemoteSessionReference("peer", session);
+      const entries = [
+        makeDiary({ id: "global", sessionPath: session, timestamp: "2024-01-01T00:00:00Z", keyLearnings: ["original"] }),
+        makeDiary({ id: "workspace", sessionPath: session, timestamp: "2025-01-01T00:00:00Z" }),
+        makeDiary({ id: "newest", sessionPath: session, timestamp: "2026-01-01T00:00:00Z" }),
+        makeDiary({ id: "actual", sessionPath: staleSession }),
+        makeDiary({ id: "workspace-only", sessionPath: workspaceSession }),
+        makeDiary({ id: "remote", sessionPath: remote }),
+      ];
+      for (const entry of entries) await writeFile(path.join(env.diaryDir, `${entry.id}.json`), JSON.stringify(entry));
+      const globalLog = getProcessedLogPath();
+      await mkdir(path.dirname(globalLog), { recursive: true });
+      await writeFile(globalLog, [
+        { sessionPath: session, diaryId: "global" },
+        // A ledger pointing at another session is stale and must fall back to verified provenance.
+        { sessionPath: staleSession, diaryId: "global" },
+      ].map(entry => JSON.stringify(entry)).join("\n") + "\n");
+      await writeFile(getProcessedLogPath(env.home), [
+        { sessionPath: session, diaryId: "workspace" },
+        { sessionPath: workspaceSession, diaryId: "workspace-only" },
+      ].map(entry => JSON.stringify(entry)).join("\n") + "\n");
+      const alias = `  ${remote.replace("cass-remote:", "CASS-REMOTE:").replaceAll("%2F", "%2f")}  `;
+      const sources = [session, staleSession, workspaceSession, remote, alias, "/missing/session", "cass-remote://peer/%ZZ"];
+      const found = await findDiariesBySessions(sources, env.diaryDir);
+      expect(found.get(session)?.id).toBe("global");
+      expect(found.get(staleSession)?.id).toBe("actual");
+      expect(found.get(workspaceSession)?.id).toBe("workspace-only");
+      expect(found.get(remote)?.id).toBe("remote");
+      expect(found.get(alias)?.id).toBe("remote");
+      expect(found.has("/missing/session")).toBe(false);
+      expect(found.has("cass-remote://peer/%ZZ")).toBe(false);
+      await writeFile(path.join(env.diaryDir, "global.json"), JSON.stringify({ ...entries[0], keyLearnings: ["refreshed"] }));
+      const refreshed = await findDiariesBySessions([session], env.diaryDir);
+      expect(refreshed.get(session)?.keyLearnings).toEqual(["refreshed"]);
+      expect(found.get(session)?.keyLearnings).toEqual(["original"]);
     });
   });
 });

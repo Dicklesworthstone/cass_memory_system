@@ -682,75 +682,89 @@ export async function findDiaryBySession(
   sessionPath: string,
   diaryDir: string,
 ): Promise<DiaryEntry | null> {
+  return (await findDiariesBySessions([sessionPath], diaryDir)).get(sessionPath) ?? null;
+}
+
+/** Resolve a request's provenance together, reading each ledger and fallback directory once. */
+export async function findDiariesBySessions(
+  sessionPaths: readonly string[],
+  diaryDir: string,
+): Promise<Map<string, DiaryEntry>> {
+  const result = new Map<string, DiaryEntry>();
+  if (sessionPaths.length === 0) return result;
   try {
     const base = path.resolve(expandPath(diaryDir));
-    const remote = parseRemoteSessionReference(sessionPath.trim());
-    const target = remote ? formatRemoteSessionReference(remote.host, remote.sessionPath)
-      : path.isAbsolute(sessionPath)
-        ? path.resolve(expandPath(sessionPath))
-        : path.resolve(base, sessionPath);
+    const identity = (sessionPath: string, relativeTo: string): string | undefined => {
+      try {
+        const ref = sessionPath.trim();
+        if (!ref) return undefined;
+        const remote = parseRemoteSessionReference(ref);
+        return remote ? formatRemoteSessionReference(remote.host, remote.sessionPath)
+          : path.resolve(relativeTo, expandPath(ref));
+      } catch {
+        // A malformed remote reference must never become a local pathname.
+        return undefined;
+      }
+    };
+    const targets = new Map<string, string>();
+    for (const sessionPath of sessionPaths) {
+      const target = identity(sessionPath, base);
+      if (target) targets.set(sessionPath, target);
+    }
+    const uniqueTargets = new Set(targets.values());
+    const found = new Map<string, DiaryEntry>();
+    if (uniqueTargets.size === 0) return result;
 
     // Optimization: Check processed logs (global AND workspaces) to avoid scanning thousands of files
     try {
       const { getProcessedLogPath, ProcessedLog } = await import("./tracking.js");
       const globalLogPath = getProcessedLogPath();
       const reflectionsDir = path.dirname(globalLogPath);
-
-      // 1. Check global log first
-      const globalLog = new ProcessedLog(globalLogPath);
-      await globalLog.load();
-      let entry = globalLog.get(target);
-
-      // 2. If not found, check workspace logs
-      if (
-        !entry &&
-        (await fs
-          .access(reflectionsDir)
-          .then(() => true)
-          .catch(() => false))
-      ) {
-        const files = await fs.readdir(reflectionsDir);
-        const workspaceLogs = files.filter(
-          (f) => f.endsWith(".processed.log") && f !== "global.processed.log",
-        );
-
-        for (const logFile of workspaceLogs) {
-          const pLog = new ProcessedLog(path.join(reflectionsDir, logFile));
-          await pLog.load();
-          entry = pLog.get(target);
-          if (entry) break;
+      const files = await fs.readdir(reflectionsDir).catch(() => [] as string[]);
+      const logs = [globalLogPath, ...files
+        .filter(file => file.endsWith(".processed.log") && file !== "global.processed.log")
+        .map(file => path.join(reflectionsDir, file))];
+      const indexed = new Map<string, string | undefined>();
+      for (const logPath of logs) {
+        const ledger = new ProcessedLog(logPath);
+        await ledger.load();
+        for (const target of uniqueTargets) {
+          if (indexed.has(target)) continue;
+          const entry = ledger.get(target);
+          if (entry) indexed.set(target, entry.diaryId);
         }
+        if (indexed.size === uniqueTargets.size) break;
       }
-
-      if (entry && entry.diaryId) {
-        // Found indexed diary ID, load directly
-        // We mock the config object since loadDiary only needs diaryDir
-        const loaded = await loadDiary(entry.diaryId, { diaryDir } as Config);
-        if (loaded) return loaded;
+      const loadedIds = new Map<string, DiaryEntry | null>();
+      for (const [target, id] of indexed) {
+        if (!id || /[/\\]/.test(id)) continue;
+        if (!loadedIds.has(id)) {
+          const filename = id.endsWith(".json") ? id : `${id}.json`;
+          loadedIds.set(id, await loadDiary(path.join(base, filename), { diaryDir } as Config));
+        }
+        const diary = loadedIds.get(id);
+        // A stale/mismatched index is not evidence that this diary belongs to the rule.
+        if (diary && identity(diary.sessionPath, process.cwd()) === target) found.set(target, diary);
       }
     } catch {
       // Ignore index errors, fall back to scan
     }
 
-    // Load all diaries to find the match (limit set high to ensure we search history)
-    // In a future optimization, we should maintain a sessionPath -> diaryId index
-    const diaries = await loadAllDiaries(diaryDir, 10000);
-    const match = diaries.find(d => {
-      if (!d.sessionPath) return false;
-      try {
-        const source = parseRemoteSessionReference(d.sessionPath.trim());
-        const identity = source ? formatRemoteSessionReference(source.host, source.sessionPath)
-          : path.resolve(expandPath(d.sessionPath));
-        return identity === target;
-      } catch {
-        return false;
+    if (found.size < uniqueTargets.size) {
+      for (const diary of await loadAllDiaries(diaryDir, 10000)) {
+        const target = identity(diary.sessionPath, process.cwd());
+        if (target && uniqueTargets.has(target) && !found.has(target)) found.set(target, diary);
+        if (found.size === uniqueTargets.size) break;
       }
-    });
-    return match || null;
+    }
+    for (const [source, target] of targets) {
+      const diary = found.get(target);
+      if (diary) result.set(source, diary);
+    }
   } catch (err: any) {
-    warn(`Failed to find diary for ${sessionPath}: ${err.message}`);
-    return null;
+    warn(`Failed to find source diaries: ${err.message}`);
   }
+  return result;
 }
 
 export async function loadDiary(idOrPath: string, config: Config): Promise<DiaryEntry | null> {
