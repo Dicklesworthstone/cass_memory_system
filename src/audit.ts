@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { type CassRunner, cassExport, readSessionMetadata } from "./cass.js";
 import { loadConfig, loadSourceRedactions } from "./config.js";
-import { fillPrompt, type LLMIO, llmWithFallback, PROMPTS } from "./llm.js";
-import { getActiveBullets, type MergedPlaybookWithSources, ruleWorkspace } from "./playbook.js";
+import { fillPrompt, getValidationScopeIssue, type LLMIO, llmWithFallback, PROMPTS } from "./llm.js";
+import { getActiveBullets, isAntiPattern, type MergedPlaybookWithSources, ruleWorkspace } from "./playbook.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
 import type { AuditViolation, Config, Playbook, PlaybookBullet } from "./types.js";
 import { truncateForContext } from "./utils.js";
@@ -25,6 +25,20 @@ function* auditRuleBatches(bullets: PlaybookBullet[], render: (bullet: PlaybookB
     chars += line.length + 1;
   }
   if (batch.length) yield batch;
+}
+
+/** Match quotes against source text, allowing formatting-only whitespace differences. */
+function normalizeAuditEvidence(text: string): string {
+  return text.trim().replace(/\s+/g, " ");
+}
+
+function groundAuditEvidence(evidence: string, original: string, supplied: string): string | undefined {
+  const text = normalizeAuditEvidence(evidence);
+  // A provider can wrap a verbatim quote, but cannot add its own explanation,
+  // splice omitted transcript regions, or cite the rule definition as evidence.
+  const quotes = text.startsWith('"') && text.endsWith('"')
+    ? [text, text.slice(1, -1).trim()] : [text];
+  return quotes.find(quote => quote.length > 0 && original.includes(quote) && supplied.includes(quote));
 }
 
 export async function scanSessionsForViolations(
@@ -119,6 +133,11 @@ export async function auditSessions(
             return !!scope && !!workspace && workspaceMatches(scope, workspace);
           });
           if (applicable.length === 0) return { skipped: true } as const;
+          for (const bullet of applicable) {
+            if (getValidationScopeIssue({ ...bullet, workspace: ruleWorkspace(bullet, sources) })) {
+              throw new Error("Audit rule applicability is incomplete");
+            }
+          }
           // Recorded provenance selects provider, spending and rule scope.
           // All known origins can add privacy requirements, even when a stale
           // timeline disagrees with the transcript's recorded project.
@@ -137,11 +156,31 @@ export async function auditSessions(
           if (!content?.trim()) return { sessionPath, stage, checked, findings };
           stage = "evaluation";
 
-          const batches = auditRuleBatches(applicable, b => `- [${b.id}] ${sanitize(b.content, redaction)}`);
+          const originalEvidence = normalizeAuditEvidence(content);
+          const batches = auditRuleBatches(applicable, bullet => {
+            const scopeValue = bullet.scope === "workspace"
+              ? ruleWorkspace(bullet, sources)
+              : bullet.scope === "global" ? undefined : bullet.scopeKey!.trim();
+            if (scopeValue && sanitize(scopeValue, redaction) !== scopeValue) {
+              throw new Error("Audit rule applicability contains protected text");
+            }
+            const applicability = bullet.scope === "workspace"
+              ? { scope: bullet.scope, workspace: scopeValue }
+              : bullet.scope === "global" ? { scope: bullet.scope }
+              : { scope: bullet.scope, scopeKey: scopeValue };
+            const definition = JSON.stringify({
+              content: sanitize(bullet.content, redaction),
+              semanticRole: isAntiPattern(bullet) ? "pitfall" : "instruction",
+              applicability,
+            }).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").replaceAll("&", "\\u0026");
+            return "- [" + bullet.id + "] " + definition;
+          });
           for (const batch of batches) {
             const rulesList = batch.map(item => item.line).join("\n");
+            const sessionContent = truncateForContext(content, { maxChars: 30_000 - rulesList.length });
+            const suppliedEvidence = normalizeAuditEvidence(sessionContent);
             const prompt = fillPrompt(PROMPTS.audit, {
-              sessionContent: truncateForContext(content, { maxChars: 30_000 - rulesList.length }),
+              sessionContent,
               rulesToCheck: rulesList,
             });
             const result = await llmWithFallback(AuditOutputSchema, prompt, policy, io);
@@ -155,13 +194,17 @@ export async function auditSessions(
               const bullet = remaining.get(res.ruleId);
               if (!bullet || !res.status) throw new Error("Ambiguous audit verdict");
               remaining.delete(res.ruleId);
+              const evidence = res.status === "not_applicable" ? undefined
+                : groundAuditEvidence(res.evidence, originalEvidence, suppliedEvidence);
+              if (res.status !== "not_applicable" && evidence === undefined) {
+                throw new Error("Audit verdict is not grounded in the supplied transcript");
+              }
               if (res.status === "violated") {
-                if (!res.evidence.trim()) throw new Error("Missing audit evidence");
                 batchFindings.push({
                   bulletId: bullet.id,
                   bulletContent: sanitize(bullet.content, redaction),
                   sessionPath,
-                  evidence: sanitize(res.evidence, redaction),
+                  evidence: sanitize(evidence!, redaction),
                   severity: bullet.maturity === "proven" ? "high" : "medium",
                   timestamp: new Date().toISOString(),
                 });

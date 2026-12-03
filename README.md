@@ -1350,6 +1350,12 @@ cm undo b-xyz789 --feedback
 cm audit --days 30
 ```
 
+Session audits preserve each rule's applicability and whether it is an instruction
+or a pitfall to avoid. A `followed` or `violated` verdict must quote text that is
+present in the sanitized session excerpt supplied to the model. Missing verdicts,
+ambiguous scope, invented evidence, and failed exports produce an incomplete audit
+instead of an all-clear result; findings from completed batches remain available.
+
 For automated feedback, supply `--request-id` (or `requestId` to MCP
 `cm_feedback`) and reuse it with the same workspace, rule, polarity, session and
 reason when retrying. The durable receipt returns the original result without

@@ -253,12 +253,12 @@ describe("E2E: CLI audit command", () => {
                 },
               ],
             },
-            exportContent: "Session with strict TypeScript code.",
+            exportContent: "TypeScript strict mode was enabled in tsconfig.json.",
           });
 
           const io = createMockLLMIO({
             results: [
-              { ruleId: "b-test-rule", status: "followed", evidence: "Strict mode was used" },
+              { ruleId: "b-test-rule", status: "followed", evidence: "TypeScript strict mode was enabled in tsconfig.json." },
             ],
           });
 
@@ -307,7 +307,7 @@ describe("E2E: CLI audit command", () => {
                 },
               ],
             },
-            exportContent: "Session where strict mode was not used.",
+            exportContent: "TypeScript config had strict: false",
           });
 
           const io = createMockLLMIO({
@@ -339,6 +339,45 @@ describe("E2E: CLI audit command", () => {
       });
     });
 
+    it("reports an incomplete audit instead of accepting invented violation evidence", async () => {
+      await withTempCassHome(async (env) => {
+        const bullet = createTestBullet({
+          id: "b-grounded-audit", content: "Complete review before deployment.", maturity: "proven",
+        });
+        const config = createTestConfig({
+          playbookPath: env.playbookPath, cassPath: "cass", apiKey: "test-api-key",
+        });
+        await writeFile(env.configPath, JSON.stringify(config));
+        await savePlaybook(createTestPlaybook([bullet]), env.playbookPath);
+        const cassRunner = createMockCassRunner({
+          exportContent: "The reviewer approved the changes before deployment.",
+        });
+        const io = createMockLLMIO({
+          results: [{ ruleId: bullet.id, status: "violated", evidence: "Deployment skipped the review." }],
+        });
+        const exitCode = process.exitCode;
+        const capture = captureConsole();
+        try {
+          await auditCommand({ days: 7, json: true }, { cassRunner, io });
+          const parsed = JSON.parse(capture.all());
+          expect(parsed.success).toBe(false);
+          expect(parsed.error.code).toBe("AUDIT_FAILED");
+          expect(parsed.error.details.stats).toMatchObject({
+            sessionsDiscovered: 1, sessionsScanned: 0, sessionsFailed: 1,
+            rulesChecked: 0, violationsFound: 0,
+          });
+          expect(parsed.error.details.violations).toEqual([]);
+          expect(parsed.error.details.failures).toEqual([
+            { sessionPath: "/sessions/test.jsonl", stage: "evaluation" },
+          ]);
+          expect(Number(process.exitCode)).toBeGreaterThan(0);
+        } finally {
+          capture.restore();
+          process.exitCode = exitCode;
+        }
+      });
+    });
+
     it("outputs JSON format for audit results", async () => {
       const log = createE2ELogger("audit --json");
       await log.run(async () => {
@@ -367,7 +406,7 @@ describe("E2E: CLI audit command", () => {
                 },
               ],
             },
-            exportContent: "Test session content.",
+            exportContent: "The deployment proceeded after the required check failed.",
           });
 
           const io = createMockLLMIO({
@@ -375,7 +414,7 @@ describe("E2E: CLI audit command", () => {
               {
                 ruleId: "b-test-json",
                 status: "violated",
-                evidence: "Rule was not followed",
+                evidence: "The deployment proceeded after the required check failed.",
               },
             ],
           });
@@ -671,7 +710,7 @@ describe("E2E: CLI audit command", () => {
 
           const bullet = createTestBullet({
             id: "b-proven-rule",
-            content: "Critical security rule",
+            content: "Validate request input before saving it.",
             maturity: "proven",
           });
           const config = createTestConfig({
@@ -691,11 +730,11 @@ describe("E2E: CLI audit command", () => {
                 },
               ],
             },
-            exportContent: "Session content.",
+            exportContent: "The handler saved the request input without validation.",
           });
 
           const io = createMockLLMIO({
-            results: [{ ruleId: "b-proven-rule", status: "violated", evidence: "Security issue" }],
+            results: [{ ruleId: "b-proven-rule", status: "violated", evidence: "The handler saved the request input without validation." }],
           });
 
           log.step("Execute: Run audit --json");
@@ -724,7 +763,7 @@ describe("E2E: CLI audit command", () => {
 
           const bullet = createTestBullet({
             id: "b-candidate-rule",
-            content: "New experimental rule",
+            content: "Use structured logs for service failures.",
             maturity: "candidate",
           });
           const config = createTestConfig({
@@ -744,12 +783,12 @@ describe("E2E: CLI audit command", () => {
                 },
               ],
             },
-            exportContent: "Session content.",
+            exportContent: "The service logged failures as unstructured strings.",
           });
 
           const io = createMockLLMIO({
             results: [
-              { ruleId: "b-candidate-rule", status: "violated", evidence: "Rule not followed" },
+              { ruleId: "b-candidate-rule", status: "violated", evidence: "The service logged failures as unstructured strings." },
             ],
           });
 
