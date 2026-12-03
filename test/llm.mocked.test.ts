@@ -258,6 +258,34 @@ describe("LLM flows with injected generateObject", () => {
     const prompt = (lastOptions?.prompt ?? "") as string;
     expect(prompt).toContain("Use transactions for writes");
     expect(prompt).toContain("Session: /tmp/s2");
+    const applicability = /<rule_applicability>\s*([\s\S]*?)\s*<\/rule_applicability>/.exec(prompt);
+    expect(JSON.parse(applicability?.[1] ?? "null")).toEqual({ scope: "global" });
+    const interpretation = /<rule_interpretation>\s*([\s\S]*?)\s*<\/rule_interpretation>/.exec(prompt);
+    expect(JSON.parse(interpretation?.[1] ?? "null")).toEqual({
+      kind: "workflow_rule", type: "rule", isNegative: false, semanticRole: "instruction",
+    });
+  });
+
+  it("runValidator does not invent an assessment for incomplete or oversized applicability", async () => {
+    let calls = 0;
+    const io: LLMIO = { generateObject: async () => { calls++; throw new Error("Unexpected model call"); } };
+    const config = createTestConfig();
+
+    for (const scope of ["language", "framework", "task"] as const) {
+      for (const scopeKey of [undefined, " \t ", "x".repeat(1001)]) {
+        const result = await runValidator("Close database connections after work completes", "successfully closed connections",
+          config, io, { scope, scopeKey });
+        expect(result).toMatchObject({ valid: false, verdict: "ACCEPT_WITH_CAUTION", confidence: 0, evidence: [] });
+        expect(result.reason).toContain("selector");
+      }
+    }
+    for (const workspace of [undefined, "", " \t\n "]) {
+      const result = await runValidator("Close database connections after work completes", "successfully closed connections",
+        config, io, { scope: "workspace", workspace });
+      expect(result).toMatchObject({ valid: false, verdict: "ACCEPT_WITH_CAUTION", confidence: 0, evidence: [] });
+      expect(result.reason).toContain("Workspace unknown");
+    }
+    expect(calls).toBe(0);
   });
 });
 

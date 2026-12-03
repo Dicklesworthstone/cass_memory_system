@@ -201,6 +201,19 @@ Global rules can also use configured remote histories. The evidence gate and mod
 judge the same search results within `validationLookbackDays`. Automatic verdicts
 from `cm validate --json` include the snippets that led to the decision.
 
+For language, framework, and task rules, validation also checks the exact
+`scopeKey` that defines where the instruction applies. That selector helps find
+relevant history; it does not itself prove that a session supports the rule.
+Evidence from a different or unknown scope is neutral, so Python-only examples
+cannot corroborate a Rust-specific instruction. A missing or blank selector,
+or one longer than 1,000 characters, keeps the proposed rule in draft without
+searching history or calling a model.
+
+Anti-patterns are evaluated as warnings: successful use of a behavior does not
+corroborate a warning against that behavior, while observed harm or successful
+avoidance can. Explicit prohibitions such as "Never disable certificate checks"
+retain their written meaning; marking them as pitfalls does not reverse them.
+
 Newly reflected rules also retain their validation history: the exact instruction
 evaluated, source session and diary, verdict and reason, and grounded archive
 citations. Citations keep their original path and line, source/conversation IDs

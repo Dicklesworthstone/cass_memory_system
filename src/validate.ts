@@ -1,5 +1,5 @@
 import { type CassRunner, cassSessionKey, safeCassSearchWithDegraded } from "./cass.js";
-import { type LLMIO, runValidator, VALIDATOR_EVIDENCE_CHARS, type ValidatorResult } from "./llm.js";
+import { getValidationScopeIssue, type LLMIO, runValidator, VALIDATOR_EVIDENCE_CHARS, type ValidatorResult } from "./llm.js";
 import { containsCmSubprocessPayload, isCmSubprocessTranscriptPath } from "./subprocess-tag.js";
 import {
   type CassHit,
@@ -75,13 +75,15 @@ export async function collectValidationEvidence(
   runner?: CassRunner,
   proposal?: Extract<PlaybookDelta, { type: "add" }>,
 ): Promise<{ gate: EvidenceGateResult; hits: CassHit[] }> {
+  const scope = proposal?.bullet.scope ?? "global";
+  const scopeKey = proposal?.bullet.scopeKey?.trim();
+  const workspace = scope === "workspace" ? proposal?.bullet.workspace?.trim() : undefined;
+  const scopeIssue = getValidationScopeIssue({ scope, scopeKey, workspace });
+  if (scopeIssue) return { gate: assessEvidence([], scopeIssue), hits: [] };
+
   const keywords = extractKeywords(content);
-  const projectScoped = proposal?.bullet.scope === "workspace";
-  const workspace = projectScoped ? proposal.bullet.workspace?.trim() : undefined;
-  if (!keywords.length || (projectScoped && !workspace)) {
-    return { gate: assessEvidence([], !keywords.length
-      ? "No meaningful keywords found for evidence search. Proposing as draft."
-      : "Workspace unknown. Proposing as draft."), hits: [] };
+  if (!keywords.length) {
+    return { gate: assessEvidence([], "No meaningful keywords found for evidence search. Proposing as draft."), hits: [] };
   }
 
   // Workspace identity is defined by the local checkout. An identical absolute
@@ -91,7 +93,12 @@ export async function collectValidationEvidence(
   // cass ranks messages. The first page can consist entirely of the proposing
   // transcript, or one long session with dozens of matches. Search a bounded
   // window for independent sessions; SSH limits each origin to five per page.
-  const query = keywords.join(" ");
+  // cass supports quoted phrases but does not consistently honor escaped
+  // quotes. Keep selectors out of query syntax, preserving the exact identity
+  // separately for the validator. This hint cannot establish applicability.
+  const selectorHint = scope !== "global" && scope !== "workspace"
+    ? scopeKey!.replace(/["\\\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim() : "";
+  const query = [selectorHint ? `"${selectorHint}"` : "", ...keywords].filter(Boolean).join(" ");
   const pageSize = searchConfig.remoteCass?.enabled && searchConfig.remoteCass.hosts.length ? 5 : 20;
   const bySession = new Map<string, Map<string, CassHit>>();
   const excluded = new Set<string>();
@@ -419,7 +426,10 @@ export async function validateDelta(
   // 2. Run LLM
   const formattedEvidence = formatValidationEvidence(hits);
 
-  const rawResult = await runValidator(content, formattedEvidence, config, io);
+  const rawResult = await runValidator(content, formattedEvidence, config, io, {
+    scope: delta.bullet.scope ?? "global", scopeKey: delta.bullet.scopeKey, workspace: delta.bullet.workspace,
+    kind: delta.bullet.kind, type: delta.bullet.type, isNegative: delta.bullet.isNegative,
+  });
   const grounded = groundValidatorVerdict(rawResult, hits);
   const result = grounded.result;
   gate.suggestedState = grounded.suggestedState;

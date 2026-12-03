@@ -545,6 +545,7 @@ describe("E2E: CLI validate command", () => {
           expect(parsed.data.evidence).toHaveLength(2);
           expect(parsed.data.citations).toEqual([{
             sessionPath: "/sessions/test.jsonl", lineNumber: 14, snippet, supports: true,
+            origin: { kind: "local" },
           }]);
         });
       });
