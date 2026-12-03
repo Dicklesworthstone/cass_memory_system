@@ -3,11 +3,11 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { formatSessionRecordParts, formatSessionRecords, isCmSubprocessSession } from "./cass.js";
-import { getSanitizeConfig, loadConfig, resolvePlaybookStoragePath } from "./config.js";
+import { formatSessionRecordParts, formatSessionRecords, isCmSubprocessSession, readSessionWorkspace } from "./cass.js";
+import { getSanitizeConfig, loadConfig, loadSourceRedactions, resolvePlaybookStoragePath } from "./config.js";
 import { withLock } from "./lock.js";
 import { applyFeedbackInversion, createFeedbackAppender, loadPlaybook, loadRuleBlockFilter, resolveRepoPlaybookPath, savePlaybook } from "./playbook.js";
-import { sanitize } from "./sanitize.js";
+import { compileExtraPatterns, sanitize } from "./sanitize.js";
 import { updateFeedbackMaturity } from "./scoring.js";
 import { containsCmSubprocessPayload } from "./subprocess-tag.js";
 import { OutcomeInputSchema, OutcomeRecordSchema, type Config, type DiaryEntry, type FeedbackEvent, type Playbook, type PlaybookBullet, type TranscriptRuleEvidence } from "./types.js";
@@ -324,6 +324,71 @@ function sanitizeOutcome(record: OutcomeRecord, config: Config): OutcomeRecord {
   };
 }
 
+/** Reapply current and original-project policies without changing replay identity. */
+async function sanitizeOutcomeHistory(
+  records: OutcomeRecord[], config: Config, workspace: string,
+): Promise<OutcomeRecord[]> {
+  const policy = getSanitizeConfig(config);
+  if (!policy.enabled || records.length === 0) return records;
+
+  const policyError = "Outcome history unavailable: source sanitization policy could not be verified";
+  const isRemoteReference = (source: string) => /^cass-remote:/i.test(source.trim());
+  const compilePatterns = (raw: Array<string | RegExp>): RegExp[] => {
+    const patterns = [...new Set(raw.map(pattern => typeof pattern === "string" ? pattern.trim() : pattern))]
+      .filter(pattern => typeof pattern !== "string" || pattern.length > 0);
+    const compiled = compileExtraPatterns(patterns);
+    if (compiled.length !== patterns.length) throw new Error(policyError);
+    return compiled;
+  };
+  // Cache within this read only: stored outcomes outlive their source policies.
+  const sourcePolicies = new Map<string, RegExp[]>();
+  const sourcePatterns = async (sourceWorkspace: string): Promise<RegExp[]> => {
+    const cached = sourcePolicies.get(sourceWorkspace);
+    if (cached) return cached;
+    try {
+      const patterns = compilePatterns(await loadSourceRedactions(sourceWorkspace));
+      sourcePolicies.set(sourceWorkspace, patterns);
+      return patterns;
+    } catch {
+      throw new Error(policyError);
+    }
+  };
+  // Normal config loading may fall back past a malformed project policy.
+  const currentPatterns = compilePatterns(policy.extraPatterns ?? []);
+  for (const selected of new Set([process.cwd(), workspace])) {
+    currentPatterns.push(...await sourcePatterns(selected));
+  }
+  const sessionWorkspaces = new Map<string, string | undefined>();
+  const sanitized: OutcomeRecord[] = [];
+  for (const record of records) {
+    const sources = new Set([record.workspace]);
+    // Legacy records may lack workspace provenance. Consult only local,
+    // absolute transcript paths; a remote identity never authorizes local I/O.
+    if (!isRemoteReference(record.sessionId)) {
+      const sessionPath = expandPath(record.sessionId);
+      if (path.isAbsolute(sessionPath)) {
+        if (!sessionWorkspaces.has(sessionPath)) {
+          sessionWorkspaces.set(sessionPath, readSessionWorkspace(sessionPath));
+        }
+        sources.add(sessionWorkspaces.get(sessionPath));
+      }
+    }
+    const extraPatterns = [...currentPatterns];
+    for (const source of sources) {
+      if (source && !isRemoteReference(source)) extraPatterns.push(...await sourcePatterns(source));
+    }
+    const combined = { ...policy, extraPatterns };
+    // Keep IDs, ownership, grading signals and request digests exact. Replay
+    // uses those fields; notes/task are display text and are not event identity.
+    sanitized.push({
+      ...record,
+      notes: record.notes ? sanitize(record.notes, combined) : record.notes,
+      task: record.task ? sanitize(record.task, combined) : record.task,
+    });
+  }
+  return sanitized;
+}
+
 /**
  * Prepare an immutable retry record without mutating the log or playbooks.
  * Callers resolve workspace policy; the supplied Config remains authoritative.
@@ -554,11 +619,11 @@ export async function loadOutcomes(config: Config, limit = 100, workspace?: stri
           }
         }
       }
-      matches.push(sanitizeOutcome(parsed.data, config));
-      if (limit > 0 && matches.length >= limit) return matches.reverse();
+      matches.push(parsed.data);
+      if (limit > 0 && matches.length >= limit) return sanitizeOutcomeHistory(matches.reverse(), config, owner);
     }
   }
-  return matches.reverse();
+  return sanitizeOutcomeHistory(matches.reverse(), config, owner);
 }
 
 /**

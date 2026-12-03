@@ -22,7 +22,8 @@ import {
 import { createEmptyPlaybook } from "../src/playbook.js";
 import { FeedbackEventSchema, OutcomeInputSchema, OutcomeRecordSchema } from "../src/types.js";
 import { createTestConfig } from "./helpers/factories.js";
-import { withTempCassHome } from "./helpers/temp.js";
+import { type TestEnv, withTempCassHome } from "./helpers/temp.js";
+import { formatRemoteSessionReference } from "../src/utils.js";
 
 describe("transcript evidence validation", () => {
   const key = `te1:${"a".repeat(64)}`;
@@ -738,6 +739,198 @@ describe("outcome recovery ownership", () => {
 });
 
 describe("loadOutcomes", () => {
+  const writeSourcePolicy = async (workspace: string, patterns: string[]): Promise<void> => {
+    await fs.mkdir(path.join(workspace, ".git"), { recursive: true });
+    await fs.mkdir(path.join(workspace, ".cass"), { recursive: true });
+    await fs.writeFile(path.join(workspace, ".cass", "config.json"),
+      JSON.stringify({ sanitization: { extraPatterns: patterns } }));
+  };
+  const withSourceHome = async (run: (env: TestEnv) => Promise<void>): Promise<void> => {
+    await withTempCassHome(async env => {
+      const cwd = process.cwd();
+      try {
+        process.chdir(env.home);
+        await run(env);
+      } finally {
+        process.chdir(cwd);
+      }
+    }, "outcome-source-policy");
+  };
+
+  it("reapplies all current source policies while preserving immutable retry identity and stored bytes", async () => {
+    await withSourceHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      config.sanitization.extraPatterns = ["CALLER_PRIVATE"];
+      const source = path.join(env.home, "source");
+      const recorded = path.join(env.home, "recorded");
+      await writeSourcePolicy(env.home, ["SELECTED_PRIVATE"]);
+      // This source pattern needs an anchor that the caller also redacts.
+      await writeSourcePolicy(source, ["CALLER_PRIVATE SOURCE_PRIVATE"]);
+      await writeSourcePolicy(recorded, ["RECORDED_PRIVATE"]);
+      const sessionId = path.join(env.home, "outcome-source.jsonl");
+      await fs.writeFile(sessionId, JSON.stringify({ type: "session_meta", payload: { cwd: recorded } }));
+      const log = path.join(env.cassMemoryDir, "outcomes.jsonl");
+      const text = "CALLER_PRIVATE SOURCE_PRIVATE SELECTED_PRIVATE RECORDED_PRIVATE LATER_PRIVATE";
+      const raw = {
+        id: "private-outcome", requestDigest: "a".repeat(64), sessionId,
+        workspace: source, outcome: "success", notes: text, task: text,
+        recordedAt: "2026-01-01T10:00:00Z", path: log,
+        globalPlaybookPath: env.playbookPath, rulesUsed: [], ruleTargets: [],
+      };
+      const original = JSON.stringify(raw) + "\n";
+      await fs.writeFile(log, original);
+      const [first] = await loadOutcomes(config, 100, env.home);
+      for (const secret of ["CALLER_PRIVATE", "SOURCE_PRIVATE", "SELECTED_PRIVATE", "RECORDED_PRIVATE"]) {
+        expect(first.notes).not.toContain(secret);
+        expect(first.task).not.toContain(secret);
+      }
+      expect(first.notes).toContain("LATER_PRIVATE");
+      expect({ ...first, notes: raw.notes, task: raw.task }).toEqual(OutcomeRecordSchema.parse(raw));
+      await writeSourcePolicy(recorded, ["RECORDED_PRIVATE", "LATER_PRIVATE"]);
+      const [refreshed] = await loadOutcomes(config, 100, env.home);
+      expect(refreshed.notes).not.toContain("LATER_PRIVATE");
+      expect(refreshed.task).not.toContain("LATER_PRIVATE");
+      // A read-time projection must remain usable for a retry without appending
+      // another event or changing any stored ownership/feedback identity.
+      await persistOutcomeRecord(refreshed, config);
+      expect(await fs.readFile(log, "utf8")).toBe(original);
+    });
+  });
+
+  it("recovers a legacy outcome's source policy from absolute local transcript metadata", async () => {
+    await withSourceHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      const source = path.join(env.home, "legacy-source");
+      await writeSourcePolicy(source, ["LEGACY_PRIVATE"]);
+      const sessionId = path.join(env.home, "legacy-outcome.jsonl");
+      await fs.writeFile(sessionId, JSON.stringify({ cwd: source }));
+      const log = path.join(env.cassMemoryDir, "outcomes.jsonl");
+      const raw = { sessionId, outcome: "success", notes: "LEGACY_PRIVATE",
+        task: "Review LEGACY_PRIVATE", recordedAt: "2026-01-01T10:00:00Z", path: log };
+      const original = JSON.stringify(raw) + "\n";
+      await fs.writeFile(log, original);
+      const [record] = await loadOutcomes(config, 100, env.home);
+      expect(record.notes).toBe("[REDACTED]");
+      expect(record.task).toBe("Review [REDACTED]");
+      expect(record.workspace).toBeUndefined();
+      expect(record.sessionId).toBe(sessionId);
+      expect(await fs.readFile(log, "utf8")).toBe(original);
+    });
+  });
+
+  for (const [label, content] of [
+    ["malformed", "{"],
+    ["invalid-regex", JSON.stringify({ sanitization: { extraPatterns: ["["] } })],
+    ["unsafe-regex", JSON.stringify({ sanitization: { extraPatterns: ["(a+)+"] } })],
+    ["unreadable", undefined],
+  ] as const) {
+    it("rejects complete outcome history for " + label + " source policy without blocking unrelated targeted reads", async () => {
+      await withSourceHome(async env => {
+        const config = createTestConfig({ playbookPath: env.playbookPath });
+        const source = path.join(env.home, "unverified-source");
+        await fs.mkdir(path.join(source, ".git"), { recursive: true });
+        await fs.mkdir(path.join(source, ".cass"), { recursive: true });
+        const policy = path.join(source, ".cass", "config.json");
+        if (content === undefined) await fs.mkdir(policy);
+        else await fs.writeFile(policy, content);
+        const log = path.join(env.cassMemoryDir, "outcomes.jsonl");
+        const base = { outcome: "success", recordedAt: "2026-01-01T10:00:00Z", path: log };
+        const records = [
+          { ...base, sessionId: "private", workspace: source, notes: "PRIVATE_VALUE" },
+          { ...base, sessionId: "public", workspace: env.home, notes: "Safe summary" },
+        ];
+        const original = records.map(record => JSON.stringify(record)).join("\n") + "\n";
+        await fs.writeFile(log, original);
+        await expect(loadOutcomes(config, 100, env.home)).rejects.toThrow(
+          "Outcome history unavailable: source sanitization policy could not be verified",
+        );
+        const selected = await loadOutcomes(config, 100, env.home, "public");
+        expect(selected).toHaveLength(1);
+        expect(selected[0].notes).toBe("Safe summary");
+        expect(await fs.readFile(log, "utf8")).toBe(original);
+      });
+    });
+  }
+
+  for (const location of ["caller", "selected"] as const) {
+    it("strictly verifies the " + location + " project policy even when the loaded config fell back", async () => {
+      await withSourceHome(async env => {
+        const config = createTestConfig({ playbookPath: env.playbookPath });
+        const project = path.join(env.home, location);
+        await writeSourcePolicy(project, []);
+        await fs.writeFile(path.join(project, ".cass", "config.json"), "{");
+        if (location === "caller") process.chdir(project);
+        const workspace = location === "selected" ? project : env.home;
+        const log = path.join(env.cassMemoryDir, "outcomes.jsonl");
+        await fs.writeFile(log, JSON.stringify({ sessionId: "legacy", outcome: "success",
+          notes: "Private summary", recordedAt: "2026-01-01T10:00:00Z", path: log }) + "\n");
+        await expect(loadOutcomes(config, 100, workspace)).rejects.toThrow(
+          "Outcome history unavailable: source sanitization policy could not be verified",
+        );
+      });
+    });
+  }
+
+  it("rejects an invalid current redaction pattern rather than exporting partially sanitized history", async () => {
+    await withSourceHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      config.sanitization.extraPatterns = ["["];
+      const log = path.join(env.cassMemoryDir, "outcomes.jsonl");
+      await fs.writeFile(log, JSON.stringify({ sessionId: "manual", outcome: "success",
+        notes: "Private summary", recordedAt: "2026-01-01T10:00:00Z", path: log }) + "\n");
+      await expect(loadOutcomes(config, 100, env.home)).rejects.toThrow(
+        "Outcome history unavailable: source sanitization policy could not be verified",
+      );
+    });
+  });
+
+  it("honors disabled sanitization without consulting invalid caller or source policies", async () => {
+    await withSourceHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      config.sanitization.enabled = false;
+      config.sanitization.extraPatterns = ["["];
+      await writeSourcePolicy(env.home, []);
+      await fs.writeFile(path.join(env.home, ".cass", "config.json"), "{");
+      const log = path.join(env.cassMemoryDir, "outcomes.jsonl");
+      const raw = { sessionId: "manual", outcome: "success", workspace: env.home,
+        notes: "PRIVATE_VALUE", task: "PRIVATE_TASK", recordedAt: "2026-01-01T10:00:00Z", path: log };
+      const original = JSON.stringify(raw) + "\n";
+      await fs.writeFile(log, original);
+      expect(await loadOutcomes(config, 100, env.home)).toEqual([OutcomeRecordSchema.parse(raw)]);
+      expect(await fs.readFile(log, "utf8")).toBe(original);
+    });
+  });
+
+  it("never treats remote or malformed host-qualified references as local policy authority", async () => {
+    await withSourceHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      config.sanitization.extraPatterns = ["CALLER_PRIVATE"];
+      const source = path.join(env.home, "remote-collision");
+      await writeSourcePolicy(source, []);
+      await fs.writeFile(path.join(source, ".cass", "config.json"), "{");
+      const localTranscript = path.join(env.home, "remote-transcript.jsonl");
+      await fs.writeFile(localTranscript, JSON.stringify({ cwd: source }));
+      const log = path.join(env.cassMemoryDir, "outcomes.jsonl");
+      const base = { outcome: "success", recordedAt: "2026-01-01T10:00:00Z", path: log,
+        notes: "CALLER_PRIVATE REMOTE_ONLY_PRIVATE" };
+      const raw = [
+        { ...base, sessionId: formatRemoteSessionReference("archive-host", localTranscript),
+          workspace: formatRemoteSessionReference("archive-host", source) },
+        { ...base, sessionId: " CASS-REMOTE:malformed ", workspace: " CASS-REMOTE:malformed " },
+      ];
+      const original = raw.map(record => JSON.stringify(record)).join("\n") + "\n";
+      await fs.writeFile(log, original);
+      const records = await loadOutcomes(config, 100, env.home);
+      expect(records).toHaveLength(2);
+      expect(records.map(record => record.sessionId)).toEqual(raw.map(record => record.sessionId));
+      expect(records.map(record => record.workspace)).toEqual(raw.map(record => record.workspace));
+      expect(records.map(record => record.notes)).toEqual([
+        "[REDACTED] REMOTE_ONLY_PRIVATE", "[REDACTED] REMOTE_ONLY_PRIVATE",
+      ]);
+      expect(await fs.readFile(log, "utf8")).toBe(original);
+    });
+  });
+
   it("returns empty array when file does not exist", async () => {
     await withTempCassHome(async (env) => {
       const originalCwd = process.cwd();
