@@ -4139,7 +4139,13 @@ describe("orchestrateReflection session workspace ownership", () => {
         content: "BETA_ONLY old migration command.", state: "retired", replacedBy: revised.id,
       });
       expect(revised.validationHistory?.at(-1)?.sourceSession).toBe(session);
-      expect(rules.find(b => b.id === "b-ddd444")?.deprecated).toBe(true);
+      expect(rules.find(b => b.id === "b-ddd444")).toMatchObject({
+        content: "BETA_ONLY legacy deployment process.", state: "active", deprecated: false,
+      });
+      expect(rules.find(b => b.id === "b-ddd444")?.replacedBy).toBeUndefined();
+      expect(result.repoResult?.decisionLog?.some(entry =>
+        entry.bulletId === "b-ddd444" && entry.action === "rejected" &&
+        entry.reason.includes("unproven learned draft"))).toBe(true);
       const replacement = rules.find(b => b.content === merged)!;
       expect(replacement).toBeDefined();
       expect(rules.find(b => b.id === "b-eee555")?.replacedBy).toBe(replacement.id);

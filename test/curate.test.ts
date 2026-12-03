@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "bun:test";
 import { curatePlaybook, qualifiedSuccessorValidation } from "../src/curate";
-import { getActiveBullets, retractFeedbackEvent, snapshotRuleDefinition, validationMatchesRule } from "../src/playbook";
+import { deprecateBullet, getActiveBullets, retractFeedbackEvent, snapshotRuleDefinition, validationMatchesRule } from "../src/playbook";
 import { formatRemoteSessionReference, hashContent } from "../src/utils";
 import type { Config, Playbook, PlaybookBullet, PlaybookDelta, RuleValidationRecord } from "../src/types";
 import {
@@ -848,6 +848,241 @@ describe("curatePlaybook", () => {
       expect(result.applied).toBe(1);
       expect(result.playbook.bullets[0].deprecated).toBe(true);
       expect(result.playbook.bullets[0].maturity).toBe("deprecated");
+    });
+
+
+
+    it("rejects ambiguous retirement targets without choosing either same-ID rule", () => {
+      for (const draftFirst of [true, false]) {
+        const draft = createTestBullet({
+          id: "b-ambiguous-rule", content: "Unproven draft deployment advice",
+        });
+        const proven = createTestBullet({
+          id: draft.id, content: "Verified production deployment guidance",
+          state: "active", maturity: "proven", helpfulCount: 5,
+          feedbackEvents: Array.from({ length: 5 }, (_, index) =>
+            createFeedbackEvent("helpful", { sessionPath: `/sessions/verified-${index}` })),
+        });
+        const playbook = createTestPlaybook(draftFirst ? [draft, proven] : [proven, draft]);
+        const original = structuredClone(playbook.bullets);
+        const result = curatePlaybook(playbook, [{
+          type: "deprecate", bulletId: draft.id, reason: "The reflector chose an ambiguous ID",
+        }], config);
+        expect(result.applied).toBe(0);
+        expect(result.skipped).toBe(1);
+        expect(playbook.bullets).toEqual(original);
+        expect(result.decisionLog?.some(entry =>
+          entry.bulletId === draft.id && entry.action === "rejected" &&
+          entry.reason.includes("Ambiguous bullet ID"))).toBe(true);
+      }
+    });
+
+    it("preserves active, pinned, evidenced, and externally supplied rules", () => {
+      const protectedRules: Partial<PlaybookBullet>[] = [
+        { state: "active" },
+        { pinned: true },
+        { maturity: "proven" },
+        { helpfulCount: 1 },
+        { lastValidatedAt: new Date().toISOString() },
+        { feedbackEvents: [createFeedbackEvent("helpful")] },
+        { validationHistory: [createTestValidationRecord()] },
+        { retractedFeedbackKeys: ["fe1:" + "a".repeat(64)] },
+        { type: "anti-pattern", kind: "anti_pattern", isNegative: true, feedbackInversion: {
+          sourceId: "b-original-source", sourceDefinitionHash: "a".repeat(64),
+          warningDefinitionHash: "b".repeat(64), evidenceKeys: ["fe1:" + "c".repeat(64)],
+          harmfulEventCount: 3,
+        } },
+        { source: "manual" },
+        { source: "custom" },
+        { source: "community" },
+      ];
+      for (const overrides of protectedRules) {
+        const bullet = createTestBullet({ content: "Run integration checks before deployment", ...overrides });
+        const original = structuredClone(bullet);
+        const delta: PlaybookDelta = {
+          type: "deprecate", bulletId: bullet.id, reason: "The reflector claims this is obsolete",
+        };
+        const result = curatePlaybook(createTestPlaybook([bullet]), [delta], config);
+        expect(result.applied).toBe(0);
+        expect(result.skipped).toBe(1);
+        expect(bullet).toEqual(original);
+        expect(getActiveBullets(result.playbook).map(rule => rule.id)).toContain(bullet.id);
+        expect(result.decisionLog?.some(entry =>
+          entry.action === "rejected" && entry.reason.includes("unproven learned draft"))).toBe(true);
+      }
+    });
+
+    it("does not let deprecate assign a successor, even for an unproven draft", () => {
+      for (const replacement of ["missing", "self", "active"] as const) {
+        const bullet = createTestBullet({ content: "Run tests before deployment" });
+        const successor = createTestBullet({ content: "Run all tests before deployment", state: "active" });
+        const playbook = createTestPlaybook([bullet, successor]);
+        const original = structuredClone(playbook.bullets);
+        const delta: PlaybookDelta = {
+          type: "deprecate", bulletId: bullet.id, reason: "Use another rule instead",
+          replacedBy: replacement === "missing" ? "b-nonexistent-successor"
+            : replacement === "self" ? bullet.id : successor.id,
+        };
+        const result = curatePlaybook(playbook, [delta], config);
+        expect(result.applied).toBe(0);
+        expect(result.skipped).toBe(1);
+        expect(playbook.bullets).toEqual(original);
+        expect(result.decisionLog?.some(entry =>
+          entry.action === "rejected" && entry.reason.includes("validated replace or merge"))).toBe(true);
+      }
+    });
+
+    it("preserves the original reason, timestamp, and successor of retired rules", () => {
+      const bullet = createTestBullet({
+        state: "retired", maturity: "deprecated", deprecated: true,
+        deprecatedAt: "2026-01-02T03:04:05.000Z",
+        deprecationReason: "Replaced by independently validated guidance", replacedBy: "b-real-successor",
+      });
+      const original = structuredClone(bullet);
+      const result = curatePlaybook(createTestPlaybook([bullet]), [{
+        type: "deprecate", bulletId: bullet.id, reason: "Overwrite the historical decision",
+        replacedBy: "b-unrelated-successor",
+      }], config);
+      expect(result.applied).toBe(0);
+      expect(result.skipped).toBe(1);
+      expect(bullet).toEqual(original);
+    });
+
+    it("preserves a draft receiving helpful feedback in either delta order", () => {
+      for (const retirementFirst of [true, false]) {
+        const bullet = createTestBullet({ content: "Run integration checks before deployment" });
+        const retire: PlaybookDelta = { type: "deprecate", bulletId: bullet.id, reason: "No longer useful" };
+        const feedback: PlaybookDelta = { type: "helpful", bulletId: bullet.id, sourceSession: "/sessions/current" };
+        const result = curatePlaybook(createTestPlaybook([bullet]),
+          retirementFirst ? [retire, feedback] : [feedback, retire], config);
+        expect(result.applied).toBe(1);
+        expect(result.skipped).toBe(1);
+        expect(bullet.deprecated).toBe(false);
+        expect(bullet.state).not.toBe("retired");
+        expect(bullet.helpfulCount).toBe(1);
+        expect(bullet.feedbackEvents).toHaveLength(1);
+        expect(bullet.feedbackEvents[0].sessionPath).toBe("/sessions/current");
+      }
+    });
+
+    it("preserves new duplicate reinforcement before considering draft retirement", () => {
+      for (const retirementFirst of [true, false]) {
+        const bullet = createTestBullet({
+          content: "Run integration checks before deployment", sourceSessions: ["/sessions/original"],
+        });
+        const retire: PlaybookDelta = { type: "deprecate", bulletId: bullet.id, reason: "No longer useful" };
+        const reinforce: PlaybookDelta = {
+          type: "add", bullet: { ...snapshotRuleDefinition(bullet), category: bullet.category },
+          reason: "The integration checks caught a deployment regression", sourceSession: "/sessions/new",
+        };
+        const result = curatePlaybook(createTestPlaybook([bullet]),
+          retirementFirst ? [retire, reinforce] : [reinforce, retire], config);
+        expect(result.applied).toBe(1);
+        expect(result.skipped).toBe(1);
+        expect(result.playbook.bullets).toHaveLength(1);
+        expect(bullet.deprecated).toBe(false);
+        expect(bullet.helpfulCount).toBe(1);
+        expect(bullet.sourceSessions).toEqual(["/sessions/original", "/sessions/new"]);
+      }
+    });
+
+    it("does not retire a draft whose instruction is also being edited", () => {
+      for (const retirementFirst of [true, false]) {
+        const bullet = createTestBullet({ content: "Run unit tests before deployment" });
+        const retire: PlaybookDelta = { type: "deprecate", bulletId: bullet.id, reason: "Old command is obsolete" };
+        const replace: PlaybookDelta = {
+          type: "replace", bulletId: bullet.id, newContent: "Run integration tests before deployment",
+        };
+        const result = curatePlaybook(createTestPlaybook([bullet]),
+          retirementFirst ? [retire, replace] : [replace, retire], config);
+        expect(result.applied).toBe(1);
+        expect(result.skipped).toBe(1);
+        expect(bullet).toMatchObject({
+          content: replace.newContent, state: "draft", deprecated: false, helpfulCount: 0,
+        });
+      }
+    });
+
+    it("preserves a validated replacement's retirement history from a competing deprecate", () => {
+      for (const retirementFirst of [true, false]) {
+        const bullet = createTestBullet({ content: "Run tests before deployment", state: "active" });
+        const retire: PlaybookDelta = { type: "deprecate", bulletId: bullet.id, reason: "Drop the rule without a successor" };
+        const replace: PlaybookDelta = {
+          type: "replace", bulletId: bullet.id, newContent: "Run all tests before deployment",
+        };
+        const record = successorValidation([bullet], replace.newContent);
+        const result = curatePlaybook(createTestPlaybook([bullet]),
+          retirementFirst ? [retire, replace] : [replace, retire], config, undefined,
+          { validationRecords: new Map([[replace, record]]) });
+        expect(result.applied).toBe(1);
+        expect(result.skipped).toBe(1);
+        const successor = result.playbook.bullets.find(rule => rule.id === bullet.replacedBy)!;
+        expect(successor).toMatchObject({ content: replace.newContent, state: "active", deprecated: false });
+        expect(bullet.deprecationReason).toBe(`Replaced by validated rule ${successor.id}`);
+        expect(bullet.content).toBe("Run tests before deployment");
+        expect(successor.validationHistory).toContainEqual(record);
+      }
+    });
+
+
+    it("retains merge sources until their independently validated successor is established", () => {
+      for (const retirementFirst of [true, false]) {
+        const sources = [
+          createTestBullet({ content: "Run unit tests before deployment" }),
+          createTestBullet({ content: "Run lint before deployment" }),
+        ];
+        const retire: PlaybookDelta = {
+          type: "deprecate", bulletId: sources[0].id, reason: "Consolidate the old guidance",
+        };
+        const merge: PlaybookDelta = {
+          type: "merge", bulletIds: sources.map(rule => rule.id),
+          mergedContent: "Run unit tests and lint before deployment",
+        };
+        const record = successorValidation(sources, merge.mergedContent);
+        const result = curatePlaybook(createTestPlaybook(sources),
+          retirementFirst ? [retire, merge] : [merge, retire], config, undefined,
+          { validationRecords: new Map([[merge, record]]) });
+        expect(result.applied).toBe(1);
+        expect(result.skipped).toBe(1);
+        const successor = result.playbook.bullets.find(rule => rule.id === sources[0].replacedBy)!;
+        expect(successor).toMatchObject({ content: merge.mergedContent, state: "active", deprecated: false });
+        expect(sources.every(rule => rule.deprecated && rule.replacedBy === successor.id)).toBe(true);
+        expect(successor.validationHistory).toContainEqual(record);
+      }
+    });
+
+    it("allows genuine harmful feedback to retire and invert a rule after rejecting unsupported retirement", () => {
+      const bullet = createTestBullet({
+        content: "Share mutable process state between independent request handlers",
+        state: "active", harmfulCount: 2,
+        feedbackEvents: [0, 1].map(index => createFeedbackEvent("harmful", { sessionPath: `/sessions/harm-${index}` })),
+      });
+      const result = curatePlaybook(createTestPlaybook([bullet]), [
+        { type: "deprecate", bulletId: bullet.id, reason: "Drop this rule without retaining its warning" },
+        { type: "harmful", bulletId: bullet.id, sourceSession: "/sessions/harm-2" },
+      ], config);
+      expect(result.applied).toBe(1);
+      expect(result.skipped).toBe(1);
+      expect(result.inversions).toHaveLength(1);
+      const warning = result.playbook.bullets.find(rule => rule.id === bullet.replacedBy)!;
+      expect(warning).toMatchObject({ type: "anti-pattern", state: "active", deprecated: false });
+      expect(warning.feedbackInversion?.sourceId).toBe(bullet.id);
+      expect(bullet.harmfulCount).toBe(3);
+      expect(bullet.feedbackEvents).toHaveLength(3);
+    });
+
+    it("keeps explicit user retirement available for pinned, proven rules", () => {
+      const bullet = createTestBullet({
+        content: "Run integration checks before deployment", state: "active", maturity: "proven", pinned: true,
+        helpfulCount: 5, feedbackEvents: [createFeedbackEvent("helpful")],
+      });
+      const playbook = createTestPlaybook([bullet]);
+      expect(deprecateBullet(playbook, bullet.id, "Explicitly removed by the user")).toBe(true);
+      expect(bullet).toMatchObject({
+        state: "retired", deprecated: true, pinned: true,
+        deprecationReason: "Explicitly removed by the user", helpfulCount: 5,
+      });
+      expect(bullet.feedbackEvents).toHaveLength(1);
     });
 
     it("skips deprecate for non-existent bullet", () => {
@@ -2258,6 +2493,36 @@ describe("curatePlaybook preserves rule applicability", () => {
 });
 
 describe("qualified destructive successors", () => {
+
+  it("does not rewrite drafts that retain feedback correction or inversion identities", () => {
+    const retainedEvidence: Partial<PlaybookBullet>[] = [
+      { retractedFeedbackKeys: ["fe1:" + "a".repeat(64)] },
+      { type: "anti-pattern", kind: "anti_pattern", isNegative: true, feedbackInversion: {
+        sourceId: "b-original-source", sourceDefinitionHash: "a".repeat(64),
+        warningDefinitionHash: "b".repeat(64), evidenceKeys: ["fe1:" + "c".repeat(64)],
+        harmfulEventCount: 3,
+      } },
+    ];
+    for (const evidence of retainedEvidence) {
+      const bullet = createTestBullet({
+        content: "Check the deployment configuration before release", ...evidence,
+      });
+      const original = structuredClone(bullet);
+      const delta: PlaybookDelta = {
+        type: "replace", bulletId: bullet.id,
+        newContent: "Check the production deployment configuration before release",
+        reason: "Rewrite the instruction without independently validated succession",
+      };
+      const result = curatePlaybook(createTestPlaybook([bullet]), [delta], createTestConfig());
+      expect(result.applied).toBe(0);
+      expect(result.skipped).toBe(1);
+      expect(result.playbook.bullets).toHaveLength(1);
+      expect(bullet).toEqual(original);
+      expect(result.decisionLog?.some(entry => entry.bulletId === bullet.id &&
+        entry.action === "rejected" && entry.reason.includes("independent validation"))).toBe(true);
+    }
+  });
+
   it("requires exact successor and source definitions plus five independent, non-conflicting citations", () => {
     const sources = [
       createTestBullet({ id: "tests", content: "Run tests before deployment", scope: "language", scopeKey: "python" }),
@@ -2359,7 +2624,11 @@ describe("qualified destructive successors", () => {
         { validationRecords: new Map([[replace, record]]) });
       expect(original).toMatchObject({ content: "Run tests before deployment", state: "active", helpfulCount: 10, deprecated: false });
       expect(original.replacedBy).toBeUndefined();
-      expect(existing.state).toBe("retired");
+      expect(existing.state).toBe(scenario === "later-retirement" ? "active" : "retired");
+      if (scenario === "later-retirement") {
+        expect(existing.deprecated).toBe(false);
+        expect(result.decisionLog?.some(entry => entry.action === "rejected" && entry.bulletId === existing.id)).toBe(true);
+      }
       expect(result.decisionLog?.some(entry => entry.action === "rejected" && entry.bulletId === original.id)).toBe(true);
     }
   });

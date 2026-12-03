@@ -33,7 +33,8 @@ import { canonicalWorkspacePath, normalizeWorkspacePath, ruleScopeKey, sameRuleI
 export function hasRuleEvidence(bullet: PlaybookBullet): boolean {
   return bullet.state === "active" || bullet.maturity !== "candidate" || bullet.pinned ||
     !!bullet.lastValidatedAt || bullet.feedbackEvents.length > 0 || bullet.helpfulCount > 0 ||
-    bullet.harmfulCount > 0 || !!bullet.validationHistory?.some(record => record.evidence.length > 0);
+    bullet.harmfulCount > 0 || !!bullet.feedbackInversion || !!bullet.retractedFeedbackKeys?.length ||
+    !!bullet.validationHistory?.some(record => record.evidence.length > 0);
 }
 
 function sameValidationDefinition(a: NewBulletData, b: RuleValidationRecord["rule"], targetWorkspace?: string): boolean {
@@ -976,6 +977,8 @@ export function curatePlaybook(
 
   const judgedRules = new Map<string, Set<string>>();
   const feedbackTargets = new Set<string>();
+  const editedRuleIds = new Set(deltas.flatMap(delta =>
+    delta.type === "replace" ? [delta.bulletId] : delta.type === "merge" ? delta.bulletIds : []));
   // Reusing one of these rules as a replacement before its later change is
   // applied could leave both the original and the successor retired.
   const disputedSuccessors = new Set(deltas.flatMap(delta =>
@@ -1071,9 +1074,14 @@ export function curatePlaybook(
     return true;
   };
 
-  // Consolidation must see the final edits and feedback from this batch. In
-  // particular, a harmful/retired replacement must not retire healthy sources.
-  const orderedDeltas = [...deltas.filter((d) => d.type !== "merge"), ...deltas.filter((d) => d.type === "merge")];
+  // Retirement must see newly earned evidence, including reinforcement from
+  // an addition that matches a draft. Consolidation must also see final edits
+  // and feedback: a harmful/retired replacement cannot retire healthy sources.
+  const orderedDeltas = [
+    ...deltas.filter(delta => delta.type !== "merge" && delta.type !== "deprecate"),
+    ...deltas.filter(delta => delta.type === "deprecate"),
+    ...deltas.filter(delta => delta.type === "merge"),
+  ];
   for (const delta of orderedDeltas) {
     let applied = false;
 
@@ -1523,17 +1531,53 @@ export function curatePlaybook(
       }
 
       case "deprecate": {
-        if (deprecateBullet(targetPlaybook, delta.bulletId, delta.reason, delta.replacedBy)) {
-          applied = true;
-          logDecision(decisionLog, "demotion", "accepted", "Bullet deprecated", {
+        const candidates = targetPlaybook.bullets.filter(bullet => bullet.id === delta.bulletId);
+        if (candidates.length > 1) {
+          logDecision(decisionLog, "demotion", "rejected", "Ambiguous bullet ID; multiple rules share the retirement target", {
             bulletId: delta.bulletId,
-            details: { reason: delta.reason, replacedBy: delta.replacedBy },
           });
-        } else {
+          break;
+        }
+        const bullet = candidates[0];
+        if (!bullet) {
           logDecision(decisionLog, "demotion", "rejected", "Failed to deprecate bullet", {
             bulletId: delta.bulletId,
           });
+          break;
         }
+        if (bullet.deprecated || bullet.maturity === "deprecated" || bullet.state === "retired") {
+          logDecision(decisionLog, "demotion", "skipped", "Already retired; original retirement history preserved", {
+            bulletId: bullet.id,
+          });
+          break;
+        }
+
+        // A reflector's deprecate proposal is not an independent verdict.
+        // Without this guard it bypasses the validated replace/merge paths,
+        // including by inventing a successor ID for a proven or pinned rule.
+        // Explicit user removal calls deprecateBullet directly and remains
+        // available; harmful feedback still drives the lifecycle below.
+        let rejection: string | undefined;
+        if (delta.replacedBy !== undefined) {
+          rejection = "A successor requires independently validated replace or merge; deprecate cannot assign replacedBy";
+        } else if (bullet.state !== "draft" || bullet.source !== "learned" ||
+          hasRuleEvidence(bullet) || feedbackTargets.has(bullet.id)) {
+          rejection = "Automatic deprecate may discard only an unproven learned draft; preserve this rule for validated succession or explicit removal";
+        } else if (editedRuleIds.has(bullet.id)) {
+          rejection = "Rule is also being replaced or merged in this batch; preserve its current instruction";
+        }
+        if (rejection) {
+          logDecision(decisionLog, "demotion", "rejected", rejection, {
+            bulletId: bullet.id, content: bullet.content.slice(0, 100),
+          });
+          break;
+        }
+
+        deprecateBullet(targetPlaybook, bullet.id, delta.reason);
+        applied = true;
+        logDecision(decisionLog, "demotion", "accepted", "Unproven learned draft deprecated", {
+          bulletId: bullet.id, details: { reason: delta.reason },
+        });
         break;
       }
 
