@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import yaml from "yaml";
 import { generateSimilarResults, similarCommand } from "../src/commands/similar.js";
@@ -684,5 +684,69 @@ describe("E2E: CLI similar command", () => {
     expect(parsed.success).toBe(false);
     expect(parsed.error.code).toBe("INVALID_INPUT");
     expect(parsed.error.message).toContain("workspace");
+  });
+});
+
+describe("similar read-time privacy", () => {
+  it("refreshes source redactions before truncating previews and preserves exact-query ranking", async () => {
+    await withTempCassHome(async env => {
+      await writeFile(env.configPath, JSON.stringify({
+        semanticSearchEnabled: false,
+        sanitization: { enabled: true, extraPatterns: [], auditLog: false, auditLevel: "off" },
+      }));
+      const source = path.join(env.home, "similar-source");
+      await mkdir(path.join(source, ".git"), { recursive: true });
+      await mkdir(path.join(source, ".cass"), { recursive: true });
+      const policyPath = path.join(source, ".cass", "config.json");
+      await writeFile(policyPath, JSON.stringify({ sanitization: { extraPatterns: [] } }));
+      const sessionPath = path.join(env.home, "similar-source.jsonl");
+      await writeFile(sessionPath, JSON.stringify({ type: "session_meta", payload: { cwd: source } }) + "\n");
+      const privateText = "SIMILAR_PRIVATE_" + "X".repeat(180) + "_END";
+      const content = "Review " + privateText + " migrations before deployment";
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([{
+        ...createBullet({ id: "b-similar-private", content, category: privateText }),
+        scope: "framework", scopeKey: privateText, sourceSessions: [sessionPath],
+      }])));
+      const stored = await readFile(env.playbookPath, "utf8");
+      const before = await generateSimilarResults(content, { workspace: env.home, threshold: 1 });
+      expect(before.results[0].content).toBe(content);
+      await writeFile(policyPath, JSON.stringify({
+        sanitization: { extraPatterns: ["SIMILAR_PRIVATE_[A-Z]+_END"] },
+      }));
+      const after = await generateSimilarResults(content, { workspace: env.home, threshold: 1 });
+      expect(after.results.map(item => item.id)).toEqual(before.results.map(item => item.id));
+      expect(after.results[0].similarity).toBe(1);
+      expect(after.results[0].effectiveScore).toBe(before.results[0].effectiveScore);
+      expect(after.results[0]).toMatchObject({
+        content: "Review [REDACTED] migrations before deployment",
+        category: "[REDACTED]", scopeKey: "[REDACTED]",
+        preview: "Review [REDACTED] migrations before deployment",
+      });
+      expect(after.query).toBe(after.results[0].content);
+      expect(JSON.stringify(after)).not.toContain("SIMILAR_PRIVATE_");
+      const capture = captureConsole();
+      try {
+        await similarCommand(content, { workspace: env.home, threshold: 1, json: true });
+        expect(capture.logs.join("")).toContain("b-similar-private");
+        expect(capture.logs.join("")).not.toContain("SIMILAR_PRIVATE_");
+      } finally {
+        capture.restore();
+      }
+      expect(await readFile(env.playbookPath, "utf8")).toBe(stored);
+      await writeFile(policyPath, "malformed PRIVATE_SOURCE_POLICY");
+      await expect(generateSimilarResults(content, { workspace: env.home, threshold: 1 }))
+        .rejects.toThrow("source sanitization policy could not be verified");
+    });
+  });
+
+  it("fails closed for an invalid current policy even if no rules match", async () => {
+    await withTempCassHome(async env => {
+      await writeFile(env.configPath, JSON.stringify({
+        semanticSearchEnabled: false, sanitization: { enabled: true, extraPatterns: ["["] },
+      }));
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+      await expect(generateSimilarResults("a private task", { workspace: env.home }))
+        .rejects.toThrow("source sanitization policy could not be verified");
+    });
   });
 });

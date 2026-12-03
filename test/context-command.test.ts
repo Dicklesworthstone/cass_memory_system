@@ -19,9 +19,12 @@ import {
   generateContextResult,
   resolveWorkspaceFilter,
 } from "../src/commands/context.js";
-import { createTestBullet, createTestConfig, createTestPlaybook } from "./helpers/factories.js";
+import { createTestBullet, createTestConfig, createTestDiary, createTestPlaybook, createTestValidationRecord } from "./helpers/factories.js";
 import { withTempGitRepo } from "./helpers/git.js";
-import { withTempCassHome } from "./helpers/temp.js";
+import { withTempCassHome, type TestEnv } from "./helpers/temp.js";
+import { loadConfig } from "../src/config.js";
+import { __test as serveTest } from "../src/commands/serve.js";
+import { formatRemoteSessionReference } from "../src/utils.js";
 import { CONFIG_INPUT_LIMITS } from "../src/input-limits.js";
 import { saveTrauma } from "../src/trauma.js";
 import { ContextResultSchema, type TraumaEntry } from "../src/types.js";
@@ -1838,6 +1841,206 @@ describe("generateContextResult conflict surfacing", () => {
       } finally {
         capture.restore();
       }
+    });
+  });
+});
+
+describe("context read-time privacy", () => {
+  function privacyConfig(env: TestEnv, extraPatterns: string[] = []) {
+    const config = createTestConfig({
+      playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+      semanticSearchEnabled: false, maxHistoryInContext: 0,
+      minRelevanceScore: 0, minRelativeRelevance: 0, contextTokenBudget: 0,
+      sanitization: { enabled: true, extraPatterns, auditLog: false, auditLevel: "off" },
+    });
+    writeFileSync(env.configPath, JSON.stringify(config));
+    return config;
+  }
+
+  function sourcePolicy(env: TestEnv, name: string, patterns: string[]): string {
+    const workspace = path.join(env.home, name);
+    mkdirSync(path.join(workspace, ".git"), { recursive: true });
+    mkdirSync(path.join(workspace, ".cass"), { recursive: true });
+    writeFileSync(path.join(workspace, ".cass", "config.json"),
+      JSON.stringify({ sanitization: { extraPatterns: patterns } }));
+    return workspace;
+  }
+
+  test("redacts rules, pitfalls, metadata and suggested searches in CLI, MCP and degraded context", async () => {
+    await withTempCassHome(async env => {
+      const config = privacyConfig(env, ["MEMORY_PRIVATE", "LONG_[A-Z]+_END"]);
+      const bullet = createTestBullet({
+        id: "b-private-rule", content: "Review MEMORY_PRIVATE migrations before deployment",
+        category: "MEMORY_PRIVATE", tags: ["migrations", "MEMORY_PRIVATE"],
+        scope: "language", scopeKey: "MEMORY_PRIVATE",
+        searchPointer: "cass search 'MEMORY_PRIVATE migrations'",
+        reasoning: "MEMORY_PRIVATE LONG_" + "A".repeat(240) + "_END",
+        validationHistory: [createTestValidationRecord({ reason: "ARCHIVE_PRIVATE_RECEIPT" })],
+      });
+      const pitfall = createTestBullet({
+        id: "b-private-pitfall", content: "Avoid MEMORY_PRIVATE migration retries",
+        type: "anti-pattern", isNegative: true,
+      });
+      const playbook = createTestPlaybook([bullet, pitfall]);
+      playbook.deprecatedPatterns = [{
+        pattern: "MEMORY_PRIVATE", reason: "MEMORY_PRIVATE is retired",
+        replacement: "MEMORY_PRIVATE successor", deprecatedAt: new Date().toISOString(),
+      }];
+      writeFileSync(env.playbookPath, yaml.stringify(playbook));
+      const stored = readFileSync(env.playbookPath, "utf8");
+      const task = "Review MEMORY_PRIVATE migrations";
+      const flags = { workspace: env.home, history: 0 };
+      const computed = await generateContextResult(task, { ...flags, logContext: true });
+      const fallback = await contextWithoutCass(task, config, { workspace: env.home });
+      expect(computed.result.relevantBullets.map(rule => rule.id)).toEqual([bullet.id]);
+      expect(computed.result.antiPatterns.map(rule => rule.id)).toEqual([pitfall.id]);
+      expect(computed.result.relevantBullets[0]).toMatchObject({
+        content: "Review [REDACTED] migrations before deployment",
+        category: "[REDACTED]", scopeKey: "[REDACTED]",
+        tags: ["migrations", "[REDACTED]"],
+      });
+      expect(computed.result.suggestedCassQueries.join(" ")).toContain("[REDACTED]");
+      expect(computed.result.relevantBullets[0].reasoning).toBe("[REDACTED] [REDACTED]");
+      for (const output of [computed, fallback]) {
+        expect(JSON.stringify(output).toLowerCase()).not.toContain("memory_private");
+        expect(JSON.stringify(output)).not.toContain("LONG_");
+        expect(JSON.stringify(output)).not.toContain("ARCHIVE_PRIVATE_RECEIPT");
+      }
+      expect(computed.rules).toEqual(computed.result.relevantBullets);
+      expect(readFileSync(path.join(env.cassMemoryDir, "context-log.jsonl"), "utf8"))
+        .not.toContain("MEMORY_PRIVATE");
+
+      for (const format of ["json", "markdown", "toon"] as const) {
+        const capture = captureConsole();
+        try {
+          await contextCommand(task, { ...flags, format });
+          expect(capture.getOutput()).toContain(bullet.id);
+          expect(capture.getOutput()).not.toContain("MEMORY_PRIVATE");
+          expect(capture.getOutput()).not.toContain("ARCHIVE_PRIVATE_RECEIPT");
+        } finally {
+          capture.restore();
+        }
+      }
+      const response = await serveTest.routeRequest({
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "cm_context", arguments: { task, ...flags } },
+      });
+      expect(JSON.stringify(response)).toContain(bullet.id);
+      expect(JSON.stringify(response)).not.toContain("MEMORY_PRIVATE");
+      expect(JSON.stringify(response)).not.toContain("ARCHIVE_PRIVATE_RECEIPT");
+      expect(readFileSync(env.playbookPath, "utf8")).toBe(stored);
+    });
+  });
+
+  test("refreshes every known source policy without changing ranking or saved definitions", async () => {
+    await withTempCassHome(async env => {
+      privacyConfig(env, ["ALPHA_BETA"]);
+      const source = sourcePolicy(env, "diary-source", []);
+      const predecessor = sourcePolicy(env, "predecessor-source", ["PREDECESSOR_PRIVATE"]);
+      const diary = createTestDiary({
+        id: "diary-private-source", sessionPath: "/sessions/source-memory.jsonl",
+        workspace: source, keyLearnings: ["ALPHA_BETA_GAMMA"],
+      });
+      writeFileSync(path.join(env.diaryDir, diary.id + ".json"), JSON.stringify(diary));
+      const bullet = createTestBullet({
+        id: "b-source-private", content: "Review ALPHA_BETA_GAMMA PREDECESSOR_PRIVATE migrations",
+        sourceSessions: [diary.id],
+        validationHistory: [createTestValidationRecord({
+          replacedRules: [{
+            id: "b-predecessor",
+            rule: { content: "Review PREDECESSOR_PRIVATE migrations", scope: "workspace",
+              workspace: predecessor, kind: "workflow_rule", type: "rule", isNegative: false },
+          }],
+        })],
+      });
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([bullet])));
+      const stored = readFileSync(env.playbookPath, "utf8");
+      const before = await generateContextResult("Review migrations", { workspace: env.home, history: 0 });
+      expect(before.result.relevantBullets[0].content).toContain("_GAMMA");
+      writeFileSync(path.join(source, ".cass", "config.json"),
+        JSON.stringify({ sanitization: { extraPatterns: ["BETA_GAMMA"] } }));
+      const after = await generateContextResult("Review migrations", { workspace: env.home, history: 0 });
+      expect(after.result.relevantBullets[0].content).toBe("Review [REDACTED] [REDACTED] migrations");
+      expect(after.result.relevantBullets[0].id).toBe(before.result.relevantBullets[0].id);
+      expect(after.result.relevantBullets[0].relevanceScore).toBe(before.result.relevantBullets[0].relevanceScore);
+      expect(after.result.relevantBullets[0].effectiveScore).toBe(before.result.relevantBullets[0].effectiveScore);
+      expect(readFileSync(env.playbookPath, "utf8")).toBe(stored);
+
+      writeFileSync(path.join(source, ".cass", "config.json"), "malformed PRIVATE_SOURCE_POLICY");
+      await expect(generateContextResult("Review migrations", { workspace: env.home, history: 0 }))
+        .rejects.toThrow("source sanitization policy could not be verified");
+      await expect(contextWithoutCass("Review migrations", await loadConfig({}, { cwd: env.home }),
+        { workspace: env.home })).rejects.toThrow("source sanitization policy could not be verified");
+    });
+  });
+
+  test("never interprets remote provenance as permission to read a coincident local source policy", async () => {
+    await withTempCassHome(async env => {
+      privacyConfig(env);
+      const collision = sourcePolicy(env, "remote-workspace-collision", []);
+      writeFileSync(path.join(collision, ".cass", "config.json"), "malformed local config");
+      const session = formatRemoteSessionReference("archive-peer", "/sessions/remote.jsonl");
+      const bullet = createTestBullet({
+        id: "b-remote-safe", content: "Review remote transaction boundaries",
+        sourceSessions: [session],
+        validationHistory: [createTestValidationRecord({
+          sourceSession: session,
+          sourceWorkspace: formatRemoteSessionReference("archive-peer", collision),
+          evidence: [{
+            sessionPath: "/sessions/remote-evidence.jsonl", workspace: collision,
+            origin: { kind: "remote", host: "Archive", sshTarget: "archive-peer" },
+            snippet: "Remote transaction verification succeeded", supports: true, confidence: 1,
+          }],
+        })],
+      });
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([bullet])));
+      const { result } = await generateContextResult("Review remote transaction boundaries",
+        { workspace: env.home, history: 0 });
+      expect(result.relevantBullets.map(rule => rule.id)).toEqual([bullet.id]);
+      expect(result.relevantBullets[0].content).toBe(bullet.content);
+    });
+  });
+
+  test("keeps caller and selected-workspace privacy when the playbook cannot be read", async () => {
+    await withTempCassHome(async env => {
+      const config = privacyConfig(env, ["CALLER_FALLBACK_SECRET"]);
+      const workspace = sourcePolicy(env, "unavailable-playbook-source", ["SOURCE_FALLBACK_SECRET"]);
+      writeFileSync(env.playbookPath, "bullets: [CALLER_FALLBACK_SECRET SOURCE_FALLBACK_SECRET");
+      const task = "Review CALLER_FALLBACK_SECRET SOURCE_FALLBACK_SECRET";
+      const capture = captureConsole();
+      try {
+        const result = await contextWithoutCass(task, config, { workspace });
+        expect(result.task).toBe("Review [REDACTED] [REDACTED]");
+        expect(result.relevantBullets).toEqual([]);
+        expect(result.antiPatterns).toEqual([]);
+        expect(result.deprecatedWarnings).toContain("Context unavailable - both cass and playbook failed to load");
+        expect(JSON.stringify(result)).not.toContain("FALLBACK_SECRET");
+
+        const invalidConfig = {
+          ...config,
+          sanitization: { ...config.sanitization, extraPatterns: ["["] },
+        };
+        await expect(contextWithoutCass(task, invalidConfig, { workspace }))
+          .rejects.toThrow("source sanitization policy could not be verified");
+        writeFileSync(path.join(workspace, ".cass", "config.json"), "malformed PRIVATE_SOURCE_POLICY");
+        await expect(contextWithoutCass(task, config, { workspace }))
+          .rejects.toThrow("source sanitization policy could not be verified");
+        expect(capture.getOutput()).toBe("");
+        expect(capture.getErrors()).not.toContain("FALLBACK_SECRET");
+        expect(capture.getErrors()).not.toContain("PRIVATE_SOURCE_POLICY");
+      } finally {
+        capture.restore();
+      }
+    });
+  });
+
+  test("rejects an invalid current policy even when no rules were requested", async () => {
+    await withTempCassHome(async env => {
+      privacyConfig(env, ["["]);
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+      await expect(generateContextResult("Review a private migration",
+        { workspace: env.home, history: 0, limit: 0 }))
+        .rejects.toThrow("source sanitization policy could not be verified");
     });
   });
 });

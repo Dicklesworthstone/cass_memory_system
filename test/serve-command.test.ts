@@ -1732,6 +1732,53 @@ describe("successful tool calls", () => {
     });
   });
 
+  it("memory_search refreshes source privacy without changing exact-ID ranking or stored rules", async () => {
+    await withTempCassHome(async env => {
+      await writeFile(env.configPath, JSON.stringify({ semanticSearchEnabled: false }));
+      const source = path.join(env.home, "search-policy-source");
+      await mkdir(path.join(source, ".git"), { recursive: true });
+      await mkdir(path.join(source, ".cass"), { recursive: true });
+      const policy = path.join(source, ".cass", "config.json");
+      await writeFile(policy, JSON.stringify({ sanitization: { extraPatterns: [] } }));
+      const session = path.join(env.home, "search-source.jsonl");
+      await writeFile(session, JSON.stringify({ type: "session_meta", payload: { cwd: source } }) + "\n");
+      const bullet = createTestBullet({
+        id: "b-private-search", content: "Review SEARCH_PRIVATE migration boundaries",
+        category: "SEARCH_PRIVATE", scope: "framework", scopeKey: "SEARCH_PRIVATE",
+        sourceSessions: [session],
+      });
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([bullet])));
+      const stored = await readFile(env.playbookPath, "utf8");
+      const request = () => routeRequest({
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "memory_search", arguments: {
+          query: bullet.id, scope: "playbook", workspace: env.home, limit: 1,
+        } },
+      });
+      const before = await request();
+      if (!("result" in before)) throw new Error(JSON.stringify(before));
+      expect(unwrapToolResult(before.result).playbook[0].content).toBe(bullet.content);
+
+      await writeFile(policy, JSON.stringify({ sanitization: { extraPatterns: ["SEARCH_PRIVATE"] } }));
+      const after = await request();
+      if (!("result" in after)) throw new Error(JSON.stringify(after));
+      expect(unwrapToolResult(after.result).playbook).toEqual([{
+        id: bullet.id, content: "Review [REDACTED] migration boundaries",
+        category: "[REDACTED]", scope: "framework", scopeKey: "[REDACTED]",
+        maturity: bullet.maturity, type: "rule", kind: bullet.kind,
+      }]);
+      expect(JSON.stringify(after)).not.toContain("SEARCH_PRIVATE");
+      expect(await readFile(env.playbookPath, "utf8")).toBe(stored);
+
+      await writeFile(policy, "{");
+      const unavailable = await request();
+      expect("error" in unavailable).toBe(true);
+      expect(JSON.stringify(unavailable)).toContain("source sanitization policy could not be verified");
+      expect(JSON.stringify(unavailable)).not.toContain("SEARCH_PRIVATE");
+      expect(await readFile(env.playbookPath, "utf8")).toBe(stored);
+    });
+  });
+
   it("memory_search reads and filters the requested workspace instead of the server launch directory", async () => {
     await withTempCassHome(async (env) => {
       await withTempGitRepo(async (launchRepo) => {

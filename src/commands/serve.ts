@@ -16,6 +16,7 @@ import {
   loadMergedPlaybookWithSources,
   omitPrivateValidationHistory,
 } from "../playbook.js";
+import { createRuleRedactor } from "../rule-privacy.js";
 import { analyzeScoreDistribution, getEffectiveScore, isStale } from "../scoring.js";
 import { compileExtraPatterns, sanitize, type SanitizationConfig } from "../sanitize.js";
 import { type Config, type ContextResult, type CurationResult, ErrorCode, type PlaybookBullet } from "../types.js";
@@ -785,7 +786,10 @@ function computePlaybookStats(playbook: any, config: any) {
 export { computePlaybookStats };
 
 /** Search only the eligible corpus so another project's vocabulary cannot affect ranking. */
-async function searchPlaybookRules(bullets: PlaybookBullet[], query: string, limit: number, config: Config) {
+async function searchPlaybookRules(
+  bullets: PlaybookBullet[], query: string, limit: number, config: Config,
+  options: { workspace?: string; repoRoot?: string | null } = {},
+) {
   const q = query.toLowerCase();
   const documents = bullets.map((b) => ({
     ...b,
@@ -797,7 +801,7 @@ async function searchPlaybookRules(bullets: PlaybookBullet[], query: string, lim
   // with no shared words can enter the result set.
   const scored = await scoreBulletsEnhanced(documents, query, extractKeywords(query, Infinity), config, { json: true, meta });
   const scores = new Map(scored.map(bullet => [bullet.id, bullet.relevanceScore]));
-  const playbook = bullets.map((bullet, index) => {
+  const selected = bullets.map((bullet, index) => {
     const { content, tags } = documents[index];
     const fields = [content, ...tags].map((field) => field.toLowerCase());
     // Direct lookups win. Keep their original order for equal names;
@@ -810,19 +814,24 @@ async function searchPlaybookRules(bullets: PlaybookBullet[], query: string, lim
     return { bullet, match, relevance: scores.get(bullet.id) ?? 0 };
   }).filter((hit) => hit.match > 0 || hit.relevance > 0)
     .sort((a, b) => b.match - a.match || (a.match >= 2 ? 0 : b.relevance - a.relevance))
-    .slice(0, limit)
-    .map(({ bullet }) => ({
-      id: bullet.id,
-      content: bullet.content,
-      category: bullet.category,
-      scope: bullet.scope,
-      ...(bullet.scopeKey ? { scopeKey: bullet.scopeKey } : {}),
-      ...(bullet.workspace ? { workspace: bullet.workspace } : {}),
-      maturity: bullet.maturity,
-      type: isAntiPattern(bullet) ? "anti-pattern" : "rule",
-      kind: bullet.kind,
-    }));
-  return { playbook, ...meta };
+    .slice(0, limit);
+  const redact = await createRuleRedactor(selected.map(hit => hit.bullet), config, options);
+  const playbook = selected.map(({ bullet }) => ({
+    id: bullet.id,
+    content: redact(bullet.content),
+    category: redact(bullet.category),
+    scope: bullet.scope,
+    ...(bullet.scopeKey ? { scopeKey: redact(bullet.scopeKey) } : {}),
+    ...(bullet.workspace ? { workspace: bullet.workspace } : {}),
+    maturity: bullet.maturity,
+    type: isAntiPattern(bullet) ? "anti-pattern" : "rule",
+    kind: bullet.kind,
+  }));
+  return {
+    playbook, ...meta,
+    ...(meta.semanticError !== undefined ? { semanticError: redact(meta.semanticError) } : {}),
+    ...(meta.semanticNotice !== undefined ? { semanticNotice: redact(meta.semanticNotice) } : {}),
+  };
 }
 
 async function handleToolCall(name: string, args: any): Promise<any> {
@@ -1112,7 +1121,9 @@ async function handleToolCall(name: string, args: any): Promise<any> {
         const bullets = getActiveBullets(sources.playbook).filter((b) =>
           bulletAppliesToWorkspace(b, effectiveWorkspace, sources) && bulletAppliesToNamedScopes(b, namedScopes),
         );
-        Object.assign(result, await searchPlaybookRules(bullets, queryCheck.value, limit, config));
+        Object.assign(result, await searchPlaybookRules(bullets, queryCheck.value, limit, config, {
+          workspace: effectiveWorkspace, repoRoot: sources.repoRoot,
+        }));
         maybeProfile("memory_search playbook scan", t0);
       }
 

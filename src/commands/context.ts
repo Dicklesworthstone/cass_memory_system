@@ -5,6 +5,7 @@ import chalk from "chalk";
 import { safeCassSearchWithDegraded } from "../cass.js";
 import { findBulletConflicts } from "../curate.js";
 import { getSanitizeConfig, loadConfig } from "../config.js";
+import { createRuleRedactor, RulePrivacyError } from "../rule-privacy.js";
 import { withLock } from "../lock.js";
 import {
   agentIconPrefix,
@@ -191,30 +192,64 @@ function safeDeprecatedPatternMatcher(pattern: string): (text: string) => boolea
  * Project a scored bullet onto what `cm context` returns (see ContextBulletSchema):
  * no feedback-event log, source-session list or embedding.
  */
-export function toContextBullet(b: ScoredBullet): ContextBullet {
+export function toContextBullet(
+  b: ScoredBullet,
+  redact: (text: string) => string = text => text,
+): ContextBullet {
   const negative = isAntiPattern(b);
   return {
     id: b.id,
     scope: b.scope,
-    ...(b.scopeKey ? { scopeKey: b.scopeKey } : {}),
+    ...(b.scopeKey ? { scopeKey: redact(b.scopeKey) } : {}),
     ...(b.workspace ? { workspace: b.workspace } : {}),
-    category: b.category,
-    content: b.content,
+    category: redact(b.category),
+    content: redact(b.content),
     type: negative ? "anti-pattern" : "rule",
     isNegative: negative,
     kind: b.kind,
     state: b.state,
     maturity: b.maturity,
     ...(b.pinned ? { pinned: true } : {}),
-    tags: b.tags ?? [],
+    tags: (b.tags ?? []).map(redact),
     helpfulCount: b.helpfulCount ?? 0,
     harmfulCount: b.harmfulCount ?? 0,
-    ...(b.searchPointer ? { searchPointer: b.searchPointer } : {}),
+    ...(b.searchPointer ? { searchPointer: redact(b.searchPointer) } : {}),
     relevanceScore: roundScore(b.relevanceScore),
     effectiveScore: roundScore(b.effectiveScore),
     ...(b.finalScore !== undefined ? { finalScore: roundScore(b.finalScore) } : {}),
     lastHelpful: formatLastHelpful(b),
-    reasoning: extractBulletReasoning(b),
+    reasoning: extractBulletReasoning(b, redact),
+  };
+}
+
+/** Apply source policy only to the display projection, keeping identities and ranking intact. */
+function redactContextResult(result: ContextResult, redact: (text: string) => string): ContextResult {
+  const redactDegraded = <T extends { message?: string; suggestedFix?: string[] }>(value: T): T => ({
+    ...value,
+    ...(value.message !== undefined ? { message: redact(value.message) } : {}),
+    ...(value.suggestedFix ? { suggestedFix: value.suggestedFix.map(redact) } : {}),
+  });
+  return {
+    ...result,
+    task: redact(result.task),
+    deprecatedWarnings: result.deprecatedWarnings.map(redact),
+    suggestedCassQueries: result.suggestedCassQueries.map(redact),
+    ...(result.conflicts ? { conflicts: result.conflicts.map(conflict => ({
+      ...conflict, reason: redact(conflict.reason),
+    })) } : {}),
+    ...(result.semanticError !== undefined ? { semanticError: redact(result.semanticError) } : {}),
+    ...(result.semanticNotice !== undefined ? { semanticNotice: redact(result.semanticNotice) } : {}),
+    ...(result.formattedPrompt !== undefined ? { formattedPrompt: redact(result.formattedPrompt) } : {}),
+    ...(result.traumaWarning ? { traumaWarning: {
+      pattern: redact(result.traumaWarning.pattern),
+      reason: redact(result.traumaWarning.reason),
+      reference: redact(result.traumaWarning.reference),
+    } } : {}),
+    ...(result.degraded ? { degraded: {
+      ...result.degraded,
+      ...(result.degraded.cass ? { cass: redactDegraded(result.degraded.cass) } : {}),
+      ...(result.degraded.remoteCass ? { remoteCass: result.degraded.remoteCass.map(redactDegraded) } : {}),
+    } } : {}),
   };
 }
 
@@ -332,6 +367,7 @@ export function buildContextResult(
   warnings: string[],
   suggestedQueries: string[],
   limits: { maxBullets: number; maxHistory: number },
+  redact: (text: string) => string = text => text,
 ): ContextResult {
   // Apply size limits
   const maxBullets =
@@ -339,13 +375,14 @@ export function buildContextResult(
   const maxHistory =
     Number.isFinite(limits.maxHistory) && limits.maxHistory >= 0 ? limits.maxHistory : 10;
 
-  const relevantBullets = rules.slice(0, maxBullets).map(toContextBullet);
-  const transformedAntiPatterns = antiPatterns.slice(0, maxBullets).map(toContextBullet);
+  const relevantBullets = rules.slice(0, maxBullets).map(bullet => toContextBullet(bullet, redact));
+  const transformedAntiPatterns = antiPatterns.slice(0, maxBullets).map(bullet => toContextBullet(bullet, redact));
 
   // Transform history snippets - simplify structure, truncate long snippets
   const historySnippets = history.slice(0, maxHistory).map((h) => ({
     ...h,
-    snippet: truncateWithIndicator(h.snippet.trim().replace(/\n/g, " "), 300),
+    snippet: truncateWithIndicator(redact(h.snippet).trim().replace(/\n/g, " "), 300),
+    ...(h.title !== undefined ? { title: redact(h.title) } : {}),
   }));
 
   return {
@@ -412,8 +449,8 @@ export interface ContextFlags extends NamedScopeFilters {
 
 export interface ContextComputation {
   result: ContextResult;
-  rules: ScoredBullet[];
-  antiPatterns: ScoredBullet[];
+  rules: ContextBullet[];
+  antiPatterns: ContextBullet[];
   cassHits: CassSearchHit[];
   warnings: string[];
   suggestedQueries: string[];
@@ -739,6 +776,10 @@ export async function generateContextResult(
     selectionStats.droppedByLimit = activeBullets.length;
   }
 
+  const redact = await createRuleRedactor(topBullets, config, {
+    workspace: effectiveWorkspace,
+    repoRoot: sources.repoRoot,
+  });
   const { rules, antiPatterns } = groupRulesAndPitfalls(topBullets);
 
   let cassHits: CassSearchHit[] = [];
@@ -792,12 +833,12 @@ export async function generateContextResult(
   // The top rules' search pointers lead straight to the sessions that taught
   // them, so they come first; task-derived queries fill the rest.
   const pointerQueries = topBullets
-    .map((b) => normalizeSearchPointer(b.searchPointer))
+    .map((b) => normalizeSearchPointer(redact(b.searchPointer ?? "")))
     .filter((q) => q !== "")
     .slice(0, 2)
     .map((q) => cassSearchCommand(q, config.historyLookbackDays));
   const suggestedQueries = Array.from(
-    new Set([...pointerQueries, ...generateSuggestedQueries(task, keywords, { maxSuggestions: 5 })]),
+    new Set([...pointerQueries, ...generateSuggestedQueries(redact(task), extractKeywords(redact(task), Infinity), { maxSuggestions: 5 })]),
   ).slice(0, 6);
 
   const result = buildContextResult(
@@ -811,6 +852,7 @@ export async function generateContextResult(
       maxBullets: selectionOptions.maxBullets,
       maxHistory: historyLimit,
     },
+    redact,
   );
   if (degraded) {
     result.degraded = degraded;
@@ -829,13 +871,15 @@ export async function generateContextResult(
     result.semanticNotice = scoringMeta.semanticNotice;
   }
 
+  const displayed = redactContextResult(result, redact);
+
   const shouldLog = flags.logContext ??
     (process.env.CASS_CONTEXT_LOG === "1" || process.env.CASS_CONTEXT_LOG === "true");
 
   if (shouldLog) {
     const ruleIds = rules.map(rule => rule.id);
     await appendContextLog({
-      task,
+      task: displayed.task,
       ruleIds,
       ruleTargets: ruleIds.map(ruleId => ({
         ruleId,
@@ -849,7 +893,19 @@ export async function generateContextResult(
     }, config, sources.repoRoot);
   }
 
-  return { result, rules, antiPatterns, cassHits, warnings, suggestedQueries, historySkipped };
+  return {
+    result: displayed,
+    rules: displayed.relevantBullets,
+    antiPatterns: displayed.antiPatterns,
+    cassHits: cassHits.map(hit => ({
+      ...hit,
+      snippet: redact(hit.snippet),
+      ...(hit.title !== undefined ? { title: redact(hit.title) } : {}),
+    })),
+    warnings: displayed.deprecatedWarnings,
+    suggestedQueries: displayed.suggestedCassQueries,
+    historySkipped,
+  };
 }
 
 async function appendContextLog(entry: {
@@ -943,20 +999,28 @@ export async function contextWithoutCass(
       }
     }
 
-    return {
+    const redact = await createRuleRedactor(topBullets, config, {
+      workspace: effectiveWorkspace,
+      repoRoot: sources.repoRoot,
+    });
+    return redactContextResult({
       task,
-      relevantBullets: rules.map(toContextBullet),
-      antiPatterns: antiPatterns.map(toContextBullet),
+      relevantBullets: rules.map(bullet => toContextBullet(bullet, redact)),
+      antiPatterns: antiPatterns.map(bullet => toContextBullet(bullet, redact)),
       historySnippets: [],
       deprecatedWarnings: warnings,
       suggestedCassQueries: [],
       retrieval: selectionStats,
       ...(conflicts.length > 0 ? { conflicts } : {}),
       ...(traumaWarning ? { traumaWarning } : {}),
-    };
+    }, redact);
   } catch (err) {
-    warn(`Playbook also unavailable: ${err}`);
-    return {
+    if (err instanceof RulePrivacyError) throw err;
+    // A failed playbook read does not disable the caller's or selected
+    // project's policy. Parser errors can contain private source text.
+    const redact = await createRuleRedactor([], config, { workspace: effectiveWorkspace });
+    warn("Playbook also unavailable; returning context without rules");
+    return redactContextResult({
       task,
       relevantBullets: [],
       antiPatterns: [],
@@ -964,7 +1028,7 @@ export async function contextWithoutCass(
       deprecatedWarnings: [...warnings, "Context unavailable - both cass and playbook failed to load"],
       suggestedCassQueries: [],
       ...(traumaWarning ? { traumaWarning } : {}),
-    };
+    }, redact);
   }
 }
 
@@ -1244,7 +1308,7 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
 
     if (wantsMarkdown) {
       const snippetWidth = 300;
-      console.log(`# Context for: ${normalizedTask}\n`);
+      console.log(`# Context for: ${result.task}\n`);
 
       console.log(`## Playbook rules (${rules.length})\n`);
       if (rules.length === 0) {
@@ -1309,7 +1373,7 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
     }
 
     // Human Output (premium, width-aware)
-    console.log(chalk.bold(`CONTEXT FOR: ${normalizedTask}`));
+    console.log(chalk.bold(`CONTEXT FOR: ${result.task}`));
     console.log(divider);
 
     // Loud, one-line banner when semantic search was requested but we fell

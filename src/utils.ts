@@ -4000,14 +4000,17 @@ interface BulletWithProvenance {
  * extractBulletReasoning({ sourceAgents: ['claude'], createdAt: '2025-11-15T10:00:00Z' })
  * // Returns: "From claude session on 11/15/2025"
  */
-export function extractBulletReasoning(bullet: BulletWithProvenance): string {
+export function extractBulletReasoning(
+  bullet: BulletWithProvenance,
+  redact: (text: string) => string = text => text,
+): string {
   const MAX_LENGTH = 200;
   const provenance = bullet.derivedFrom && typeof bullet.derivedFrom === "object" &&
     !Array.isArray(bullet.derivedFrom) ? bullet.derivedFrom : undefined;
 
   // 1. Check explicit reasoning field first
   if (bullet.reasoning && bullet.reasoning.trim()) {
-    return truncateReasoning(bullet.reasoning.trim(), MAX_LENGTH);
+    return truncateReasoning(redact(bullet.reasoning.trim()), MAX_LENGTH);
   }
 
   // 2. Check derivedFrom.keyEvidence
@@ -4020,7 +4023,7 @@ export function extractBulletReasoning(bullet: BulletWithProvenance): string {
     if (evidence.length > 0) {
       // If multiple pieces of evidence, join with semicolon
       const combined = evidence.join("; ");
-      return truncateReasoning(combined, MAX_LENGTH);
+      return truncateReasoning(redact(combined), MAX_LENGTH);
     }
   }
 
@@ -4033,7 +4036,7 @@ export function extractBulletReasoning(bullet: BulletWithProvenance): string {
   if (agent || timestamp) {
     const agentStr = agent || "unknown";
     const dateStr = timestamp ? formatDateShort(timestamp) : "unknown date";
-    return `From ${agentStr} session on ${dateStr}`;
+    return redact(`From ${agentStr} session on ${dateStr}`);
   }
 
   // 4. Final fallback

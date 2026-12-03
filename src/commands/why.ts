@@ -7,8 +7,8 @@
 
 import path from "node:path";
 import chalk from "chalk";
-import { getSanitizeConfig, loadConfig, loadSourceRedactions } from "../config.js";
-import { findDiariesBySessions, loadDiary } from "../diary.js";
+import { loadConfig } from "../config.js";
+import { isRemoteValidationEvidence, loadRuleSourceDiaries, resolveRuleSanitization } from "../rule-privacy.js";
 import {
   formatKv,
   formatRule,
@@ -29,10 +29,9 @@ import {
   type PlaybookBullet,
   type RuleValidationRecord,
 } from "../types.js";
-import { readSessionWorkspace, safeCassSearchWithDegraded } from "../cass.js";
+import { safeCassSearchWithDegraded } from "../cass.js";
 import {
   cassSearchCommand,
-  expandPath,
   getCliName,
   normalizeSearchPointer,
   printJsonResult,
@@ -116,71 +115,16 @@ class WhyPolicyError extends Error {
   }
 }
 
-function isRemoteValidationEvidence(evidence: RuleValidationRecord["evidence"][number]): boolean {
-  return evidence.origin?.kind === "remote" || (!evidence.origin && Boolean(evidence.host)) ||
-    /^cass-remote:/i.test(evidence.sessionPath.trim());
-}
-
-/** A derived rule can mix several projects; every known source protects its complete explanation. */
+/** Preserve the explanation command's stable policy-error contract. */
 async function explanationSanitization(
   bullet: PlaybookBullet,
   config: Config,
   diaries: Iterable<DiaryEntry>,
-  feedback: PlaybookBullet["feedbackEvents"],
   workspace?: string,
 ) {
-  const sanitization = getSanitizeConfig(config);
-  if (!sanitization.enabled) return sanitization;
   try {
-    const patterns = new Set(sanitization.extraPatterns.map(pattern => pattern.trim()).filter(Boolean));
-    const workspaces = new Set<string>([process.cwd()]);
-    const addWorkspace = (source?: string) => {
-      // Host-qualified provenance never authorizes local filesystem access.
-      if (source && !/^cass-remote:/i.test(source.trim())) workspaces.add(source);
-    };
-    addWorkspace(workspace);
-    addWorkspace(bullet.workspace);
-    const seenSessions = new Set<string>();
-    const addSession = (session?: string) => {
-      if (!session || /^cass-remote:/i.test(session.trim())) return;
-      const local = expandPath(session);
-      if (!path.isAbsolute(local) || seenSessions.has(local)) return;
-      seenSessions.add(local);
-      addWorkspace(readSessionWorkspace(local));
-    };
-    for (const source of bullet.sourceSessions) addSession(source);
-    for (const entry of feedback) addSession(entry.sessionPath);
-    for (const record of bullet.validationHistory ?? []) {
-      addSession(record.sourceSession);
-      if (!/^cass-remote:/i.test(record.sourceSession.trim())) addWorkspace(record.sourceWorkspace);
-      if (record.rule.scope === "workspace") addWorkspace(record.rule.workspace);
-      for (const replaced of record.replacedRules ?? []) {
-        if (replaced.rule.scope === "workspace") addWorkspace(replaced.rule.workspace);
-      }
-      for (const evidence of record.evidence) {
-        if (isRemoteValidationEvidence(evidence)) continue;
-        addWorkspace(evidence.workspace);
-        addSession(evidence.sessionPath);
-      }
-    }
-    for (const diary of diaries) {
-      // Older/imported remote diaries may carry a bare remote workspace.
-      // Its absolute spelling is not permission to inspect a local checkout.
-      if (!/^cass-remote:/i.test(diary.sessionPath.trim())) addWorkspace(diary.workspace);
-      addSession(diary.sessionPath);
-      for (const related of diary.relatedSessions) {
-        if (related.origin?.kind !== "remote") addSession(related.sessionPath);
-      }
-    }
-    // No cross-request cache: a long-lived MCP server must see tightened policies immediately.
-    for (const source of workspaces) {
-      for (const pattern of await loadSourceRedactions(source)) patterns.add(pattern);
-    }
-    const extraPatterns = [...patterns];
-    if (compileExtraPatterns(extraPatterns).length !== extraPatterns.length) throw new WhyPolicyError();
-    return { ...sanitization, extraPatterns };
+    return await resolveRuleSanitization([bullet], config, { diaries, workspace });
   } catch {
-    // Never include private paths, malformed config contents or regex patterns in the protocol error.
     throw new WhyPolicyError();
   }
 }
@@ -357,44 +301,8 @@ export async function buildWhyResult(
 
   // Resolve all provenance before applying the display limit: a hidden source
   // can still have contributed private text to the rule or its reasoning.
-  const sourceDiaries = new Map<string, DiaryEntry>();
-  const sessionRefs: string[] = [];
-  const diaryDir = path.resolve(expandPath(config.diaryDir));
-  const references = new Set([...sourceSessions, ...feedback.flatMap(event => event.sessionPath ? [event.sessionPath] : [])]);
-  for (const record of bullet.validationHistory ?? []) {
-    references.add(record.sourceSession);
-    for (const evidence of record.evidence) {
-      if (!isRemoteValidationEvidence(evidence)) references.add(evidence.sessionPath);
-    }
-  }
-  for (const sessionPath of references) {
-    // Look up diaries by session path. If the value is a diary id or direct
-    // diary JSON file under diaryDir, load it directly.
-    let diary: DiaryEntry | null = null;
-    const ref = (sessionPath || "").trim();
-    if (ref && !/^cass-remote:/i.test(ref)) {
-      const looksLikeId = !ref.includes("/") && !ref.includes("\\");
-      if (looksLikeId) {
-        const filename = ref.endsWith(".json") ? ref : `${ref}.json`;
-        diary = await loadDiary(path.join(diaryDir, filename), config);
-      } else {
-        const resolved = path.resolve(expandPath(ref));
-        const rel = path.relative(diaryDir, resolved);
-        const isDiaryFile =
-          resolved.endsWith(".json") &&
-          rel !== "" &&
-          !rel.startsWith("..") &&
-          !path.isAbsolute(rel);
-        if (isDiaryFile) {
-          diary = await loadDiary(resolved, config);
-        }
-      }
-    }
-    if (diary) sourceDiaries.set(sessionPath, diary);
-    else sessionRefs.push(sessionPath);
-  }
-  for (const [ref, diary] of await findDiariesBySessions(sessionRefs, config.diaryDir)) sourceDiaries.set(ref, diary);
-  const sanitization = await explanationSanitization(bullet, config, sourceDiaries.values(), feedback, workspace);
+  const sourceDiaries = await loadRuleSourceDiaries([bullet], config);
+  const sanitization = await explanationSanitization(bullet, config, sourceDiaries.values(), workspace);
   const policy = { ...sanitization, extraPatterns: compileExtraPatterns(sanitization.extraPatterns) };
   const redact = (text: string) => sanitize(text, policy);
   const sessionDetails: WhyResult["sourceSessions"] = [];

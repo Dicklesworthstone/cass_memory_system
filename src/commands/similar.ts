@@ -3,6 +3,7 @@ import { loadConfig } from "../config.js";
 import { formatRule, formatTipPrefix, getOutputStyle, wrapText } from "../output.js";
 import { getActiveBullets, isAntiPattern, loadMergedPlaybookWithSources } from "../playbook.js";
 import { getEffectiveScore } from "../scoring.js";
+import { createRuleRedactor } from "../rule-privacy.js";
 import {
   findSimilarBulletsSemantic,
   formatSemanticModeMessage,
@@ -188,24 +189,29 @@ export async function generateSimilarResults(
     );
   }
 
-  const results: SimilarResultItem[] = matches.slice(0, limit).map(({ bullet, similarity }) => {
+  const selected = matches.slice(0, limit);
+  const redact = await createRuleRedactor(selected.map(match => match.bullet), config, {
+    workspace, repoRoot: sources.repoRoot,
+  });
+  const results: SimilarResultItem[] = selected.map(({ bullet, similarity }) => {
     const effectiveScore = getEffectiveScore(bullet, config);
+    const content = redact(bullet.content);
     return {
       id: bullet.id,
       similarity,
-      content: bullet.content,
-      category: bullet.category,
+      content,
+      category: redact(bullet.category),
       scope: bullet.scope,
-      ...(bullet.scopeKey ? { scopeKey: bullet.scopeKey } : {}),
+      ...(bullet.scopeKey ? { scopeKey: redact(bullet.scopeKey) } : {}),
       ...(bullet.workspace ? { workspace: bullet.workspace } : {}),
       type: isAntiPattern(bullet) ? "anti-pattern" : "rule",
       isNegative: isAntiPattern(bullet),
       effectiveScore,
-      preview: truncate(bullet.content.trim().replace(/\s+/g, " "), 120),
+      preview: truncate(content.trim().replace(/\s+/g, " "), 120),
     };
   });
 
-  return { query: cleaned, mode, results };
+  return { query: redact(cleaned), mode, results };
 }
 
 export async function similarCommand(query: string, flags: SimilarFlags): Promise<void> {
