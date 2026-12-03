@@ -9,7 +9,7 @@
  * - Edge cases (no evidence, no feedback, deprecated bullets)
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import yaml from "yaml";
 import { buildWhyResult, whyCommand } from "../src/commands/why.js";
@@ -1070,6 +1070,87 @@ describe("why stored validation history", () => {
       expect(result.validationHistory?.records[0].historyIssues?.[0]).toContain("[REDACTED]");
       expect((await buildWhyResult(bullet, config, true, false)).validationHistory?.omitted).toBe(0);
       writeFileSync(join(declaredEvidence, ".cass", "config.json"), "invalid EVIDENCE_DECLARED policy");
+      await expect(buildWhyResult(bullet, config, false, false)).rejects.toThrow("source sanitization policy");
+    });
+  });
+
+  test("CLI and MCP retain frozen predecessor definitions with current and source redactions", async () => {
+    await withTempCassHome(async env => {
+      const source = policyWorkspace(env, "predecessor-source", ["PREDECESSOR_PRIVATE"]);
+      const collision = policyWorkspace(env, "remote-collision", []);
+      writeFileSync(join(collision, ".cass", "config.json"), "invalid policy belonging to a different local checkout");
+      const remoteWorkspace = formatRemoteSessionReference("archive-peer", collision);
+      const privateText = "PREDECESSOR_PRIVATE CALLER_PRIVATE";
+      const bullet = createTestBullet({ content: `Verify ${privateText} before retrying` });
+      // Imported historical observations can retain definitions from other
+      // workspaces. They protect the entire explanation without authorizing
+      // current retirement or treating a remote workspace as a local path.
+      const replacedRules = [
+        { id: "b-previous-workspace", rule: { ...snapshotRuleDefinition(bullet), scope: "workspace" as const,
+          workspace: source, content: `Never retry ${privateText} without checking` } },
+        { id: "b-previous-framework", rule: { ...snapshotRuleDefinition(bullet), scope: "framework" as const,
+          scopeKey: privateText, content: `Inspect ${privateText} transaction boundaries` } },
+        { id: "b-previous-remote", rule: { ...snapshotRuleDefinition(bullet), scope: "workspace" as const,
+          workspace: remoteWorkspace, content: `Protect ${privateText} remote transactions` } },
+      ];
+      const record = createTestValidationRecord({ rule: snapshotRuleDefinition(bullet), replacedRules,
+        reason: `Preserves ${privateText} guidance`, evidence: [] });
+      bullet.validationHistory = [record];
+      await setupTestEnv(env, [bullet]);
+      writeFileSync(env.configPath, JSON.stringify({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        sanitization: { extraPatterns: ["CALLER_PRIVATE"] } }));
+      const stored = readFileSync(env.playbookPath, "utf8");
+      const capture = captureConsole();
+      let cli: any;
+      try {
+        await whyCommand(bullet.id, { json: true, history: false });
+        cli = parseJsonSuccessData(capture.logs.join(""));
+      } finally {
+        capture.restore();
+      }
+      const response = await serveTest.routeRequest({ jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "cm_why", arguments: { bulletId: bullet.id, history: false } } });
+      if (!("result" in response)) throw new Error(JSON.stringify(response));
+      const mcp = JSON.parse((response.result as { content: Array<{ text: string }> }).content[0].text);
+      expect(mcp.validationHistory).toEqual(cli.validationHistory);
+      const displayed = cli.validationHistory.records[0];
+      expect(displayed.matchesCurrentRule).toBe(true);
+      expect(displayed.replacedRules.map((entry: { id: string }) => entry.id)).toEqual(replacedRules.map(entry => entry.id));
+      expect(displayed.replacedRules[0].rule.workspace).toBe(source);
+      expect(displayed.replacedRules[0].rule.content).toBe("Never retry [REDACTED] [REDACTED] without checking");
+      expect(displayed.replacedRules[1].rule.scopeKey).toBe("[REDACTED] [REDACTED]");
+      expect(displayed.replacedRules[2].rule.workspace).toBe(remoteWorkspace);
+      for (const secret of privateText.split(" ")) expect(JSON.stringify(cli)).not.toContain(secret);
+      expect(readFileSync(env.playbookPath, "utf8")).toBe(stored);
+      expect(record.replacedRules).toEqual(replacedRules);
+      expect(replacedRules[0].rule.content).toContain("PREDECESSOR_PRIVATE");
+    });
+  });
+
+  test("omitted predecessor definitions refresh source policies and fail closed before any receipt is returned", async () => {
+    await withTempCassHome(async env => {
+      const source = policyWorkspace(env, "hidden-predecessor", ["HIDDEN_PREDECESSOR"]);
+      const bullet = createTestBullet({ content: "Preserve HIDDEN_PREDECESSOR NEXT_POLICY transaction checks" });
+      bullet.validationHistory = Array.from({ length: 11 }, (_, index) => createTestValidationRecord({
+        validatedAt: `2026-01-${String(index + 1).padStart(2, "0")}T00:00:00Z`,
+        rule: snapshotRuleDefinition(bullet), reason: bullet.content, evidence: [],
+        ...(index === 0 ? { replacedRules: [{ id: "b-hidden-predecessor", rule: {
+          ...snapshotRuleDefinition(bullet), scope: "workspace" as const, workspace: source,
+        } }] } : {}),
+      }));
+      await setupTestEnv(env, [bullet]);
+      const config = await loadConfig();
+      const first = await buildWhyResult(bullet, config, false, false);
+      expect(first.validationHistory).toMatchObject({ total: 11, omitted: 1 });
+      expect(first.validationHistory?.records.every(record => record.replacedRules === undefined)).toBe(true);
+      expect(JSON.stringify(first)).not.toContain("HIDDEN_PREDECESSOR");
+      expect(first.bullet.content).toContain("NEXT_POLICY");
+      writeFileSync(join(source, ".cass", "config.json"), JSON.stringify({
+        sanitization: { extraPatterns: ["HIDDEN_PREDECESSOR", "NEXT_POLICY"] },
+      }));
+      const refreshed = await buildWhyResult(bullet, config, false, false);
+      expect(refreshed.bullet.content).toBe("Preserve [REDACTED] [REDACTED] transaction checks");
+      writeFileSync(join(source, ".cass", "config.json"), "invalid HIDDEN_PREDECESSOR policy");
       await expect(buildWhyResult(bullet, config, false, false)).rejects.toThrow("source sanitization policy");
     });
   });

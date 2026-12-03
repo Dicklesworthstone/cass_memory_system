@@ -1,5 +1,5 @@
 import path from "node:path";
-import { addBullet, appendValidationHistory, applyFeedbackInversion, createFeedbackAppender, deprecateBullet, findBullet, getActiveBullets, isAntiPattern, isFeedbackRetired, type MergedPlaybookWithSources, ruleWorkspace, SCORE_FEEDBACK_DEPRECATION_REASON } from "./playbook.js";
+import { addBullet, appendValidationHistory, applyFeedbackInversion, createFeedbackAppender, deprecateBullet, findBullet, getActiveBullets, isAntiPattern, isFeedbackRetired, type MergedPlaybookWithSources, ruleWorkspace, snapshotRuleDefinition, SCORE_FEEDBACK_DEPRECATION_REASON } from "./playbook.js";
 import { checkForDemotion, checkForPromotion, getDecayedCounts } from "./scoring.js";
 import { cosineSimilarity, type SemanticDedupIndex } from "./semantic.js";
 import type {
@@ -8,6 +8,7 @@ import type {
   DecisionLogEntry,
   FeedbackEvent,
   InversionReport,
+  NewBulletData,
   Playbook,
   PlaybookBullet,
   PlaybookDelta,
@@ -23,9 +24,106 @@ import {
   STOP_WORDS,
   stemToken,
   now,
+  parseRemoteSessionReference,
   tokenize,
 } from "./utils.js";
-import { canonicalWorkspacePath, ruleScopeKey, sameRuleInterpretation, sameRuleScope, workspaceMatches } from "./workspace.js";
+import { canonicalWorkspacePath, normalizeWorkspacePath, ruleScopeKey, sameRuleInterpretation, sameRuleScope, workspaceMatches } from "./workspace.js";
+
+/** Evidence belongs to the instruction that earned it, including draft observations. */
+export function hasRuleEvidence(bullet: PlaybookBullet): boolean {
+  return bullet.state === "active" || bullet.maturity !== "candidate" || bullet.pinned ||
+    !!bullet.lastValidatedAt || bullet.feedbackEvents.length > 0 || bullet.helpfulCount > 0 ||
+    bullet.harmfulCount > 0 || !!bullet.validationHistory?.some(record => record.evidence.length > 0);
+}
+
+function sameValidationDefinition(a: NewBulletData, b: RuleValidationRecord["rule"], targetWorkspace?: string): boolean {
+  const definition = snapshotRuleDefinition(a);
+  const withOwner = (rule: RuleValidationRecord["rule"]) => ({ ...rule,
+    workspace: rule.scope === "workspace" ? rule.workspace?.trim() || targetWorkspace : rule.workspace });
+  return definition.content === b.content && definition.kind === b.kind && definition.type === b.type &&
+    definition.isNegative === b.isNegative && sameRuleScope(withOwner(definition), withOwner(b));
+}
+
+/** Only this operation's trusted, exact observation can authorize destructive succession. */
+export function qualifiedSuccessorValidation(
+  record: RuleValidationRecord | undefined,
+  definition: NewBulletData,
+  sources: readonly PlaybookBullet[],
+  options: { targetWorkspace?: string } = {},
+): record is RuleValidationRecord {
+  if (!record || record.method !== "history" || record.verdict !== "ACCEPT" ||
+      record.suggestedState !== "active" || record.historyIssues?.length ||
+      !record.sourceSession.trim() ||
+      (record.rule.scope !== "global" && record.rule.scope !== "workspace" && !record.rule.scopeKey?.trim()) ||
+      !sameValidationDefinition(definition, record.rule, options.targetWorkspace) ||
+      sources.length === 0 || record.replacedRules?.length !== sources.length) return false;
+  const expected = new Map(record.replacedRules.map(source => [source.id, source.rule]));
+  if (expected.size !== sources.length || new Set(sources.map(source => source.id)).size !== sources.length ||
+      sources.some(source => !expected.has(source.id) ||
+        !sameValidationDefinition(source, expected.get(source.id)!, options.targetWorkspace))) return false;
+
+  const sessionKey = (sessionPath: string, host?: string) => {
+    if (host) return JSON.stringify(["remote", host, sessionPath]);
+    try {
+      const remote = parseRemoteSessionReference(sessionPath);
+      return remote ? JSON.stringify(["remote", remote.host, remote.sessionPath]) : normalizeWorkspacePath(sessionPath);
+    } catch {
+      return undefined; // Malformed remote provenance cannot authorize retirement.
+    }
+  };
+  const proposingSession = sessionKey(record.sourceSession);
+  if (!proposingSession) return false;
+  const independent = new Set<string>();
+  for (const evidence of record.evidence) {
+    if (!evidence.supports || !evidence.sessionPath.trim() || !evidence.snippet.trim()) return false;
+    const host = evidence.origin?.kind === "remote"
+      ? evidence.origin.sshTarget ?? evidence.origin.host : evidence.host;
+    const identity = sessionKey(evidence.sessionPath, host);
+    if (!identity || identity === proposingSession) return false;
+    independent.add(identity);
+  }
+  return independent.size >= 5;
+}
+
+/** Establish the successor before callers retire sources, without transferring earned feedback. */
+export function establishValidatedSuccessor(
+  targetPlaybook: Playbook,
+  definition: NewBulletData,
+  sources: readonly PlaybookBullet[],
+  record: RuleValidationRecord | undefined,
+  config: Config,
+  options: { targetWorkspace?: string; sourceAgentsBySession?: ReadonlyMap<string, string>; reason?: string } = {},
+): PlaybookBullet | undefined {
+  if (!qualifiedSuccessorValidation(record, definition, sources, options)) return undefined;
+  const matches = targetPlaybook.bullets.filter(bullet => sameValidationDefinition(bullet, record.rule, options.targetWorkspace));
+  let successor = matches.find(bullet => !bullet.deprecated && bullet.maturity !== "deprecated" && bullet.state !== "retired");
+  // Exact retired instructions must not be resurrected through a rewrite or merge.
+  if (!successor && matches.length > 0) return undefined;
+  if (!successor) {
+    successor = addBullet(targetPlaybook, {
+      content: definition.content, category: definition.category,
+      kind: definition.kind, type: definition.type, isNegative: definition.isNegative,
+      scope: definition.scope, scopeKey: definition.scopeKey, workspace: definition.workspace,
+      tags: definition.tags, searchPointer: definition.searchPointer,
+    }, record.sourceSession, config.scoring.decayHalfLifeDays,
+    options.sourceAgentsBySession?.get(record.sourceSession));
+  }
+  successor.sourceSessions = [...new Set([
+    ...successor.sourceSessions, record.sourceSession, ...sources.flatMap(source => source.sourceSessions),
+  ])];
+  successor.sourceAgents = [...new Set([
+    ...successor.sourceAgents,
+    options.sourceAgentsBySession?.get(record.sourceSession) ?? extractAgentFromPath(record.sourceSession),
+    ...sources.flatMap(source => source.sourceAgents),
+  ])];
+  successor.tags = [...new Set([...successor.tags, ...(definition.tags ?? []), ...sources.flatMap(source => source.tags)])];
+  appendValidationHistory(successor, [...sources.flatMap(source => source.validationHistory ?? []), record]);
+  successor.state = "active";
+  successor.lastValidatedAt = record.validatedAt;
+  successor.updatedAt = now();
+  if (options.reason?.trim()) successor.reasoning = options.reason.trim();
+  return successor;
+}
 
 function findSimilarBulletFromMeta(
   newTokens: Set<string>,
@@ -800,6 +898,8 @@ export function curatePlaybook(
     semanticIndex?: SemanticDedupIndex;
     /** Only a known repo target can give pathless workspace rules one owner. */
     allowImplicitWorkspace?: boolean;
+    /** Actual repository owner used to bind portable rules to validation receipts. */
+    targetWorkspace?: string;
     /** Only reflection batches whose additions passed the system validator set this. */
     useValidatedState?: boolean;
     feedbackAttribution?: FeedbackAttribution;
@@ -876,6 +976,10 @@ export function curatePlaybook(
 
   const judgedRules = new Map<string, Set<string>>();
   const feedbackTargets = new Set<string>();
+  // Reusing one of these rules as a replacement before its later change is
+  // applied could leave both the original and the successor retired.
+  const disputedSuccessors = new Set(deltas.flatMap(delta =>
+    delta.type === "harmful" || delta.type === "deprecate" ? [delta.bulletId] : []));
   const newHarmfulEvidence = new Set<string>();
   for (const delta of deltas) {
     if (delta.type !== "helpful" && delta.type !== "harmful") continue;
@@ -1320,9 +1424,18 @@ export function curatePlaybook(
         // Feedback and validation belong to the original instruction. Reversing
         // it in place would credit the opposite advice with the same history.
         // Consider feedback later in this batch too, independent of delta order.
-        const hasEvidence = bullet.state === "active" || bullet.maturity !== "candidate"
-          || bullet.pinned || !!bullet.lastValidatedAt || bullet.feedbackEvents.length > 0
-          || bullet.helpfulCount > 0 || bullet.harmfulCount > 0 || feedbackTargets.has(bullet.id);
+        const hasEvidence = hasRuleEvidence(bullet) || feedbackTargets.has(bullet.id);
+        if (hasEvidence) {
+          // A reused successor must survive existing feedback before it can
+          // replace useful guidance, just as in the merge path below.
+          applyCurationLifecycle(targetPlaybook, config, result, newHarmfulEvidence);
+          for (const current of targetPlaybook.bullets) {
+            if (!metadataById.has(current.id)) {
+              targetBulletIds.add(current.id);
+              indexBullet(current);
+            }
+          }
+        }
         let rejection: string | undefined;
         if (!delta.newContent.trim()) rejection = "Replacement content must not be empty";
         else if (bullet.deprecated || bullet.maturity === "deprecated" || bullet.state === "retired") {
@@ -1337,7 +1450,67 @@ export function curatePlaybook(
           });
           break;
         }
+        if (oldContent === delta.newContent) {
+          logDecision(decisionLog, "add", "skipped", "Replacement instruction is unchanged", { bulletId: bullet.id });
+          break;
+        }
+        if (hasEvidence) {
+          const definition: NewBulletData = {
+            ...snapshotRuleDefinition(bullet), content: delta.newContent,
+            category: bullet.category, tags: bullet.tags,
+          };
+          if (targetPlaybook.bullets.some(candidate => disputedSuccessors.has(candidate.id) &&
+              sameValidationDefinition(candidate, snapshotRuleDefinition(definition), options.targetWorkspace))) {
+            logDecision(decisionLog, "add", "rejected",
+              "Replacement successor receives harmful feedback or retirement in this batch; original preserved", {
+                bulletId: bullet.id, content: delta.newContent.slice(0, 100),
+              });
+            break;
+          }
+          const successor = establishValidatedSuccessor(targetPlaybook, definition, [bullet],
+            options.validationRecords?.get(delta), config, {
+              targetWorkspace: options.targetWorkspace,
+              sourceAgentsBySession: options.sourceAgentsBySession,
+              reason: delta.reason,
+            });
+          if (!successor) {
+            logDecision(decisionLog, "add", "rejected",
+              "Replacement requires independent validation of the exact successor and its source; propose a separate rule until qualified", {
+                bulletId: bullet.id, content: delta.newContent.slice(0, 100),
+                details: { previousContent: oldContent.slice(0, 100) },
+              });
+            break;
+          }
+          targetBulletIds.add(successor.id);
+          indexBullet(successor);
+          deprecateBullet(targetPlaybook, bullet.id, `Replaced by validated rule ${successor.id}`, successor.id);
+          applied = true;
+          logDecision(decisionLog, "add", "modified", "Validated successor retained; original instruction and evidence preserved", {
+            bulletId: successor.id, content: successor.content.slice(0, 100),
+            details: { replaced: bullet.id, previousContent: oldContent.slice(0, 100) },
+          });
+          break;
+        }
+        const observation = options.validationRecords?.get(delta);
+        // Bind approval to the original draft before changing it in place.
+        const qualified = qualifiedSuccessorValidation(observation, {
+          ...snapshotRuleDefinition(bullet), content: delta.newContent, category: bullet.category,
+        }, [bullet], { targetWorkspace: options.targetWorkspace });
         bullet.content = delta.newContent;
+        if (observation) {
+          appendValidationHistory(bullet, [observation]);
+          if (observation.sourceSession.trim()) {
+            bullet.sourceSessions = [...new Set([...bullet.sourceSessions, observation.sourceSession])];
+            bullet.sourceAgents = [...new Set([...bullet.sourceAgents,
+              options.sourceAgentsBySession?.get(observation.sourceSession) ?? extractAgentFromPath(observation.sourceSession),
+            ])];
+          }
+          if (qualified) {
+            bullet.state = "active";
+            bullet.lastValidatedAt = observation.validatedAt;
+          }
+        }
+        if (delta.reason?.trim()) bullet.reasoning = delta.reason.trim();
         bullet.updatedAt = now();
         indexBullet(bullet);
         applied = true;
@@ -1396,60 +1569,25 @@ export function curatePlaybook(
         }
 
         const source = bulletsToMerge[0];
-        const mergeScope = scopeKeyFor(source);
-        const compatible = (bullet: PlaybookBullet): boolean => inScope(bullet, mergeScope)
-          && sameRuleInterpretation(bullet, source);
-        const candidates = conflictMeta.filter((meta) => compatible(meta.bullet));
-        const exact = (bulletContentMap.get(ruleTextKey(delta.mergedContent)) ?? [])
-          .filter(compatible);
-        const existing = exact.find((b) => !b.deprecated && b.maturity !== "deprecated" && b.state !== "retired")
-          ?? exact[0]
-          ?? findSimilarBulletFromMeta(
-            new Set(tokenize(delta.mergedContent)), candidates, config.dedupSimilarityThreshold,
-            splitDirectiveClauses(delta.mergedContent),
-          )
-          ?? (options.semanticIndex
-            ? findSemanticDuplicateFromMeta(delta.mergedContent, candidates, options.semanticIndex)?.bullet
-            : undefined);
-        let merged: PlaybookBullet;
-        if (existing) {
-          const local = findBullet(targetPlaybook, existing.id);
-          const unsafeReplacement = validateMergeSources(bulletsToMerge, existing.content, { allowImplicitWorkspace: options.allowImplicitWorkspace });
-          if (!local || local.deprecated || local.maturity === "deprecated" || local.state === "retired" || unsafeReplacement) {
-            logDecision(decisionLog, "add", "rejected", unsafeReplacement ?? "Merge replacement is inactive or belongs to another playbook layer", {
-              bulletId: existing.id, details: { sourceIds: delta.bulletIds },
+        const definition: NewBulletData = {
+          ...snapshotRuleDefinition(source), content: delta.mergedContent,
+          category: source.category, tags: [...new Set(bulletsToMerge.flatMap(bullet => bullet.tags))],
+        };
+        const merged = establishValidatedSuccessor(targetPlaybook, definition, bulletsToMerge,
+          options.validationRecords?.get(delta), config, {
+            targetWorkspace: options.targetWorkspace,
+            sourceAgentsBySession: options.sourceAgentsBySession,
+            reason: delta.reason,
+          });
+        if (!merged) {
+          logDecision(decisionLog, "add", "rejected",
+            "Merge requires independent validation of the exact successor and all source instructions; originals preserved", {
+              content: delta.mergedContent.slice(0, 100), details: { sourceIds: delta.bulletIds },
             });
-            break;
-          }
-          merged = local;
-        } else {
-          merged = addBullet(
-            targetPlaybook,
-            {
-              content: delta.mergedContent,
-              category: source.category,
-              kind: source.kind,
-              type: source.type,
-              isNegative: source.isNegative,
-              scope: source.scope,
-              scopeKey: source.scopeKey,
-              workspace: source.workspace,
-              tags: [...new Set(bulletsToMerge.flatMap((b) => b.tags))],
-            },
-            "merged",
-            config.scoring?.decayHalfLifeDays ?? config.defaultDecayHalfLife ?? 90,
-          );
-          merged.sourceSessions = [];
-          merged.sourceAgents = [];
-          merged.reasoning = delta.reason;
-          targetBulletIds.add(merged.id);
-          indexBullet(merged);
+          break;
         }
-        merged.sourceSessions = [...new Set([...merged.sourceSessions, ...bulletsToMerge.flatMap((b) => b.sourceSessions)])];
-        merged.sourceAgents = [...new Set([...merged.sourceAgents, ...bulletsToMerge.flatMap((b) => b.sourceAgents)])];
-        appendValidationHistory(merged, bulletsToMerge.flatMap(b => b.validationHistory ?? []));
-        merged.tags = [...new Set([...merged.tags, ...bulletsToMerge.flatMap((b) => b.tags)])];
-        merged.updatedAt = now();
+        targetBulletIds.add(merged.id);
+        indexBullet(merged);
 
         // A replacement must be active in the target before any source can be
         // retired. An existing source can itself be the surviving replacement.

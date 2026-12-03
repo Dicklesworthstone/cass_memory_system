@@ -19,7 +19,7 @@ import { withLock } from "../src/lock.js";
 import type { LLMIO } from "../src/llm.js";
 import { orchestrateReflection, type ReflectionOptions } from "../src/orchestrator.js";
 import { prepareOutcome } from "../src/outcome.js";
-import { archiveRetiredPlaybook, loadPlaybook, repairPlaybookEmbeddings, validationMatchesRule } from "../src/playbook.js";
+import { archiveRetiredPlaybook, loadPlaybook, repairPlaybookEmbeddings, snapshotRuleDefinition, validationMatchesRule } from "../src/playbook.js";
 import { pendingOutcomeRegistryPath, reflectionCommitPendingPath } from "../src/reflection-commit.js";
 import { slugifyProjectDir, tagCmSubprocessPrompt } from "../src/subprocess-tag.js";
 import { getProcessedLogPath, getRemoteProcessedLogPath, ProcessedLog } from "../src/tracking.js";
@@ -524,6 +524,9 @@ async function withMergeReflection(
     global: PlaybookBullet[];
     repo: PlaybookBullet[];
     repoRoot: string;
+    sourceSession: string;
+    sourceAgent: string;
+    validatedContents: string[];
     outcome: Awaited<ReturnType<typeof orchestrateReflection>>;
   }) => void,
 ): Promise<void> {
@@ -542,29 +545,70 @@ async function withMergeReflection(
       writeFileSync(repoPath, yaml.stringify(createTestPlaybook(repoRules.map(bindWorkspace))));
       process.chdir(repoRoot);
     }
-    const sessionPath = path.join(env.home, "sessions", "merge.jsonl");
-    const workspace = repoRules ? repoRoot : globalRules.find(b => b.scope === "workspace" && b.workspace)?.workspace;
+    const sourceAgent = "cursor";
+    const sessionPath = path.join(env.home, ".cursor", "sessions", "merge.jsonl");
+    const workspace = repoRules ? repoRoot : globalRules.map(bindWorkspace).find(b => b.scope === "workspace" && b.workspace)?.workspace;
     writeJsonlSession(sessionPath, [
       { role: "user", content: "Consolidate the relevant rules while preserving their applicability and useful instructions.", cwd: workspace },
       { role: "assistant", content: "The existing project and language rules must remain available in their original contexts.", cwd: workspace },
     ]);
+    const proposals = deltas.filter((delta): delta is Extract<PlaybookDelta, { type: "merge" }> => delta.type === "merge");
+    const hits = Array.from({ length: 5 }, (_, index) => ({
+      source_path: path.join(env.home, "archive", `independent-merge-${index}.jsonl`),
+      workspace,
+      source_id: "local", conversation_id: index + 1, line_number: 1, agent: "codex",
+      snippet: `Independent run ${index} successfully applied ${proposals.map(delta => delta.mergedContent).join(" ")} while preserving the original safeguards: ${[...globalRules, ...(repoRules ?? [])].map(rule => rule.content).join(" ")}`,
+    }));
+    for (const hit of hits) writeJsonlSession(hit.source_path, [{ role: "assistant", content: hit.snippet, cwd: workspace }]);
+    const cassPath = await makeCassStub(env.home, { search: JSON.stringify(hits) });
     const config = createTestConfig({
       playbookPath: env.playbookPath,
       diaryDir: env.diaryDir,
-      cassPath: "/__missing__/cass",
-      validationEnabled: false,
+      cassPath,
+      validationEnabled: true,
+      maxReflectorIterations: 1,
     });
     // These are user-level policies; a session outside the launch cwd reloads
     // them before applying any project-specific overrides.
     writeFileSync(env.configPath, JSON.stringify(config));
-    await withEnv({ CASS_MEMORY_LLM: "none" }, async () => {
+    const definitions = new Map([...globalRules.map(bindWorkspace), ...(repoRules ?? []).map(rule => {
+      const bound = bindWorkspace(rule);
+      return bound.scope === "workspace" && !bound.workspace ? { ...bound, workspace: repoRoot } : bound;
+    })].map(rule => [rule.id, rule]));
+    const validatedContents: string[] = [];
+    await withEnv({ CASS_MEMORY_LLM: "none", CM_FORCE_CASS_SEARCH: "1" }, async () => {
       await withLlmShim({ reflector: { deltas } }, async (io) => {
-        const outcome = await orchestrateReflection(config, { session: sessionPath, io });
+        const validatingIO: LLMIO = { ...io, generateObject: async <T>(request: any) => {
+          if (!request.prompt.includes("<proposed_rule>")) return io.generateObject<T>(request);
+          const content = request.prompt.match(/<proposed_rule>\s*([\s\S]*?)\s*<\/proposed_rule>/)?.[1];
+          const proposal = proposals.find(delta => delta.mergedContent === content);
+          expect(proposal).toBeDefined();
+          if (!proposal) throw new Error("Validator received an unexpected merge proposal");
+          const frozen = proposal.bulletIds.map(id => {
+            const original = definitions.get(id);
+            expect(original).toBeDefined();
+            if (!original) throw new Error("A missing source cannot be approved for replacement");
+            return { id, rule: snapshotRuleDefinition(original) };
+          });
+          const supplied = request.prompt.match(/<source_rules_to_replace>\s*([\s\S]*?)\s*<\/source_rules_to_replace>/)?.[1];
+          expect(JSON.parse(supplied ?? "null")).toEqual(frozen);
+          expect(request.prompt).toContain("does not justify discarding those instructions");
+          for (const hit of hits) expect(request.prompt).toContain(hit.snippet);
+          validatedContents.push(proposal.mergedContent);
+          return { object: {
+            verdict: "ACCEPT", confidence: 0.95,
+            reason: "Five independent archive cases support the successor and preservation of the source safeguards.",
+            evidence: { supporting: hits.map((hit, index) => `[${index + 1}] ${hit.snippet}`), contradicting: [] },
+            suggestedRefinement: null,
+          } as T };
+        } };
+        const outcome = await orchestrateReflection(config, { session: sessionPath, io: validatingIO });
         expect(outcome.errors).toEqual([]);
+        expect(outcome.sessionsProcessed).toBe(1);
         check({
           global: readPlaybook(env.playbookPath).bullets,
           repo: repoRules ? readPlaybook(repoPath).bullets : [],
-          repoRoot,
+          repoRoot, sourceSession: sessionPath, sourceAgent, validatedContents,
           outcome,
         });
       });
@@ -622,7 +666,11 @@ describe("orchestrator merge applicability and retention", () => {
       expect(global).toHaveLength(2);
       expect(global.find(b => b.id === first.id)?.deprecated).toBe(false);
       expect(global.find(b => b.id === second.id)?.deprecated).toBe(false);
-      expect(outcome.globalResult?.decisionLog?.some(entry => entry.action === "rejected" && entry.reason.includes("merge"))).toBe(true);
+      const guard = kind === "duplicate source" ? /distinct source rules/
+        : kind === "missing source" ? /missing|insufficient count/
+        : kind === "retired source" ? /inactive source rules|missing.*source|outside the same applicability/
+        : /same applicability/;
+      expect(outcome.globalResult?.decisionLog?.some(entry => entry.action === "rejected" && guard.test(entry.reason))).toBe(true);
     });
   });
 
@@ -690,7 +738,8 @@ describe("orchestrator merge applicability and retention", () => {
     ];
     await withMergeReflection([harmful, ...sources], undefined, [{
       type: "merge", bulletIds: sources.map(b => b.id), mergedContent: content,
-    }], ({ global }) => {
+    }], ({ global, validatedContents }) => {
+      expect(validatedContents).toEqual([content]);
       expect(global.find(b => b.id === harmful.id)?.deprecated).toBe(true);
       for (const source of sources) {
         const saved = global.find(b => b.id === source.id)!;
@@ -743,13 +792,16 @@ describe("orchestrator merge applicability and retention", () => {
       const rules = [replacement, ...sources];
       await withMergeReflection(layer === "global" ? rules : [], layer === "repository" ? rules : undefined, [{
         type: "merge", bulletIds: sources.map(b => b.id), mergedContent: content,
-      }], ({ global, repo }) => {
+      }], ({ global, repo, sourceSession, sourceAgent, validatedContents }) => {
+        expect(validatedContents).toEqual([content]);
         const savedRules = layer === "global" ? global : repo;
         expect(savedRules).toHaveLength(3);
         const saved = savedRules.find(b => b.id === replacement.id)!;
         expect(saved.deprecated).toBe(false);
-        expect(saved.sourceSessions.sort()).toEqual(["/sessions/first.jsonl", "/sessions/original.jsonl", "/sessions/second.jsonl"]);
-        expect(saved.sourceAgents.sort()).toEqual(["claude", "codex", "gemini"]);
+        expect(saved.sourceSessions.sort()).toEqual([sourceSession, "/sessions/first.jsonl", "/sessions/original.jsonl", "/sessions/second.jsonl"].sort());
+        expect(saved.sourceAgents.sort()).toEqual(["claude", "codex", "gemini", sourceAgent].sort());
+        expect(saved.validationHistory?.at(-1)).toMatchObject({ method: "history", sourceSession, verdict: "ACCEPT", suggestedState: "active" });
+        expect(saved.validationHistory?.at(-1)?.evidence).toHaveLength(5);
         expect(saved.tags.sort()).toEqual(["migration", "original", "schema", "shared"]);
         for (const source of sources) {
           expect(savedRules.find(b => b.id === source.id)?.replacedBy).toBe(saved.id);
@@ -797,10 +849,13 @@ describe("orchestrator merge applicability and retention", () => {
     await withMergeReflection(sources, undefined, [
       { type: "merge", bulletIds: [sources[0].id, sources[1].id], mergedContent: "Validate database migrations." },
       { type: "merge", bulletIds: [sources[1].id, sources[2].id], mergedContent: "Exercise deployment behavior." },
-    ], ({ global }) => {
+    ], ({ global, validatedContents, outcome }) => {
+      expect(validatedContents).toEqual(["Validate database migrations.", "Exercise deployment behavior."]);
       expect(global.find(b => b.id === sources[2].id)?.deprecated).toBe(false);
       expect(global.some(b => b.content === "Exercise deployment behavior.")).toBe(false);
       expect(global.some(b => b.content === "Validate database migrations.")).toBe(true);
+      expect(outcome.globalResult?.decisionLog?.some(entry => entry.action === "rejected" &&
+        entry.reason.includes("source rules are missing or outside the same applicability"))).toBe(true);
     });
   });
 });
@@ -1363,71 +1418,26 @@ describe("orchestrateReflection (unit)", () => {
   });
 
   test("merge deltas deprecate into an existing active replacement (no new bullet)", async () => {
-    await withIsolatedHome(async (env) => {
-      const replacement = createBullet({
-        content: "Merged rule content",
-        category: "merged",
-        state: "active",
-      });
-      const other = createBullet({
-        content: "Older duplicate content",
-        category: "general",
-        state: "active",
-      });
-
-      writeFileSync(
-        env.playbookPath,
-        yaml.stringify(createTestPlaybook([replacement, other])),
-        "utf-8",
-      );
-
-      const sessionPath = path.join(env.home, "sessions", "s1.jsonl");
-      writeJsonlSession(sessionPath, [
-        { role: "user", content: "Merge these duplicate rules into a single canonical rule." },
-        { role: "assistant", content: "We'll merge and deprecate the duplicates." },
-      ]);
-
-      const config = createTestConfig({
-        playbookPath: env.playbookPath,
-        diaryDir: env.diaryDir,
-        cassPath: "/__missing__/cass",
-        validationEnabled: false,
-        dedupSimilarityThreshold: 0.85,
-      });
-
-      await withEnv({ CASS_MEMORY_LLM: "none" }, async () => {
-        await withLlmShim(
-          {
-            reflector: {
-              deltas: [
-                {
-                  type: "merge",
-                  bulletIds: [replacement.id, other.id],
-                  mergedContent: replacement.content,
-                  reason: "Duplicates",
-                },
-              ],
-            },
-          },
-          async (io) => {
-            const outcome = await orchestrateReflection(config, { session: sessionPath, io });
-            expect(outcome.errors).toEqual([]);
-
-            const saved = readPlaybook(env.playbookPath);
-            const bullets = saved?.bullets || [];
-            expect(bullets.length).toBe(2);
-
-            const savedOther = bullets.find((b: any) => b.id === other.id);
-            expect(savedOther).toBeTruthy();
-            expect(savedOther.deprecated).toBe(true);
-            expect(savedOther.replacedBy).toBe(replacement.id);
-
-            const savedReplacement = bullets.find((b: any) => b.id === replacement.id);
-            expect(savedReplacement).toBeTruthy();
-            expect(savedReplacement.deprecated).toBe(false);
-          },
-        );
-      });
+    const replacement = createBullet({
+      content: "Merged rule content", category: "merged", state: "active",
+    });
+    const other = createBullet({
+      content: "Older duplicate content", category: "general", state: "active",
+    });
+    await withMergeReflection([replacement, other], undefined, [{
+      type: "merge", bulletIds: [replacement.id, other.id],
+      mergedContent: replacement.content, reason: "Duplicates",
+    }], ({ global, validatedContents, sourceSession }) => {
+      expect(validatedContents).toEqual([replacement.content]);
+      expect(global).toHaveLength(2);
+      const savedOther = global.find(bullet => bullet.id === other.id);
+      expect(savedOther).toBeTruthy();
+      expect(savedOther!.deprecated).toBe(true);
+      expect(savedOther!.replacedBy).toBe(replacement.id);
+      const savedReplacement = global.find(bullet => bullet.id === replacement.id);
+      expect(savedReplacement).toBeTruthy();
+      expect(savedReplacement!.deprecated).toBe(false);
+      expect(savedReplacement!.validationHistory?.at(-1)).toMatchObject({ sourceSession, method: "history", verdict: "ACCEPT" });
     });
   });
 
@@ -3445,6 +3455,102 @@ describe("orchestrateReflection project-scoped rules (#81)", () => {
     });
   });
 
+  test.each([
+    ["replace", "ACCEPT"], ["merge", "ACCEPT"],
+    ["replace", "ACCEPT_WITH_CAUTION"], ["merge", "ACCEPT_WITH_CAUTION"],
+    ["replace", "disabled"], ["merge", "disabled"],
+  ] as const)("%s preserves earned evidence while independently qualifying its successor (%s)", async (operation, verdict) => {
+    await withIsolatedHome(async env => {
+      const project = makeGitRepo(path.join(env.home, "successor-project"));
+      const repoPath = path.join(project, ".cass", "playbook.yaml");
+      mkdirSync(path.dirname(repoPath), { recursive: true });
+      const feedback = createTestFeedbackEvent("helpful", { sessionPath: "/sessions/earned-help.jsonl" });
+      const first = createBullet({ id: "b-successor111", content: "Use transactions for database writes.",
+        scope: "workspace", workspace: operation === "merge" ? project : undefined,
+        state: "active", maturity: "established", helpfulCount: 5, feedbackEvents: [feedback],
+        lastValidatedAt: "2025-01-01T00:00:00.000Z", sourceSessions: ["/sessions/original.jsonl"] });
+      const second = createBullet({ id: "b-successor222", content: "Verify rollback behavior before enabling retries.",
+        scope: "workspace", state: "active", helpfulCount: 2 });
+      // Exercise an owner-bound repository replacement and a merge across
+      // storage layers. Both must retain their captured project identity.
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook(operation === "merge" ? [first] : [])));
+      writeFileSync(repoPath, yaml.stringify(createTestPlaybook(operation === "merge" ? [second] : [first])));
+      const storedFirst = (await loadPlaybook(operation === "merge" ? env.playbookPath : repoPath)).bullets[0]!;
+      const session = path.join(env.home, "sessions", "successor.jsonl");
+      writeJsonlSession(session, [{ role: "user", cwd: project,
+        content: "Consolidate the transaction advice while preserving rollback checks before enabling retries." }]);
+      const proposed = "Use database transactions for writes and verify rollback behavior before enabling retries.";
+      const hits = Array.from({ length: 5 }, (_, index) => ({
+        source_path: path.join(env.home, `independent-${index}.jsonl`), workspace: project,
+        snippet: `Migration ${index}: used database transactions and verified rollback before enabling retries successfully.`,
+        line_number: index + 1, agent: "codex",
+      }));
+      const cassPath = await makeCassStub(env.home, { search: JSON.stringify(hits) });
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        cassPath, projectRuleRouting: "repo", validationEnabled: verdict !== "disabled", maxReflectorIterations: 1 });
+      writeFileSync(env.configPath, JSON.stringify(config));
+      const delta: PlaybookDelta = operation === "replace"
+        ? { type: "replace", bulletId: first.id, newContent: proposed, reason: "Clarify the transaction procedure" }
+        : { type: "merge", bulletIds: [first.id, second.id], mergedContent: proposed, reason: "Consolidate transaction checks" };
+      let calls = 0;
+      const frozen = (operation === "merge" ? [first, second] : [first]).map(source => ({
+        id: source.id, rule: snapshotRuleDefinition({ ...source, workspace: project }),
+      }));
+      await withEnv({ CASS_MEMORY_LLM: "none", CM_FORCE_CASS_SEARCH: "1" }, async () => {
+        await withLlmShim({ reflector: { deltas: [delta] } }, async io => {
+          const validatingIO: LLMIO = { ...io, generateObject: async <T>(request: any) => {
+            if (!request.prompt.includes("<proposed_rule>")) return io.generateObject<T>(request);
+            calls++;
+            const definitions = request.prompt.match(/<source_rules_to_replace>\s*([\s\S]*?)\s*<\/source_rules_to_replace>/)?.[1];
+            expect(JSON.parse(definitions ?? "null")).toEqual(frozen);
+            expect(request.prompt).toContain("does not justify discarding those instructions");
+            return { object: { verdict, confidence: 0.95,
+              reason: verdict === "ACCEPT" ? "Independent cases support the successor and preservation of both safeguards."
+                : "The new advice is supported, but preservation of the original conditions is uncertain.",
+              evidence: { supporting: hits.map((hit, index) => `[${index + 1}] ${hit.snippet}`), contradicting: [] },
+              suggestedRefinement: null } as T };
+          } };
+          const result = await orchestrateReflection(config, { session, io: validatingIO });
+          expect(result.errors).toEqual([]);
+          expect(result.sessionsProcessed).toBe(1);
+        });
+      });
+      expect(calls).toBe(verdict === "disabled" ? 0 : 1);
+      const global = (await loadPlaybook(env.playbookPath)).bullets;
+      const local = (await loadPlaybook(repoPath)).bullets;
+      const saved = [...global, ...local];
+      const original = saved.find(bullet => bullet.id === first.id)!;
+      expect(original).toMatchObject({ content: first.content, helpfulCount: 5,
+        feedbackEvents: storedFirst.feedbackEvents, lastValidatedAt: first.lastValidatedAt });
+      const successor = saved.find(bullet => bullet.content === proposed);
+      if (verdict === "ACCEPT") {
+        expect(successor).toBeDefined();
+        expect(successor!.id).not.toBe(first.id);
+        expect(successor).toMatchObject({ state: "active", maturity: "candidate", helpfulCount: 0,
+          harmfulCount: 0, feedbackEvents: [], scope: "workspace", lastValidatedAt: expect.any(String) });
+        expect(original).toMatchObject({ state: "retired", replacedBy: successor!.id });
+        if (operation === "merge") {
+          expect(global).toContainEqual(successor!);
+          expect(successor!.workspace).toBe(project);
+          expect(local.find(bullet => bullet.id === second.id)).toMatchObject({ state: "retired", replacedBy: successor!.id });
+        } else {
+          expect(local).toContainEqual(successor!);
+          expect(successor!.workspace).toBeUndefined();
+        }
+        const receipt = successor!.validationHistory!.at(-1)!;
+        expect(receipt).toMatchObject({ verdict: "ACCEPT", sourceSession: session, replacedRules: frozen });
+        expect(receipt.evidence).toHaveLength(5);
+        expect(validationMatchesRule(receipt, successor!, { repoRoot: project,
+          repoBulletIds: new Set(local.map(bullet => bullet.id)) })).toBe(true);
+      } else {
+        expect(successor).toBeUndefined();
+        expect(original).toMatchObject({ state: "active", deprecated: false });
+        expect(original.replacedBy).toBeUndefined();
+        if (operation === "merge") expect(local.find(bullet => bullet.id === second.id)).toMatchObject({ state: "active", deprecated: false });
+      }
+    });
+  });
+
   test("persists the evaluated instruction when grounded refinement changes the learned rule", async () => {
     await withIsolatedHome(async (env) => {
       const project = makeGitRepo(path.join(env.home, "refined-project"));
@@ -3705,6 +3811,7 @@ interface WorkspaceReflectionFixture {
   betaPath: string;
   session: (name: string, workspace: string | undefined, feedback: string, request?: string) => string;
   discover: (sessions: Array<{ path: string; workspace?: string }>) => void;
+  approveSuccessions: () => void;
   run: (reflector?: LlmShimConfig["reflector"], options?: Omit<ReflectionOptions, "io">) => Promise<Awaited<ReturnType<typeof orchestrateReflection>>>;
 }
 
@@ -3725,10 +3832,12 @@ async function withWorkspaceReflection(check: (fixture: WorkspaceReflectionFixtu
     }
     writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
     const timelinePath = path.join(env.home, "timeline.json");
+    const evidencePath = path.join(env.home, "validation-hits.json");
+    writeFileSync(evidencePath, "[]");
     const cassPath = path.join(env.home, "cass-fixture.ts");
     writeFileSync(cassPath, `#!${process.execPath}\nconst command = process.argv[2];
 if (command === "timeline") console.log(await Bun.file(${JSON.stringify(timelinePath)}).text());
-else if (command === "search") console.log("[]");
+else if (command === "search") console.log(await Bun.file(${JSON.stringify(evidencePath)}).text());
 else process.exit(1);
 `);
     chmodSync(cassPath, 0o755);
@@ -3757,14 +3866,33 @@ else process.exit(1);
       } }));
     };
     discover([]);
+    const evidence = [alpha, beta].flatMap((workspace, projectIndex) => Array.from({ length: 5 }, (_, index) => ({
+      source_path: path.join(env.home, `independent-${projectIndex}-${index}.jsonl`), workspace,
+      snippet: `Project ${projectIndex} independent case ${index}: preserved integration, migration and archive verification requirements before release; successfully verified the updated procedure.`,
+      agent: "codex", line_number: index + 1,
+    })));
+    const approveSuccessions = () => {
+      config.validationEnabled = true;
+      writeFileSync(env.configPath, JSON.stringify(config));
+      writeFileSync(evidencePath, JSON.stringify(evidence));
+    };
     const run: WorkspaceReflectionFixture["run"] = async (reflector = { deltas: [] }, options = {}) =>
-      withEnv({ CASS_MEMORY_LLM: "none", CASS_PATH: undefined }, () =>
+      withEnv({ CASS_MEMORY_LLM: "none", CASS_PATH: undefined, CM_FORCE_CASS_SEARCH: "1" }, () =>
         orchestrateReflection(config, { maxSessions: 20, ...options, io: {
-          generateObject: async <T>(request: any) => ({
-            object: (typeof reflector === "function" ? reflector(request.prompt, request) : reflector) as T,
-          }),
+          generateObject: async <T>(request: any) => {
+            if (request.prompt.includes("<proposed_rule>")) {
+              const supplied = evidence.filter(hit => request.prompt.includes(hit.snippet));
+              expect(supplied.length).toBeGreaterThanOrEqual(5);
+              expect(request.prompt).toContain("<source_rules_to_replace>");
+              return { object: { verdict: "ACCEPT", confidence: 0.95,
+                reason: "Independent cases support the exact successor while retaining its source requirements.",
+                evidence: { supporting: supplied.map(hit => hit.snippet), contradicting: [] },
+                suggestedRefinement: null } as T };
+            }
+            return { object: (typeof reflector === "function" ? reflector(request.prompt, request) : reflector) as T };
+          },
         } }));
-    await check({ env, config, alpha, beta, alphaPath, betaPath, session, discover, run });
+    await check({ env, config, alpha, beta, alphaPath, betaPath, session, discover, approveSuccessions, run });
   });
 }
 
@@ -3977,6 +4105,7 @@ describe("orchestrateReflection session workspace ownership", () => {
 
   test("all model delta kinds use the real session owner and ignore forged sourceSession", async () => {
     await withWorkspaceReflection(async f => {
+      f.approveSuccessions();
       for (const [file, label] of [[f.alphaPath, "ALPHA_ONLY"], [f.betaPath, "BETA_ONLY"]]) {
         writeFileSync(file!, yaml.stringify(createTestPlaybook([
           createBullet({ id: "b-aaa111", content: `${label} integration test command.`, scope: "workspace" }),
@@ -4004,7 +4133,12 @@ describe("orchestrateReflection session workspace ownership", () => {
       const rules = readPlaybook(f.betaPath).bullets as PlaybookBullet[];
       expect(rules.find(b => b.id === "b-aaa111")?.helpfulCount).toBe(1);
       expect(rules.find(b => b.id === "b-bbb222")?.harmfulCount).toBe(1);
-      expect(rules.find(b => b.id === "b-ccc333")?.content).toBe("BETA_ONLY: use make migrate-check.");
+      const revised = rules.find(b => b.content === "BETA_ONLY: use make migrate-check.")!;
+      expect(revised).toBeDefined();
+      expect(rules.find(b => b.id === "b-ccc333")).toMatchObject({
+        content: "BETA_ONLY old migration command.", state: "retired", replacedBy: revised.id,
+      });
+      expect(revised.validationHistory?.at(-1)?.sourceSession).toBe(session);
       expect(rules.find(b => b.id === "b-ddd444")?.deprecated).toBe(true);
       const replacement = rules.find(b => b.content === merged)!;
       expect(replacement).toBeDefined();
@@ -4227,6 +4361,7 @@ describe("orchestrateReflection session workspace ownership", () => {
       expect(ledger.getPendingOutcomeEntries()).toEqual([]);
 
       const freshContent = "BETA_ONLY: run make verify-release with signature checks and integration fixtures before deployment.";
+      f.approveSuccessions();
       const retried = await f.run(prompt => {
         expect(prompt).toContain("run make verify-release with signature checks before deployment");
         return { deltas: [{ type: "replace", bulletId: "b-aaa111", newContent: freshContent }] };
@@ -4234,7 +4369,12 @@ describe("orchestrateReflection session workspace ownership", () => {
       expect(retried.errors).toEqual([]);
       expect(retried.sessionsProcessed).toBe(1);
       const saved = readPlaybook(f.betaPath);
-      expect(saved.bullets[0].content).toBe(freshContent);
+      const successor = saved.bullets.find((bullet: PlaybookBullet) => bullet.content === freshContent);
+      expect(successor).toBeDefined();
+      expect(saved.bullets[0]).toMatchObject({
+        content: "BETA_ONLY: run make verify-release with signature checks before deployment.",
+        state: "retired", replacedBy: successor.id,
+      });
       expect(saved.bullets[1].harmfulCount).toBe(1);
       await ledger.load();
       expect(ledger.get(session)?.recordCount).toBe(4);
@@ -4280,6 +4420,7 @@ describe("orchestrateReflection session workspace ownership", () => {
 
   test("concurrent feedback does not block a valid reflector replacement or lose its evidence", async () => {
     await withWorkspaceReflection(async f => {
+      f.approveSuccessions();
       const session = f.session("concurrent-feedback", f.beta, "Make the integration command explicit for future release work.");
       f.discover([{ path: session }]);
       const event = createTestFeedbackEvent("helpful", { sessionPath: "/sessions/independent-review.jsonl" });
@@ -4295,8 +4436,13 @@ describe("orchestrateReflection session workspace ownership", () => {
       });
       expect(result.errors).toEqual([]);
       expect(result.sessionsProcessed).toBe(1);
-      const bullet = readPlaybook(f.betaPath).bullets[0];
-      expect(bullet.content).toBe(newContent);
+      const saved = readPlaybook(f.betaPath).bullets as PlaybookBullet[];
+      const bullet = saved[0]!;
+      const successor = saved.find(rule => rule.content === newContent)!;
+      expect(successor).toBeDefined();
+      expect(successor).toMatchObject({ helpfulCount: 0, feedbackEvents: [], state: "active" });
+      expect(bullet).toMatchObject({ content: "BETA_ONLY: run the project's integration checks.",
+        state: "retired", replacedBy: successor.id });
       expect(bullet.helpfulCount).toBe(1);
       expect(bullet.feedbackEvents).toEqual([event]);
     });
@@ -4349,6 +4495,7 @@ describe("orchestrateReflection session workspace ownership", () => {
 
   test("competing project sessions cannot overwrite a shared rule from the same snapshot", async () => {
     await withWorkspaceReflection(async f => {
+      f.approveSuccessions();
       const shared = createBullet({ id: "b-ccc333", content: "Verify release archives before publishing." });
       writeFileSync(f.env.playbookPath, yaml.stringify(createTestPlaybook([shared])));
       // A repository can contribute a global rule. This makes the proposed
@@ -4383,10 +4530,18 @@ describe("orchestrateReflection session workspace ownership", () => {
       }]);
       expect(result.sessionsProcessed).toBe(2);
       expect(result.deltasGenerated).toBe(3);
-      expect(readPlaybook(f.env.playbookPath).bullets[0]).toMatchObject({ content: revised, deprecated: false });
-      expect(readPlaybook(f.alphaPath).bullets[0].content).toBe("Run the alpha integration target.");
+      const globalRules = readPlaybook(f.env.playbookPath).bullets as PlaybookBullet[];
+      const globalSuccessor = globalRules.find(rule => rule.content === revised)!;
+      expect(globalSuccessor).toMatchObject({ state: "active", deprecated: false });
+      expect(globalRules[0]).toMatchObject({ content: shared.content, state: "retired", replacedBy: globalSuccessor.id });
+      const alphaRules = readPlaybook(f.alphaPath).bullets as PlaybookBullet[];
+      const alphaSuccessor = alphaRules.find(rule => rule.content === "Run the alpha integration target.")!;
+      expect(alphaSuccessor).toBeDefined();
+      expect(alphaRules[0]).toMatchObject({ state: "retired", replacedBy: alphaSuccessor.id });
       const beta = readPlaybook(f.betaPath);
-      expect(beta.bullets[0].content).toBe("Run the beta integration target.");
+      const betaSuccessor = beta.bullets.find((rule: PlaybookBullet) => rule.content === "Run the beta integration target.");
+      expect(betaSuccessor).toBeDefined();
+      expect(beta.bullets[0]).toMatchObject({ state: "retired", replacedBy: betaSuccessor.id });
       expect(beta.bullets[1].helpfulCount).toBe(0);
       const ledger = new ProcessedLog(expandPath(getProcessedLogPath()));
       await ledger.load();

@@ -154,6 +154,9 @@ async function explanationSanitization(
       addSession(record.sourceSession);
       if (!/^cass-remote:/i.test(record.sourceSession.trim())) addWorkspace(record.sourceWorkspace);
       if (record.rule.scope === "workspace") addWorkspace(record.rule.workspace);
+      for (const replaced of record.replacedRules ?? []) {
+        if (replaced.rule.scope === "workspace") addWorkspace(replaced.rule.workspace);
+      }
       for (const evidence of record.evidence) {
         if (isRemoteValidationEvidence(evidence)) continue;
         addWorkspace(evidence.workspace);
@@ -443,6 +446,11 @@ export async function buildWhyResult(
     matchesCurrentRule: validationMatchesRule(record, bullet, sources),
     rule: { ...record.rule, content: redact(record.rule.content),
       ...(record.rule.scopeKey !== undefined ? { scopeKey: redact(record.rule.scopeKey) } : {}) },
+    ...(record.replacedRules ? { replacedRules: record.replacedRules.map(replaced => ({
+      ...replaced,
+      rule: { ...replaced.rule, content: redact(replaced.rule.content),
+        ...(replaced.rule.scopeKey !== undefined ? { scopeKey: redact(replaced.rule.scopeKey) } : {}) },
+    })) } : {}),
     reason: redact(record.reason),
     evidence: record.evidence.map(evidence => ({ ...evidence, snippet: redact(evidence.snippet) })),
     ...(record.historyIssues ? { historyIssues: record.historyIssues.map(redact) } : {}),

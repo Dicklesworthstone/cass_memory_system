@@ -186,6 +186,7 @@ function createMockGenerateObject(config: LlmShimConfig): LLMIO["generateObject"
                   }
                 : undefined,
             bulletId: (d as any).bulletId,
+            newContent: (d as any).newContent,
             bulletIds: (d as any).bulletIds,
             mergedContent: (d as any).mergedContent,
             reason: (d as any).reason || "Generated from reflection",

@@ -7,6 +7,7 @@ import {
   type DecisionLogEntry,
   type EvidenceGateResult,
   type PlaybookDelta,
+  type RuleValidationRecord,
   type ValidationResult,
 } from "./types.js";
 import { extractKeywords, now, parseRemoteSessionReference } from "./utils.js";
@@ -358,6 +359,7 @@ export async function validateDelta(
   config: Config,
   runner?: CassRunner,
   io?: LLMIO,
+  replacedRules?: RuleValidationRecord["replacedRules"],
 ): Promise<{
   valid: boolean;
   result?: ValidationResult;
@@ -429,6 +431,7 @@ export async function validateDelta(
   const rawResult = await runValidator(content, formattedEvidence, config, io, {
     scope: delta.bullet.scope ?? "global", scopeKey: delta.bullet.scopeKey, workspace: delta.bullet.workspace,
     kind: delta.bullet.kind, type: delta.bullet.type, isNegative: delta.bullet.isNegative,
+    replacedRules,
   });
   const grounded = groundValidatorVerdict(rawResult, hits);
   const result = grounded.result;

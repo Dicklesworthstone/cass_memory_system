@@ -14,7 +14,7 @@ import {
 } from "./cass.js";
 import { HOOK_ACTIVE_ENV } from "./commands/hook.js";
 import { getSanitizeConfig, loadConfig } from "./config.js";
-import { curatePlaybook, directivesDisagree, splitDirectiveClauses, validateMergeSources } from "./curate.js";
+import { curatePlaybook, establishValidatedSuccessor, validateMergeSources } from "./curate.js";
 import { generateDiaryFromContent } from "./diary.js";
 import { InputLimitError } from "./input-limits.js";
 import type { LLMIO } from "./llm.js";
@@ -29,7 +29,6 @@ import {
   persistOutcomeRecord,
 } from "./outcome.js";
 import {
-  appendValidationHistory,
   findBullet,
   getActiveBullets,
   isFeedbackRetired,
@@ -73,10 +72,7 @@ import {
   expandPath,
   fileExists,
   formatRemoteSessionReference,
-  generateBulletId,
   hashContent,
-  ruleTextKey,
-  jaccardSimilarity,
   log,
   now,
   inlineFeedbackToDeltas,
@@ -85,7 +81,7 @@ import {
   warn,
 } from "./utils.js";
 import { validateDelta } from "./validate.js";
-import { normalizeWorkspacePath, resolveProjectRoot, sameRuleInterpretation, sameRuleScope, workspaceMatches } from "./workspace.js";
+import { normalizeWorkspacePath, resolveProjectRoot, workspaceMatches } from "./workspace.js";
 
 /** Hook-mode wait for the reflection lock: up to 30 minutes, polled every second. */
 export const HOOK_REFLECTION_LOCK_WAIT = { retries: 1800, delay: 1000 };
@@ -385,33 +381,6 @@ function destructiveRuleDefinition(bullet: PlaybookBullet): string {
     bullet.state, bullet.deprecated, bullet.maturity === "deprecated",
     bullet.replacedBy, bullet.deprecationReason, bullet.pinned, bullet.pinnedReason,
   ]);
-}
-
-function findFirstHashMatch(
-  playbook: Playbook,
-  content: string,
-  eligible: (bullet: PlaybookBullet) => boolean,
-): PlaybookBullet | undefined {
-  const key = ruleTextKey(content);
-  return playbook.bullets.find((b) => eligible(b) && ruleTextKey(b.content) === key);
-}
-
-function findBestActiveSimilarBullet(
-  playbook: Playbook,
-  content: string,
-  threshold: number,
-  eligible: (bullet: PlaybookBullet) => boolean,
-): PlaybookBullet | undefined {
-  let best: { bullet: PlaybookBullet; score: number } | undefined;
-  const clauses = splitDirectiveClauses(content);
-  for (const b of playbook.bullets) {
-    if (!isActiveBullet(b) || !eligible(b)) continue;
-    if (directivesDisagree(clauses, splitDirectiveClauses(b.content))) continue;
-    const score = jaccardSimilarity(content, b.content);
-    if (score < threshold) continue;
-    if (!best || score > best.score) best = { bullet: b, score };
-  }
-  return best?.bullet;
 }
 
 function accumulateCurationResult(
@@ -1250,18 +1219,41 @@ async function reflectBatch(
               delete delta.bullet.workspace;
             }
           }
-          const evaluatedRule = delta.type === "add" ? snapshotRuleDefinition(delta.bullet) : undefined;
-          const validation = await validateDelta(delta, sessionConfig, undefined, options.io);
+          let validationDelta: PlaybookDelta = delta;
+          let replacedRules: RuleValidationRecord["replacedRules"];
+          if (delta.type === "replace" || delta.type === "merge") {
+            const ids = delta.type === "replace" ? [delta.bulletId] : delta.bulletIds;
+            const sources = ids.map(id => {
+              const original = context.snapshot.bullets.find(bullet => bullet.id === id);
+              if (!original || !context.ruleOwners.has(id)) return undefined;
+              // Resolve portable definitions using their actual captured owner,
+              // never the model's choice of workspace or a colliding rule ID.
+              return original.scope === "workspace" && !original.workspace?.trim() &&
+                context.repoPath && context.ruleOwners.get(id) === context.repoPath
+                ? { ...original, workspace: path.dirname(path.dirname(context.repoPath)) } : original;
+            });
+            const first = sources[0];
+            if (first && sources.every((source): source is PlaybookBullet => source !== undefined)) {
+              replacedRules = sources.map(source => ({ id: source.id, rule: snapshotRuleDefinition(source) }));
+              validationDelta = {
+                type: "add", sourceSession: sessionPath, reason: delta.reason ?? "Validate proposed successor",
+                bullet: { ...snapshotRuleDefinition(first), category: first.category,
+                  content: delta.type === "replace" ? delta.newContent : delta.mergedContent },
+              };
+            }
+          }
+          const evaluatedRule = validationDelta.type === "add" ? snapshotRuleDefinition(validationDelta.bullet) : undefined;
+          const validation = await validateDelta(validationDelta, sessionConfig, undefined, options.io, replacedRules);
           if (validation.valid) {
-            if (delta.type === "add") {
-              if (evaluatedRule) {
-                const result = validation.result;
-                validationRecords.set(delta, {
+            if (evaluatedRule) {
+              const result = validation.result;
+              validationRecords.set(delta, {
                   validatedAt: now(),
                   sourceSession: sessionPath,
                   sourceDiaryId: diary.id,
                   ...(diary.workspace ? { sourceWorkspace: diary.workspace } : {}),
                   rule: evaluatedRule,
+                  ...(replacedRules ? { replacedRules } : {}),
                   method: validation.gate ? "history" : sessionConfig.validationEnabled ? "skipped" : "disabled",
                   ...(result ? { verdict: result.verdict, confidence: result.confidence } : {}),
                   suggestedState: validation.gate?.suggestedState === "active" ? "active" : "draft",
@@ -1270,8 +1262,9 @@ async function reflectBatch(
                   evidence: [...(result?.supportingEvidence ?? []), ...(result?.contradictingEvidence ?? [])],
                   ...(validation.gate?.historyIssues?.length
                     ? { historyIssues: [...validation.gate.historyIssues] } : {}),
-                });
-              }
+              });
+            }
+            if (delta.type === "add") {
               // The reflector schema excludes state. Only the independent
               // evidence gate can approve an active initial state.
               if (validation.gate?.suggestedState === "active") {
@@ -1693,6 +1686,7 @@ async function reflectBatch(
           useValidatedState: true,
           validationRecords,
           allowImplicitWorkspace: true,
+          targetWorkspace: repoDir ? path.dirname(repoDir) : undefined,
         }));
       }
 
@@ -1763,64 +1757,26 @@ async function reflectBatch(
         const first = sources[0];
         const firstScope = scopedSources[0];
         if (!first || !firstScope) continue; // validation requires at least two sources
-        const eligible = (bullet: PlaybookBullet) =>
-          // Global sources cannot retire into a repository replacement that
-          // has not been saved yet. Cross-layer replacements stay global so
-          // the global-before-repo write order always persists them first.
-          (target !== globalPlaybook || owner(bullet.id) === globalPlaybook) &&
-          sameRuleInterpretation(bullet, first) &&
-          sameRuleScope(firstScope, effectiveScope(bullet), {
-            allowImplicitWorkspace: allowImplicitWorkspace && owner(bullet.id) === target,
-          });
-        const currentContext = mergeContext();
-        const exact = findFirstHashMatch(currentContext, delta.mergedContent, eligible);
-        if (exact && !isActiveBullet(exact)) {
-          rejectMerge(`replacement text belongs to retired rule ${exact.id}`);
+        // Cross-layer successors stay global, preserving the transaction's
+        // global-before-repository publication order. Repository-only rules
+        // retain their portable, owner-bound definition on disk.
+        const scope = target === repoPlaybook ? first : firstScope;
+        const definition = { ...snapshotRuleDefinition(scope), content: delta.mergedContent,
+          category: first.category, tags: [...new Set(sources.flatMap(bullet => bullet.tags))] };
+        const record = validationRecords.get(delta);
+        const replacement = establishValidatedSuccessor(target, definition, scopedSources, record, config, {
+          targetWorkspace: target === repoPlaybook && repoDir ? path.dirname(repoDir) : undefined,
+          sourceAgentsBySession, reason: delta.reason || "Merged from existing rules",
+        });
+        if (!replacement) {
+          rejectMerge("exact successor and every source instruction require independent validation; retired successors cannot be revived");
           continue;
         }
-        let replacement = exact ?? findBestActiveSimilarBullet(
-          currentContext, delta.mergedContent, config.dedupSimilarityThreshold ?? 0.85, eligible,
-        );
-        if (replacement) {
-          const invalidReplacement = validateMergeSources(scopedSources, replacement.content, {
-            allowImplicitWorkspace,
-          });
-          if (invalidReplacement) {
-            rejectMerge(invalidReplacement);
-            continue;
-          }
-        }
-        if (!replacement) {
-          const id = generateBulletId();
-          const scope = target === repoPlaybook ? first : firstScope;
-          applyToLayer(target, [{
-            type: "add",
-            bullet: {
-              id, content: delta.mergedContent, category: first.category,
-              kind: first.kind, type: first.type, isNegative: first.isNegative,
-              scope: scope.scope, scopeKey: scope.scopeKey, workspace: scope.workspace,
-              tags: [...new Set(sources.flatMap(bullet => bullet.tags))],
-            },
-            sourceSession: "merged-operation",
-            reason: delta.reason || "Merged from existing rules",
-          }]);
-          replacement = findBullet(target, id);
-          if (!replacement || !isActiveBullet(replacement)) {
-            rejectMerge("replacement was not retained; original rules were preserved");
-            continue;
-          }
-          replacement.sourceSessions = [];
-          replacement.sourceAgents = [];
-        }
-        replacement.sourceSessions = [...new Set([
-          ...replacement.sourceSessions, ...sources.flatMap(bullet => bullet.sourceSessions),
-        ])];
-        replacement.sourceAgents = [...new Set([
-          ...replacement.sourceAgents, ...sources.flatMap(bullet => bullet.sourceAgents),
-        ])];
-        appendValidationHistory(replacement, sources.flatMap(bullet => bullet.validationHistory ?? []));
-        replacement.tags = [...new Set([...replacement.tags, ...sources.flatMap(bullet => bullet.tags)])];
-        replacement.updatedAt = now();
+        recordResult(target, {
+          playbook: target, applied: 1, skipped: 0, conflicts: [], promotions: [], inversions: [], pruned: 0,
+          decisionLog: [{ timestamp: now(), phase: "add", action: "accepted", bulletId: replacement.id,
+            reason: "Established independently validated merge successor", details: { sourceIds: delta.bulletIds } }],
+        });
         const deprecations: PlaybookDelta[] = sources
           .filter(bullet => bullet.id !== replacement.id)
           .map(bullet => ({

@@ -106,21 +106,28 @@ export const ValidationEvidenceSchema = z.object({
 });
 export type ValidationEvidence = z.infer<typeof ValidationEvidenceSchema>;
 
+/** The exact instruction and applicability evaluated by the validator. */
+export const RuleDefinitionSchema = z.object({
+  content: z.string(),
+  scope: BulletScopeEnum,
+  scopeKey: z.string().optional(),
+  workspace: z.string().optional(),
+  kind: BulletKindEnum,
+  type: BulletTypeEnum,
+  isNegative: z.boolean(),
+});
+export type RuleDefinition = z.infer<typeof RuleDefinitionSchema>;
+
 /** A historical observation, never an additional helpful vote or promotion. */
 export const RuleValidationRecordSchema = z.object({
   validatedAt: z.string(),
   sourceSession: z.string(),
   sourceDiaryId: z.string(),
   sourceWorkspace: z.string().optional(),
-  rule: z.object({
-    content: z.string(),
-    scope: BulletScopeEnum,
-    scopeKey: z.string().optional(),
-    workspace: z.string().optional(),
-    kind: BulletKindEnum,
-    type: BulletTypeEnum,
-    isNegative: z.boolean(),
-  }),
+  rule: RuleDefinitionSchema,
+  // Frozen actual sources whose retirement was evaluated with this successor.
+  replacedRules: z.array(z.object({ id: z.string(), rule: RuleDefinitionSchema }))
+    .max(PLAYBOOK_INPUT_LIMITS.maxArrayLength).optional(),
   method: z.enum(["history", "disabled", "skipped"]),
   verdict: z.enum(["ACCEPT", "REJECT", "REFINE", "ACCEPT_WITH_CAUTION"]).optional(),
   confidence: z.number().min(0).max(1).optional(),

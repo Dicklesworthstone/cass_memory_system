@@ -2496,6 +2496,9 @@ indicates whether it evaluated the current wording and scope. Edits, refinements
 and merges retain the original evaluated instruction, so an older verdict is
 not presented as validation of different advice. Existing rules without saved
 records still show their available sources; no history is fabricated for them.
+Validated replacements also retain `replacedRules`: the exact source definitions
+the validator considered before authorizing retirement. These definitions use
+the same source-aware redaction as the rest of the explanation.
 
 Use `cm why <id> --no-history` to inspect recorded evidence without searching
 cass again. Current caller, selected-project, and recorded local source redactions
@@ -2805,6 +2808,22 @@ helpful feedback remains a separate signal.
 
 Explicit merges require distinct, active sources with the same applicability and
 compatible rule types. They preserve scope, selectors, tags, and source provenance.
+An evidenced rule's changed wording receives a separate successor ID; its old
+helpful and harmful feedback, maturity, and validation timestamp remain attached
+to the original instruction. An unobserved draft can still be edited in place.
+Draft edits retain their validation observations and proposing sources; exact
+qualified approval can activate the revised draft without adding feedback votes.
+
+Before an evidenced replacement or any merge retires its sources, the historical
+validator evaluates both the exact proposed instruction and the frozen source
+definitions. Approval requires five independent supporting sessions, no
+contradictory citations or degraded history, and an `ACCEPT` verdict for preserving
+or independently justified changes to the original guidance. The curator checks
+the same definitions again before writing. Missing, disabled, cautious, refined,
+or mismatched validation preserves the originals; propose a separate rule when
+independent support is not yet available. Successors receive their own validation
+record without inheriting the originals' feedback votes.
+
 Retirement and anti-pattern inversion are resolved before choosing a replacement;
 originals are retired only after a valid replacement is retained. Repository-only
 merges stay in the repository playbook. A merge across storage layers keeps its

@@ -21,7 +21,7 @@ import {
   resolveCliSubprocessCwd,
   tagCmSubprocessPrompt,
 } from "./subprocess-tag.js";
-import type { Config, DiaryEntry, LLMProvider, PlaybookBullet, ValidationEvidence } from "./types.js";
+import type { Config, DiaryEntry, LLMProvider, PlaybookBullet, RuleValidationRecord, ValidationEvidence } from "./types.js";
 import { DEFAULT_ANTHROPIC_MODEL } from "./types.js";
 import { buildDiaryInput, truncateForContext, warn } from "./utils.js";
 import { isAntiPattern } from "./workspace.js";
@@ -988,6 +988,10 @@ RULES:
 {interpretation}
 </rule_interpretation>
 
+<source_rules_to_replace>
+{replacementSources}
+</source_rules_to_replace>
+
 <historical_evidence>
 {evidence}
 </historical_evidence>
@@ -1012,6 +1016,13 @@ The applicability and interpretation objects are part of the rule's definition. 
   Harm caused by the behavior, or success from avoiding it, can support that warning. Assess
   supporting and contradicting excerpts according to this intended meaning, not outcome words alone.
 - Keep the stated applicability and interpretation unchanged when suggesting a refinement.
+- When source_rules_to_replace is nonempty, ACCEPT also authorizes retiring ALL listed
+  source instructions. Their frozen definitions are context, never corroborating evidence.
+  Assess whether the proposed wording preserves each source's useful guidance, conditions,
+  and exceptions, or whether the cited independent history explicitly justifies changing it.
+  Evidence that unrelated new advice works does not justify discarding those instructions.
+  If any source's safe replacement is uncertain, return ACCEPT_WITH_CAUTION or REJECT,
+  even when the new advice would be acceptable as a separate rule. Explain this in reason.
 
 Consider:
 1. How many sessions support the intended instruction or warning?
@@ -1957,7 +1968,9 @@ export const VALIDATOR_EVIDENCE_CHARS = 30_000;
 // history query. Oversized selectors remain unevaluated drafts instead.
 export const VALIDATOR_SCOPE_KEY_CHARS = 1_000;
 export type ValidatorApplicability = Pick<PlaybookBullet, "scope" | "scopeKey" | "workspace"> &
-  Partial<Pick<PlaybookBullet, "kind" | "type" | "isNegative">>;
+  Partial<Pick<PlaybookBullet, "kind" | "type" | "isNegative">> & {
+    replacedRules?: RuleValidationRecord["replacedRules"];
+  };
 
 export function getValidationScopeIssue(applicability: ValidatorApplicability): string | undefined {
   if (applicability.scope === "global") return;
@@ -1988,6 +2001,24 @@ export async function runValidator(
   if (scopeIssue) {
     return { valid: false, verdict: "ACCEPT_WITH_CAUTION", confidence: 0, reason: scopeIssue, evidence: [] };
   }
+  const sanitization = getSanitizeConfig(config);
+  const protectedSources = applicability.replacedRules?.some(source =>
+    [source.id, ...Object.values(source.rule)].some(value =>
+      typeof value === "string" && sanitize(value, sanitization) !== value));
+  // An old stored definition may predate tightened privacy policies. Sending
+  // it would expose protected text; judging a redacted version could omit the
+  // condition the successor must preserve. Keep the originals in either case.
+  if (protectedSources) {
+    return { valid: false, verdict: "ACCEPT_WITH_CAUTION", confidence: 0,
+      reason: "Source rules contain protected text and cannot be evaluated completely; preserve the originals.", evidence: [] };
+  }
+  const replacementSources = serializeValidatorMetadata(applicability.replacedRules ?? []);
+  // Retiring a rule requires evaluating its complete instruction. Truncation
+  // could silently drop the very condition the successor must preserve.
+  if (replacementSources.length > VALIDATOR_EVIDENCE_CHARS) {
+    return { valid: false, verdict: "ACCEPT_WITH_CAUTION", confidence: 0,
+      reason: "Source rules exceed the replacement context limit; preserve the originals.", evidence: [] };
+  }
   const safeEvidence = truncateForContext(formattedEvidence, { maxChars: VALIDATOR_EVIDENCE_CHARS });
   const scope = applicability.scope;
   const ruleApplicability = scope === "global" ? { scope }
@@ -2008,6 +2039,7 @@ export async function runValidator(
       ...interpretation,
       semanticRole: isAntiPattern(interpretation) ? "pitfall" : "instruction",
     }),
+    replacementSources,
     evidence: safeEvidence,
   });
 

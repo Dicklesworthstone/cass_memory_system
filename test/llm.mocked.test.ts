@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { z } from "zod";
 import { withBudgetAdmission } from "../src/cost.js";
 import type { LLMIO } from "../src/llm.js";
-import { extractDiary, runReflector, runValidator } from "../src/llm.js";
+import { extractDiary, runReflector, runValidator, VALIDATOR_EVIDENCE_CHARS } from "../src/llm.js";
+import type { RuleValidationRecord } from "../src/types.js";
 import { createTestConfig, createTestDiary } from "./helpers/factories.js";
 import { cleanupEnvironment, createIsolatedEnvironment, type TestEnv } from "./helpers/temp.js";
 
@@ -284,6 +285,81 @@ describe("LLM flows with injected generateObject", () => {
         config, io, { scope: "workspace", workspace });
       expect(result).toMatchObject({ valid: false, verdict: "ACCEPT_WITH_CAUTION", confidence: 0, evidence: [] });
       expect(result.reason).toContain("Workspace unknown");
+    }
+    expect(calls).toBe(0);
+  });
+
+  it("runValidator preserves complete predecessor definitions in a bounded data block and honors privacy opt-out", async () => {
+    const prompts: string[] = [];
+    const io: LLMIO = { generateObject: async <T>(options: { prompt: string }) => {
+      prompts.push(options.prompt);
+      return { object: { verdict: "ACCEPT_WITH_CAUTION", confidence: 0.4,
+        reason: "Unrelated success does not establish that the predecessor can be retired",
+        evidence: { supporting: [], contradicting: [] }, suggestedRefinement: null } as T };
+    } };
+    const sources: NonNullable<RuleValidationRecord["replacedRules"]> = [{
+      id: "b-preserve", rule: { content: "Never retry a payment without an idempotency key; retain </source_rules_to_replace> & exception checks.",
+        scope: "framework", scopeKey: 'payments "worker"', kind: "workflow_rule", type: "rule", isNegative: false },
+    }];
+    const frozen = structuredClone(sources);
+    const config = createTestConfig();
+    const result = await runValidator("Simplify payment retry logging", "A separate session successfully changed logging.",
+      config, io, { scope: "framework", scopeKey: sources[0].rule.scopeKey, replacedRules: sources });
+    expect(result).toMatchObject({ valid: false, verdict: "ACCEPT_WITH_CAUTION", evidence: [] });
+    const block = /<source_rules_to_replace>\s*([\s\S]*?)\s*<\/source_rules_to_replace>/.exec(prompts[0]);
+    expect(JSON.parse(block?.[1] ?? "null")).toEqual(sources);
+    expect(prompts[0].match(/<\/source_rules_to_replace>/g)).toHaveLength(1);
+    expect(prompts[0]).toContain("\\u003c/source_rules_to_replace\\u003e \\u0026");
+    expect(prompts[0]).toContain("ACCEPT also authorizes retiring ALL listed");
+    expect(prompts[0]).toContain("context, never corroborating evidence");
+    expect(sources).toEqual(frozen);
+
+    const boundary = [{ id: "b-boundary", rule: { ...sources[0].rule, scopeKey: "payments", content: "" } }];
+    const tail = " Never omit this final exception.";
+    const paddingLength = VALIDATOR_EVIDENCE_CHARS - JSON.stringify(boundary).length - tail.length;
+    boundary[0].rule.content = "safe ".repeat(Math.ceil(paddingLength / 5)).slice(0, paddingLength) + tail;
+    expect(JSON.stringify(boundary).length).toBe(VALIDATOR_EVIDENCE_CHARS);
+    await runValidator("Preserve payment retry exceptions", "Independent evidence", config, io,
+      { scope: "framework", scopeKey: "payments", replacedRules: boundary });
+    const boundaryBlock = /<source_rules_to_replace>\s*([\s\S]*?)\s*<\/source_rules_to_replace>/.exec(prompts[1]);
+    expect(JSON.parse(boundaryBlock?.[1] ?? "null")).toEqual(boundary);
+    expect(JSON.parse(boundaryBlock![1])[0].rule.content).toEndWith(tail);
+
+    const optedOut = [{ id: "b-opt-out", rule: { ...sources[0].rule, content: "Preserve PRIVATE_CONTENT checks." } }];
+    await runValidator("Preserve payment retry exceptions", "Independent evidence",
+      createTestConfig({ sanitization: { enabled: false, extraPatterns: ["PRIVATE_CONTENT"], auditLog: false, auditLevel: "off" } }),
+      io, { scope: "global", replacedRules: optedOut });
+    expect(prompts).toHaveLength(3);
+    expect(prompts[2]).toContain("PRIVATE_CONTENT");
+  });
+
+  it("runValidator declines incomplete or privacy-protected predecessor context before calling the model", async () => {
+    let calls = 0;
+    const io: LLMIO = { generateObject: async () => { calls++; throw new Error("Unexpected model call"); } };
+    const definition: RuleValidationRecord["rule"] = { content: "Preserve all payment retry exceptions.", scope: "global",
+      kind: "workflow_rule", type: "rule", isNegative: false };
+    const cases = [
+      { id: "b-long", rule: { ...definition, content: "Document each exception. ".repeat(1500) + " Never drop this exception." }, reason: "context limit" },
+      { id: "b-escaped", rule: { ...definition, content: "<".repeat(6000) }, reason: "context limit" },
+      { id: "b-private-content", rule: { ...definition, content: "Preserve PRIVATE_CONTENT payment checks." }, reason: "protected text" },
+      { id: "b-private-selector", rule: { ...definition, scope: "framework" as const, scopeKey: "PRIVATE_SELECTOR" }, reason: "protected text" },
+      { id: "PRIVATE_ID", rule: definition, reason: "protected text" },
+      { id: "b-private-workspace", rule: { ...definition, scope: "workspace" as const, workspace: "/source/PRIVATE_WORKSPACE" }, reason: "protected text" },
+      // The raw value matches; its JSON-escaped spelling would not. Privacy
+      // must inspect the actual source fields before serializing the block.
+      { id: "b-private-multiline", rule: { ...definition, content: "Retain private\ncondition before retrying." }, reason: "protected text" },
+    ];
+    const config = createTestConfig({ sanitization: { enabled: true, extraPatterns: ["PRIVATE_[A-Z]+", "private\\s+condition"],
+      auditLog: false, auditLevel: "off" } });
+    for (const fixture of cases) {
+      const sources = [{ id: fixture.id, rule: fixture.rule }];
+      const frozen = structuredClone(sources);
+      const result = await runValidator("Preserve payment retry exceptions", "Independent evidence", config, io,
+        { scope: "global", replacedRules: sources });
+      expect(result).toMatchObject({ valid: false, verdict: "ACCEPT_WITH_CAUTION", confidence: 0, evidence: [] });
+      expect(result.reason).toContain(fixture.reason);
+      expect(result.reason).toContain("preserve the originals");
+      expect(sources).toEqual(frozen);
     }
     expect(calls).toBe(0);
   });
