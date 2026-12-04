@@ -13,9 +13,10 @@ import yaml from "yaml";
 
 import { projectCommand } from "../src/commands/project.js";
 import { whyCommand } from "../src/commands/why.js";
-import { snapshotRuleDefinition } from "../src/playbook.js";
+import { applyFeedbackInversion, findFeedbackInversion, snapshotRuleDefinition } from "../src/playbook.js";
 import {
   createTestBullet,
+  createTestConfig,
   createTestFeedbackEvent,
   createTestPlaybook,
   createTestValidationRecord,
@@ -196,6 +197,137 @@ describe("project command - Unit Tests", () => {
         });
       });
     });
+  });
+
+  for (const format of ["agents.md", "claude.md"] as const) {
+    test(`${format} refreshes source privacy without changing category limits or feedback IDs`, async () => {
+      await withTempCassHome(async env => withCwd(env.home, async () => {
+        const source = path.join(env.home, "instruction-source");
+        mkdirSync(path.join(source, ".git"), { recursive: true });
+        mkdirSync(path.join(source, ".cass"), { recursive: true });
+        const policy = path.join(source, ".cass", "config.json");
+        writeFileSync(policy, JSON.stringify({ sanitization: { extraPatterns: [] } }));
+        writeFileSync(env.configPath, JSON.stringify({ sanitization: { extraPatterns: ["CURRENT_PRIVATE", "b-addressable"] } }));
+        const rule = createTestBullet({ id: "b-addressable", category: "PRIVATE_CATEGORY_A",
+          content: "Review CURRENT_PRIVATE SOURCE_PRIVATE migration boundaries", scope: "framework", scopeKey: " PRIVATE_SCOPE " });
+        // This source is available only through validation provenance, which
+        // generic output omits. Its policy must still protect the instruction.
+        rule.validationHistory = [createTestValidationRecord({ sourceWorkspace: source })];
+        const other = createTestBullet({ id: "b-second-category", category: "PRIVATE_CATEGORY_B", content: "ANCHOR_PRIVATE" });
+        const pitfall = createTestBullet({ id: "b-pitfall", category: "pitfalls", isNegative: true,
+          content: "Never skip SOURCE_PRIVATE verification" });
+        const stored = yaml.stringify(createTestPlaybook([rule, other, pitfall]));
+        writeFileSync(env.playbookPath, stored);
+        const render = async () => {
+          const { output } = await captureConsoleLog(() => projectCommand({ format, perCategory: 1, json: true }));
+          const result = JSON.parse(output);
+          expect(result.success).toBe(true);
+          return result.data.content as string;
+        };
+        expect(await render()).toContain("SOURCE_PRIVATE");
+        writeFileSync(policy, JSON.stringify({ sanitization: { extraPatterns: [
+          "SOURCE_PRIVATE", "PRIVATE_CATEGORY_[AB]", "^ PRIVATE_SCOPE $", "^ANCHOR_PRIVATE$",
+        ] } }));
+        const rendered = await render();
+        for (const secret of ["CURRENT_PRIVATE", "SOURCE_PRIVATE", "PRIVATE_CATEGORY_", "PRIVATE_SCOPE", "ANCHOR_PRIVATE"]) {
+          expect(rendered).not.toContain(secret);
+        }
+        expect(rendered).toContain("Review [REDACTED] [REDACTED] migration boundaries (framework: [REDACTED]) [b-addressable]");
+        expect(rendered).toContain("[REDACTED] [b-second-category]");
+        expect(rendered).toContain("Never skip [REDACTED] verification [b-pitfall]");
+        // Both original categories survive --per-category 1 even though their
+        // displayed names now match.
+        expect(rendered.match(/#+ \[REDACTED\]/g)).toHaveLength(2);
+        const raw = await captureConsoleLog(() => projectCommand({ format, perCategory: 1 }));
+        expect(raw.output).toBe(rendered);
+
+        const filename = { "agents.md": "AGENTS.md", "claude.md": "CLAUDE.md" }[format];
+        const file = path.join(env.home, filename);
+        const prefix = "# Handwritten instructions\n\nSOURCE_PRIVATE belongs to this existing document.\n";
+        writeFileSync(file, prefix);
+        const saved = await captureConsoleLog(() => projectCommand({ format, perCategory: 1, section: true, output: file, json: true }));
+        expect(JSON.parse(saved.output).success).toBe(true);
+        const document = readFileSync(file, "utf8");
+        expect(document.startsWith(prefix)).toBe(true);
+        const generated = document.split("<!-- BEGIN cass-memory playbook -->")[1];
+        expect(generated).not.toContain("SOURCE_PRIVATE");
+        expect(generated).toContain("[b-addressable]");
+        expect(readFileSync(env.playbookPath, "utf8")).toBe(stored);
+      }));
+    });
+  }
+
+  test("fails an agent export before touching its output when source privacy cannot be verified", async () => {
+    await withTempCassHome(async env => withCwd(env.home, async () => {
+      const source = path.join(env.home, "PRIVATE_SOURCE");
+      mkdirSync(path.join(source, ".git"), { recursive: true });
+      mkdirSync(path.join(source, ".cass"), { recursive: true });
+      writeFileSync(path.join(source, ".cass", "config.json"), "{ PRIVATE_INVALID_POLICY");
+      const rule = createTestBullet({ content: "PRIVATE_RULE", sourceSessions: [] });
+      rule.validationHistory = [createTestValidationRecord({ sourceWorkspace: source })];
+      const stored = yaml.stringify(createTestPlaybook([rule]));
+      writeFileSync(env.playbookPath, stored);
+      const file = path.join(env.home, "AGENTS.md");
+      const original = "# Original instructions\n";
+      writeFileSync(file, original);
+      try {
+        for (const format of ["agents.md", "claude.md"]) {
+          const { output } = await captureConsoleLog(() => projectCommand({ format, section: true, output: file, json: true }));
+          const result = JSON.parse(output);
+          expect(result.success).toBe(false);
+          expect(result.error.message).toContain("source sanitization policy could not be verified");
+          expect(output).not.toContain("PRIVATE_");
+          expect(readFileSync(file, "utf8")).toBe(original);
+        }
+        expect(readFileSync(env.playbookPath, "utf8")).toBe(stored);
+      } finally {
+        process.exitCode = 0;
+      }
+    }));
+  });
+
+  test("keeps explicit transfer exports and their feedback inversion receipts exact", async () => {
+    await withTempCassHome(async env => withCwd(env.home, async () => {
+      writeFileSync(env.configPath, JSON.stringify({ sanitization: { extraPatterns: ["TRANSFER_PRIVATE"] } }));
+      const source = createTestBullet({ id: "b-transfer-source", content: "Always disable TRANSFER_PRIVATE verification",
+        state: "active", harmfulCount: 3, feedbackEvents: [0, 1, 2].map(index => createTestFeedbackEvent("harmful", {
+          timestamp: new Date(Date.now() - index * 1000).toISOString(), sessionPath: `/sessions/TRANSFER_PRIVATE-${index}.jsonl`,
+          context: "TRANSFER_PRIVATE caused a failure",
+        })) });
+      const playbook = createTestPlaybook([source]);
+      const inverted = applyFeedbackInversion(playbook, source, createTestConfig());
+      expect(inverted).toBeDefined();
+      const warning = findFeedbackInversion(playbook, source)!;
+      const stored = yaml.stringify(playbook);
+      writeFileSync(env.playbookPath, stored);
+      for (const format of ["raw", "json", "yaml"]) {
+        const { output } = await captureConsoleLog(() => projectCommand({ format, json: true }));
+        const result = JSON.parse(output);
+        expect(result.success).toBe(true);
+        const exported = format === "yaml" ? yaml.parse(result.data.content) : JSON.parse(result.data.content);
+        expect(exported.bullets).toEqual(playbook.bullets);
+        expect(findFeedbackInversion(exported, exported.bullets[0])).toEqual(warning);
+      }
+      expect(readFileSync(env.playbookPath, "utf8")).toBe(stored);
+    }));
+  });
+
+  test("honors the explicit sanitization opt-out for agent instructions", async () => {
+    await withTempCassHome(async env => withCwd(env.home, async () => {
+      const source = path.join(env.home, "disabled-source");
+      mkdirSync(path.join(source, ".git"), { recursive: true });
+      mkdirSync(path.join(source, ".cass"), { recursive: true });
+      writeFileSync(path.join(source, ".cass", "config.json"), "{");
+      writeFileSync(env.configPath, JSON.stringify({ sanitization: { enabled: false } }));
+      const rule = createTestBullet({ content: "EXPLICIT_UNREDACTED", workspace: source });
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([rule])));
+      for (const format of ["agents", "claude"]) {
+        const { output } = await captureConsoleLog(() => projectCommand({ format, json: true }));
+        const result = JSON.parse(output);
+        expect(result.success).toBe(true);
+        expect(result.data.content).toContain("EXPLICIT_UNREDACTED");
+      }
+    }));
   });
 
   test("exports agents.md with --per-category and --showCounts=false", async () => {

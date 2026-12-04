@@ -61,7 +61,7 @@ function getCachedDefaults(): Config {
  */
 export const DEFAULT_CONFIG: Config = ConfigSchema.parse({});
 
-export function getSanitizeConfig(config?: Config): SanitizationConfig {
+export function getSanitizeConfig(config?: Partial<Pick<Config, "sanitization">>): SanitizationConfig {
   const defaults = getCachedDefaults();
   const conf = config?.sanitization ?? defaults.sanitization;
   return {

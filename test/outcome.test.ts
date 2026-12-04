@@ -14,6 +14,7 @@ import {
   detectSentiment,
   loadOutcomes,
   type OutcomeInput,
+  type OutcomeRecord,
   persistOutcomeRecord,
   prepareOutcome,
   recordOutcome,
@@ -785,7 +786,8 @@ describe("loadOutcomes", () => {
         expect(first.task).not.toContain(secret);
       }
       expect(first.notes).toContain("LATER_PRIVATE");
-      expect({ ...first, notes: raw.notes, task: raw.task }).toEqual(OutcomeRecordSchema.parse(raw));
+      const restoredText: OutcomeRecord = { ...first, notes: raw.notes, task: raw.task };
+      expect(restoredText).toEqual(OutcomeRecordSchema.parse(raw));
       await writeSourcePolicy(recorded, ["RECORDED_PRIVATE", "LATER_PRIVATE"]);
       const [refreshed] = await loadOutcomes(config, 100, env.home);
       expect(refreshed.notes).not.toContain("LATER_PRIVATE");

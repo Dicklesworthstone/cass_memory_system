@@ -1508,7 +1508,8 @@ export function isFeedbackRetired(bullet: PlaybookBullet): boolean {
     bullet.deprecationReason === SCORE_FEEDBACK_DEPRECATION_REASON;
 }
 
-function feedbackDefinitionHash(bullet: PlaybookBullet): string {
+/** Bind delayed feedback to the exact instruction, independent of its score or lifecycle. */
+export function feedbackDefinitionHash(bullet: PlaybookBullet): string {
   return crypto.createHash("sha256").update(JSON.stringify([
     bullet.id, bullet.createdAt, bullet.content, bullet.category,
     bullet.scope, bullet.scopeKey ?? null, bullet.workspace ?? null,
@@ -1991,10 +1992,11 @@ export function exportToMarkdown(
 
 /** Keep feedback addressable and preserve the applicability of instructions
  * when a mixed-language or multi-framework playbook is rendered as prose. */
-function projectedRuleText(bullet: PlaybookBullet): string {
+function projectedRuleText(bullet: PlaybookBullet, redact: (text: string) => string): string {
   const named = bullet.scope === "language" || bullet.scope === "framework" || bullet.scope === "task";
-  const scope = named ? ` (${bullet.scope}: ${bullet.scopeKey?.trim() || "unspecified"})` : "";
-  return `${bullet.content}${scope} [${bullet.id}]`;
+  const scopeKey = bullet.scopeKey ? redact(bullet.scopeKey).trim() : "";
+  const scope = named ? ` (${bullet.scope}: ${scopeKey || "unspecified"})` : "";
+  return `${redact(bullet.content)}${scope} [${bullet.id}]`;
 }
 
 /**
@@ -2004,10 +2006,11 @@ function projectedRuleText(bullet: PlaybookBullet): string {
 export function exportToAgentsMd(
   playbook: Playbook,
   config: Config,
-  options: { topN?: number; showCounts?: boolean; section?: boolean } = {},
+  options: { topN?: number; showCounts?: boolean; section?: boolean; redact?: (text: string) => string } = {},
 ): string {
   const active = getActiveBullets(playbook);
   const { rules, antiPatterns } = groupRulesAndPitfalls(active);
+  const redact = options.redact ?? (text => text);
 
   // Sort by effective score (highest first)
   const sortedRules = [...rules].sort(
@@ -2039,14 +2042,14 @@ export function exportToAgentsMd(
   md += `${nested}## Rules\n\n`;
 
   for (const [cat, bullets] of Object.entries(categories)) {
-    md += `${nested}### ${cat}\n\n`;
+    md += `${nested}### ${redact(cat)}\n\n`;
     const slice = options.topN ? bullets.slice(0, options.topN) : bullets;
     for (const b of slice) {
       const icon = formatMaturityIcon(b.maturity);
       const iconPrefix = icon ? `${icon} ` : "";
       const score = getEffectiveScore(b, config).toFixed(1);
       const counts = options.showCounts ? ` [${b.helpfulCount ?? 0}+/${b.harmfulCount ?? 0}-]` : "";
-      md += `- ${iconPrefix}${projectedRuleText(b)}${counts} _(score: ${score})_\n`;
+      md += `- ${iconPrefix}${projectedRuleText(b, redact)}${counts} _(score: ${score})_\n`;
     }
     md += "\n";
   }
@@ -2057,7 +2060,7 @@ export function exportToAgentsMd(
     for (const b of slice) {
       const counts = options.showCounts ? ` [${b.helpfulCount ?? 0}+/${b.harmfulCount ?? 0}-]` : "";
       const avoidPrefix = iconPrefix("warning") || "AVOID: ";
-      md += `- ${avoidPrefix}${projectedRuleText(b)}${counts}\n`;
+      md += `- ${avoidPrefix}${projectedRuleText(b, redact)}${counts}\n`;
     }
     md += "\n";
   }
@@ -2072,10 +2075,11 @@ export function exportToAgentsMd(
 export function exportToClaudeMd(
   playbook: Playbook,
   config: Config,
-  options: { topN?: number; showCounts?: boolean } = {},
+  options: { topN?: number; showCounts?: boolean; redact?: (text: string) => string } = {},
 ): string {
   const active = getActiveBullets(playbook);
   const { rules, antiPatterns } = groupRulesAndPitfalls(active);
+  const redact = options.redact ?? (text => text);
 
   // Sort by effective score (highest first)
   const sortedRules = [...rules].sort(
@@ -2093,10 +2097,10 @@ export function exportToClaudeMd(
   md += `<!-- Auto-generated rules from cass-memory playbook -->\n\n`;
 
   for (const [cat, bullets] of Object.entries(categories)) {
-    md += `## ${cat}\n\n`;
+    md += `## ${redact(cat)}\n\n`;
     const slice = options.topN ? bullets.slice(0, options.topN) : bullets;
     for (const b of slice) {
-      md += `- ${projectedRuleText(b)}\n`;
+      md += `- ${projectedRuleText(b, redact)}\n`;
     }
     md += "\n";
   }
@@ -2106,7 +2110,7 @@ export function exportToClaudeMd(
     const ranked = antiPatterns.sort((a, b) => getEffectiveScore(b, config) - getEffectiveScore(a, config));
     const slice = options.topN ? ranked.slice(0, options.topN) : ranked;
     for (const b of slice) {
-      md += `- ${projectedRuleText(b)}\n`;
+      md += `- ${projectedRuleText(b, redact)}\n`;
     }
     md += "\n";
   }

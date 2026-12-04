@@ -14,7 +14,7 @@ import { CONFIG_INPUT_LIMITS, PLAYBOOK_INPUT_LIMITS } from "../src/input-limits.
 import { withFreshWorkspaceCache, workspaceMatches } from "../src/workspace.js";
 import { formatRemoteSessionReference } from "../src/utils.js";
 import { getRemoteProcessedLogPath, ProcessedLog } from "../src/tracking.js";
-import { snapshotRuleDefinition } from "../src/playbook.js";
+import { applyFeedbackInversion, snapshotRuleDefinition } from "../src/playbook.js";
 
 import {
   __test,
@@ -26,7 +26,7 @@ import {
 } from "../src/commands/serve.js";
 import { makeCassStub, withTempCassHome, type TestEnv } from "./helpers/temp.js";
 import { withTempGitRepo } from "./helpers/git.js";
-import { createTestBullet, createTestConfig, createTestDiary, createTestPlaybook, createTestValidationRecord } from "./helpers/factories.js";
+import { createTestBullet, createTestConfig, createTestDiary, createTestFeedbackEvent, createTestPlaybook, createTestValidationRecord } from "./helpers/factories.js";
 
 const {
   buildError,
@@ -2660,6 +2660,165 @@ describe("resource read operations", () => {
       sanitization: { extraPatterns },
     }));
   }
+
+  it("refreshes source privacy for the complete playbook display while retaining rule and receipt identities", async () => {
+    await withTempCassHome(async env => {
+      const cwd = process.cwd();
+      const secrets = ["CALLER_PRIVATE", "SESSION_PRIVATE", "FEEDBACK_PRIVATE", "VALIDATION_PRIVATE", "DIARY_PRIVATE"];
+      const workspaces = secrets.slice(1).map(secret => path.join(env.home, secret));
+      for (let i = 0; i < workspaces.length; i++) await writeSourcePolicy(workspaces[i], [secrets[i + 1]]);
+      await writeFile(env.configPath, JSON.stringify({ sanitization: { extraPatterns: [secrets[0], "^id-exact$", "^receipt-source$"] } }));
+      const session = path.join(env.home, "SESSION_PRIVATE.jsonl");
+      const feedbackSession = path.join(env.home, "FEEDBACK_PRIVATE.jsonl");
+      await writeFile(session, JSON.stringify({ type: "session_meta", payload: { cwd: workspaces[0] } }));
+      await writeFile(feedbackSession, JSON.stringify({ cwd: workspaces[1] }));
+      await writeFile(path.join(env.diaryDir, "legacy-diary.json"), JSON.stringify(createTestDiary({
+        id: "legacy-diary", sessionPath: "/sessions/old.jsonl", workspace: workspaces[3],
+      })));
+      const bearer = "Bearer " + "S".repeat(24);
+      const text = [...secrets, "NEW_PRIVATE", bearer].join(" ");
+      const event = createTestFeedbackEvent("helpful", { sessionPath: feedbackSession, context: text,
+        outcomeId: "id-exact", feedbackRequestId: "fr1:" + "a".repeat(64),
+        transcriptEvidenceKeys: ["te1:" + "b".repeat(64)] });
+      const rule = createTestBullet({ id: "id-exact", content: text, category: text, scope: "framework", scopeKey: text,
+        state: "active", reasoning: "ANCHOR_PRIVATE", searchPointer: text, pinned: true, pinnedReason: text,
+        sourceSessions: [session, "legacy-diary"], sourceAgents: [text], tags: [text], helpfulCount: 1,
+        feedbackEvents: [event], retractedFeedbackKeys: ["fe1:" + "c".repeat(64)], embedding: [0.25, 0.75] });
+      rule.validationHistory = [createTestValidationRecord({ sourceWorkspace: workspaces[2],
+        reason: text, rule: snapshotRuleDefinition(rule) })];
+      const source = createTestBullet({ id: "receipt-source", content: "Always skip SESSION_PRIVATE validation", harmfulCount: 3,
+        feedbackEvents: [0, 1, 2].map(i => createTestFeedbackEvent("harmful", {
+          timestamp: new Date(Date.now() - i * 1000).toISOString(), sessionPath: session,
+        })), sourceSessions: [session] });
+      const playbook = createTestPlaybook([rule, source]);
+      const inversion = applyFeedbackInversion(playbook, source, createTestConfig());
+      expect(inversion).toBeDefined();
+      const warning = playbook.bullets.find(bullet => bullet.id === inversion!.antiPatternId)!;
+      playbook.name = text;
+      playbook.description = text;
+      playbook.deprecatedPatterns = [{ pattern: text, reason: text, replacement: text, deprecatedAt: "2026-01-01" }];
+      const stored = yaml.stringify(playbook);
+      await writeFile(env.playbookPath, stored);
+      try {
+        process.chdir(env.home);
+        const read = async () => {
+          const response = await routeRequest({
+            jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri: "cm://playbook" },
+          });
+          if (!("result" in response)) throw new Error(JSON.stringify(response));
+          expect(JSON.parse(response.result.contents[0].text)).toEqual(response.result.data);
+          return response.result.data;
+        };
+        const first = await read();
+        const encoded = JSON.stringify(first);
+        for (const secret of [...secrets, bearer]) expect(encoded).not.toContain(secret);
+        expect(encoded).toContain("NEW_PRIVATE");
+        const visible = first.bullets.find((bullet: any) => bullet.id === rule.id);
+        expect(visible).toMatchObject({ id: rule.id, state: "active", scope: "framework", kind: rule.kind,
+          helpfulCount: 1, retractedFeedbackKeys: rule.retractedFeedbackKeys });
+        expect(visible.feedbackEvents[0]).toMatchObject({
+          type: "helpful", timestamp: event.timestamp, outcomeId: event.outcomeId,
+          feedbackRequestId: event.feedbackRequestId, transcriptEvidenceKeys: event.transcriptEvidenceKeys,
+        });
+        expect(visible.sourceSessions[0]).toBe(path.join(env.home, "[REDACTED].jsonl"));
+        expect(visible.feedbackEvents[0].sessionPath).toBe(path.join(env.home, "[REDACTED].jsonl"));
+        expect(visible).not.toHaveProperty("validationHistory");
+        expect(visible).not.toHaveProperty("embedding");
+        expect(first.bullets.find((bullet: any) => bullet.id === warning.id).feedbackInversion).toEqual(warning.feedbackInversion);
+        await writeSourcePolicy(workspaces[0], [secrets[1], "NEW_PRIVATE", "^ANCHOR_PRIVATE$"]);
+        const refreshed = await read();
+        expect(JSON.stringify(refreshed)).not.toContain("NEW_PRIVATE");
+        expect(refreshed.bullets.find((bullet: any) => bullet.id === rule.id).reasoning).toBe("[REDACTED]");
+        expect(await readFile(env.playbookPath, "utf8")).toBe(stored);
+        expect(yaml.stringify(playbook)).toBe(stored);
+      } finally {
+        process.chdir(cwd);
+      }
+    }, "serve-playbook-display-privacy");
+  });
+
+  for (const [id, contents] of [
+    ["malformed", "{ PRIVATE_POLICY"],
+    ["invalid-regex", JSON.stringify({ sanitization: { extraPatterns: ["["] } })],
+    ["unsafe-regex", JSON.stringify({ sanitization: { extraPatterns: ["(a+)+"] } })],
+    ["unreadable", undefined],
+  ] as const) {
+    it(`rejects the entire playbook resource when a validation source policy is ${id}`, async () => {
+      await withTempCassHome(async env => {
+        const cwd = process.cwd();
+        const source = path.join(env.home, "PRIVATE_SOURCE");
+        await mkdir(path.join(source, ".git"), { recursive: true });
+        await mkdir(path.join(source, ".cass"), { recursive: true });
+        const policy = path.join(source, ".cass", "config.json");
+        if (contents === undefined) await mkdir(policy);
+        else await writeFile(policy, contents);
+        const rule = createTestBullet({ content: "PRIVATE_RULE" });
+        rule.validationHistory = [createTestValidationRecord({ sourceWorkspace: source })];
+        const stored = yaml.stringify(createTestPlaybook([createTestBullet({ content: "Safe standalone rule" }), rule]));
+        await writeFile(env.playbookPath, stored);
+        try {
+          process.chdir(env.home);
+          const response = await routeRequest({ jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri: "cm://playbook" } });
+          expect(response).toEqual({ jsonrpc: "2.0", id: 1,
+            error: { code: -32603, message: "Rule memory unavailable: source sanitization policy could not be verified", data: undefined } });
+          expect(JSON.stringify(response)).not.toContain("PRIVATE_");
+          expect(await readFile(env.playbookPath, "utf8")).toBe(stored);
+        } finally {
+          process.chdir(cwd);
+        }
+      }, `serve-playbook-display-policy-${id}`);
+    });
+  }
+
+  it("checks current policy for an empty playbook and honors an explicit sanitization opt-out", async () => {
+    await withTempCassHome(async env => {
+      const cwd = process.cwd();
+      await writeSourcePolicy(env.home, []);
+      await writeFile(path.join(env.home, ".cass", "config.json"), "{");
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+      try {
+        process.chdir(env.home);
+        const read = () => routeRequest({ jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri: "cm://playbook" } });
+        const blocked = await read();
+        expect("error" in blocked).toBe(true);
+        expect(JSON.stringify(blocked)).toContain("source sanitization policy could not be verified");
+        const rule = createTestBullet({ content: "EXPLICIT_UNREDACTED" });
+        await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([rule])));
+        await writeFile(env.configPath, JSON.stringify({ sanitization: { enabled: false } }));
+        const response = await read();
+        if (!("result" in response)) throw new Error(JSON.stringify(response));
+        expect(response.result.data.bullets).toEqual([rule]);
+      } finally {
+        process.chdir(cwd);
+      }
+    }, "serve-playbook-display-policy-empty");
+  });
+
+  it("does not use remote playbook provenance to open colliding local source policies", async () => {
+    await withTempCassHome(async env => {
+      const cwd = process.cwd();
+      const collision = path.join(env.home, "collision");
+      await writeSourcePolicy(collision, ["REMOTE_PRIVATE"]);
+      await writeFile(path.join(collision, ".cass", "config.json"), "{");
+      const session = path.join(env.home, "same-spelling.jsonl");
+      await writeFile(session, JSON.stringify({ cwd: collision }));
+      await writeFile(env.configPath, JSON.stringify({ sanitization: { extraPatterns: ["CALLER_PRIVATE"] } }));
+      const remote = formatRemoteSessionReference("archive-host", session);
+      const rule = createTestBullet({ content: "CALLER_PRIVATE REMOTE_PRIVATE", sourceSessions: [remote] });
+      rule.validationHistory = [createTestValidationRecord({ sourceSession: remote, sourceWorkspace: collision,
+        evidence: [{ sessionPath: session, workspace: collision, origin: { kind: "remote", host: "archive-host" },
+          snippet: "REMOTE_PRIVATE", supports: true, confidence: 1 }] })];
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([rule])));
+      try {
+        process.chdir(env.home);
+        const response = await routeRequest({ jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri: "cm://playbook" } });
+        if (!("result" in response)) throw new Error(JSON.stringify(response));
+        expect(response.result.data.bullets[0]).toMatchObject({ content: "[REDACTED] REMOTE_PRIVATE", sourceSessions: [remote] });
+      } finally {
+        process.chdir(cwd);
+      }
+    }, "serve-playbook-display-remote");
+  });
 
   it("exports only active applicable playbook rules and preserves portable repository rules", async () => {
     await withTempCassHome(async (env) => withTempGitRepo(async (repo) => {

@@ -1,9 +1,9 @@
 import path from "node:path";
 import { readSessionWorkspace } from "./cass.js";
-import { getSanitizeConfig, loadSourceRedactions } from "./config.js";
+import { getDefaultConfig, getSanitizeConfig, loadSourceRedactions } from "./config.js";
 import { findDiariesBySessions, loadDiary } from "./diary.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
-import type { Config, DiaryEntry, PlaybookBullet, RuleValidationRecord } from "./types.js";
+import type { Config, DiaryEntry, Playbook, PlaybookBullet, RuleValidationRecord } from "./types.js";
 import { expandPath } from "./utils.js";
 
 export class RulePrivacyError extends Error {
@@ -11,6 +11,9 @@ export class RulePrivacyError extends Error {
     super("Rule memory unavailable: source sanitization policy could not be verified");
   }
 }
+
+/** Privacy inputs also used by embedding operations with a partial runtime config. */
+export type RulePrivacyConfig = Partial<Pick<Config, "sanitization" | "diaryDir">>;
 
 export function isRemoteValidationEvidence(evidence: RuleValidationRecord["evidence"][number]): boolean {
   return evidence.origin?.kind === "remote" || (!evidence.origin && Boolean(evidence.host)) ||
@@ -20,7 +23,7 @@ export function isRemoteValidationEvidence(evidence: RuleValidationRecord["evide
 /** Resolve all known source diaries in one batch, before limiting any displayed evidence. */
 export async function loadRuleSourceDiaries(
   bullets: readonly PlaybookBullet[],
-  config: Config,
+  config: RulePrivacyConfig,
 ): Promise<Map<string, DiaryEntry>> {
   const sourceDiaries = new Map<string, DiaryEntry>();
   const references = new Set<string>();
@@ -39,7 +42,9 @@ export async function loadRuleSourceDiaries(
   if (references.size === 0) return sourceDiaries;
 
   const sessionRefs: string[] = [];
-  const diaryDir = path.resolve(expandPath(config.diaryDir));
+  const defaults = getDefaultConfig();
+  const diaryConfig = { ...defaults, diaryDir: config.diaryDir ?? defaults.diaryDir };
+  const diaryDir = path.resolve(expandPath(diaryConfig.diaryDir));
   for (const sessionPath of references) {
     let diary: DiaryEntry | null = null;
     const ref = sessionPath.trim();
@@ -48,19 +53,19 @@ export async function loadRuleSourceDiaries(
       const looksLikeId = !ref.includes("/") && !ref.includes("\\");
       if (looksLikeId) {
         const filename = ref.endsWith(".json") ? ref : ref + ".json";
-        diary = await loadDiary(path.join(diaryDir, filename), config);
+        diary = await loadDiary(path.join(diaryDir, filename), diaryConfig);
       } else {
         const resolved = path.resolve(expandPath(ref));
         const rel = path.relative(diaryDir, resolved);
         const isDiaryFile = resolved.endsWith(".json") && rel !== "" &&
           !rel.startsWith("..") && !path.isAbsolute(rel);
-        if (isDiaryFile) diary = await loadDiary(resolved, config);
+        if (isDiaryFile) diary = await loadDiary(resolved, diaryConfig);
       }
     }
     if (diary) sourceDiaries.set(sessionPath, diary);
     else sessionRefs.push(sessionPath);
   }
-  for (const [ref, diary] of await findDiariesBySessions(sessionRefs, config.diaryDir)) {
+  for (const [ref, diary] of await findDiariesBySessions(sessionRefs, diaryConfig.diaryDir)) {
     sourceDiaries.set(ref, diary);
   }
   return sourceDiaries;
@@ -80,7 +85,7 @@ interface RulePrivacyOptions {
  */
 export async function resolveRuleSanitization(
   bullets: readonly PlaybookBullet[],
-  config: Config,
+  config: RulePrivacyConfig,
   options: RulePrivacyOptions = {},
 ) {
   const sanitization = getSanitizeConfig(config);
@@ -146,11 +151,57 @@ export async function resolveRuleSanitization(
 
 export async function createRuleRedactor(
   bullets: readonly PlaybookBullet[],
-  config: Config,
+  config: RulePrivacyConfig,
   options: RulePrivacyOptions = {},
 ): Promise<(text: string) => string> {
   const sanitization = await resolveRuleSanitization(bullets, config, options);
   if (!sanitization.enabled) return text => text;
   const policy = { ...sanitization, extraPatterns: compileExtraPatterns(sanitization.extraPatterns) };
   return text => sanitize(text, policy);
+}
+
+/**
+ * A read-only display projection, never a replacement for stored or transferred
+ * memory. Keep rule/relationship/receipt identities intact so feedback still
+ * addresses the original rules; redact complete prose fields before encoding.
+ * Validation excerpts remain available through the source-aware why command;
+ * untracked inline vectors may encode text from an obsolete privacy policy.
+ */
+export function redactPlaybookForDisplay(
+  playbook: Playbook,
+  redact: (text: string) => string,
+): Playbook {
+  return {
+    ...playbook,
+    name: redact(playbook.name),
+    description: redact(playbook.description),
+    deprecatedPatterns: playbook.deprecatedPatterns.map(pattern => ({
+      ...pattern,
+      pattern: redact(pattern.pattern),
+      reason: redact(pattern.reason),
+      ...(pattern.replacement !== undefined ? { replacement: redact(pattern.replacement) } : {}),
+    })),
+    bullets: playbook.bullets.map(bullet => {
+      const { validationHistory: _history, embedding: _embedding, ...details } = bullet;
+      return {
+        ...details,
+        content: redact(bullet.content),
+        category: redact(bullet.category),
+        ...(bullet.scopeKey !== undefined ? { scopeKey: redact(bullet.scopeKey) } : {}),
+        ...(bullet.workspace !== undefined ? { workspace: redact(bullet.workspace) } : {}),
+        ...(bullet.searchPointer !== undefined ? { searchPointer: redact(bullet.searchPointer) } : {}),
+        ...(bullet.pinnedReason !== undefined ? { pinnedReason: redact(bullet.pinnedReason) } : {}),
+        ...(bullet.deprecationReason !== undefined ? { deprecationReason: redact(bullet.deprecationReason) } : {}),
+        ...(bullet.reasoning !== undefined ? { reasoning: redact(bullet.reasoning) } : {}),
+        sourceSessions: bullet.sourceSessions.map(redact),
+        sourceAgents: bullet.sourceAgents.map(redact),
+        tags: bullet.tags.map(redact),
+        feedbackEvents: bullet.feedbackEvents.map(event => ({
+          ...event,
+          ...(event.context !== undefined ? { context: redact(event.context) } : {}),
+          ...(event.sessionPath !== undefined ? { sessionPath: redact(event.sessionPath) } : {}),
+        })),
+      };
+    }),
+  };
 }

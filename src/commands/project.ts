@@ -3,7 +3,8 @@ import { lstat, readFile } from "node:fs/promises";
 import { withLock } from "../lock.js";
 import { loadConfig } from "../config.js";
 import { icon } from "../output.js";
-import { exportToAgentsMd, exportToClaudeMd, loadMergedPlaybookWithSources, omitPrivateValidationHistory } from "../playbook.js";
+import { exportToAgentsMd, exportToClaudeMd, getActiveBullets, loadMergedPlaybookWithSources, omitPrivateValidationHistory } from "../playbook.js";
+import { createRuleRedactor } from "../rule-privacy.js";
 import {
   bulletAppliesToNamedScopes, bulletAppliesToWorkspace, type NamedScopeFilters,
   parseNamedScopeFilters, resolveWorkspaceFilter,
@@ -210,12 +211,21 @@ export async function projectCommand(flags: NamedScopeFilters & {
     // Unfiltered raw exports preserve the complete rule inventory. Private
     // validation excerpts remain available through source-aware why output.
     const filterWorkspace = !rawFormat || selectedWorkspace.value !== undefined;
-    const playbook = {
+    const selected = {
       ...sources.playbook,
       bullets: sources.playbook.bullets.filter((b) =>
         (!filterWorkspace || bulletAppliesToWorkspace(b, workspace, sources))
-        && bulletAppliesToNamedScopes(b, namedScopes)).map(omitPrivateValidationHistory),
+        && bulletAppliesToNamedScopes(b, namedScopes)),
     };
+    // Agent instructions are a current-policy display. Resolve provenance
+    // before removing private validation records, and redact fields only when
+    // rendering so category grouping, ranking and feedback IDs stay exact.
+    // Explicit raw/json/yaml exports retain their transfer semantics: rewriting
+    // a definition or feedback path would invalidate its stored receipt hashes.
+    const redact = rawFormat ? undefined : await createRuleRedactor(getActiveBullets(selected), config, {
+      workspace, repoRoot: sources.repoRoot,
+    });
+    const playbook = { ...selected, bullets: selected.bullets.map(omitPrivateValidationHistory) };
     const showCounts = flags.showCounts !== false; // default true
 
     const topN = perCategoryCheck.value ?? topCheck.value;
@@ -237,6 +247,7 @@ export async function projectCommand(flags: NamedScopeFilters & {
         output = exportToClaudeMd(playbook, config, {
           topN,
           showCounts,
+          redact,
         });
         break;
       case "agents.md":
@@ -246,6 +257,7 @@ export async function projectCommand(flags: NamedScopeFilters & {
           section: flags.section,
           topN,
           showCounts,
+          redact,
         });
         break;
     }

@@ -14,9 +14,8 @@ import {
   isAntiPattern,
   loadMergedPlaybook,
   loadMergedPlaybookWithSources,
-  omitPrivateValidationHistory,
 } from "../playbook.js";
-import { createRuleRedactor } from "../rule-privacy.js";
+import { createRuleRedactor, redactPlaybookForDisplay } from "../rule-privacy.js";
 import { analyzeScoreDistribution, getEffectiveScore, isStale } from "../scoring.js";
 import { compileExtraPatterns, sanitize, type SanitizationConfig } from "../sanitize.js";
 import { type Config, type ContextResult, type CurationResult, ErrorCode, type PlaybookBullet } from "../types.js";
@@ -532,7 +531,7 @@ const RESOURCE_DEFS = [
   {
     uri: "cm://playbook",
     name: "Playbook",
-    description: "Active global and repository rules applicable to the server's workspace",
+    description: "Active applicable rules with current source privacy applied. This is a read-only display; use rule IDs to submit feedback.",
     mimeType: "application/json",
   },
   {
@@ -1449,9 +1448,12 @@ async function handleResourceRead(uri: string): Promise<{ uri: string; mimeType:
         ...sources.playbook,
         bullets: getActiveBullets(sources.playbook).filter((bullet) =>
           bulletAppliesToWorkspace(bullet, workspace, sources),
-        ).map(omitPrivateValidationHistory),
+        ),
       };
-      return { uri, mimeType: "application/json", data: playbook };
+      const redact = await createRuleRedactor(playbook.bullets, config, {
+        workspace, repoRoot: sources.repoRoot,
+      });
+      return { uri, mimeType: "application/json", data: redactPlaybookForDisplay(playbook, redact) };
     }
     case "cm://diary": {
       return { uri, mimeType: "application/json", data: await readDiaryResource(config) };
