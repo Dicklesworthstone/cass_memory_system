@@ -711,6 +711,19 @@ and the session's source project remain active. Session metadata stays separate
 from the chosen project context: unknown source workspaces are reported as
 `null`, and estimated message counts carry `messageCountApproximate: true`.
 
+Related examples retain their category, scope and selector, workspace, and
+instruction/pitfall meaning. Repository-owned examples also include their
+`repository` binding, so named scopes retain both restrictions. Language,
+framework, and task examples remain explicitly scoped. Current
+privacy policies from every related-rule candidate's source also protect the
+complete session before it is shortened for semantic search. If privacy would
+change a selected rule's instruction, identity, or applicability, that example
+is withheld and counted in `context.withheldRelatedRules`. An unverifiable
+source policy stops the template before export or provider requests; it does
+not become a keyword fallback. Examples with unavailable scope selectors are
+also withheld. Human templates show each included instruction in full, so a
+trailing condition or exception remains part of its meaning.
+
 **Template output includes:**
 
 ```json
@@ -723,8 +736,12 @@ from the chosen project context: unknown source workspaces are reported as
   },
   "context": {
     "relatedRules": [
-      {"id": "b-abc123", "content": "...", "similarity": 0.72}
+      {"id": "b-abc123", "content": "...", "category": "testing",
+       "scope": "language", "scopeKey": "typescript", "kind": "workflow_rule",
+       "type": "rule", "isNegative": false, "interpretation": "instruction",
+       "similarity": 0.72}
     ],
+    "withheldRelatedRules": 0,
     "playbookGaps": {
       "critical": ["security", "performance"],
       "underrepresented": ["collaboration"]

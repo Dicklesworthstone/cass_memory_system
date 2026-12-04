@@ -120,6 +120,17 @@ async function onboardJson(options: Parameters<typeof onboardCommand>[0]) {
   }
 }
 
+function relatedRuleSource(env: TestEnv, patterns: string[]) {
+  const workspace = path.join(env.home, "related-rule-source");
+  mkdirSync(path.join(workspace, ".git"), { recursive: true });
+  mkdirSync(path.join(workspace, ".cass"), { recursive: true });
+  const configPath = path.join(workspace, ".cass", "config.json");
+  writeFileSync(configPath, JSON.stringify({ sanitization: { extraPatterns: patterns } }));
+  const session = path.join(env.home, "related-rule-origin.jsonl");
+  writeFileSync(session, JSON.stringify({ type: "session_meta", payload: { cwd: workspace } }) + "\n");
+  return { workspace, configPath, session };
+}
+
 describe("project-aware onboarding", () => {
   test("named applicability guidance survives the onboarding template and batch authoring workflow", async () => {
     await withProjectOnboarding(async ({ env, projectB, sessionPath }) => {
@@ -409,6 +420,248 @@ else process.exit(2);
       } finally {
         server.stop(true);
       }
+    });
+  });
+
+  test("onboarding related-rule templates preserve scoped pitfall meaning and withhold protected definitions", async () => {
+    await withProjectOnboarding(async ({ env, projectB, sessionPath }) => {
+      const source = relatedRuleSource(env, []);
+      const content = "Validate access tokens before accepting authenticated requests.";
+      const stored = yaml.stringify(createTestPlaybook([
+        createTestBullet({ id: "b-language-warning", content, category: "security",
+          scope: "language", scopeKey: "typescript", kind: "anti_pattern", type: "rule", isNegative: false }),
+        createTestBullet({ id: "b-private-content", content: "Validate access tokens for RULE_PRIVATE before accepting authenticated requests.",
+          sourceSessions: [source.session] }),
+        createTestBullet({ id: "b-private-selector", content, scope: "framework", scopeKey: "PRIVATE_FRAMEWORK",
+          sourceSessions: [source.session] }),
+      ]));
+      writeFileSync(env.playbookPath, stored);
+      process.env.CASS_PATH = await makeCassStub(env.home, { timeline: '{"groups":[]}', export: `User: ${content}` }, "", "cass-related-private");
+      const before = await onboardJson({ read: sessionPath, workspace: projectB, template: true });
+      expect(before.data.context.relatedRules.map((rule: { id: string }) => rule.id)).toContain("b-private-content");
+
+      writeFileSync(source.configPath, JSON.stringify({ sanitization: { extraPatterns: ["RULE_PRIVATE", "PRIVATE_FRAMEWORK"] } }));
+      const result = await onboardJson({ read: sessionPath, workspace: projectB, template: true });
+      expect(result.data.context.relatedRulesMode).toBe("keyword");
+      expect(result.data.context.relatedRules.map((rule: { id: string }) => rule.id))
+        .toEqual(before.data.context.relatedRules.map((rule: { id: string }) => rule.id)
+          .filter((id: string) => !["b-private-content", "b-private-selector"].includes(id)));
+      expect(result.data.context.withheldRelatedRules).toBe(2);
+      expect(result.data.context.relatedRules.find((rule: { id: string }) => rule.id === "b-language-warning"))
+        .toMatchObject({ id: "b-language-warning", content, category: "security", scope: "language", scopeKey: "typescript",
+          kind: "anti_pattern", type: "rule", isNegative: false, interpretation: "pitfall" });
+      expect(result.data.context.relatedRules.find((rule: { id: string }) => rule.id === "b-b-local"))
+        .toMatchObject({ scope: "workspace", workspace: projectB, interpretation: "instruction" });
+      expect(JSON.stringify(result)).not.toContain("RULE_PRIVATE");
+      expect(JSON.stringify(result)).not.toContain("PRIVATE_FRAMEWORK");
+
+      const capture = captureConsole();
+      try {
+        await onboardCommand({ read: sessionPath, workspace: projectB, template: true });
+        expect(capture.getOutput()).toContain("PITFALL [b-language-warning]");
+        expect(capture.getOutput()).toContain("language: typescript");
+        expect(capture.getOutput()).toContain("Withheld 2 related rules");
+        expect(capture.getOutput()).not.toContain("RULE_PRIVATE");
+        expect(capture.getOutput()).not.toContain("PRIVATE_FRAMEWORK");
+      } finally {
+        capture.restore();
+      }
+      expect(readFileSync(env.playbookPath, "utf8")).toBe(stored);
+    });
+  });
+
+  test("onboarding related-rule examples retain trailing conditions and withhold unspecified selectors", async () => {
+    await withProjectOnboarding(async ({ env, projectB, sessionPath }) => {
+      const content = "Allow cached authentication tokens for requests to the production service only after validating issuer and audience for that request.";
+      const stored = yaml.stringify(createTestPlaybook([
+        createTestBullet({ id: "b-qualified", content, scope: "framework", scopeKey: "django" }),
+        createTestBullet({ id: "b-missing-selector", content, scope: "language" }),
+        createTestBullet({ id: "b-blank-selector", content, scope: "task", scopeKey: "  " }),
+      ]));
+      writeFileSync(env.playbookPath, stored);
+      process.env.CASS_PATH = await makeCassStub(env.home, { timeline: '{"groups":[]}', export: `User: ${content}` }, "", "cass-related-qualified");
+      const result = await onboardJson({ read: sessionPath, workspace: projectB, template: true });
+      const ids = result.data.context.relatedRules.map((rule: { id: string }) => rule.id);
+      expect(ids).toContain("b-qualified");
+      expect(ids).not.toContain("b-missing-selector");
+      expect(ids).not.toContain("b-blank-selector");
+      expect(result.data.context.withheldRelatedRules).toBe(2);
+      const capture = captureConsole();
+      try {
+        await onboardCommand({ read: sessionPath, workspace: projectB, template: true });
+        expect(capture.getOutput()).toContain(content);
+        expect(capture.getOutput()).toContain("framework: django");
+        expect(capture.getOutput()).not.toContain("b-missing-selector");
+        expect(capture.getOutput()).not.toContain("b-blank-selector");
+      } finally {
+        capture.restore();
+      }
+      expect(readFileSync(env.playbookPath, "utf8")).toBe(stored);
+    });
+  });
+
+  test("onboarding related-rule examples preserve repository confinement for named scopes", async () => {
+    await withProjectOnboarding(async ({ env, projectB, sessionPath }) => {
+      const source = relatedRuleSource(env, []);
+      const content = "Validate access tokens before accepting authenticated requests.";
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createTestBullet({ id: "b-global-example", content }),
+      ])));
+      const repoPath = path.join(projectB, ".cass", "playbook.yaml");
+      const stored = yaml.stringify(createTestPlaybook([
+        createTestBullet({ id: "b-repo-named", content, scope: "framework", scopeKey: "django", sourceSessions: [source.session] }),
+      ]));
+      writeFileSync(repoPath, stored);
+      process.env.CASS_PATH = await makeCassStub(env.home, { timeline: '{"groups":[]}', export: `User: ${content}` }, "", "cass-related-repository");
+      const before = await onboardJson({ read: sessionPath, workspace: projectB, template: true });
+      expect(before.data.context.relatedRules.find((rule: { id: string }) => rule.id === "b-repo-named"))
+        .toMatchObject({ scope: "framework", scopeKey: "django", repository: projectB });
+      const capture = captureConsole();
+      try {
+        await onboardCommand({ read: sessionPath, workspace: projectB, template: true });
+        expect(capture.getOutput()).toContain(`framework: django; repository: ${projectB}`);
+      } finally {
+        capture.restore();
+      }
+
+      // A protected repository binding cannot be dropped from an otherwise
+      // safe named example: doing so would broaden its applicability.
+      const exactRepository = `^${projectB.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`;
+      writeFileSync(source.configPath, JSON.stringify({ sanitization: { extraPatterns: [exactRepository] } }));
+      const after = await onboardJson({ read: sessionPath, workspace: projectB, template: true });
+      expect(after.data.context.relatedRules.map((rule: { id: string }) => rule.id))
+        .toEqual(before.data.context.relatedRules.map((rule: { id: string }) => rule.id).filter((id: string) => id !== "b-repo-named"));
+      expect(after.data.context.withheldRelatedRules).toBe(1);
+      expect(readFileSync(repoPath, "utf8")).toBe(stored);
+    });
+  });
+
+  test("onboarding related-rule privacy protects complete transcripts before semantic truncation", async () => {
+    await withProjectOnboarding(async ({ env, projectB, sessionPath }) => {
+      const source = relatedRuleSource(env, ["^User: QUERY_PRIVATE_BEGIN[\\s\\S]*QUERY_PRIVATE_END\\s*$", "RULE_PRIVATE"]);
+      const stored = yaml.stringify(createTestPlaybook([
+        createTestBullet({ id: "b-public-related", content: "Inspect authentication boundaries before accepting a request.", sourceSessions: [source.session] }),
+        createTestBullet({ id: "b-protected-related", content: "Inspect authentication boundaries for RULE_PRIVATE before accepting a request.", sourceSessions: [source.session] }),
+      ]));
+      writeFileSync(env.playbookPath, stored);
+      const inputs: Array<string | string[]> = [];
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async request => {
+        const { input } = await request.json() as { input: string | string[] };
+        inputs.push(input);
+        return Response.json({ embeddings: (Array.isArray(input) ? input : [input]).map(() => [1, 0]) });
+      } });
+      try {
+        writeFileSync(env.configPath, JSON.stringify({ semanticSearchEnabled: true, embeddingBackend: "ollama",
+          embeddingModel: "onboard-protected-input", ollamaBaseUrl: `http://127.0.0.1:${server.port}` }));
+        process.env.CASS_PATH = await makeCassStub(env.home, { timeline: '{"groups":[]}',
+          export: `User: QUERY_PRIVATE_BEGIN${"x".repeat(6000)}QUERY_PRIVATE_END` }, "", "cass-related-long-private");
+        const result = await onboardJson({ read: sessionPath, workspace: projectB, template: true });
+        expect(result.data.context.relatedRulesMode).toBe("semantic");
+        expect(result.data.context.relatedRules.map((rule: { id: string }) => rule.id)).toContain("b-public-related");
+        expect(result.data.context.relatedRules.map((rule: { id: string }) => rule.id)).not.toContain("b-protected-related");
+        expect(result.data.context.withheldRelatedRules).toBe(1);
+        expect(result.data.sessionContent.trim()).toBe("[REDACTED]");
+        expect(inputs[0]).toBe("[REDACTED]");
+        expect(inputs.some(Array.isArray)).toBe(true);
+        expect(JSON.stringify(inputs)).not.toContain("QUERY_PRIVATE_BEGIN");
+        expect(JSON.stringify(inputs)).not.toContain("RULE_PRIVATE");
+        expect(JSON.stringify(result)).not.toContain("RULE_PRIVATE");
+        expect(readFileSync(env.playbookPath, "utf8")).toBe(stored);
+      } finally {
+        server.stop(true);
+      }
+    });
+  });
+
+  for (const semanticSearchEnabled of [false, true]) {
+    test(`onboarding related-rule invalid policies stop before export or provider work (semantic=${semanticSearchEnabled})`, async () => {
+      await withProjectOnboarding(async ({ env, projectB, sessionPath }) => {
+        const source = relatedRuleSource(env, []);
+        writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+          createTestBullet({ id: "b-unrelated-private", content: "Compress unrelated release archives.", sourceSessions: [source.session] }),
+        ])));
+        let providerCalls = 0;
+        const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => {
+          providerCalls++;
+          return Response.json({ embeddings: [[1, 0]] });
+        } });
+        const calls = path.join(env.home, "related-rule-cass-calls.jsonl");
+        const cass = path.join(env.home, "related-rule-cass");
+        writeFileSync(cass, `#!${process.execPath}\nimport { appendFileSync } from "node:fs";
+const command = process.argv[2];
+appendFileSync(${JSON.stringify(calls)}, JSON.stringify(command) + "\\n");
+if (command === "timeline") console.log('{"groups":[]}');
+if (command === "export") console.log("User: Inspect authentication boundaries.");
+`, { mode: 0o755 });
+        process.env.CASS_PATH = cass;
+        writeFileSync(env.configPath, JSON.stringify({ semanticSearchEnabled, embeddingBackend: "ollama",
+          embeddingModel: "onboard-invalid-policy", ollamaBaseUrl: `http://127.0.0.1:${server.port}` }));
+        const capture = captureConsole();
+        try {
+          for (const invalid of ["{ invalid JSON", JSON.stringify({ sanitization: { extraPatterns: ["["] } })]) {
+            writeFileSync(source.configPath, invalid);
+            await expect(onboardCommand({ read: sessionPath, workspace: projectB, template: true, json: true }))
+              .rejects.toThrow("source sanitization policy could not be verified");
+          }
+          expect(capture.logs).toEqual([]);
+          expect(providerCalls).toBe(0);
+          expect(readFileSync(calls, "utf8").trim().split("\n").map(line => JSON.parse(line))).not.toContain("export");
+        } finally {
+          capture.restore();
+          server.stop(true);
+        }
+      });
+    });
+  }
+
+  test("onboarding related-rule policy changes during export cannot become keyword fallback", async () => {
+    await withProjectOnboarding(async ({ env, projectB, sessionPath }) => {
+      const source = relatedRuleSource(env, []);
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createTestBullet({ id: "b-policy-race", content: "Inspect authentication boundaries before accepting a request.", sourceSessions: [source.session] }),
+      ])));
+      let providerCalls = 0;
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => {
+        providerCalls++;
+        return Response.json({ embeddings: [[1, 0]] });
+      } });
+      const cass = path.join(env.home, "changing-policy-cass");
+      writeFileSync(cass, `#!${process.execPath}\nimport { writeFileSync } from "node:fs";
+if (process.argv[2] === "timeline") console.log('{"groups":[]}');
+if (process.argv[2] === "export") {
+  writeFileSync(${JSON.stringify(source.configPath)}, "{ invalid changed policy");
+  console.log("User: Inspect authentication boundaries before accepting a request.");
+}
+`, { mode: 0o755 });
+      process.env.CASS_PATH = cass;
+      writeFileSync(env.configPath, JSON.stringify({ semanticSearchEnabled: true, embeddingBackend: "ollama",
+        embeddingModel: "onboard-changing-policy", ollamaBaseUrl: `http://127.0.0.1:${server.port}` }));
+      const capture = captureConsole();
+      try {
+        await expect(onboardCommand({ read: sessionPath, workspace: projectB, template: true, json: true }))
+          .rejects.toThrow("source sanitization policy could not be verified");
+        expect(capture.logs).toEqual([]);
+        expect(providerCalls).toBe(0);
+      } finally {
+        capture.restore();
+        server.stop(true);
+      }
+    });
+  });
+
+  test("onboarding related-rule privacy honors explicit opt-out without changing scoped definitions", async () => {
+    await withProjectOnboarding(async ({ env, projectB, sessionPath }) => {
+      const source = relatedRuleSource(env, ["RULE_PRIVATE", "PRIVATE_FRAMEWORK"]);
+      const content = "Validate access tokens for RULE_PRIVATE before accepting authenticated requests.";
+      writeFileSync(env.configPath, JSON.stringify({ semanticSearchEnabled: false, sanitization: { enabled: false } }));
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createTestBullet({ id: "b-opt-out", content, scope: "framework", scopeKey: "PRIVATE_FRAMEWORK", sourceSessions: [source.session] }),
+      ])));
+      process.env.CASS_PATH = await makeCassStub(env.home, { timeline: '{"groups":[]}', export: `User: ${content}` }, "", "cass-related-opt-out");
+      const result = await onboardJson({ read: sessionPath, workspace: projectB, template: true });
+      expect(result.data.context.relatedRules.find((rule: { id: string }) => rule.id === "b-opt-out"))
+        .toMatchObject({ content, scope: "framework", scopeKey: "PRIVATE_FRAMEWORK", interpretation: "instruction" });
+      expect(result.data.context.withheldRelatedRules).toBe(0);
     });
   });
 

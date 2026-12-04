@@ -50,13 +50,14 @@ import {
   icon,
   iconPrefix,
 } from "../output.js";
-import { getActiveBullets, loadMergedPlaybookWithSources } from "../playbook.js";
+import { getActiveBullets, isAntiPattern, loadMergedPlaybookWithSources, ruleWorkspace, type MergedPlaybookWithSources } from "../playbook.js";
 import { createProgress, type ProgressReporter } from "../progress.js";
-import { compileExtraPatterns } from "../sanitize.js";
+import { resolveRuleSanitization, RulePrivacyError } from "../rule-privacy.js";
+import { compileExtraPatterns, sanitize } from "../sanitize.js";
 import { findSimilarBulletsSemantic, resolveSemanticEnabled } from "../semantic.js";
 import { containsCmSubprocessPayload, isCmSubprocessTranscriptPath } from "../subprocess-tag.js";
 import { getProcessedLogPath, getRemoteProcessedLogPath, ProcessedLog, PROCESSED_LOG_RECOVERY_MAX_BYTES } from "../tracking.js";
-import { type CassHitOrigin, type CassTimelineGroup, type Config, DegradedCassSchema, ErrorCode, type Playbook } from "../types.js";
+import { type CassHitOrigin, type CassTimelineGroup, type Config, DegradedCassSchema, ErrorCode, type Playbook, type PlaybookBullet } from "../types.js";
 import {
   canonicalAgentName,
   expandPath,
@@ -175,11 +176,63 @@ interface SessionInventory {
   cassPath: string;
 }
 
-async function loadOnboardContext(options: { workspace?: string; read?: string }): Promise<{
+type OnboardRuleSources = Pick<MergedPlaybookWithSources, "repoRoot" | "repoBulletIds">;
+
+type OnboardRelatedRule = Pick<PlaybookBullet, "id" | "content" | "category" | "scope" | "scopeKey" | "kind" | "type" | "isNegative"> & {
+  workspace?: string;
+  repository?: string;
+  interpretation: "instruction" | "pitfall";
+  similarity: number;
+};
+
+function relatedRuleHeading(rule: OnboardRelatedRule): string {
+  const applicability = rule.scope === "workspace"
+    ? `workspace: ${rule.workspace ?? "(unresolved)"}`
+    : rule.scope === "global" ? "global" : `${rule.scope}: ${rule.scopeKey || "(unspecified)"}`;
+  const repository = rule.repository ? `; repository: ${rule.repository}` : "";
+  return `${rule.interpretation === "pitfall" ? "PITFALL" : "INSTRUCTION"} [${rule.id}] (${applicability}${repository}; ${rule.category})`;
+}
+
+/** Extraction examples must retain their complete meaning or be withheld. */
+function projectRelatedRules(
+  matches: Array<{ bullet: PlaybookBullet; similarity: number }>,
+  sources: OnboardRuleSources,
+  redact: (text: string) => string,
+): { relatedRules: OnboardRelatedRule[]; withheldRelatedRules: number } {
+  const relatedRules: OnboardRelatedRule[] = [];
+  let withheldRelatedRules = 0;
+  for (const { bullet, similarity } of matches) {
+    const repositoryOwned = sources.repoBulletIds.has(bullet.id);
+    const projected: OnboardRelatedRule = {
+      id: bullet.id, content: bullet.content, category: bullet.category,
+      scope: bullet.scope, scopeKey: bullet.scopeKey, workspace: ruleWorkspace(bullet, sources),
+      repository: repositoryOwned ? sources.repoRoot ?? undefined : undefined,
+      kind: bullet.kind, type: bullet.type, isNegative: bullet.isNegative,
+      interpretation: isAntiPattern(bullet) ? "pitfall" : "instruction", similarity,
+    };
+    const rendered = `${relatedRuleHeading(projected)}\n${projected.content}`;
+    // Check complete fields and their rendered context. A masked selector
+    // must never become an unrestricted example, nor may an edited
+    // instruction keep its original rule ID.
+    const unresolvedScope = (repositoryOwned && !projected.repository?.trim())
+      || (projected.scope === "workspace" ? !projected.workspace?.trim()
+        : projected.scope !== "global" && !projected.scopeKey?.trim());
+    if (unresolvedScope || Object.values(projected).some(value => typeof value === "string" && redact(value) !== value)
+      || redact(rendered) !== rendered || redact(JSON.stringify(projected)) !== JSON.stringify(projected)) {
+      withheldRelatedRules++;
+    } else {
+      relatedRules.push(projected);
+    }
+  }
+  return { relatedRules, withheldRelatedRules };
+}
+
+async function loadOnboardContext(options: { workspace?: string; read?: string; template?: boolean }): Promise<{
   status: OnboardStatus;
   inventory?: SessionInventory;
   config: Config;
   playbook: Playbook;
+  ruleSources: OnboardRuleSources;
   workspace: string;
   sourceWorkspace?: string;
   readSession?: CassTimelineGroup["sessions"][number];
@@ -295,6 +348,15 @@ async function loadOnboardContext(options: { workspace?: string; read?: string }
     ...sources.playbook,
     bullets: sources.playbook.bullets.filter((bullet) => bulletAppliesToWorkspace(bullet, workspace, sources)),
   };
+  if (options.read && options.template) {
+    // Resolve every candidate's policy before exporting the transcript or
+    // contacting an embedder. A rule learned in a third project can protect
+    // text in this session too; sanitize that complete export before slicing
+    // it into the query used for related-rule retrieval.
+    config = { ...config, sanitization: await resolveRuleSanitization(getActiveBullets(playbook), config, {
+      workspace, repoRoot: sources.repoRoot,
+    }) };
+  }
   const inventoryWorkspace = options.workspace ?? sourceWorkspace;
   for (const group of inventory?.groups ?? []) {
     for (const session of group.sessions) {
@@ -332,7 +394,7 @@ async function loadOnboardContext(options: { workspace?: string; read?: string }
     recommendation,
     ...(degraded ? { degraded } : {}),
   };
-  return { status, inventory, config, playbook, workspace, sourceWorkspace, readSession };
+  return { status, inventory, config, playbook, ruleSources: sources, workspace, sourceWorkspace, readSession };
 }
 
 interface SampleOptions {
@@ -944,9 +1006,10 @@ export async function onboardCommand(
     }
   }
 
-  const { status, inventory, config, playbook, workspace, sourceWorkspace, readSession } = await loadOnboardContext({
+  const { status, inventory, config, playbook, ruleSources, workspace, sourceWorkspace, readSession } = await loadOnboardContext({
     workspace: selectedWorkspace,
     read: readPath,
+    template: options.template,
   });
   const progress = await getOnboardProgress();
 
@@ -1282,7 +1345,7 @@ export async function onboardCommand(
       const topicHints = detectCategories(contentSnippet);
 
       // Find related rules using semantic search (if enabled)
-      let relatedRules: Array<{ id: string; content: string; similarity: number }> = [];
+      let relatedMatches: Array<{ bullet: PlaybookBullet; similarity: number }> = [];
       let relatedRulesMode: "semantic" | "keyword" = "keyword";
       const activeBullets = getActiveBullets(playbook);
       // Unset `semanticSearchEnabled` means "automatic" (#75) — resolve it,
@@ -1298,18 +1361,23 @@ export async function onboardCommand(
           const matches = await findSimilarBulletsSemantic(contentSnippet, activeBullets, 5, {
             model: config.embeddingModel,
             config,
+            workspace,
+            repoRoot: ruleSources.repoRoot,
           });
-          relatedRules = matches
+          relatedMatches = matches
             .filter((m) => m.similarity >= 0.3)
             .map((m) => ({
-              id: m.bullet.id,
-              content: m.bullet.content,
+              bullet: m.bullet,
               similarity: Math.round(m.similarity * 100) / 100,
             }));
           // A successful semantic search with no matches is authoritative.
           relatedRulesMode = "semantic";
-          relatedProgress.complete(`Found ${relatedRules.length} related rule(s)`);
-        } catch {
+          relatedProgress.complete(`Found ${relatedMatches.length} related rule(s)`);
+        } catch (error) {
+          if (error instanceof RulePrivacyError) {
+            relatedProgress.fail("Related-rule source policy could not be verified");
+            throw error;
+          }
           relatedProgress.complete("Using keyword search for related rules");
         }
       }
@@ -1317,15 +1385,18 @@ export async function onboardCommand(
         // The zero-setup workflow still needs to show existing rules so an
         // agent does not relearn them merely because embeddings are absent.
         // The playbook was already filtered for the selected workspace.
-        relatedRules = scoreBulletsKeyword(activeBullets, extractKeywords(contentSnippet, Infinity), config)
+        relatedMatches = scoreBulletsKeyword(activeBullets, extractKeywords(contentSnippet, Infinity), config)
           .filter((bullet) => bullet.relevanceScore > 0 && bullet.relevanceScore >= config.minRelevanceScore)
           .slice(0, 5)
           .map((bullet) => ({
-            id: bullet.id,
-            content: bullet.content,
+            bullet,
             similarity: Math.round(bullet.relevanceScore * 10) / 100,
           }));
       }
+      const policy = { ...config.sanitization,
+        extraPatterns: config.sanitization.enabled ? compileExtraPatterns(config.sanitization.extraPatterns) : [] };
+      const { relatedRules, withheldRelatedRules } = projectRelatedRules(relatedMatches, ruleSources,
+        text => sanitize(text, policy));
 
       // Generate suggested focus based on gaps and topics
       const suggestedFocus = generateSuggestedFocus(gapAnalysis, topicHints);
@@ -1350,6 +1421,7 @@ export async function onboardCommand(
           workspace,
           relatedRulesMode,
           relatedRules,
+          withheldRelatedRules,
           playbookGaps: {
             critical: gapAnalysis.gaps.critical,
             underrepresented: gapAnalysis.gaps.underrepresented,
@@ -1401,12 +1473,16 @@ export async function onboardCommand(
         if (relatedRules.length > 0) {
           console.log(chalk.cyan("  Related rules:"));
           for (const r of relatedRules.slice(0, 3)) {
+            console.log(chalk.dim(`    ${relatedRuleHeading(r)}`));
             console.log(
               chalk.dim(
-                `    • "${r.content.slice(0, 60)}..." (${Math.round(r.similarity * 100)}%)`,
+                `    • "${r.content}" (${Math.round(r.similarity * 100)}%)`,
               ),
             );
           }
+        }
+        if (withheldRelatedRules > 0) {
+          console.log(chalk.yellow(`  Withheld ${withheldRelatedRules} related rules whose exact instructions or applicability are unavailable or protected by source privacy.`));
         }
         console.log("");
 
