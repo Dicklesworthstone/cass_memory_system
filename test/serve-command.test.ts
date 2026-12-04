@@ -2511,6 +2511,53 @@ describe("memory_read evidence tools", () => {
 });
 
 describe("resource read operations", () => {
+  it("omits unknown playbook display extensions while preserving known receipt identities and stored bytes", async () => {
+    await withTempCassHome(async env => {
+      const extension = { nested: [{ privateNote: "UNDECLARED_EXTENSION", label: "stored producer data" }] };
+      const event = createTestFeedbackEvent("helpful", {
+        timestamp: "2026-11-30T12:00:00Z", sessionPath: "/sessions/checked.jsonl",
+        context: "Verified deployment health", outcomeId: "outcome-exact",
+        feedbackRequestId: "fr1:" + "a".repeat(64), transcriptEvidenceKeys: ["te1:" + "b".repeat(64)],
+      });
+      const rule = Object.assign(createTestBullet({
+        id: "b-display-extension", content: "Check deployment health before retries.", state: "active",
+        helpfulCount: 1, retractedFeedbackKeys: ["fe1:" + "c".repeat(64)],
+        feedbackEvents: [Object.assign({ ...event }, { producerReceipt: structuredClone(extension) })],
+      }), { producerRule: structuredClone(extension) });
+      const playbook = Object.assign(createTestPlaybook([rule]), { producerDocument: structuredClone(extension) });
+      Object.assign(playbook.metadata, { producerMetadata: structuredClone(extension) });
+      const pattern = { pattern: "OldHealthCheck", reason: "Replaced after review", deprecatedAt: "2026-11-30T12:00:00Z" };
+      playbook.deprecatedPatterns = [Object.assign({ ...pattern }, { producerPattern: structuredClone(extension) })];
+      const stored = yaml.stringify(playbook);
+      await writeFile(env.playbookPath, stored);
+      await writeFile(env.configPath, JSON.stringify({ sanitization: { extraPatterns: ["UNDECLARED_EXTENSION"] } }));
+      const cwd = process.cwd();
+      try {
+        process.chdir(env.home);
+        const response = await routeRequest({ jsonrpc: "2.0", id: 1, method: "resources/read",
+          params: { uri: "cm://playbook" } });
+        if (!("result" in response)) throw new Error(JSON.stringify(response));
+        const visible = response.result.data;
+        expect(JSON.parse(response.result.contents[0].text)).toEqual(visible);
+        expect(JSON.stringify(response.result)).not.toContain("UNDECLARED_EXTENSION");
+        expect(visible).not.toHaveProperty("producerDocument");
+        expect(visible.metadata).not.toHaveProperty("producerMetadata");
+        expect(visible.bullets).toHaveLength(1);
+        expect(visible.bullets[0]).not.toHaveProperty("producerRule");
+        expect(visible.bullets[0]).toMatchObject({ id: rule.id, content: rule.content,
+          state: "active", helpfulCount: 1, retractedFeedbackKeys: rule.retractedFeedbackKeys });
+        expect(visible.bullets[0].feedbackEvents[0]).not.toHaveProperty("producerReceipt");
+        expect(visible.bullets[0].feedbackEvents).toEqual([JSON.parse(JSON.stringify(event))]);
+        expect(visible.deprecatedPatterns[0]).not.toHaveProperty("producerPattern");
+        expect(visible.deprecatedPatterns).toEqual([pattern]);
+        expect(await readFile(env.playbookPath, "utf8")).toBe(stored);
+        expect(yaml.stringify(playbook)).toBe(stored);
+      } finally {
+        process.chdir(cwd);
+      }
+    }, "serve-playbook-display-extensions");
+  });
+
   it("omits private validation history from playbook resources while preserving source-aware explanations", async () => {
     await withTempCassHome(async env => {
       const source = path.join(env.home, "private-source");

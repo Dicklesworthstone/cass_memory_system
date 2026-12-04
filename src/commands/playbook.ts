@@ -52,6 +52,7 @@ import {
   sessionPathMatcher,
 } from "../playbook.js";
 import { createProgress, type ProgressReporter } from "../progress.js";
+import { projectPlaybookForExport, RuleExportPrivacyError } from "../rule-privacy.js";
 import {
   formatValidationResult,
   hasIssues,
@@ -677,37 +678,39 @@ export async function playbookCommand(
       stream: process.stderr,
     });
     exportProgress.update(0, "Exporting playbook...");
-    const playbook = await loadMergedPlaybook(config);
+    try {
+      const sources = await loadMergedPlaybookWithSources(config);
+      const selected = flags.all ? sources.playbook.bullets : getActiveBullets(sources.playbook);
+      // Source policies must be resolved before portability strips provenance.
+      const playbook = await projectPlaybookForExport({ ...sources.playbook, bullets: selected }, config, {
+        repoRoot: sources.repoRoot, portable: true,
+      });
+      const exportedBullets = playbook.bullets.map(prepareBulletForExport);
+      const exportData = {
+        schema_version: playbook.schema_version,
+        name: playbook.name || "exported-playbook",
+        description: playbook.description || "Exported from cass-memory",
+        metadata: {
+          ...playbook.metadata,
+          exportedAt: now(),
+          exportedBulletCount: exportedBullets.length,
+        },
+        deprecatedPatterns: playbook.deprecatedPatterns,
+        bullets: exportedBullets,
+      };
 
-    // Filter bullets based on --all flag
-    const bulletsToExport = flags.all
-      ? playbook.bullets
-      : getActiveBullets(playbook);
-
-    // Prepare bullets for export (strip non-portable fields)
-    const exportedBullets = bulletsToExport.map(prepareBulletForExport);
-
-    // Create export structure
-    const exportData = {
-      schema_version: playbook.schema_version,
-      name: playbook.name || "exported-playbook",
-      description: playbook.description || "Exported from cass-memory",
-      metadata: {
-        ...playbook.metadata,
-        exportedAt: now(),
-        exportedBulletCount: exportedBullets.length,
-      },
-      deprecatedPatterns: playbook.deprecatedPatterns || [],
-      bullets: exportedBullets,
-    };
-
-    exportProgress.complete(`Export ready (${exportedBullets.length} bullets)`);
-
-    // JSON envelope with --json; YAML (more human-readable) otherwise.
-    if (flags.json) {
-      printJsonResult(command, exportData, { startedAtMs });
-    } else {
-      console.log(yaml.stringify(exportData));
+      exportProgress.complete(`Export ready (${exportedBullets.length} bullets)`);
+      if (flags.json) {
+        printJsonResult(command, exportData, { startedAtMs });
+      } else {
+        console.log(yaml.stringify(exportData));
+      }
+    } catch (err) {
+      exportProgress.fail("Export stopped before publishing memory");
+      reportError(err instanceof Error ? err : String(err), {
+        code: err instanceof RuleExportPrivacyError ? ErrorCode.VALIDATION_FAILED : ErrorCode.INTERNAL_ERROR,
+        json: flags.json, command, startedAtMs,
+      });
     }
     return;
   }

@@ -13,7 +13,8 @@ import yaml from "yaml";
 
 import { projectCommand } from "../src/commands/project.js";
 import { whyCommand } from "../src/commands/why.js";
-import { applyFeedbackInversion, findFeedbackInversion, snapshotRuleDefinition } from "../src/playbook.js";
+import { applyFeedbackInversion, findFeedbackInversion, loadPlaybook, snapshotRuleDefinition } from "../src/playbook.js";
+import { projectPlaybookForExport, RuleExportPrivacyError } from "../src/rule-privacy.js";
 import {
   createTestBullet,
   createTestConfig,
@@ -84,6 +85,258 @@ type JsonEnvelope<T> = {
 };
 
 describe("project command - Unit Tests", () => {
+  test("rejects private passthrough values and keys at every structured export boundary", async () => {
+    await withTempCassHome(async env => {
+      await withCwd(env.home, async () => {
+        const config = createTestConfig({
+          playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+          sanitization: { enabled: true, extraPatterns: ["PRIVATE_EXTENSION"], auditLog: false, auditLevel: "off" },
+        });
+        const targets: Array<(playbook: ReturnType<typeof createTestPlaybook>) => object> = [
+          playbook => playbook,
+          playbook => playbook.metadata,
+          playbook => playbook.bullets[0],
+          playbook => playbook.bullets[0].feedbackEvents[0],
+          playbook => playbook.deprecatedPatterns[0],
+        ];
+        for (const target of targets) {
+          for (const extension of [
+            { legacyExtension: { nested: [{ value: "PRIVATE_EXTENSION" }] } },
+            { PRIVATE_EXTENSION: { nested: ["safe extension value"] } },
+          ]) {
+            const playbook = createTestPlaybook([createTestBullet({
+              content: "Check deployment health before continuing",
+              feedbackEvents: [createTestFeedbackEvent("helpful", { context: "Verified deployment health" })],
+            })]);
+            playbook.deprecatedPatterns = [{ pattern: "OldHealthCheck", reason: "Replaced after review",
+              deprecatedAt: "2026-11-30T12:00:00Z" }];
+            Object.assign(target(playbook), extension);
+            const stored = yaml.stringify(playbook);
+            writeFileSync(env.playbookPath, stored);
+            // Load the actual storage schema: unknown extensions must survive
+            // loading before the export boundary decides whether to publish.
+            const loaded = await loadPlaybook(env.playbookPath);
+            const before = JSON.stringify(loaded);
+            expect(before).toContain("PRIVATE_EXTENSION");
+            await expect(projectPlaybookForExport(loaded, config)).rejects.toThrow(RuleExportPrivacyError);
+            expect(JSON.stringify(loaded)).toBe(before);
+            expect(readFileSync(env.playbookPath, "utf8")).toBe(stored);
+          }
+        }
+      });
+    });
+  });
+
+  test("retains safe passthrough extensions exactly without rewriting stored memory", async () => {
+    await withTempCassHome(async env => {
+      await withCwd(env.home, async () => {
+        const config = createTestConfig({
+          playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+          sanitization: { enabled: true, extraPatterns: ["PRIVATE_EXTENSION"], auditLog: false, auditLevel: "off" },
+        });
+        const extension = { nested: [{ label: "public extension", count: 2, enabled: true }], version: 3 };
+        const playbook = createTestPlaybook([Object.assign(createTestBullet({
+          content: "Check deployment health before continuing",
+          feedbackEvents: [Object.assign(createTestFeedbackEvent("helpful", {
+            context: "Verified deployment health",
+          }), { producerReceipt: structuredClone(extension) })],
+        }), { producerRule: structuredClone(extension) })]);
+        Object.assign(playbook, { producerDocument: structuredClone(extension) });
+        Object.assign(playbook.metadata, { producerMetadata: structuredClone(extension) });
+        playbook.deprecatedPatterns = [Object.assign({ pattern: "OldHealthCheck", reason: "Replaced after review",
+          deprecatedAt: "2026-11-30T12:00:00Z" }, { producerPattern: structuredClone(extension) })];
+        const stored = yaml.stringify(playbook);
+        writeFileSync(env.playbookPath, stored);
+        const loaded = await loadPlaybook(env.playbookPath);
+        const before = JSON.stringify(loaded);
+        const projected = await projectPlaybookForExport(loaded, config);
+        expect(projected).toHaveProperty("producerDocument", extension);
+        expect(projected.metadata).toHaveProperty("producerMetadata", extension);
+        expect(projected.bullets[0]).toHaveProperty("producerRule", extension);
+        expect(projected.bullets[0].feedbackEvents[0]).toHaveProperty("producerReceipt", extension);
+        expect(projected.deprecatedPatterns[0]).toHaveProperty("producerPattern", extension);
+        expect(projected.bullets[0].id).toBe(loaded.bullets[0].id);
+        expect(projected.bullets[0].feedbackEvents).toEqual(loaded.bullets[0].feedbackEvents);
+        expect(JSON.stringify(loaded)).toBe(before);
+        expect(readFileSync(env.playbookPath, "utf8")).toBe(stored);
+      });
+    });
+  });
+
+  test("stops raw export of a private extension before stdout or output-file publication", async () => {
+    await withTempCassHome(async env => {
+      await withCwd(env.home, async () => {
+        writeFileSync(env.configPath, JSON.stringify({
+          playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+          sanitization: { extraPatterns: ["PRIVATE_EXTENSION"] },
+        }));
+        const bullet = Object.assign(createTestBullet({ content: "Check deployment health before continuing" }), {
+          producerState: { evidence: [{ privateNote: "PRIVATE_EXTENSION" }] },
+        });
+        const stored = yaml.stringify(createTestPlaybook([bullet]));
+        writeFileSync(env.playbookPath, stored);
+        const output = path.join(env.home, "existing-export.json");
+        const originalOutput = "existing export must survive\n";
+        writeFileSync(output, originalOutput);
+        for (const destination of [{}, { output, force: true }]) {
+          const rendered = await captureConsoleLog(() => projectCommand({ format: "raw", json: true, ...destination }));
+          const result = JSON.parse(rendered.output);
+          expect(result.success).toBe(false);
+          expect(result.error.code).toBe("VALIDATION_FAILED");
+          expect(result).not.toHaveProperty("data");
+          expect(rendered.output).not.toContain("PRIVATE_EXTENSION");
+          expect(rendered.output).not.toContain(bullet.content);
+          expect(rendered.output).not.toContain("producerState");
+          expect(readFileSync(output, "utf8")).toBe(originalOutput);
+          expect(readFileSync(env.playbookPath, "utf8")).toBe(stored);
+        }
+      });
+    });
+  });
+
+  test("reapplies caller and recorded source policies before publishing agent instructions", async () => {
+    await withTempCassHome(async env => {
+      await withTempGitRepo(async source => {
+        mkdirSync(path.join(source, ".cass"), { recursive: true });
+        const sourcePolicy = path.join(source, ".cass", "config.json");
+        writeFileSync(sourcePolicy, JSON.stringify({ sanitization: { extraPatterns: ["SOURCE_PRIVATE"] } }));
+        writeFileSync(env.configPath, JSON.stringify({
+          playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+          sanitization: { extraPatterns: ["CALLER_PRIVATE"] },
+        }));
+        const bullet = createTestBullet({
+          id: "b-published", content: "Check SOURCE_PRIVATE and CALLER_PRIVATE before publishing.",
+          category: "SOURCE_PRIVATE workflows", scope: "language", scopeKey: "typescript",
+          validationHistory: [createTestValidationRecord({ sourceWorkspace: source })],
+        });
+        const stored = yaml.stringify(createTestPlaybook([bullet]));
+        writeFileSync(env.playbookPath, stored);
+        await withCwd(env.home, async () => {
+          for (const format of ["agents.md", "claude.md"]) {
+            const rendered = await captureConsoleLog(() => projectCommand({ format, json: true }));
+            const result = JSON.parse(rendered.output);
+            expect(result.success).toBe(true);
+            expect(result.data.content).toContain("Check [REDACTED] and [REDACTED] before publishing.");
+            expect(result.data.content).toContain("(language: typescript) [b-published]");
+            expect(result.data.content).not.toContain("SOURCE_PRIVATE");
+            expect(result.data.content).not.toContain("CALLER_PRIVATE");
+            const output = path.join(env.home, format);
+            const saved = await captureConsoleLog(() => projectCommand({ format, output, json: true }));
+            expect(JSON.parse(saved.output).success).toBe(true);
+            expect(readFileSync(output, "utf8")).toBe(result.data.content);
+          }
+          writeFileSync(sourcePolicy, JSON.stringify({ sanitization: { extraPatterns: ["before publishing", "SOURCE_PRIVATE"] } }));
+          const refreshed = await captureConsoleLog(() => projectCommand({ json: true }));
+          expect(JSON.parse(refreshed.output).data.content).toContain("Check [REDACTED] and [REDACTED] [REDACTED].");
+        });
+        expect(readFileSync(env.playbookPath, "utf8")).toBe(stored);
+      });
+    });
+  });
+
+  test("redacts export metadata while preserving exact feedback and excluding stale vectors", async () => {
+    await withTempCassHome(async env => {
+      await withCwd(env.home, async () => {
+        writeFileSync(env.configPath, JSON.stringify({
+          playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+          sanitization: { extraPatterns: ["PRIVATE_METADATA"] },
+        }));
+        const feedback = { type: "helpful" as const, timestamp: "2026-11-30T12:00:00Z",
+          context: "Verified retry boundaries", sessionPath: "/sessions/checked.jsonl" };
+        const bullet = createTestBullet({
+          id: "b-export-identity", content: "Check retry boundaries", category: "PRIVATE_METADATA",
+          reasoning: "PRIVATE_METADATA rationale", searchPointer: "PRIVATE_METADATA query",
+          pinnedReason: "PRIVATE_METADATA pin", deprecationReason: "Retired after review",
+          tags: ["PRIVATE_METADATA tag"], feedbackEvents: [feedback], helpfulCount: 1,
+          embedding: [0.5, 0.1],
+        });
+        const playbook = {
+          ...createTestPlaybook([bullet]),
+          name: "PRIVATE_METADATA name", description: "PRIVATE_METADATA description",
+          deprecatedPatterns: [{ pattern: "OldHandler", reason: "PRIVATE_METADATA reason",
+            replacement: "PRIVATE_METADATA replacement", deprecatedAt: "2026-01-01T00:00:00Z" }],
+        };
+        const stored = yaml.stringify(playbook);
+        writeFileSync(env.playbookPath, stored);
+        for (const format of ["raw", "json", "yaml"]) {
+          const rendered = await captureConsoleLog(() => projectCommand({ format, json: true }));
+          const result = JSON.parse(rendered.output);
+          expect(result.success).toBe(true);
+          const exported = format === "yaml" ? yaml.parse(result.data.content) : JSON.parse(result.data.content);
+          expect(result.data.content).not.toContain("PRIVATE_METADATA");
+          expect(exported.name).toBe("[REDACTED] name");
+          expect(exported.bullets[0]).toMatchObject({ id: bullet.id, content: bullet.content,
+            feedbackEvents: [feedback], helpfulCount: 1, reasoning: "[REDACTED] rationale" });
+          expect(exported.bullets[0]).not.toHaveProperty("embedding");
+          expect(exported.deprecatedPatterns[0].pattern).toBe("OldHandler");
+        }
+        expect(readFileSync(env.playbookPath, "utf8")).toBe(stored);
+      });
+    });
+  });
+
+  test("stops importable exports before replacing files when redaction changes definitions or receipts", async () => {
+    await withTempCassHome(async env => {
+      await withCwd(env.home, async () => {
+        writeFileSync(env.configPath, JSON.stringify({
+          playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+          sanitization: { extraPatterns: ["IDENTITY_PRIVATE"] },
+        }));
+        const variants = [
+          createTestBullet({ content: "Check IDENTITY_PRIVATE before retries" }),
+          createTestBullet({ scope: "language", scopeKey: "IDENTITY_PRIVATE" }),
+          createTestBullet({ feedbackEvents: [createTestFeedbackEvent("helpful", { context: "IDENTITY_PRIVATE observation" })] }),
+          createTestBullet({ feedbackEvents: [createTestFeedbackEvent("helpful", { sessionPath: "/IDENTITY_PRIVATE/session.jsonl" })] }),
+        ];
+        const output = path.join(env.home, "portable.json");
+        const original = "existing export must survive";
+        writeFileSync(output, original);
+        for (const bullet of variants) {
+          const stored = yaml.stringify(createTestPlaybook([bullet]));
+          writeFileSync(env.playbookPath, stored);
+          for (const format of ["raw", "json", "yaml"]) {
+            const rendered = await captureConsoleLog(() => projectCommand({ format, output, force: true, json: true }));
+            const result = JSON.parse(rendered.output);
+            expect(result.success).toBe(false);
+            expect(result.error.code).toBe("VALIDATION_FAILED");
+            expect(result.error.message).toContain("feedback identity");
+            expect(rendered.output).not.toContain("IDENTITY_PRIVATE");
+            expect(readFileSync(output, "utf8")).toBe(original);
+          }
+          expect(readFileSync(env.playbookPath, "utf8")).toBe(stored);
+        }
+      });
+    });
+  });
+
+  test("fails closed on invalid source policies and honors an explicit sanitization opt-out", async () => {
+    await withTempCassHome(async env => {
+      await withTempGitRepo(async source => {
+        mkdirSync(path.join(source, ".cass"), { recursive: true });
+        writeFileSync(path.join(source, ".cass", "config.json"), "{ invalid private policy");
+        const bullet = createTestBullet({ content: "PRIVATE_SOURCE guidance",
+          validationHistory: [createTestValidationRecord({ sourceWorkspace: source })] });
+        writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([bullet])));
+        const output = path.join(env.home, "AGENTS.md");
+        const original = "# Existing instructions\n";
+        writeFileSync(output, original);
+        await withCwd(env.home, async () => {
+          const blocked = await captureConsoleLog(() => projectCommand({ output, section: true, json: true }));
+          expect(JSON.parse(blocked.output).success).toBe(false);
+          expect(blocked.output).not.toContain("PRIVATE_SOURCE");
+          expect(blocked.output).not.toContain(source);
+          expect(readFileSync(output, "utf8")).toBe(original);
+          writeFileSync(env.configPath, JSON.stringify({
+            playbookPath: env.playbookPath, diaryDir: env.diaryDir, sanitization: { enabled: false },
+          }));
+          const optedOut = await captureConsoleLog(() => projectCommand({ output, section: true, json: true }));
+          expect(JSON.parse(optedOut.output).success).toBe(true);
+          expect(readFileSync(output, "utf8")).toContain(bullet.content);
+        });
+      });
+    });
+  });
+
   test("refreshes one marked section and preserves surrounding instructions, mode and CRLF", async () => {
     await withTempCassHome(async (env) => {
       await withCwd(env.home, async () => {
@@ -300,15 +553,36 @@ describe("project command - Unit Tests", () => {
       const warning = findFeedbackInversion(playbook, source)!;
       const stored = yaml.stringify(playbook);
       writeFileSync(env.playbookPath, stored);
-      for (const format of ["raw", "json", "yaml"]) {
-        const { output } = await captureConsoleLog(() => projectCommand({ format, json: true }));
-        const result = JSON.parse(output);
-        expect(result.success).toBe(true);
-        const exported = format === "yaml" ? yaml.parse(result.data.content) : JSON.parse(result.data.content);
-        expect(exported.bullets).toEqual(playbook.bullets);
-        expect(findFeedbackInversion(exported, exported.bullets[0])).toEqual(warning);
+      try {
+        // A structured transfer cannot mask the instruction or receipt and
+        // still claim that the original feedback identities are intact.
+        for (const format of ["raw", "json", "yaml"]) {
+          const { output } = await captureConsoleLog(() => projectCommand({ format, json: true }));
+          const result = JSON.parse(output);
+          expect(result.success).toBe(false);
+          expect(result.error.code).toBe("VALIDATION_FAILED");
+          expect(result).not.toHaveProperty("data");
+          expect(output).not.toContain("TRANSFER_PRIVATE");
+          expect(readFileSync(env.playbookPath, "utf8")).toBe(stored);
+        }
+
+        // Raw transfer is deliberate: keep the configured pattern while
+        // explicitly opting out, then require the original exact identities.
+        writeFileSync(env.configPath, JSON.stringify({
+          sanitization: { enabled: false, extraPatterns: ["TRANSFER_PRIVATE"] },
+        }));
+        for (const format of ["raw", "json", "yaml"]) {
+          const { output } = await captureConsoleLog(() => projectCommand({ format, json: true }));
+          const result = JSON.parse(output);
+          expect(result.success).toBe(true);
+          const exported = format === "yaml" ? yaml.parse(result.data.content) : JSON.parse(result.data.content);
+          expect(exported.bullets).toEqual(playbook.bullets);
+          expect(findFeedbackInversion(exported, exported.bullets[0])).toEqual(warning);
+        }
+        expect(readFileSync(env.playbookPath, "utf8")).toBe(stored);
+      } finally {
+        process.exitCode = 0;
       }
-      expect(readFileSync(env.playbookPath, "utf8")).toBe(stored);
     }));
   });
 

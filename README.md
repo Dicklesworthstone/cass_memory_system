@@ -2461,6 +2461,14 @@ without usable embeddings retain their lexical scores, and the result limit
 is applied after combining those matches. Explicit semantic opt-outs remain
 keyword-only.
 
+Embedding inputs use current caller and recorded source redactions before the
+query or any rule text reaches a provider. Invalid source policies stop the
+request. Cached vectors are keyed by the exact sanitized provider input, so
+tightened policies invalidate affected entries. Raw definitions and lexical
+ranking stay unchanged. Rules whose text is altered by privacy filtering are
+excluded from automatic semantic deduplication: identical redaction placeholders
+do not establish that the original instructions mean the same thing.
+
 To inspect a historical match, call `memory_read` with the hit's `path`,
 `lineNumber`, `sourceId`, `conversationId`, and `origin`, plus its `workspace`
 as `sourceWorkspace`. Pass the same caller `workspace` used for search. The
@@ -2514,6 +2522,34 @@ repeated-add responses, the MCP `cm://playbook` resource, and portable exports
 (including `cm project --format raw`, `json`, or `yaml`). These projections leave
 the stored evidence intact for `why`. `cm playbook scrub` removes a validation record when its
 proposing session or any cited session matches the selected source pattern.
+
+Publishing memory also rechecks current caller and recorded source policies.
+`cm project` applies them before rendering AGENTS.md or CLAUDE.md, including
+section updates, and before writing any output file. `cm playbook export` and
+the structured project formats (`raw`, `json`, `yaml`) redact descriptive
+metadata and omit embedding caches. They preserve exact rule definitions and
+feedback receipts so later imports and corrections retain their meaning. If a
+required redaction would change a definition, applicability selector, feedback
+identity, or deprecated-pattern matcher, the structured export stops before
+publishing anything. Use an agent instruction format for a redacted prose
+projection. An unverifiable source policy also stops publication. Stored memory
+remains unchanged; an explicit sanitization opt-out in the current configuration
+continues to apply.
+
+The MCP playbook resource is a read-only projection of known fields. It omits
+unrecognized storage extensions, validation bodies, and embedding vectors while
+keeping rule IDs and feedback receipts addressable. Structured transfers retain
+safe extensions and reject protected fields before emitting or replacing output;
+canonical feedback hashes stay exact, and explicit source patterns still apply
+to them.
+
+Learning also rechecks current source policies before diary generation,
+reflection, and validation send text to a provider. Complete text is sanitized
+before prompt truncation. A rule whose instruction or applicability would be
+masked is withheld from model editing and cannot authorize a replacement or
+merge. Original session and workspace identities continue to govern storage and
+project routing, so prompt redaction cannot move a learned rule into another
+project. Unverifiable source policies stop learning before provider requests.
 
 To link a briefing to an outcome, call `cm_context` with `logContext: true` and a
 `sessionId`. Then call `cm_outcome` with the same `workspace` and

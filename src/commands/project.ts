@@ -4,7 +4,7 @@ import { withLock } from "../lock.js";
 import { loadConfig } from "../config.js";
 import { icon } from "../output.js";
 import { exportToAgentsMd, exportToClaudeMd, getActiveBullets, loadMergedPlaybookWithSources, omitPrivateValidationHistory } from "../playbook.js";
-import { createRuleRedactor } from "../rule-privacy.js";
+import { createRuleRedactor, projectPlaybookForExport, RuleExportPrivacyError } from "../rule-privacy.js";
 import {
   bulletAppliesToNamedScopes, bulletAppliesToWorkspace, type NamedScopeFilters,
   parseNamedScopeFilters, resolveWorkspaceFilter,
@@ -220,12 +220,14 @@ export async function projectCommand(flags: NamedScopeFilters & {
     // Agent instructions are a current-policy display. Resolve provenance
     // before removing private validation records, and redact fields only when
     // rendering so category grouping, ranking and feedback IDs stay exact.
-    // Explicit raw/json/yaml exports retain their transfer semantics: rewriting
-    // a definition or feedback path would invalidate its stored receipt hashes.
+    // Structured transfers retain exact definitions and receipts. Stop before
+    // publication when the current policy would require changing their meaning.
     const redact = rawFormat ? undefined : await createRuleRedactor(getActiveBullets(selected), config, {
       workspace, repoRoot: sources.repoRoot,
     });
-    const playbook = { ...selected, bullets: selected.bullets.map(omitPrivateValidationHistory) };
+    const playbook = rawFormat
+      ? await projectPlaybookForExport(selected, config, { workspace, repoRoot: sources.repoRoot })
+      : { ...selected, bullets: selected.bullets.map(omitPrivateValidationHistory) };
     const showCounts = flags.showCounts !== false; // default true
 
     const topN = perCategoryCheck.value ?? topCheck.value;
@@ -308,7 +310,8 @@ export async function projectCommand(flags: NamedScopeFilters & {
     }
   } catch (err: any) {
     reportError(err instanceof Error ? err : String(err), {
-      code: err instanceof ProjectSectionError ? ErrorCode.INVALID_INPUT : ErrorCode.INTERNAL_ERROR,
+      code: err instanceof ProjectSectionError ? ErrorCode.INVALID_INPUT
+        : err instanceof RuleExportPrivacyError ? ErrorCode.VALIDATION_FAILED : ErrorCode.INTERNAL_ERROR,
       json: flags.json,
       command,
       startedAtMs,

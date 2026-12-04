@@ -4,6 +4,7 @@ import { getDefaultConfig, getSanitizeConfig, loadSourceRedactions } from "./con
 import { findDiariesBySessions, loadDiary } from "./diary.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
 import type { Config, DiaryEntry, Playbook, PlaybookBullet, RuleValidationRecord } from "./types.js";
+import { DeprecatedPatternSchema, FeedbackEventSchema, PlaybookBulletSchema, PlaybookMetadataSchema, PlaybookSchema } from "./types.js";
 import { expandPath } from "./utils.js";
 
 export class RulePrivacyError extends Error {
@@ -14,6 +15,12 @@ export class RulePrivacyError extends Error {
 
 /** Privacy inputs also used by embedding operations with a partial runtime config. */
 export type RulePrivacyConfig = Partial<Pick<Config, "sanitization" | "diaryDir">>;
+
+export class RuleExportPrivacyError extends Error {
+  constructor() {
+    super("Cannot export an importable playbook: required redaction would change a rule definition or feedback identity. Use cm project --format agents.md or --format claude.md for sanitized instructions.");
+  }
+}
 
 export function isRemoteValidationEvidence(evidence: RuleValidationRecord["evidence"][number]): boolean {
   return evidence.origin?.kind === "remote" || (!evidence.origin && Boolean(evidence.host)) ||
@@ -161,6 +168,146 @@ export async function createRuleRedactor(
 }
 
 /**
+ * Publishing is another memory read. Resolve policies from the original
+ * provenance before dropping private fields, and never edit the stored rules.
+ * Importable exports must retain exact definitions and receipt identities:
+ * redacting those in place would transfer confidence to different advice or
+ * break a later withdrawal of harmful feedback.
+ */
+export async function projectPlaybookForExport(
+  playbook: Playbook,
+  config: Config,
+  options: RulePrivacyOptions & { structured?: boolean; portable?: boolean } = {},
+): Promise<Playbook> {
+  const sanitization = await resolveRuleSanitization(playbook.bullets, config, options);
+  const extraPatterns = sanitization.enabled ? compileExtraPatterns(sanitization.extraPatterns) : [];
+  const policy = { ...sanitization, extraPatterns };
+  const redact = (text: string) => sanitization.enabled ? sanitize(text, policy) : text;
+  const sourcePatternMatches = (text: string) => extraPatterns.some(pattern =>
+    new RegExp(pattern.source, pattern.flags).test(text));
+  type FieldPath = readonly (string | number)[];
+  const isCanonicalDigest = (value: string, fieldPath?: FieldPath): boolean => {
+    if (!fieldPath) return false;
+    const [field, index, property, item] = fieldPath;
+    if (fieldPath.length === 2 && field === "retractedFeedbackKeys" && typeof index === "number") {
+      return /^(?:fe1|te1):[0-9a-f]{64}$/.test(value);
+    }
+    if (field === "feedbackInversion") {
+      if (fieldPath.length === 2 && (index === "sourceDefinitionHash" || index === "warningDefinitionHash")) {
+        return /^[0-9a-f]{64}$/.test(value);
+      }
+      if (fieldPath.length === 3 && index === "evidenceKeys" && typeof property === "number") {
+        return /^fe1:[0-9a-f]{64}$/.test(value);
+      }
+    }
+    if (field === "feedbackEvents" && typeof index === "number") {
+      if (fieldPath.length === 3 && property === "feedbackRequestId") return /^fr1:[0-9a-f]{64}$/.test(value);
+      if (fieldPath.length === 4 && property === "transcriptEvidenceKeys" && typeof item === "number") {
+        return /^te1:[0-9a-f]{64}$/.test(value);
+      }
+    }
+    return false;
+  };
+  const assertUnchanged = (value: unknown, includeKeys = false, fieldPath?: FieldPath): void => {
+    if (typeof value === "string") {
+      // Credential heuristics also match SHA256 tails. Only typed, canonical
+      // receipt digests may skip those heuristics; every current source
+      // pattern still applies, and extension fields retain the full check.
+      if (isCanonicalDigest(value, fieldPath)) {
+        if (sourcePatternMatches(value)) throw new RuleExportPrivacyError();
+      } else if (redact(value) !== value) throw new RuleExportPrivacyError();
+    } else if (Array.isArray(value)) {
+      value.forEach((item, index) => assertUnchanged(item, includeKeys, fieldPath && [...fieldPath, index]));
+    } else if (value && typeof value === "object") {
+      for (const [key, item] of Object.entries(value)) {
+        if (includeKeys) assertUnchanged(key);
+        const itemPath = fieldPath && [...fieldPath, key];
+        if (typeof item === "string") {
+          // Some credential detectors need the property name as context.
+          // Inspect each pair without rewriting the structured document.
+          const pair = JSON.stringify({ [key]: item });
+          const changed = isCanonicalDigest(item, itemPath)
+            ? sourcePatternMatches(pair) : redact(pair) !== pair;
+          if (changed) throw new RuleExportPrivacyError();
+        }
+        assertUnchanged(item, includeKeys, itemPath);
+      }
+    }
+  };
+  const structured = options.structured !== false;
+  // Storage preserves extensions from older/newer producers. Their meaning
+  // may include identity or lifecycle state, so preserve them only when the
+  // current policy permits their exact keys and values to be published.
+  const { name: _name, description: _description, bullets: _bullets,
+    deprecatedPatterns: _patterns, ...preservedPlaybook } = playbook;
+  if (structured) assertUnchanged(preservedPlaybook, true);
+  const identityBoundIds = new Set<string>();
+  for (const bullet of playbook.bullets) {
+    if (bullet.replacedBy) {
+      identityBoundIds.add(bullet.id);
+      identityBoundIds.add(bullet.replacedBy);
+    }
+    if (bullet.feedbackInversion) {
+      identityBoundIds.add(bullet.id);
+      identityBoundIds.add(bullet.feedbackInversion.sourceId);
+    }
+  }
+  const bullets = playbook.bullets.map(bullet => {
+    // IDs remain usable for feedback, even in rendered agent instructions.
+    assertUnchanged(bullet.id);
+    // Vectors may have been computed before a source policy changed. They are
+    // a derived cache, not portable memory or an instruction to publish.
+    const { validationHistory: _history, embedding: _embedding, ...publicFields } = bullet;
+    if (structured) {
+      // Only these descriptive fields may change. In particular retirement
+      // reasons contain functional markers used to restore corrected memory.
+      const { category: _category, searchPointer: _search, reasoning: _reasoning,
+        pinnedReason: _pin, tags: _tags, sourceAgents: _agents, ...preservedRule } = publicFields;
+      if (options.portable) preservedRule.sourceSessions = [];
+      assertUnchanged(preservedRule, true, []);
+      // Inversion receipts hash category (and warning tags) as well as the
+      // instruction. Keep both endpoints recognizable after a team import.
+      if (identityBoundIds.has(bullet.id)) assertUnchanged([bullet.category, bullet.tags]);
+    }
+    return {
+      ...publicFields,
+      content: redact(bullet.content),
+      category: redact(bullet.category),
+      ...(bullet.scopeKey === undefined ? {} : { scopeKey: redact(bullet.scopeKey) }),
+      ...(bullet.searchPointer === undefined ? {} : { searchPointer: redact(bullet.searchPointer) }),
+      ...(bullet.reasoning === undefined ? {} : { reasoning: redact(bullet.reasoning) }),
+      ...(bullet.pinnedReason === undefined ? {} : { pinnedReason: redact(bullet.pinnedReason) }),
+      ...(bullet.deprecationReason === undefined ? {} : { deprecationReason: redact(bullet.deprecationReason) }),
+      tags: bullet.tags.map(redact),
+      sourceAgents: bullet.sourceAgents.map(redact),
+      sourceSessions: [...bullet.sourceSessions],
+      feedbackEvents: bullet.feedbackEvents.map(event => ({
+        ...event,
+        ...(event.context === undefined ? {} : { context: redact(event.context) }),
+      })),
+    };
+  });
+  const deprecatedPatterns = playbook.deprecatedPatterns.map(pattern => {
+    const { reason: _reason, replacement: _replacement, ...preservedPattern } = pattern;
+    if (structured) assertUnchanged(preservedPattern, true);
+    return {
+      ...pattern,
+      pattern: redact(pattern.pattern),
+      reason: redact(pattern.reason),
+      ...(pattern.replacement === undefined ? {} : { replacement: redact(pattern.replacement) }),
+    };
+  });
+  return {
+    ...playbook,
+    name: redact(playbook.name),
+    description: redact(playbook.description),
+    metadata: { ...playbook.metadata },
+    deprecatedPatterns,
+    bullets,
+  };
+}
+
+/**
  * A read-only display projection, never a replacement for stored or transferred
  * memory. Keep rule/relationship/receipt identities intact so feedback still
  * addresses the original rules; redact complete prose fields before encoding.
@@ -171,18 +318,27 @@ export function redactPlaybookForDisplay(
   playbook: Playbook,
   redact: (text: string) => string,
 ): Playbook {
+  // Storage retains extensions from other producers. A read-only display has
+  // no contract for their meaning or privacy, so publish only known fields.
+  // Select schema keys without reparsing: configured storage limits may be
+  // larger than the schema defaults, and receipt identities must stay exact.
+  const knownFields = <T extends object>(value: T, schema: { shape: Record<string, unknown> }): T =>
+    Object.fromEntries(Object.keys(schema.shape)
+      .filter(key => Object.prototype.hasOwnProperty.call(value, key))
+      .map(key => [key, (value as Record<string, unknown>)[key]])) as T;
   return {
-    ...playbook,
+    ...knownFields(playbook, PlaybookSchema),
     name: redact(playbook.name),
     description: redact(playbook.description),
+    metadata: knownFields(playbook.metadata, PlaybookMetadataSchema),
     deprecatedPatterns: playbook.deprecatedPatterns.map(pattern => ({
-      ...pattern,
+      ...knownFields(pattern, DeprecatedPatternSchema),
       pattern: redact(pattern.pattern),
       reason: redact(pattern.reason),
       ...(pattern.replacement !== undefined ? { replacement: redact(pattern.replacement) } : {}),
     })),
     bullets: playbook.bullets.map(bullet => {
-      const { validationHistory: _history, embedding: _embedding, ...details } = bullet;
+      const { validationHistory: _history, embedding: _embedding, ...details } = knownFields(bullet, PlaybookBulletSchema);
       return {
         ...details,
         content: redact(bullet.content),
@@ -197,7 +353,7 @@ export function redactPlaybookForDisplay(
         sourceAgents: bullet.sourceAgents.map(redact),
         tags: bullet.tags.map(redact),
         feedbackEvents: bullet.feedbackEvents.map(event => ({
-          ...event,
+          ...knownFields(event, FeedbackEventSchema),
           ...(event.context !== undefined ? { context: redact(event.context) } : {}),
           ...(event.sessionPath !== undefined ? { sessionPath: redact(event.sessionPath) } : {}),
         })),

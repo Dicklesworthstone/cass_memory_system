@@ -7,6 +7,7 @@ import path from "node:path";
 import yaml from "yaml";
 import { playbookCommand } from "../src/commands/playbook.js";
 import { PLAYBOOK_INPUT_LIMITS } from "../src/input-limits.js";
+import { projectPlaybookForExport } from "../src/rule-privacy.js";
 import { applyFeedbackInversion, findFeedbackInversion, loadPlaybook, retractFeedbackEvent } from "../src/playbook.js";
 import { createTestBullet, createTestConfig, createTestPlaybook, createTestValidationRecord } from "./helpers/factories.js";
 import { withTempCassHome, withTempDir } from "./helpers/temp.js";
@@ -56,6 +57,64 @@ describe("playbook export command", () => {
       else process.env[key] = value;
     }
     if (originalHome) process.env.HOME = originalHome;
+  });
+
+  it("checks current source policies before stripping provenance and preserves portable feedback identities", async () => {
+    await withTempCassHome(async env => {
+      const source = path.join(env.home, "source-project");
+      await mkdir(path.join(source, ".git"), { recursive: true });
+      await mkdir(path.join(source, ".cass"), { recursive: true });
+      const policyPath = path.join(source, ".cass", "config.json");
+      await writeFile(policyPath, JSON.stringify({ sanitization: { extraPatterns: ["PRIVATE_EXPORT"] } }));
+      const feedback = {
+        type: "harmful" as const, timestamp: "2026-11-30T12:00:00Z",
+        sessionPath: "/sessions/failure.jsonl", context: "Retry crossed a transaction boundary",
+      };
+      const bullet = createTestBullet({
+        id: "b-portable-receipt", content: "Check retry boundaries", category: "PRIVATE_EXPORT category",
+        reasoning: "PRIVATE_EXPORT rationale", feedbackEvents: [feedback], harmfulCount: 1,
+        sourceSessions: ["/sessions/proposing.jsonl"], sourceAgents: ["claude"], embedding: [1, 0],
+        validationHistory: [createTestValidationRecord({ sourceWorkspace: source })],
+      });
+      const memory = { ...createTestPlaybook([bullet]), description: "PRIVATE_EXPORT description" };
+      const stored = yaml.stringify(memory);
+      await writeFile(env.playbookPath, stored);
+      // The command's merged playbook supplies its own description. Verify
+      // descriptive metadata on the shared publication boundary as well.
+      const projected = await projectPlaybookForExport(memory, createTestConfig({
+        playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+      }), { portable: true });
+      expect(projected.description).toBe("[REDACTED] description");
+      const publish = async (json: boolean) => {
+        const capture = captureConsole();
+        try {
+          await playbookCommand("export", [], { json });
+          return capture.logs.join("\n");
+        } finally { capture.restore(); }
+      };
+      for (const json of [false, true]) {
+        const text = await publish(json);
+        const exported = json ? JSON.parse(text).data : yaml.parse(text);
+        expect(text).not.toContain("PRIVATE_EXPORT");
+        expect(exported.bullets[0]).toMatchObject({ id: bullet.id, content: bullet.content,
+          feedbackEvents: [feedback], harmfulCount: 1, category: "[REDACTED] category",
+          reasoning: "[REDACTED] rationale" });
+        for (const field of ["sourceSessions", "sourceAgents", "validationHistory", "embedding"]) {
+          expect(exported.bullets[0]).not.toHaveProperty(field);
+        }
+      }
+      await writeFile(policyPath, JSON.stringify({ sanitization: { extraPatterns: ["Retry crossed"] } }));
+      const maskedReceipt = JSON.parse(await publish(true));
+      expect(maskedReceipt.success).toBe(false);
+      expect(maskedReceipt.error.code).toBe("VALIDATION_FAILED");
+      expect(maskedReceipt).not.toHaveProperty("data");
+      await writeFile(policyPath, "{ invalid private policy");
+      const invalid = await publish(true);
+      expect(JSON.parse(invalid).success).toBe(false);
+      expect(invalid).not.toContain(source);
+      expect(invalid).not.toContain(bullet.content);
+      expect(await readFile(env.playbookPath, "utf8")).toBe(stored);
+    });
   });
 
   it("exports playbook as YAML by default", async () => {
@@ -1156,6 +1215,185 @@ describe("playbook export/import roundtrip", () => {
       expect(imported.harmfulCount).toBe(2);
       expect(imported.tags).toContain("test");
       expect(imported.tags).toContain("roundtrip");
+    });
+  });
+});
+
+describe("portable export lifecycle identity", () => {
+  it.each(["retirement marker", "linked category", "linked tags"])(
+    "refuses redaction of %s while preserving valid export/import correction recovery",
+    async binding => {
+      await withTempCassHome(async env => {
+        const { FEEDBACK_DEPRECATION_REASON } = await import("../src/scoring.js");
+        const config = createTestConfig({
+          playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+          pruneHarmfulThreshold: binding === "retirement marker" ? 100 : 3,
+        });
+        const source = createTestBullet({
+          id: "b-portable-lifecycle", content: "Share mutable state between request handlers",
+          category: "BOUND_CATEGORY", tags: ["BOUND_TAG"], state: "active", harmfulCount: 3,
+          feedbackEvents: Array.from({ length: 3 }, (_, index) => ({
+            type: "harmful" as const, timestamp: new Date().toISOString(),
+            sessionPath: `portable-failure-${index}`,
+          })),
+        });
+        const original = createTestPlaybook([source]);
+        let warningId: string | undefined;
+        if (binding === "retirement marker") {
+          source.state = "retired";
+          source.maturity = "deprecated";
+          source.deprecated = true;
+          source.deprecationReason = FEEDBACK_DEPRECATION_REASON;
+        } else {
+          warningId = applyFeedbackInversion(original, source, config)?.antiPatternId;
+          expect(warningId).toBeDefined();
+        }
+        const pattern = binding === "retirement marker" ? "harmful feedback"
+          : binding === "linked category" ? "BOUND_CATEGORY" : "BOUND_TAG";
+        await savePlaybookToPath(original, env.playbookPath);
+        const stored = await readFile(env.playbookPath, "utf8");
+        const cwd = process.cwd();
+        const invoke = async (action: "export" | "import", args: string[] = [], all = false) => {
+          const capture = captureConsole();
+          const exitCode = process.exitCode;
+          try {
+            await playbookCommand(action, args, { json: true, all });
+            return JSON.parse(capture.logs.join("\n"));
+          } finally {
+            process.exitCode = exitCode;
+            capture.restore();
+          }
+        };
+        try {
+          process.chdir(env.home);
+          await writeFile(env.configPath, JSON.stringify({
+            ...config, sanitization: { ...config.sanitization, extraPatterns: [pattern] },
+          }));
+          const refused = await invoke("export", [], true);
+          expect(refused.success).toBe(false);
+          expect(refused.error.code).toBe("VALIDATION_FAILED");
+          expect(refused).not.toHaveProperty("data");
+          expect(await readFile(env.playbookPath, "utf8")).toBe(stored);
+
+          await writeFile(env.configPath, JSON.stringify(config));
+          const exported = await invoke("export", [], true);
+          expect(exported.success).toBe(true);
+          const transfer = path.join(env.home, "portable-lifecycle.json");
+          await writeFile(transfer, JSON.stringify(exported));
+          await savePlaybookToPath(createTestPlaybook([]), env.playbookPath);
+          expect((await invoke("import", [transfer])).success).toBe(true);
+          const imported = await loadPlaybook(env.playbookPath);
+          const importedSource = imported.bullets.find(bullet => bullet.id === source.id)!;
+          expect(importedSource).toMatchObject({
+            id: source.id, content: source.content, category: source.category, tags: source.tags,
+            deprecationReason: source.deprecationReason, feedbackEvents: source.feedbackEvents,
+          });
+          if (warningId) expect(findFeedbackInversion(imported, importedSource)?.id).toBe(warningId);
+
+          const corrected = structuredClone(importedSource);
+          retractFeedbackEvent(corrected, corrected.feedbackEvents.pop()!);
+          corrected.harmfulCount = 2;
+          const correction = path.join(env.home, "portable-correction.json");
+          await writeFile(correction, JSON.stringify({ bullets: [corrected] }));
+          expect((await invoke("import", [correction])).success).toBe(true);
+          const saved = await loadPlaybook(env.playbookPath);
+          expect(saved.bullets.find(bullet => bullet.id === source.id)).toMatchObject({
+            harmfulCount: 2, state: "active", maturity: "candidate", deprecated: false,
+          });
+          if (warningId) {
+            expect(saved.bullets.find(bullet => bullet.id === warningId)).toMatchObject({
+              state: "retired", deprecated: true, replacedBy: source.id,
+              feedbackInversion: original.bullets.find(bullet => bullet.id === warningId)!.feedbackInversion,
+            });
+          }
+          const correctedExport = await invoke("export", [], true);
+          expect(correctedExport.success).toBe(true);
+          expect(correctedExport.data.bullets.find((bullet: { id: string }) => bullet.id === source.id)
+            .retractedFeedbackKeys).toEqual(saved.bullets.find(bullet => bullet.id === source.id)!.retractedFeedbackKeys);
+        } finally {
+          process.chdir(cwd);
+        }
+      });
+    },
+  );
+
+  it("preserves canonical receipts while enforcing source policies on every digest and unknown extension", async () => {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "source-project");
+      await mkdir(path.join(workspace, ".git"), { recursive: true });
+      await mkdir(path.join(workspace, ".cass"), { recursive: true });
+      const policyPath = path.join(workspace, ".cass", "config.json");
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir });
+      const requestId = "fr1:" + "1".repeat(64);
+      const transcriptKey = "te1:" + "2".repeat(64);
+      const retractionKey = "fe1:" + "3".repeat(64);
+      const source = createTestBullet({
+        id: "b-portable-digests", content: "Share mutable state between request handlers", workspace,
+        state: "active", harmfulCount: 3, retractedFeedbackKeys: [retractionKey],
+        feedbackEvents: Array.from({ length: 3 }, (_, index) => ({
+          type: "harmful" as const, timestamp: new Date().toISOString(), sessionPath: `digest-failure-${index}`,
+          ...(index === 0 ? { feedbackRequestId: requestId, transcriptEvidenceKeys: [transcriptKey] } : {}),
+        })),
+      });
+      const memory = createTestPlaybook([source]);
+      const warningId = applyFeedbackInversion(memory, source, config)?.antiPatternId;
+      expect(warningId).toBeDefined();
+      const receipt = memory.bullets.find(bullet => bullet.id === warningId)!.feedbackInversion!;
+      const projected = await projectPlaybookForExport(memory, config, { portable: true });
+      expect(projected.bullets.find(bullet => bullet.id === warningId)!.feedbackInversion).toEqual(receipt);
+      expect(projected.bullets[0].feedbackEvents).toEqual(source.feedbackEvents);
+      expect(projected.bullets[0].retractedFeedbackKeys).toEqual([retractionKey]);
+
+      for (const digest of [receipt.sourceDefinitionHash, receipt.warningDefinitionHash,
+        receipt.evidenceKeys[0], requestId, transcriptKey, retractionKey]) {
+        await writeFile(policyPath, JSON.stringify({ sanitization: { extraPatterns: [`^${digest}$`] } }));
+        await expect(projectPlaybookForExport(memory, config, { portable: true })).rejects.toThrow("required redaction");
+      }
+      await writeFile(policyPath, JSON.stringify({ sanitization: {
+        extraPatterns: [`"sourceDefinitionHash":"${receipt.sourceDefinitionHash}"`],
+      } }));
+      await expect(projectPlaybookForExport(memory, config, { portable: true })).rejects.toThrow("required redaction");
+      await writeFile(policyPath, JSON.stringify({ sanitization: { extraPatterns: [] } }));
+      const extended = structuredClone(memory);
+      Object.assign(extended.bullets[0], { extraReceipt: { sourceDefinitionHash: receipt.sourceDefinitionHash } });
+      await expect(projectPlaybookForExport(extended, config, { portable: true })).rejects.toThrow("required redaction");
+      const malformed = structuredClone(memory);
+      malformed.bullets[0].feedbackEvents[0].feedbackRequestId = "fr1:" + "Z".repeat(64);
+      await expect(projectPlaybookForExport(malformed, config, { portable: true })).rejects.toThrow("required redaction");
+    });
+  });
+
+  it("rejects contextual credentials in preserved extensions before publishing or changing stored memory", async () => {
+    await withTempCassHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir });
+      await writeFile(env.configPath, JSON.stringify(config));
+      const value = "synthetic-private-value-123";
+      const cwd = process.cwd();
+      try {
+        process.chdir(env.home);
+        for (const key of ["apiKey", "token", "password"]) {
+          const memory = createTestPlaybook([createTestBullet({ id: "b-contextual-extension" })]);
+          Object.assign(memory.bullets[0], { vendor: { [key]: value } });
+          await savePlaybookToPath(memory, env.playbookPath);
+          const stored = await readFile(env.playbookPath, "utf8");
+          await expect(projectPlaybookForExport(await loadPlaybook(env.playbookPath), config, { portable: true }))
+            .rejects.toThrow("required redaction");
+          const capture = captureConsole();
+          const exitCode = process.exitCode;
+          try {
+            await playbookCommand("export", [], { json: true, all: true });
+          } finally {
+            process.exitCode = exitCode;
+            capture.restore();
+          }
+          const output = capture.logs.join("\n");
+          expect(JSON.parse(output)).toMatchObject({ success: false, error: { code: "VALIDATION_FAILED" } });
+          expect(output).not.toContain(value);
+          expect(await readFile(env.playbookPath, "utf8")).toBe(stored);
+        }
+      } finally {
+        process.chdir(cwd);
+      }
     });
   });
 });
