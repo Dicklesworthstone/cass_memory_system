@@ -5,6 +5,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import yaml, { isMap, isScalar, isSeq, Lexer, YAMLParseError } from "yaml";
 import { z } from "zod";
+import { directivesDisagree, splitDirectiveClauses } from "./directives.js";
 import {
   assertInputLimits,
   assertTextSize,
@@ -54,6 +55,7 @@ import {
   truncate,
   resolveGlobalDir,
   resolveRepoDir,
+  ruleTextKey,
   tokenize,
   warn,
 } from "./utils.js";
@@ -1388,22 +1390,31 @@ export async function loadRuleBlockFilter(repoDir: string | null): Promise<(bull
   // when checking whether a stored inversion is the authorized replacement.
   const groups = new Map<string, typeof allBlocked>();
   for (const block of allBlocked) {
-    const key = hashContent(block.entry.content);
+    const key = ruleTextKey(block.entry.content);
     const group = groups.get(key);
     if (group) group.push(block);
     else groups.set(key, [block]);
   }
-  const blockedMeta = Array.from(groups, ([hash, blocks]) => ({
-    hash, blocks, tokens: new Set(tokenize(blocks[0].entry.content)),
+  const blockedMeta = Array.from(groups, ([key, blocks]) => ({
+    key, blocks, tokens: new Set(tokenize(blocks[0].entry.content)),
+    clauses: splitDirectiveClauses(blocks[0].entry.content),
   }));
   return (b, repository = false) => {
-    const hash = hashContent(b.content);
+    const key = ruleTextKey(b.content);
     const tokens = new Set(tokenize(b.content));
+    const clauses = splitDirectiveClauses(b.content);
     return blockedMeta.some(meta => {
-      if (b.id && b.type === "anti-pattern" && b.isNegative && meta.blocks.every(({ entry, repo }) =>
-        entry.replacementId === b.id && repo === repository
-        && b.content === forgottenAntiPatternContent(entry.content, entry.reason))) return false;
-      if (meta.hash === hash) return true;
+      // Generated inversions retain a receipt-bound exception. Copying one
+      // or introducing an independent ban must not grant that exception anew.
+      if (meta.blocks.some(({ entry }) => b.content === forgottenAntiPatternContent(entry.content, entry.reason))) {
+        return !(b.id && b.type === "anti-pattern" && b.isNegative && meta.blocks.every(({ entry, repo }) =>
+          entry.replacementId === b.id && repo === repository
+          && b.content === forgottenAntiPatternContent(entry.content, entry.reason)));
+      }
+      // Similar wording cannot turn a ban into a ban on its correction.
+      // Check before normalized equality too: code literals retain case and spacing.
+      if (directivesDisagree(clauses, meta.clauses)) return false;
+      if (meta.key === key) return true;
       // The smaller/larger ratio bounds the best possible Jaccard score.
       const maxOverlap = Math.min(tokens.size, meta.tokens.size);
       return maxOverlap > 0.85 * Math.max(tokens.size, meta.tokens.size)

@@ -1,4 +1,5 @@
-import { getCliName, hashContent, jaccardSimilarity, log, warn } from "./utils.js";
+import { directivesDisagree, splitDirectiveClauses } from "./directives.js";
+import { getCliName, jaccardSimilarity, log, ruleTextKey, warn } from "./utils.js";
 
 function buildPrefix(parts: string[]): string {
   return parts.join("");
@@ -290,7 +291,7 @@ export function verifySanitization(text: string): {
 
 /**
  * Check if content is semantically blocked (matches a known blocked pattern).
- * Uses Jaccard similarity >0.85 or exact content hash match.
+ * Uses instruction-safe normalized equality or Jaccard similarity >0.85.
  *
  * @param content - The content to check
  * @param blockedEntries - Array of blocked content strings to match against
@@ -299,18 +300,15 @@ export function verifySanitization(text: string): {
 export function isSemanticallyBlocked(content: string, blockedEntries: string[]): boolean {
   if (!content || blockedEntries.length === 0) return false;
 
-  // Fast path: exact/near-exact matches (case/whitespace normalized).
-  const contentDigest = hashContent(content);
-  const blockedDigests = new Set(blockedEntries.map(hashContent));
-  if (blockedDigests.has(contentDigest)) return true;
-
-  const normalizedContent = content.trim().toLowerCase();
+  const contentKey = ruleTextKey(content);
+  const clauses = splitDirectiveClauses(content);
 
   for (const blocked of blockedEntries) {
-    const normalizedBlocked = blocked.trim().toLowerCase();
+    if (directivesDisagree(clauses, splitDirectiveClauses(blocked))) continue;
+    if (contentKey === ruleTextKey(blocked)) return true;
 
     // Jaccard similarity check (threshold 0.85)
-    if (jaccardSimilarity(normalizedContent, normalizedBlocked) > 0.85) {
+    if (jaccardSimilarity(content, blocked) > 0.85) {
       return true;
     }
   }

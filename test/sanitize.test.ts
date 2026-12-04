@@ -581,6 +581,18 @@ describe("compileExtraPatterns", () => {
 // isSemanticallyBlocked
 // =============================================================================
 describe("isSemanticallyBlocked", () => {
+  it.each([
+    ["direct prohibition", "Use cached authentication tokens for requests to the production service", "Never use cached authentication tokens for requests to the production service"],
+    ["opposite advice", "Use cached authentication tokens for requests to the production service", "Do not use cached authentication tokens for requests to the production service"],
+    ["different thresholds", "Retry failed production deployment requests up to 5 times", "Retry failed production deployment requests up to 3 times"],
+    ["case-sensitive code", "Set the application header to `X-Token` before every production service request", "Set the application header to `x-token` before every production service request"],
+    ["different conditions", "Use cached authentication tokens for requests to the production service without expiry", "Use cached authentication tokens for requests to the production service with expiry"],
+    ["qualified conditions", "Use cached authentication tokens when sending encrypted application requests to the production payment service without expiry", "Use cached authentication tokens when sending encrypted application requests to the production payment service with expiry"],
+  ])("preserves %s when checking a forget decision", (_description, forgotten, candidate) => {
+    expect(isSemanticallyBlocked(candidate, [forgotten])).toBe(false);
+    expect(isSemanticallyBlocked(forgotten, [forgotten])).toBe(true);
+  });
+
   it("matches exact content (case/whitespace normalized)", () => {
     const blocked = ["Always validate user input before processing"];
     expect(isSemanticallyBlocked("always   validate user input before processing", blocked)).toBe(

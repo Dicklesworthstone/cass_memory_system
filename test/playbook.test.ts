@@ -22,8 +22,10 @@ import {
   getBulletsByCategory,
   loadBlockedLog,
   loadMergedPlaybook,
+  loadMergedPlaybookWithSources,
   loadPlaybook,
   loadPlaybookWithRecovery,
+  loadRuleBlockFilter,
   recordReflectionRun,
   repairPlaybookEmbeddings,
   savePlaybook,
@@ -581,6 +583,39 @@ describe("loadMergedPlaybook", () => {
       expect(merged.bullets.some((b) => b.content === "only-global")).toBe(true);
       expect(merged.bullets.some((b) => b.content === "only-repo")).toBe(true);
     });
+  });
+
+  it.each([
+    ["direct prohibition", "Use cached authentication tokens for requests to the production service", "Never use cached authentication tokens for requests to the production service"],
+    ["opposite advice", "Use cached authentication tokens for requests to the production service", "Do not use cached authentication tokens for requests to the production service"],
+    ["different thresholds", "Retry failed production deployment requests up to 5 times", "Retry failed production deployment requests up to 3 times"],
+    ["case-sensitive code", "Set the application header to `X-Token` before every production service request", "Set the application header to `x-token` before every production service request"],
+    ["different conditions", "Use cached authentication tokens for requests to the production service without expiry", "Use cached authentication tokens for requests to the production service with expiry"],
+    ["qualified conditions", "Use cached authentication tokens when sending encrypted application requests to the production payment service without expiry", "Use cached authentication tokens when sending encrypted application requests to the production payment service with expiry"],
+  ])("keeps %s available after forgetting a similar instruction", async (_description, forgotten, candidate) => {
+    await withTempDir(async dir => withMemoryHome(dir, async () => {
+      const globalPath = path.join(dir, "playbook.yaml");
+      const playbook = createEmptyPlaybook("global");
+      playbook.bullets = [
+        createTestBullet({ id: "b-forgotten", content: forgotten }),
+        createTestBullet({ id: "b-safe", content: candidate }),
+      ];
+      await writePlaybookFile(globalPath, playbook);
+      const original = await fs.readFile(globalPath, "utf8");
+      await fs.writeFile(path.join(dir, "blocked.log"), JSON.stringify({
+        id: "b-forgotten", content: forgotten, reason: "Incorrect instruction", forgottenAt: "2026-12-04T00:00:00Z",
+      }) + "\n");
+
+      const isBlocked = await loadRuleBlockFilter(null);
+      expect(isBlocked({ content: candidate })).toBe(false);
+      expect(isBlocked({ content: forgotten })).toBe(true);
+      const { playbook: merged } = await loadMergedPlaybookWithSources(
+        createTestConfig({ playbookPath: globalPath }), { globalOnly: true },
+      );
+      expect(getActiveBullets(merged).map(bullet => bullet.id)).toEqual(["b-safe"]);
+      expect(merged.bullets.find(bullet => bullet.id === "b-safe")?.content).toBe(candidate);
+      expect(await fs.readFile(globalPath, "utf8")).toBe(original);
+    }));
   });
 
   it.serial("filters bullets present in blocked logs (global or repo)", async () => {
