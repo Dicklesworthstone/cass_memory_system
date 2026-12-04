@@ -1733,17 +1733,18 @@ export async function extractDiary<T>(
   config: Config,
   io: LLMIO = DEFAULT_LLM_IO,
 ): Promise<T> {
+  const sanitization = getSanitizeConfig(config);
   // Long sessions keep their head and tail plus error/correction lines from
   // the dropped middle, within configurable budgets (#88).
-  const truncatedContent = buildDiaryInput(sessionContent, {
+  const truncatedContent = buildDiaryInput(sanitize(sessionContent, sanitization), {
     maxChars: config.diaryMaxInputChars ?? 50_000,
     middleScanChars: config.diaryMiddleScanChars ?? 8_000,
   });
 
   const prompt = fillPrompt(PROMPTS.diary, {
-    sessionPath: metadata.sessionPath,
-    agent: metadata.agent,
-    workspace: metadata.workspace || "unknown",
+    sessionPath: sanitize(metadata.sessionPath, sanitization),
+    agent: sanitize(metadata.agent, sanitization),
+    workspace: sanitize(metadata.workspace || "unknown", sanitization),
     content: truncatedContent,
   });
 
@@ -1875,9 +1876,12 @@ export async function runReflector<T>(
   // project the session ran in so it can tag project-only knowledge. The
   // system, not the model, decides the stored workspace path.
   const projectAware = (config.projectRuleRouting ?? "off") !== "off" && !!diary.workspace;
+  const sanitization = getSanitizeConfig(config);
+  const redact = (text: string) => sanitize(text, sanitization);
+  const workspace = diary.workspace === undefined ? undefined : redact(diary.workspace);
   const workspaceNote = projectAware
     ? `PROJECT SCOPE:
-This session ran in the project at ${diary.workspace}.
+This session ran in the project at ${workspace}.
 For an "add" delta whose rule only makes sense inside this project (its build or
 migration commands, file layout, module names, conventions, local tooling), set
 "scope": "workspace" and "workspace": null — the system records the project.
@@ -1886,15 +1890,15 @@ Rules that would help in any repository use "scope": "global" (or null).
     : "";
 
   const diaryText = `
-${projectAware ? `Workspace: ${diary.workspace}\n` : ""}Status: ${diary.status}
-Accomplishments: ${diary.accomplishments.join("\n- ")}
-Decisions: ${diary.decisions.join("\n- ")}
-Challenges: ${diary.challenges.join("\n- ")}
-Preferences: ${diary.preferences.join("\n- ")}
-Key Learnings: ${diary.keyLearnings.join("\n- ")}
+${projectAware ? `Workspace: ${workspace}\n` : ""}Status: ${diary.status}
+Accomplishments: ${diary.accomplishments.map(redact).join("\n- ")}
+Decisions: ${diary.decisions.map(redact).join("\n- ")}
+Challenges: ${diary.challenges.map(redact).join("\n- ")}
+Preferences: ${diary.preferences.map(redact).join("\n- ")}
+Key Learnings: ${diary.keyLearnings.map(redact).join("\n- ")}
 `.trim();
 
-  const earlier = earlierProposals.map((text) => text.trim()).filter((text) => text.length > 0);
+  const earlier = earlierProposals.map((text) => redact(text).trim()).filter((text) => text.length > 0);
   const iterationNote =
     iteration === 0 && !(sourceWindow && sourceWindow.index > 0 && earlier.length > 0)
       ? ""
@@ -1922,8 +1926,8 @@ missing steps or outcomes. Other parts are processed separately.
 `
     : "";
 
-  const safeExistingBullets = truncateForContext(existingBullets, { maxChars: REFLECTOR_PLAYBOOK_CHARS });
-  const safeCassHistory = truncateForContext(cassHistory, { maxChars: 20000 });
+  const safeExistingBullets = truncateForContext(redact(existingBullets), { maxChars: REFLECTOR_PLAYBOOK_CHARS });
+  const safeCassHistory = truncateForContext(redact(cassHistory), { maxChars: 20000 });
 
   const prompt = fillPrompt(PROMPTS.reflector, {
     existingBullets: safeExistingBullets,
@@ -2020,6 +2024,12 @@ export async function runValidator(
     return { valid: false, verdict: "ACCEPT_WITH_CAUTION", confidence: 0, reason: scopeIssue, evidence: [] };
   }
   const sanitization = getSanitizeConfig(config);
+  if ([proposedRule, applicability.scope, applicability.scopeKey, applicability.workspace,
+    applicability.kind, applicability.type].some(value =>
+    typeof value === "string" && sanitize(value, sanitization) !== value)) {
+    return { valid: false, verdict: "ACCEPT_WITH_CAUTION", confidence: 0,
+      reason: "Proposed rule or applicability contains protected text and cannot be evaluated completely; retain it as an unevaluated draft.", evidence: [] };
+  }
   const protectedSources = applicability.replacedRules?.some(source =>
     [source.id, ...Object.values(source.rule)].some(value =>
       typeof value === "string" && sanitize(value, sanitization) !== value));
@@ -2037,7 +2047,7 @@ export async function runValidator(
     return { valid: false, verdict: "ACCEPT_WITH_CAUTION", confidence: 0,
       reason: "Source rules exceed the replacement context limit; preserve the originals.", evidence: [] };
   }
-  const safeEvidence = truncateForContext(formattedEvidence, { maxChars: VALIDATOR_EVIDENCE_CHARS });
+  const safeEvidence = truncateForContext(sanitize(formattedEvidence, sanitization), { maxChars: VALIDATOR_EVIDENCE_CHARS });
   const scope = applicability.scope;
   const ruleApplicability = scope === "global" ? { scope }
     : scope === "workspace" ? { scope, workspace: applicability.workspace?.trim() ?? null }

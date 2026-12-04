@@ -1,7 +1,10 @@
 import { z } from "zod";
+import { getSanitizeConfig } from "./config.js";
 import { type LLMIO, REFLECTOR_PLAYBOOK_CHARS, runReflector, splitReflectorSessionContent, usesJsonModeFallback } from "./llm.js";
 import { extractRuleIdsFromTranscript } from "./outcome.js";
 import { getActiveBullets, isAntiPattern } from "./playbook.js";
+import { loadRuleSourceDiaries, resolveRuleSanitization, RulePrivacyError } from "./rule-privacy.js";
+import { compileExtraPatterns, sanitize } from "./sanitize.js";
 import {
   BulletKindEnum,
   BulletScopeEnum,
@@ -491,8 +494,65 @@ export async function reflectOnSession(
       : ReflectorOutputSchema;
 
   let failure: string | undefined;
-  const existingBullets = formatBulletsForPrompt(playbook.bullets, diary);
-  const cassHistory = await getCassHistoryForDiary(diary, config);
+  let inputConfig = config;
+  let inputDiary = diary;
+  let inputBullets = playbook.bullets;
+  const protectedRuleIds = new Set<string>();
+  try {
+    const diaries = getSanitizeConfig(config).enabled
+      ? [...(await loadRuleSourceDiaries(playbook.bullets, config)).values(), diary] : [];
+    const sanitization = await resolveRuleSanitization(playbook.bullets, config, { diaries });
+    inputConfig = { ...config, sanitization };
+    const policy = { ...sanitization, extraPatterns: sanitization.enabled ? compileExtraPatterns(sanitization.extraPatterns) : [] };
+    const redact = (text: string) => sanitize(text, policy);
+    // A masked instruction or selector is a different rule. Withhold it from
+    // model judgments without changing the exact stored definition or ID.
+    // If legacy occurrences share an ID, protect every occurrence of that ID.
+    for (const bullet of playbook.bullets) {
+      if ([bullet.id, bullet.content, bullet.category, bullet.scope, bullet.scopeKey,
+        bullet.workspace, bullet.kind, bullet.type].some(value =>
+        typeof value === "string" && redact(value) !== value)) protectedRuleIds.add(bullet.id);
+    }
+    inputBullets = playbook.bullets.filter(bullet => !protectedRuleIds.has(bullet.id));
+    inputDiary = {
+      ...diary,
+      sessionPath: redact(diary.sessionPath),
+      agent: redact(diary.agent),
+      ...(diary.workspace !== undefined ? { workspace: redact(diary.workspace) } : {}),
+      accomplishments: diary.accomplishments.map(redact),
+      decisions: diary.decisions.map(redact),
+      challenges: diary.challenges.map(redact),
+      preferences: diary.preferences.map(redact),
+      keyLearnings: diary.keyLearnings.map(redact),
+      tags: diary.tags.map(redact),
+      searchAnchors: diary.searchAnchors.map(redact),
+      relatedSessions: diary.relatedSessions.map(related => ({
+        ...related, sessionPath: redact(related.sessionPath), agent: redact(related.agent),
+        snippet: redact(related.snippet),
+        ...(related.origin ? { origin: {
+          ...related.origin,
+          ...(related.origin.host ? { host: redact(related.origin.host) } : {}),
+        } } : {}),
+      })),
+    };
+    // A policy can match only the rendered context (for example a bracketed
+    // ID, or a category followed by a directive). The provider must not see
+    // a masked interpretation that still authorizes edits to its raw rule.
+    const renderedRules = formatBulletsForPrompt(inputBullets, inputDiary);
+    if (redact(renderedRules) !== renderedRules) {
+      for (const bullet of inputBullets) protectedRuleIds.add(bullet.id);
+      inputBullets = [];
+    }
+    if (protectedRuleIds.size > 0) decisionLog.push({
+      timestamp: now(), phase: "add", action: "skipped",
+      reason: "Withheld protected rule definitions from reflection; their exact instructions cannot be evaluated under the current source policies.",
+      details: { protectedRules: protectedRuleIds.size },
+    });
+  } catch {
+    return { deltas: allDeltas, decisionLog, failure: new RulePrivacyError().message };
+  }
+  const existingBullets = formatBulletsForPrompt(inputBullets, inputDiary);
+  const cassHistory = await getCassHistoryForDiary(inputDiary, inputConfig);
 
   const maxIterations = config.maxReflectorIterations ?? 3;
   if (!Number.isInteger(maxIterations) || maxIterations < 1) {
@@ -500,7 +560,7 @@ export async function reflectOnSession(
   }
   let chunks: Array<string | undefined>;
   try {
-    chunks = sessionContent?.trim() ? splitReflectorSessionContent(sessionContent, config) : [undefined];
+    chunks = sessionContent?.trim() ? splitReflectorSessionContent(sessionContent, inputConfig) : [undefined];
   } catch (err) {
     return { deltas: allDeltas, decisionLog, failure: err instanceof Error ? err.message : String(err) };
   }
@@ -515,11 +575,11 @@ export async function reflectOnSession(
       try {
         const output = await runReflector(
           outputSchema,
-          diary,
+          inputDiary,
           existingBullets,
           cassHistory,
           i,
-          config,
+          inputConfig,
           io,
           proposedRuleTexts(allDeltas),
           chunk,
@@ -530,9 +590,19 @@ export async function reflectOnSession(
         // fields must be collapsed to `undefined` before curation. Additions
         // and feedback get sourceSession from the diary, overriding any
         // provenance a prompt-only provider may have supplied.
-        const validDeltas: PlaybookDelta[] = output.deltas.map((d) =>
+        const proposedDeltas: PlaybookDelta[] = output.deltas.map((d) =>
           normalizeLLMDelta(d, diary.sessionPath),
         );
+        // A transcript/model can still mention a withheld ID. Do not turn a
+        // judgment made without its complete definition into a stored edit.
+        const validDeltas = proposedDeltas.filter(delta => delta.type === "add" ||
+          (delta.type === "merge" ? delta.bulletIds.every(id => !protectedRuleIds.has(id))
+            : !protectedRuleIds.has(delta.bulletId)));
+        if (validDeltas.length !== proposedDeltas.length) decisionLog.push({
+          timestamp: now(), phase: "add", action: "rejected",
+          reason: "Ignored model changes to rules withheld by source privacy policy.",
+          details: { rejectedDeltas: proposedDeltas.length - validDeltas.length },
+        });
 
         const uniqueDeltas = deduplicateDeltas(validDeltas, allDeltas);
         const duplicatesRemoved = validDeltas.length - uniqueDeltas.length;

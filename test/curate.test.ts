@@ -1039,7 +1039,9 @@ describe("curatePlaybook", () => {
           mergedContent: "Run unit tests and lint before deployment",
         };
         const record = successorValidation(sources, merge.mergedContent);
-        const result = curatePlaybook(createTestPlaybook(sources),
+        // The playbook gains a successor; the source-only assertion below
+        // must keep referring to the two original rules.
+        const result = curatePlaybook(createTestPlaybook([...sources]),
           retirementFirst ? [retire, merge] : [merge, retire], config, undefined,
           { validationRecords: new Map([[merge, record]]) });
         expect(result.applied).toBe(1);

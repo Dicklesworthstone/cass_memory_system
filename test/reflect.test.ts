@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { zodSchema } from "ai";
 import { reflectCommand, __test as reflectCommandTest } from "../src/commands/reflect.js";
 import { BudgetAdmissionError } from "../src/cost.js";
@@ -52,6 +54,149 @@ function captureConsole() {
 
 describe("reflectOnSession", () => {
   const config = createTestConfig();
+
+  test("current source policies protect every reflection input while preserving raw feedback identities", async () => {
+    await withTempCassHome(async env => {
+      const source = path.join(env.home, "source-project");
+      await mkdir(path.join(source, ".git"), { recursive: true });
+      await mkdir(path.join(source, ".cass"), { recursive: true });
+      await writeFile(path.join(source, ".cass", "config.json"), JSON.stringify({
+        sanitization: { extraPatterns: ["SOURCE_PRIVATE", "^PRIVATE_CATEGORY$", "^PRIVATE_SELECTOR$", "PRIVATE_ID", "CURRENT_SESSION_PRIVATE"] },
+      }));
+      const sourceSession = path.join(source, "old.jsonl");
+      await writeFile(sourceSession, JSON.stringify({ role: "user", cwd: source, content: "Original learned procedure." }));
+      const rules = [
+        createTestBullet({ id: "b-hiddencontent", content: "Use SOURCE_PRIVATE for deployment.", sourceSessions: [sourceSession] }),
+        createTestBullet({ id: "b-hiddencategory", category: "PRIVATE_CATEGORY" }),
+        createTestBullet({ id: "b-hiddenselector", scope: "framework", scopeKey: "PRIVATE_SELECTOR" }),
+        createTestBullet({ id: "b-PRIVATE_ID" }),
+        createTestBullet({ id: "b-publicrule", content: "Validate migration checksums before deployment." }),
+      ];
+      const diary = createTestDiary({
+        sessionPath: path.join(env.home, "CURRENT_SESSION_PRIVATE.jsonl"),
+        workspace: env.home, agent: "SOURCE_PRIVATE",
+        accomplishments: ["Completed SOURCE_PRIVATE work"], decisions: ["SOURCE_PRIVATE"],
+        challenges: ["CALLER_PRIVATE"], preferences: ["SOURCE_PRIVATE"],
+        keyLearnings: ["SOURCE_PRIVATE"], tags: ["SOURCE_PRIVATE"], searchAnchors: ["SOURCE_PRIVATE"],
+        relatedSessions: [{ sessionPath: "cass-remote://peer/SOURCE_PRIVATE.jsonl", agent: "SOURCE_PRIVATE",
+          relevanceScore: 1, snippet: "SOURCE_PRIVATE CALLER_PRIVATE", origin: { kind: "remote", host: "SOURCE_PRIVATE" } }],
+      });
+      const original = structuredClone({ rules, diary });
+      let prompt = "";
+      await withLlmShim({ reflector: (input: string) => {
+        prompt = input;
+        return { deltas: [
+          { type: "helpful", bulletId: rules[0].id },
+          { type: "deprecate", bulletId: rules[1].id, reason: "Unsupported retirement" },
+          { type: "replace", bulletId: rules[2].id, newContent: "A different procedure" },
+          { type: "harmful", bulletId: rules[3].id },
+          { type: "merge", bulletIds: [rules[0].id, rules[4].id], mergedContent: "A different combined procedure" },
+          { type: "helpful", bulletId: rules[4].id },
+          { type: "add", bullet: { content: "Keep deployment rollback steps beside migration scripts.", category: "database" } },
+        ] };
+      } }, async io => {
+        const result = await reflectOnSession(diary, createTestPlaybook(rules), createTestConfig({
+          diaryDir: env.diaryDir, maxReflectorIterations: 1,
+          sanitization: { ...config.sanitization, extraPatterns: ["CALLER_PRIVATE"] },
+        }), io, "Deployment evidence mentions SOURCE_PRIVATE and CALLER_PRIVATE; checksum verification succeeded.");
+        expect(result.failure).toBeUndefined();
+        expect(result.deltas).toHaveLength(2);
+        expect(result.deltas[0]).toMatchObject({ type: "helpful", bulletId: rules[4].id, sourceSession: diary.sessionPath });
+        expect(result.deltas[1]).toMatchObject({ type: "add", sourceSession: diary.sessionPath });
+        expect(result.decisionLog).toContainEqual(expect.objectContaining({
+          action: "rejected", details: { rejectedDeltas: 5 },
+        }));
+      });
+      for (const secret of ["SOURCE_PRIVATE", "CALLER_PRIVATE", "PRIVATE_CATEGORY", "PRIVATE_SELECTOR", "PRIVATE_ID", "CURRENT_SESSION_PRIVATE"]) {
+        expect(prompt).not.toContain(secret);
+      }
+      expect(prompt).not.toContain("b-hiddencontent");
+      expect(prompt).not.toContain("b-hiddencategory");
+      expect(prompt).not.toContain("b-hiddenselector");
+      expect(prompt).toContain("b-publicrule");
+      expect(prompt).toContain("Validate migration checksums before deployment.");
+      expect(prompt).toContain("[REDACTED]");
+      expect({ rules, diary }).toEqual(original);
+    });
+  });
+
+  test("a policy matching formatted rule context cannot authorize edits under a masked identity", async () => {
+    const bullet = createTestBullet({ id: "b-renderprivate", content: "Verify deployment signatures before release." });
+    const playbook = createTestPlaybook([bullet]);
+    const original = structuredClone(playbook);
+    let prompt = "";
+    await withLlmShim({ reflector: (input: string) => {
+      prompt = input;
+      return { deltas: [{ type: "harmful", bulletId: bullet.id }] };
+    } }, async io => {
+      const result = await reflectOnSession(createTestDiary(), playbook, createTestConfig({
+        maxReflectorIterations: 1,
+        sanitization: { ...config.sanitization, extraPatterns: ["(?<=\\[)b-renderprivate(?=\\])"] },
+      }), io);
+      expect(result.failure).toBeUndefined();
+      expect(result.deltas).toEqual([]);
+      expect(result.decisionLog).toContainEqual(expect.objectContaining({
+        action: "rejected", details: { rejectedDeltas: 1 },
+      }));
+    });
+    expect(prompt).not.toContain(bullet.id);
+    expect(prompt).not.toContain(bullet.content);
+    expect(playbook).toEqual(original);
+  });
+
+  test("source privacy refreshes between reflection calls and invalid policies stop before the model", async () => {
+    await withTempCassHome(async env => {
+      const source = path.join(env.home, "policy-source");
+      await mkdir(path.join(source, ".git"), { recursive: true });
+      await mkdir(path.join(source, ".cass"), { recursive: true });
+      const policyPath = path.join(source, ".cass", "config.json");
+      await writeFile(policyPath, JSON.stringify({ sanitization: { extraPatterns: [] } }));
+      const bullet = createTestBullet({ content: "Keep LATE_PRIVATE recovery instructions.", scope: "workspace", workspace: source });
+      const playbook = createTestPlaybook([bullet]);
+      const effective = createTestConfig({ diaryDir: env.diaryDir, maxReflectorIterations: 1 });
+      const prompts: string[] = [];
+      await withLlmShim({ reflector: (prompt: string) => { prompts.push(prompt); return { deltas: [] }; } }, async io => {
+        expect((await reflectOnSession(createTestDiary(), playbook, effective, io)).failure).toBeUndefined();
+        expect(prompts[0]).toContain("LATE_PRIVATE");
+        await writeFile(policyPath, JSON.stringify({ sanitization: { extraPatterns: ["LATE_PRIVATE"] } }));
+        expect((await reflectOnSession(createTestDiary(), playbook, effective, io)).failure).toBeUndefined();
+        expect(prompts[1]).not.toContain("LATE_PRIVATE");
+        await writeFile(policyPath, "{ invalid private policy");
+        const failed = await reflectOnSession(createTestDiary(), playbook, effective, io);
+        expect(failed.failure).toContain("source sanitization policy");
+        expect(failed.failure).not.toContain("invalid private");
+        expect(failed.deltas).toEqual([]);
+        expect(prompts).toHaveLength(2);
+        const optedOut = await reflectOnSession(createTestDiary(), playbook, {
+          ...effective, sanitization: { ...effective.sanitization, enabled: false },
+        }, io);
+        expect(optedOut.failure).toBeUndefined();
+        expect(prompts).toHaveLength(3);
+        expect(prompts[2]).toContain("LATE_PRIVATE");
+      });
+      expect(playbook.bullets[0]).toEqual(bullet);
+    });
+  });
+
+  test("remote reflection provenance cannot load a coincident local source policy", async () => {
+    await withTempCassHome(async env => {
+      const source = path.join(env.home, "remote-source");
+      await mkdir(path.join(source, ".git"), { recursive: true });
+      await mkdir(path.join(source, ".cass"), { recursive: true });
+      await writeFile(path.join(source, ".cass", "config.json"), "{ invalid local policy");
+      const session = path.join(source, "remote.jsonl");
+      await writeFile(session, JSON.stringify({ role: "user", cwd: source, content: "Local source collision" }));
+      const bullet = createTestBullet({ sourceSessions: [`cass-remote://peer${session}`] });
+      let calls = 0;
+      await withLlmShim({ reflector: () => { calls++; return { deltas: [] }; } }, async io => {
+        const result = await reflectOnSession(createTestDiary(), createTestPlaybook([bullet]), {
+          ...config, diaryDir: env.diaryDir,
+        }, io);
+        expect(result.failure).toBeUndefined();
+      });
+      expect(calls).toBe(1);
+    });
+  });
 
   test("every pass can recover source details omitted from the diary without exposing secrets", async () => {
     const diary = createTestDiary({ keyLearnings: ["The database migration eventually succeeded."] });

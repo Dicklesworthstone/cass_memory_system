@@ -972,6 +972,91 @@ describe("orchestrateReflection after legacy playbook repair (#99)", () => {
 });
 
 describe("orchestrateReflection (unit)", () => {
+  test("redacted prompt metadata cannot redirect a learned rule's trusted workspace or source", async () => {
+    await withIsolatedHome(async env => {
+      const workspace = path.join(env.home, "PRIVATE_WORKSPACE");
+      const repoPath = path.join(workspace, ".cass", "playbook.yaml");
+      mkdirSync(path.dirname(repoPath), { recursive: true });
+      expect(Bun.spawnSync(["git", "init", "--quiet", workspace]).exitCode).toBe(0);
+      writeFileSync(path.join(workspace, ".cass", "config.json"), JSON.stringify({
+        projectRuleRouting: "repo", sanitization: { extraPatterns: ["PRIVATE_WORKSPACE"] },
+      }));
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+      const session = path.join(env.home, "PRIVATE_SESSION.jsonl");
+      writeJsonlSession(session, [
+        { role: "user", cwd: workspace, content: "Repair the interrupted migration while keeping the database available." },
+        { role: "assistant", cwd: workspace, content: "The migration succeeded after checking schema locks before applying the script." },
+      ]);
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        cassPath: "/__missing__/cass", validationEnabled: false, semanticSearchEnabled: false,
+        projectRuleRouting: "repo", maxReflectorIterations: 1,
+        sanitization: { enabled: true, extraPatterns: ["PRIVATE_SESSION"], auditLog: false, auditLevel: "off" },
+      });
+      writeFileSync(env.configPath, JSON.stringify(config));
+      let prompt = "";
+      await withEnv({ CASS_MEMORY_LLM: "none" }, () => withLlmShim({ reflector: (input: string) => {
+        prompt = input;
+        return { deltas: [{ type: "add", bullet: {
+          content: "Check schema locks before applying migration scripts.", category: "database",
+          scope: "workspace", workspace: "/model-selected/[REDACTED]",
+        }, reason: "The migration succeeded after checking schema locks." }] };
+      } }, async io => {
+        const result = await orchestrateReflection(config, { session, io });
+        expect(result.errors).toEqual([]);
+        expect(result.sessionsProcessed).toBe(1);
+      }));
+      expect(prompt).not.toContain("PRIVATE_WORKSPACE");
+      expect(prompt).not.toContain("PRIVATE_SESSION");
+      expect(prompt).toContain("[REDACTED]");
+      expect(readPlaybook(env.playbookPath).bullets).toEqual([]);
+      const stored = readPlaybook(repoPath).bullets;
+      expect(stored).toHaveLength(1);
+      expect(stored[0]).toMatchObject({ scope: "workspace", sourceSessions: [session] });
+      expect(stored[0].workspace).toBeUndefined();
+      expect(stored[0].validationHistory?.[0]).toMatchObject({
+        sourceSession: session, sourceWorkspace: workspace,
+        rule: { scope: "workspace", workspace },
+      });
+      expect(JSON.stringify(stored)).not.toContain("/model-selected/");
+    });
+  });
+
+  test("an invalid stored rule source policy stops reflection before generating a diary", async () => {
+    await withIsolatedHome(async env => {
+      const source = path.join(env.home, "private-source");
+      mkdirSync(path.join(source, ".git"), { recursive: true });
+      mkdirSync(path.join(source, ".cass"), { recursive: true });
+      writeFileSync(path.join(source, ".cass", "config.json"), "{ invalid private policy");
+      const originalSession = path.join(source, "old.jsonl");
+      writeJsonlSession(originalSession, [{ role: "user", cwd: source, content: "Original source procedure." }]);
+      const bullet = createBullet({ content: "Retain the original deployment procedure.", sourceSessions: [originalSession] });
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([bullet])));
+      const session = path.join(env.home, "current.jsonl");
+      writeJsonlSession(session, [{ role: "user", content: "Review the deployment procedure and record improvements for the next deployment." }]);
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        cassPath: "/__missing__/cass", validationEnabled: false, semanticSearchEnabled: false });
+      const diary = spyOn(diaryModule, "generateDiaryFromContent");
+      let modelCalls = 0;
+      try {
+        const result = await orchestrateReflection(config, { session, io: {
+          generateObject: async () => { modelCalls++; throw new Error("No provider request should occur"); },
+        } });
+        expect(result.sessionsProcessed).toBe(0);
+        expect(result.errors.join("\n")).toContain("source sanitization policy");
+        expect(result.errors.join("\n")).not.toContain("invalid private");
+        expect(diary).not.toHaveBeenCalled();
+        expect(modelCalls).toBe(0);
+        expect(readPlaybook(env.playbookPath).bullets).toEqual([bullet]);
+        const ledger = new ProcessedLog(expandPath(getProcessedLogPath()));
+        await ledger.load();
+        expect(ledger.get(session)).toMatchObject({ status: "failed" });
+        expect(ledger.get(session)?.recordCount).toBeUndefined();
+      } finally {
+        diary.mockRestore();
+      }
+    });
+  });
+
   test("persists a source-grounded lesson when the diary omitted its concrete command", async () => {
     await withIsolatedHome(async env => {
       writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));

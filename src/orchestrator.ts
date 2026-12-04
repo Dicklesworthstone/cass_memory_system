@@ -41,6 +41,7 @@ import {
   snapshotRuleDefinition,
 } from "./playbook.js";
 import { reflectOnSession } from "./reflect.js";
+import { resolveRuleSanitization } from "./rule-privacy.js";
 import {
   discoverPendingOutcomeLogs, PENDING_OUTCOME_LIMITS, PendingOutcomeTargetError, prunePendingOutcomeLog,
   ReflectionCommit, recoverReflectionCommit, reflectionCommitPendingPath, registerPendingOutcomeLog,
@@ -594,13 +595,19 @@ async function reflectBatch(
           ...loaded.playbook,
           bullets: getActiveBullets({ bullets: applicable }),
         };
+        // Resolve current policies from stored provenance before the first
+        // diary/model request. Keep the raw snapshot for ownership, exact
+        // validation receipts and optimistic concurrency checks.
+        const sanitization = await resolveRuleSanitization(snapshot.bullets, scopedConfig, {
+          workspace: owner, repoRoot: repoPath ? path.dirname(path.dirname(repoPath)) : undefined,
+        });
         const owners = (bullets: PlaybookBullet[]) => new Map(bullets.map(bullet => [
           bullet.id, repoPath && loaded.repoBulletIds.has(bullet.id) ? repoPath : globalPath,
         ] as const));
         return {
           workspace: owner,
           projectRoot: owner && (projectKnown || repoPath) ? resolveProjectRoot(owner) : undefined,
-          config: scopedConfig, repoPath, repoExists, snapshot,
+          config: { ...scopedConfig, sanitization }, repoPath, repoExists, snapshot,
           ruleOwners: owners(snapshot.bullets),
           outcomeOwners: owners(applicable),
         };
@@ -1511,7 +1518,9 @@ async function reflectBatch(
       const incoming = deltas.flatMap(delta => delta.type === "add" ? [delta.bullet.content]
         : delta.type === "merge" ? [delta.mergedContent] : []);
       if (incoming.length > 0) semanticIndexes.set(context,
-        await buildSemanticDedupIndex(context.snapshot.bullets, incoming, context.config));
+        await buildSemanticDedupIndex(context.snapshot.bullets, incoming, context.config, {
+          workspace: context.workspace, repoRoot: context.projectRoot,
+        }));
     }
 
     const findDestructiveConflicts = async (): Promise<Map<string, string>> => {

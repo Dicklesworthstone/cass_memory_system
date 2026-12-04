@@ -21,6 +21,39 @@ afterEach(async () => {
 });
 
 describe("LLM flows with injected generateObject", () => {
+  it("diary and reflector redact every prompt field before bounding text", async () => {
+    const prompts: string[] = [];
+    const io: LLMIO = { generateObject: async <T>(options: { prompt: string }) => {
+      prompts.push(options.prompt);
+      return { object: { done: true } as T };
+    } };
+    const schema = z.object({ done: z.boolean() });
+    const config = createTestConfig({
+      projectRuleRouting: "repo",
+      sanitization: { enabled: true, extraPatterns: ["PRIVATE_[A-Z]+", "BEGIN_PROTECTED[\\s\\S]*?END_PROTECTED"],
+        auditLog: false, auditLevel: "off" },
+    });
+    const metadata = { sessionPath: "/sessions/PRIVATE_PATH.jsonl", agent: "PRIVATE_AGENT", workspace: "/repo/PRIVATE_WORKSPACE" };
+    await extractDiary(schema, "Completed PRIVATE_CONTENT work", metadata, config, io);
+    const diary = createTestDiary({ ...metadata, accomplishments: ["PRIVATE_DIARY"],
+      decisions: ["PRIVATE_DECISION"], challenges: ["PRIVATE_CHALLENGE"],
+      preferences: ["PRIVATE_PREFERENCE"], keyLearnings: ["PRIVATE_LEARNING"] });
+    const frozen = structuredClone(diary);
+    const protectedLong = `BEGIN_PROTECTED${"hidden ".repeat(4000)}END_PROTECTED`;
+    await runReflector(schema, diary, `Rules: PRIVATE_RULE ${protectedLong}`, `History: PRIVATE_HISTORY ${protectedLong}`,
+      1, config, io, [`PRIVATE_EARLIER ${protectedLong}`]);
+    expect(prompts).toHaveLength(2);
+    for (const prompt of prompts) {
+      expect(prompt).not.toMatch(/PRIVATE_[A-Z]+/);
+      expect(prompt).not.toContain("hidden ");
+      expect(prompt).not.toContain("BEGIN_PROTECTED");
+      expect(prompt).toContain("[REDACTED]");
+    }
+    expect(prompts[1]).toContain("<earlier_passes>");
+    expect(metadata).toEqual({ sessionPath: "/sessions/PRIVATE_PATH.jsonl", agent: "PRIVATE_AGENT", workspace: "/repo/PRIVATE_WORKSPACE" });
+    expect(diary).toEqual(frozen);
+  });
+
   it("extractDiary returns structured diary using session metadata in the prompt", async () => {
     let lastOptions: any = null;
     const io: LLMIO = {
@@ -287,6 +320,39 @@ describe("LLM flows with injected generateObject", () => {
       expect(result.reason).toContain("Workspace unknown");
     }
     expect(calls).toBe(0);
+  });
+
+  it("runValidator withholds protected instructions and selectors instead of judging masked definitions", async () => {
+    let calls = 0;
+    const prompts: string[] = [];
+    const io: LLMIO = { generateObject: async <T>(options: { prompt: string }) => {
+      calls++;
+      prompts.push(options.prompt);
+      return { object: { verdict: "ACCEPT_WITH_CAUTION", confidence: 0.4,
+        reason: "Uncorroborated", evidence: { supporting: [], contradicting: [] }, suggestedRefinement: null } as T };
+    } };
+    const config = createTestConfig({ sanitization: { enabled: true, extraPatterns: ["PRIVATE_CONTENT", "^PRIVATE_SELECTOR$", "PRIVATE_WORKSPACE"],
+      auditLog: false, auditLevel: "off" } });
+    const proposed = "Keep PRIVATE_CONTENT deployment instructions.";
+    for (const fixture of [
+      { content: proposed, applicability: { scope: "global" as const } },
+      { content: "Validate deployment procedures.", applicability: { scope: "framework" as const, scopeKey: "PRIVATE_SELECTOR" } },
+      { content: "Validate deployment procedures.", applicability: { scope: "workspace" as const, workspace: "/repo/PRIVATE_WORKSPACE" } },
+    ]) {
+      const result = await runValidator(fixture.content, "Independent evidence", config, io, fixture.applicability);
+      expect(result).toMatchObject({ valid: false, verdict: "ACCEPT_WITH_CAUTION", confidence: 0, evidence: [] });
+      expect(result.reason).toContain("protected text");
+    }
+    expect(calls).toBe(0);
+    await runValidator(proposed, "PRIVATE_CONTENT evidence", {
+      ...config, sanitization: { ...config.sanitization, enabled: false },
+    }, io);
+    expect(calls).toBe(1);
+    expect(prompts[0]).toContain(proposed);
+    await runValidator("Validate deployment procedures.", "PRIVATE_CONTENT evidence", config, io);
+    expect(calls).toBe(2);
+    expect(prompts[1]).not.toContain("PRIVATE_CONTENT");
+    expect(prompts[1]).toContain("[REDACTED] evidence");
   });
 
   it("runValidator preserves complete predecessor definitions in a bounded data block and honors privacy opt-out", async () => {
