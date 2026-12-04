@@ -151,7 +151,7 @@ export async function generateSimilarResults(
 
   if (semanticEnabled && bullets.length > 0) {
     try {
-      matches = await findSimilarBulletsSemantic(cleaned, bullets, bullets.length, {
+      matches = await findSimilarBulletsSemantic(query, bullets, bullets.length, {
         threshold,
         model: embeddingModel,
         config,
@@ -211,7 +211,7 @@ export async function generateSimilarResults(
     };
   });
 
-  return { query: redact(cleaned), mode, results };
+  return { query: redact(query).trim(), mode, results };
 }
 
 export async function similarCommand(query: string, flags: SimilarFlags): Promise<void> {

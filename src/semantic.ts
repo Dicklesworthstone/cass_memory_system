@@ -3,6 +3,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { withLock } from "./lock.js";
 import { getOutputStyle } from "./output.js";
+import { createRuleRedactor, type RulePrivacyConfig } from "./rule-privacy.js";
 import {
   type EmbeddingCache,
   EmbeddingCacheSchema,
@@ -54,6 +55,7 @@ interface EmbeddingRuntime {
   readonly baseUrl: string;
   readonly cacheIdentity: string;
   readonly signal?: AbortSignal;
+  readonly redact?: (text: string) => string;
 }
 
 const ollamaConfig: OllamaConfig = {
@@ -168,6 +170,26 @@ function startEmbeddingRuntime(options: EmbeddingOptions): EmbeddingRuntime {
   return { ...runtime, signal };
 }
 
+/** Resolve every source policy before the query or any rule reaches a provider. */
+async function protectEmbeddingRuntime(
+  runtime: EmbeddingRuntime,
+  bullets: readonly PlaybookBullet[],
+  config: RulePrivacyConfig = {},
+): Promise<EmbeddingRuntime> {
+  return { ...runtime, redact: await createRuleRedactor(bullets, config) };
+}
+
+function embeddingText(text: string, runtime: EmbeddingRuntime): string {
+  if (typeof text !== "string") return "";
+  // Apply anchored/overlapping policies to the complete original text, before
+  // trimming. Callers pass this result to the provider without sanitizing twice.
+  return (runtime.redact ? runtime.redact(text) : text).trim();
+}
+
+function embeddingDiagnostic(message: string, runtime: EmbeddingRuntime): string {
+  return runtime.redact ? runtime.redact(message) : message;
+}
+
 /** A usable embedding has finite coordinates, a nonzero norm and known size. */
 export function isValidEmbedding(value: unknown, expectedDimensions?: number): value is number[] {
   if (!Array.isArray(value) || value.length === 0) return false;
@@ -209,10 +231,10 @@ async function requestOllamaEmbeddings(input: string | string[], runtime: Embedd
     });
   } catch (err: unknown) {
     runtime.signal?.throwIfAborted();
-    const message = err instanceof Error ? err.message : String(err);
+    const message = embeddingDiagnostic(err instanceof Error ? err.message : String(err), runtime);
     if (message.includes("ECONNREFUSED") || message.includes("fetch failed")) {
       throw new Error(
-        `Ollama connection refused at ${runtime.baseUrl}. ` +
+        embeddingDiagnostic(`Ollama connection refused at ${runtime.baseUrl}. `, runtime) +
           `Is Ollama running? Start it with: ollama serve`,
       );
     }
@@ -220,11 +242,11 @@ async function requestOllamaEmbeddings(input: string | string[], runtime: Embedd
   }
 
   if (!response.ok) {
-    const body = await response.text().catch(() => "(no body)");
+    const body = embeddingDiagnostic(await response.text().catch(() => "(no body)"), runtime);
     if (response.status === 404 || body.includes("not found")) {
       throw new Error(
-        `Ollama model "${runtime.model}" not found. ` +
-          `Pull it with: ollama pull ${runtime.model}`,
+        embeddingDiagnostic(`Ollama model "${runtime.model}" not found. ` +
+          `Pull it with: ollama pull ${runtime.model}`, runtime),
       );
     }
     if ([400, 413, 422].includes(response.status)) {
@@ -234,7 +256,13 @@ async function requestOllamaEmbeddings(input: string | string[], runtime: Embedd
   }
 
   const count = typeof input === "string" ? 1 : input.length;
-  const json: unknown = await response.json();
+  let json: unknown;
+  try {
+    json = await response.json();
+  } catch {
+    // Parser errors can quote provider-controlled response bytes.
+    throw new Error("Ollama embedding response is not valid JSON");
+  }
   const embeddings = json !== null && typeof json === "object" && "embeddings" in json
     ? json.embeddings : undefined;
   if (!Array.isArray(embeddings) || embeddings.length !== count) {
@@ -456,7 +484,8 @@ export async function getEmbedder(
 }
 
 export async function embedText(text: string, options: EmbeddingOptions = {}): Promise<number[]> {
-  return embedTextWithRuntime(text, startEmbeddingRuntime(options));
+  const runtime = await protectEmbeddingRuntime(startEmbeddingRuntime(options), [], options.config);
+  return embedTextWithRuntime(embeddingText(text, runtime), runtime);
 }
 
 async function embedTextWithRuntime(
@@ -493,7 +522,8 @@ export async function batchEmbed(
     onProgress?: (event: { processed: number; total: number }) => void;
   } = {},
 ): Promise<number[][]> {
-  return batchEmbedWithRuntime(texts, batchSize, startEmbeddingRuntime(options), options.onProgress);
+  const runtime = await protectEmbeddingRuntime(startEmbeddingRuntime(options), [], options.config);
+  return batchEmbedWithRuntime(texts.map(text => embeddingText(text, runtime)), batchSize, runtime, options.onProgress);
 }
 
 async function batchEmbedWithRuntime(
@@ -710,7 +740,8 @@ export async function loadOrComputeEmbeddingsForBullets(
   bullets: PlaybookBullet[],
   options: BulletEmbeddingOptions = {},
 ): Promise<{ cache: EmbeddingCache; stats: EmbeddingStats }> {
-  return loadOrComputeEmbeddingsWithRuntime(bullets, options, startEmbeddingRuntime(options));
+  const runtime = await protectEmbeddingRuntime(startEmbeddingRuntime(options), bullets, options.config);
+  return loadOrComputeEmbeddingsWithRuntime(bullets, options, runtime);
 }
 
 async function loadOrComputeEmbeddingsWithRuntime(
@@ -747,7 +778,7 @@ async function loadOrComputeEmbeddingsWithRuntime(
     let computed = 0;
     let skipped = 0;
 
-    const toCompute: Array<{ bullet: PlaybookBullet; contentHash: string }> = [];
+    const toCompute: Array<{ bullet: PlaybookBullet; contentHash: string; text: string }> = [];
 
     for (const bullet of bullets) {
       // Inline vectors carry no content or runtime provenance. Only the cache
@@ -759,7 +790,10 @@ async function loadOrComputeEmbeddingsWithRuntime(
         continue;
       }
 
-      const contentHash = hashContent(bullet.content);
+      const text = embeddingText(bullet.content, runtime);
+      // A tightened policy changes the provider input and must invalidate the
+      // old vector even when the persisted rule definition itself is unchanged.
+      const contentHash = createHash("sha256").update(text).digest("hex");
       const cached = cache.bullets[bullet.id];
 
       if (
@@ -776,7 +810,7 @@ async function loadOrComputeEmbeddingsWithRuntime(
         delete cache.bullets[bullet.id];
         cacheChanged = true;
       }
-      toCompute.push({ bullet, contentHash });
+      toCompute.push({ bullet, contentHash, text });
     }
 
     // A header alone is not evidence for the current provider's dimensions.
@@ -815,14 +849,14 @@ async function loadOrComputeEmbeddingsWithRuntime(
         for (let start = 0; start < totalToCompute; start += chunkSize) {
           runtime.signal?.throwIfAborted();
           const chunk = toCompute.slice(start, start + chunkSize);
-          const texts = chunk.map(item => item.bullet.content.trim());
+          const texts = chunk.map(item => item.text);
           let vectors: unknown[] = [];
           try {
             vectors = local ? await batchEmbedWithRuntime(texts, chunkSize, runtime)
               : await requestOllamaEmbeddings(texts, runtime);
           } catch (err) {
             if (!local && !(err instanceof OllamaInputError)) throw err;
-            warn(`[semantic] Retrying rejected embedding batch by rule: ${err}`);
+            warn(embeddingDiagnostic(`[semantic] Retrying rejected embedding batch by rule: ${err}`, runtime));
           }
           const retry = chunk.filter((item, index) => !recordVector(item, vectors[index]));
           for (const item of retry) {
@@ -830,12 +864,12 @@ async function loadOrComputeEmbeddingsWithRuntime(
             try {
               // A malformed individual vector can be skipped; a network or
               // provider failure must end this operation's remaining requests.
-              const vector = local ? await embedTextWithRuntime(item.bullet.content, runtime)
-                : (await requestOllamaEmbeddings(item.bullet.content.trim(), runtime))[0];
+              const vector = local ? await embedTextWithRuntime(item.text, runtime)
+                : (await requestOllamaEmbeddings(item.text, runtime))[0];
               if (!recordVector(item, vector)) skipped++;
             } catch (err) {
               if (!local && !(err instanceof OllamaInputError)) throw err;
-              warn(`[semantic] embedText failed for bullet ${item.bullet.id}: ${err}`);
+              warn(embeddingDiagnostic(`[semantic] embedText failed for bullet ${item.bullet.id}: ${err}`, runtime));
               skipped++;
             }
           }
@@ -843,7 +877,7 @@ async function loadOrComputeEmbeddingsWithRuntime(
             reused, computed, skipped, message: "Computing semantic embeddings..." });
         }
       } catch (err) {
-        warn(`[semantic] Stopping embedding requests; retaining available vectors: ${err}`);
+        warn(embeddingDiagnostic(`[semantic] Stopping embedding requests; retaining available vectors: ${err}`, runtime));
         skipped = initiallySkipped + totalToCompute - computed;
       }
     } else {
@@ -897,9 +931,9 @@ export async function prepareQueryEmbeddings(
   bullets: PlaybookBullet[],
   options: BulletEmbeddingOptions & { queryEmbedding?: number[]; ensureEmbeddings?: boolean } = {},
 ): Promise<number[]> {
-  const runtime = startEmbeddingRuntime(options);
+  const runtime = await protectEmbeddingRuntime(startEmbeddingRuntime(options), bullets, options.config);
   const queryEmbedding = requireValidEmbedding(
-    options.queryEmbedding ?? await embedTextWithRuntime(query, runtime), undefined, "Query embedder",
+    options.queryEmbedding ?? await embedTextWithRuntime(embeddingText(query, runtime), runtime), undefined, "Query embedder",
   );
   if (options.ensureEmbeddings !== false) {
     await loadOrComputeEmbeddingsWithRuntime(bullets, { ...options, expectedDimensions: queryEmbedding.length }, runtime);
@@ -930,7 +964,7 @@ export async function findSimilarBulletsSemantic(
       ? options.threshold
       : undefined;
 
-  const queryEmbedding = await prepareQueryEmbeddings(cleaned, candidates, options);
+  const queryEmbedding = await prepareQueryEmbeddings(query, candidates, options);
 
   const matches: SimilarBulletMatch[] = [];
   let usable = 0;
@@ -967,14 +1001,19 @@ export async function findSemanticDuplicates(
     typeof threshold === "number" && Number.isFinite(threshold) ? threshold : 0.85;
   const minSimilarity = Math.min(1, Math.max(0, cleanedThreshold));
 
-  const candidates = bullets.filter((b) => Boolean(b?.id) && Boolean(b?.content));
+  const corpus = bullets.filter((b) => Boolean(b?.id) && Boolean(b?.content));
+  if (corpus.length < 2) return [];
+  const runtime = await protectEmbeddingRuntime(startEmbeddingRuntime(options), corpus, options.config);
+  // A redacted identifier is not evidence that two original instructions agree.
+  // Apply this even when the caller supplies already-computed vectors.
+  const candidates = corpus.filter(b => embeddingText(b.content, runtime) === b.content.trim());
   if (candidates.length < 2) return [];
 
   const ensureEmbeddings = options.ensureEmbeddings !== false;
   if (ensureEmbeddings) {
     await loadOrComputeEmbeddingsWithRuntime(candidates, {
       cachePath: options.cachePath,
-    }, startEmbeddingRuntime(options));
+    }, runtime);
   }
 
   const pairs: SemanticDuplicatePair[] = [];
@@ -1041,7 +1080,7 @@ export type SemanticPosture =
   | "auto-off";
 
 /** The subset of `Config` that decides whether semantic search runs. */
-export interface SemanticConfigInput {
+export interface SemanticConfigInput extends RulePrivacyConfig {
   semanticSearchEnabled?: boolean;
   embeddingModel?: string;
   embeddingBackend?: EmbeddingBackend;
@@ -1417,22 +1456,28 @@ export async function buildSemanticDedupIndex(
   config: SemanticConfigInput & { embeddingModel?: string; semanticDedupThreshold?: number },
 ): Promise<SemanticDedupIndex | undefined> {
   if (newContents.length === 0) return undefined;
-  const runtime = startEmbeddingRuntime({ config });
+  const initialRuntime = startEmbeddingRuntime({ config });
   const status = await resolveSemanticEnabled(config);
   if (!status.enabled) return undefined;
   const threshold =
     typeof config.semanticDedupThreshold === "number" ? config.semanticDedupThreshold : 0.75;
 
+  let runtime = initialRuntime;
   try {
     const incoming = Array.from(new Set(newContents.filter((content) => content?.trim())));
     if (incoming.length === 0) return undefined;
     // Like a retrieval query, fresh incoming text establishes the current
     // runtime's dimensions before old cached rules are hydrated. Otherwise a
     // model with a changed output size could pin dedup to lexical fallback.
-    const vectors = await batchEmbedWithRuntime(incoming, 32, runtime);
+    runtime = await protectEmbeddingRuntime(initialRuntime, existing, config);
+    // Masked identifiers can make distinct instructions look identical. Their
+    // vectors remain useful for retrieval, but cannot justify automated merges.
+    const comparableIncoming = incoming.filter(content => embeddingText(content, runtime) === content.trim());
+    if (comparableIncoming.length === 0) return undefined;
+    const vectors = await batchEmbedWithRuntime(comparableIncoming.map(content => embeddingText(content, runtime)), 32, runtime);
     const dimensions = requireValidEmbedding(vectors[0]).length;
     const clones = existing
-      .filter((b) => b?.id && b?.content)
+      .filter((b) => b?.id && b?.content && embeddingText(b.content, runtime) === b.content.trim())
       .map((b) => ({ ...b, embedding: undefined }) as PlaybookBullet);
     await loadOrComputeEmbeddingsWithRuntime(clones, { expectedDimensions: dimensions }, runtime);
     const embeddings = new Map<string, number[]>();
@@ -1441,13 +1486,13 @@ export async function buildSemanticDedupIndex(
         embeddings.set(hashContent(b.content), b.embedding);
       }
     }
-    incoming.forEach((content, i) => {
+    comparableIncoming.forEach((content, i) => {
       embeddings.set(hashContent(content), requireValidEmbedding(vectors[i], dimensions));
     });
     return embeddings.size > 0 ? { embeddings, threshold } : undefined;
   } catch (err: any) {
     warn(
-      `[curate] Semantic dedup unavailable; using word overlap only. ${err?.message ?? String(err)}`,
+      embeddingDiagnostic(`[curate] Semantic dedup unavailable; using word overlap only. ${err?.message ?? String(err)}`, runtime),
     );
     return undefined;
   }

@@ -1,6 +1,8 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { createHash } from "node:crypto";
+import yaml from "yaml";
 import {
   batchEmbed,
   buildSemanticDedupIndex,
@@ -18,6 +20,7 @@ import {
   isValidEmbedding,
   isModelCached,
   loadOrComputeEmbeddingsForBullets,
+  prepareQueryEmbeddings,
   type ModelLoadProgress,
   type ProgressCallback,
   type SemanticStatus,
@@ -27,7 +30,7 @@ import {
   warmupEmbeddings,
 } from "../src/semantic.js";
 import { hashContent } from "../src/utils.js";
-import { createTestBullet } from "./helpers/factories.js";
+import { createTestBullet, createTestConfig, createTestDiary, createTestPlaybook, createTestValidationRecord } from "./helpers/factories.js";
 import { withTempCassHome } from "./helpers/temp.js";
 
 type EmbedRequest = { model: string; input: string | string[] };
@@ -454,6 +457,301 @@ describe("semantic: provider output and request ownership", () => {
   });
 });
 
+describe("semantic: source privacy at the provider boundary", () => {
+  async function sourcePolicy(home: string, name: string, patterns: string[]) {
+    const workspace = path.join(home, name);
+    await fs.mkdir(path.join(workspace, ".git"), { recursive: true });
+    await fs.mkdir(path.join(workspace, ".cass"), { recursive: true });
+    const policy = path.join(workspace, ".cass", "config.json");
+    await fs.writeFile(policy, JSON.stringify({ sanitization: { extraPatterns: patterns } }));
+    return { workspace, policy };
+  }
+
+  test("context, similar and MCP search send only current source-redacted text while retaining exact rule identities", async () => {
+    const { generateContextResult } = await import("../src/commands/context.js");
+    const { generateSimilarResults } = await import("../src/commands/similar.js");
+    const { __test } = await import("../src/commands/serve.js");
+    await withTempCassHome(async env => {
+      const { workspace, policy } = await sourcePolicy(env.home, "retrieval-source", ["DELIVERY_PRIVATE"]);
+      const session = path.join(env.home, "retrieval-source.jsonl");
+      await fs.writeFile(session, JSON.stringify({ type: "session_meta", payload: { cwd: workspace } }) + "\n");
+      const bullet = createTestBullet({
+        id: "b-provider-private", content: "Use DELIVERY_PRIVATE migration checkpoints", sourceSessions: [session],
+      });
+      const original = yaml.stringify(createTestPlaybook([bullet]));
+      await fs.writeFile(env.playbookPath, original);
+      const requests: Array<string | string[]> = [];
+      await withOllamaServer(request => {
+        requests.push(request.input);
+        return embeddingResponse(request, [1, 0]);
+      }, async runtime => {
+        await fs.writeFile(env.configPath, JSON.stringify(createTestConfig({
+          ...runtime, playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+          maxHistoryInContext: 0, minRelevanceScore: 0, minRelativeRelevance: 0,
+        })));
+        const context = () => generateContextResult(bullet.content, { workspace: env.home, history: 0 });
+        const similar = () => generateSimilarResults(bullet.content, { workspace: env.home, threshold: 0 });
+        const search = () => __test.routeRequest({
+          jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name: "memory_search", arguments: { query: bullet.content, scope: "playbook", workspace: env.home } },
+        });
+        const contextResult = await context();
+        expect(contextResult.result.semanticMode).toBe("semantic");
+        expect(contextResult.result.relevantBullets[0].id).toBe(bullet.id);
+        const similarResult = await similar();
+        expect(similarResult.mode).toBe("semantic");
+        expect(similarResult.results[0].id).toBe(bullet.id);
+        const searchResult = await search();
+        expect("result" in searchResult).toBe(true);
+        expect(JSON.stringify(searchResult)).toContain(bullet.id);
+        expect(JSON.stringify([contextResult.result, similarResult, searchResult])).not.toContain("DELIVERY_PRIVATE");
+        expect(requests.flat().length).toBeGreaterThanOrEqual(4);
+        expect(requests.flat().every(text => text === "Use [REDACTED] migration checkpoints")).toBe(true);
+        expect(await fs.readFile(env.playbookPath, "utf8")).toBe(original);
+
+        await fs.writeFile(policy, JSON.stringify({ sanitization: {
+          extraPatterns: ["DELIVERY_PRIVATE", "^  QUERY_ONLY_PRIVATE  $"],
+        } }));
+        const padded = await generateSimilarResults("  QUERY_ONLY_PRIVATE  ", { workspace: env.home, threshold: 0 });
+        expect(padded.query).toBe("[REDACTED]");
+        expect(requests.at(-1)).toBe("[REDACTED]");
+
+        const sent = requests.length;
+        await fs.writeFile(policy, "{");
+        await expect(context()).rejects.toThrow("source sanitization policy could not be verified");
+        await expect(similar()).rejects.toThrow("source sanitization policy could not be verified");
+        const unavailable = await search();
+        expect("error" in unavailable).toBe(true);
+        expect(requests).toHaveLength(sent);
+        expect(await fs.readFile(env.playbookPath, "utf8")).toBe(original);
+      });
+    });
+  });
+
+  test("redacts complete queries and corpus inputs before batches and individual retries", async () => {
+    await withTempCassHome(async env => {
+      const { workspace } = await sourcePolicy(env.home, "source", ["BETA_GAMMA", "SOURCE_PRIVATE  $"]);
+      const session = path.join(env.home, "session.jsonl");
+      await fs.writeFile(session, JSON.stringify({ type: "session_meta", payload: { cwd: workspace } }) + "\n");
+      const content = "  CALLER_PRIVATE ALPHA_BETA_GAMMA SOURCE_PRIVATE  ";
+      const bullet = createTestBullet({ content, sourceSessions: [session] });
+      const original = yaml.stringify(createTestPlaybook([bullet]));
+      await fs.writeFile(env.playbookPath, original);
+      const requests: Array<string | string[]> = [];
+      await withOllamaServer(request => {
+        requests.push(request.input);
+        return Array.isArray(request.input)
+          ? new Response("retry individually", { status: 413 })
+          : embeddingResponse(request, [1, 0]);
+      }, async runtime => {
+        const config = createTestConfig({
+          ...runtime, diaryDir: env.diaryDir,
+          sanitization: { enabled: true, extraPatterns: ["^  CALLER_PRIVATE", "ALPHA_BETA"], auditLog: false, auditLevel: "off" },
+        });
+        expect(await prepareQueryEmbeddings(content, [bullet], { config })).toEqual([1, 0]);
+        const safe = "[REDACTED] [REDACTED] [REDACTED]";
+        expect(requests).toEqual([safe, [safe], safe]);
+        expect(bullet.content).toBe(content);
+        expect(bullet.sourceSessions).toEqual([session]);
+        expect(bullet.embedding).toEqual([1, 0]);
+        const cache = JSON.parse(await fs.readFile(getEmbeddingCachePath({ config }), "utf8"));
+        expect(cache.bullets[bullet.id].contentHash).toBe(createHash("sha256").update(safe).digest("hex"));
+        expect(await fs.readFile(env.playbookPath, "utf8")).toBe(original);
+      });
+    });
+  });
+
+  test("does not expose provider body excerpts from malformed successful responses", async () => {
+    await withTempCassHome(async () => {
+      await withOllamaServer(() => new Response("PRIVATE_PROVIDER_RESPONSE is not JSON"), async config => {
+        for (const operation of [
+          () => embedText("query", { config }),
+          () => batchEmbed(["query"], 32, { config }),
+          () => prepareQueryEmbeddings("query", [createTestBullet()], { config }),
+        ]) {
+          await expect(operation()).rejects.toThrow("Ollama embedding response is not valid JSON");
+        }
+      });
+    });
+  });
+
+  test("resolves diary, feedback and validation source policies for the entire candidate corpus", async () => {
+    await withTempCassHome(async env => {
+      const diarySource = await sourcePolicy(env.home, "diary-source", ["DIARY_PRIVATE"]);
+      const feedbackSource = await sourcePolicy(env.home, "feedback-source", ["FEEDBACK_PRIVATE"]);
+      const evidenceSource = await sourcePolicy(env.home, "evidence-source", ["EVIDENCE_PRIVATE"]);
+      const diary = createTestDiary({ id: "diary-embedding-source", workspace: diarySource.workspace });
+      await fs.writeFile(path.join(env.diaryDir, diary.id + ".json"), JSON.stringify(diary));
+      const session = path.join(env.home, "feedback.jsonl");
+      await fs.writeFile(session, JSON.stringify({ type: "session_meta", payload: { cwd: feedbackSource.workspace } }) + "\n");
+      const content = "Review DIARY_PRIVATE FEEDBACK_PRIVATE EVIDENCE_PRIVATE migration boundaries";
+      const bullets = [
+        createTestBullet({ content, sourceSessions: [diary.id] }),
+        createTestBullet({ content, feedbackEvents: [{ type: "helpful", timestamp: "2026-01-01T00:00:00Z", sessionPath: session }] }),
+        createTestBullet({ content, validationHistory: [createTestValidationRecord({
+          evidence: [{ sessionPath: "/sessions/independent.jsonl", workspace: evidenceSource.workspace,
+            snippet: "The independent migration succeeded.", supports: true, confidence: 1 }],
+        })] }),
+      ];
+      const requests: Array<string | string[]> = [];
+      await withOllamaServer(request => {
+        requests.push(request.input);
+        return embeddingResponse(request, [1, 0]);
+      }, async runtime => {
+        const config = createTestConfig({ ...runtime, diaryDir: env.diaryDir });
+        await findSimilarBulletsSemantic(content, bullets, 1, { config });
+        const safe = "Review [REDACTED] [REDACTED] [REDACTED] migration boundaries";
+        expect(requests).toEqual([safe, [safe, safe, safe]]);
+        expect(bullets.every(bullet => bullet.content === content)).toBe(true);
+      });
+    });
+  });
+
+  test("refreshes source policies and invalidates old vectors without changing stored rule text", async () => {
+    await withTempCassHome(async env => {
+      const { workspace, policy } = await sourcePolicy(env.home, "changing-source", []);
+      const content = "Review POLICY_PRIVATE migration boundaries";
+      const bullet = createTestBullet({ content, workspace });
+      const requests: Array<string | string[]> = [];
+      await withOllamaServer(request => {
+        requests.push(request.input);
+        const texts = Array.isArray(request.input) ? request.input : [request.input];
+        return Response.json({ embeddings: texts.map(text => text.includes("POLICY_PRIVATE") ? [1, 0] : [0, 1]) });
+      }, async config => {
+        expect((await loadOrComputeEmbeddingsForBullets([bullet], { config })).stats.computed).toBe(1);
+        expect(bullet.embedding).toEqual([1, 0]);
+        await fs.writeFile(policy, JSON.stringify({ sanitization: { extraPatterns: ["POLICY_PRIVATE"] } }));
+        const refreshed = await loadOrComputeEmbeddingsForBullets([bullet], { config });
+        expect(refreshed.stats).toEqual({ reused: 0, computed: 1, skipped: 0 });
+        expect(bullet.embedding).toEqual([0, 1]);
+        expect((await loadOrComputeEmbeddingsForBullets([bullet], { config })).stats.reused).toBe(1);
+        expect(requests).toEqual([[content], ["Review [REDACTED] migration boundaries"]]);
+        expect(bullet.content).toBe(content);
+      });
+    });
+  });
+
+  for (const [name, body] of [
+    ["malformed", "{"],
+    ["invalid expression", JSON.stringify({ sanitization: { extraPatterns: ["("] } })],
+    ["unsafe expression", JSON.stringify({ sanitization: { extraPatterns: ["(a+)+$"] } })],
+  ] as const) {
+    test("makes no provider requests when a candidate source policy has an " + name, async () => {
+      await withTempCassHome(async env => {
+        const { workspace, policy } = await sourcePolicy(env.home, "invalid-source", []);
+        await fs.writeFile(policy, body);
+        const bullets = [createTestBullet(), createTestBullet({ workspace })];
+        let requests = 0;
+        await withOllamaServer(request => {
+          requests++;
+          return embeddingResponse(request, [1, 0]);
+        }, async config => {
+          await expect(prepareQueryEmbeddings("query", bullets, { config }))
+            .rejects.toThrow("source sanitization policy could not be verified");
+          await expect(loadOrComputeEmbeddingsForBullets(bullets, { config }))
+            .rejects.toThrow("source sanitization policy could not be verified");
+          expect(await buildSemanticDedupIndex(bullets, ["Check the migration boundaries"], config)).toBeUndefined();
+          expect(requests).toBe(0);
+          expect(await fs.stat(getEmbeddingCachePath({ config })).catch(() => null)).toBeNull();
+        });
+      });
+    });
+  }
+
+  test("keeps invalid source-pattern literals out of provider failure diagnostics", async () => {
+    await withTempCassHome(async env => {
+      const { workspace } = await sourcePolicy(env.home, "private-pattern-source", ["PRIVATE_PATTERN_LITERAL["]);
+      let requests = 0;
+      const stderr = spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await withOllamaServer(request => {
+          requests++;
+          return embeddingResponse(request, [1, 0]);
+        }, async config => {
+          await expect(prepareQueryEmbeddings("query", [createTestBullet({ workspace })], { config }))
+            .rejects.toThrow("source sanitization policy could not be verified");
+          expect(requests).toBe(0);
+          expect(await fs.stat(getEmbeddingCachePath({ config })).catch(() => null)).toBeNull();
+          const diagnostics = stderr.mock.calls.flat().join(" ");
+          expect(diagnostics).toContain("Invalid regex pattern at extraPatterns[0]");
+          expect(diagnostics).not.toContain("PRIVATE_PATTERN_LITERAL");
+        });
+      } finally {
+        stderr.mockRestore();
+      }
+    });
+  });
+
+  test("honors explicit sanitization opt-out without reading malformed source policies", async () => {
+    await withTempCassHome(async env => {
+      const { workspace, policy } = await sourcePolicy(env.home, "disabled-source", []);
+      await fs.writeFile(policy, "{");
+      const bullet = createTestBullet({ content: "Keep PRIVATE_VALUE verbatim", workspace });
+      const requests: Array<string | string[]> = [];
+      await withOllamaServer(request => {
+        requests.push(request.input);
+        return embeddingResponse(request, [1, 0]);
+      }, async runtime => {
+        const config = createTestConfig({ ...runtime,
+          sanitization: { enabled: false, extraPatterns: ["PRIVATE_VALUE"], auditLog: false, auditLevel: "off" },
+        });
+        await prepareQueryEmbeddings(bullet.content, [bullet], { config });
+        expect(requests).toEqual([bullet.content, [bullet.content]]);
+      });
+    });
+  });
+
+  test("applies privacy to standalone embedding helpers and keeps masked rules out of automatic deduplication", async () => {
+    await withTempCassHome(async env => {
+      const requests: Array<string | string[]> = [];
+      await withOllamaServer(request => {
+        requests.push(request.input);
+        return embeddingResponse(request, [1, 0]);
+      }, async runtime => {
+        const config = createTestConfig({ ...runtime, diaryDir: env.diaryDir,
+          sanitization: { enabled: true, extraPatterns: ["PRIVATE_[AB]"], auditLog: false, auditLevel: "off" },
+        });
+        await embedText("Use PRIVATE_A for migrations", { config });
+        await batchEmbed(["Use PRIVATE_A for migrations", "Use PRIVATE_B for migrations"], 32, { config });
+        expect(requests).toEqual(["Use [REDACTED] for migrations",
+          ["Use [REDACTED] for migrations", "Use [REDACTED] for migrations"]]);
+        const existing = createTestBullet({ content: "Use PRIVATE_A for migrations" });
+        const other = createTestBullet({ content: "Use PRIVATE_B for migrations" });
+        expect(await findSemanticDuplicates([
+          { ...existing, embedding: [1, 0] }, { ...other, embedding: [1, 0] },
+        ], 0.85, { config, ensureEmbeddings: false })).toEqual([]);
+        expect(await buildSemanticDedupIndex([existing], ["Use PRIVATE_B for migrations"], config)).toBeUndefined();
+        const incoming = "Check transaction boundaries before migrations";
+        const index = await buildSemanticDedupIndex([existing], [incoming], config);
+        expect(index?.embeddings.has(hashContent(existing.content))).toBe(false);
+        expect(index?.embeddings.get(hashContent(incoming))).toEqual([1, 0]);
+        expect(requests.flat().join(" ")).not.toContain("PRIVATE_");
+        expect(existing.embedding).toBeUndefined();
+      });
+    });
+  });
+
+  test("cache identity follows the exact provider input, including case and internal whitespace", async () => {
+    await withTempCassHome(async () => {
+      const requests: Array<string | string[]> = [];
+      await withOllamaServer(request => {
+        requests.push(request.input);
+        return embeddingResponse(request, [1, 0]);
+      }, async config => {
+        const bullet = createTestBullet({ content: "Use Foo for migrations" });
+        await loadOrComputeEmbeddingsForBullets([bullet], { config });
+        bullet.content = "Use foo for migrations";
+        expect((await loadOrComputeEmbeddingsForBullets([bullet], { config })).stats.computed).toBe(1);
+        bullet.content = "Use  foo for migrations";
+        expect((await loadOrComputeEmbeddingsForBullets([bullet], { config })).stats.computed).toBe(1);
+        bullet.content = "  Use  foo for migrations  ";
+        expect((await loadOrComputeEmbeddingsForBullets([bullet], { config })).stats.reused).toBe(1);
+        expect(requests).toEqual([["Use Foo for migrations"], ["Use foo for migrations"], ["Use  foo for migrations"]]);
+      });
+    });
+  });
+});
+
 describe("semantic: cache provenance", () => {
   test("rejects a different runtime even when the caller reuses one explicit cache file", async () => {
     await withTempCassHome(async env => {
@@ -656,10 +954,10 @@ describe("semantic: cache provenance", () => {
 
 describe("semantic: findSemanticDuplicates (deterministic)", () => {
   test("detects duplicates from precomputed embeddings", async () => {
-    const bullets: any[] = [
-      { id: "b-1", content: "A", embedding: [1, 0] },
-      { id: "b-2", content: "B", embedding: [1, 0] },
-      { id: "b-3", content: "C", embedding: [0, 1] },
+    const bullets = [
+      createTestBullet({ id: "b-1", content: "A", embedding: [1, 0] }),
+      createTestBullet({ id: "b-2", content: "B", embedding: [1, 0] }),
+      createTestBullet({ id: "b-3", content: "C", embedding: [0, 1] }),
     ];
 
     const dupes = await findSemanticDuplicates(bullets, 0.9, { ensureEmbeddings: false });

@@ -111,12 +111,12 @@ function isRegexPatternSafe(source: string): boolean {
 
 export function compileExtraPatterns(patterns: Array<string | RegExp> = []): RegExp[] {
   const compiled: RegExp[] = [];
-  for (const raw of patterns) {
+  for (const [index, raw] of patterns.entries()) {
     try {
       if (raw instanceof RegExp) {
         // Validate pre-compiled RegExp objects too
         if (!isRegexPatternSafe(raw.source)) {
-          warn(`[sanitize] Skipped potentially unsafe regex pattern: ${raw.source}`);
+          warn(`[sanitize] Skipped potentially unsafe regex pattern at extraPatterns[${index}]`);
           continue;
         }
         compiled.push(raw);
@@ -126,14 +126,15 @@ export function compileExtraPatterns(patterns: Array<string | RegExp> = []): Reg
       const trimmed = raw.trim();
       if (!trimmed) continue;
       if (!isRegexPatternSafe(trimmed)) {
-        warn(`[sanitize] Skipped potentially unsafe regex pattern: ${trimmed}`);
+        warn(`[sanitize] Skipped potentially unsafe regex pattern at extraPatterns[${index}]`);
         continue;
       }
 
       compiled.push(new RegExp(trimmed, "gi"));
-    } catch (e) {
-      // Ignore invalid regex patterns to keep sanitization robust
-      warn(`[sanitize] Invalid regex pattern: ${raw}`);
+    } catch {
+      // A pattern can contain the literal value it protects. Locate the
+      // invalid setting without exposing that value or the parser's excerpt.
+      warn(`[sanitize] Invalid regex pattern at extraPatterns[${index}]; skipped`);
     }
   }
   return compiled;
@@ -164,9 +165,9 @@ export function sanitizeWithBoundaries(
 
   type Redaction = { start: number; end: number; replacement: string };
   const redactions: Redaction[] = [];
-  const stats: Array<{ pattern: string; count: number }> = [];
+  const stats: Array<{ label: string; count: number }> = [];
 
-  const collectPattern = (pattern: RegExp, replacement: string, preserveSyntax = false) => {
+  const collectPattern = (pattern: RegExp, replacement: string, label: string, preserveSyntax = false) => {
     // Every policy sees the original text, before any other redaction can
     // remove an anchor or lookaround needed to recognize protected content.
     // A fresh matcher also ignores caller-owned lastIndex state.
@@ -192,27 +193,19 @@ export function sanitizeWithBoundaries(
       if (start === end && changed.length === 0) continue;
       redactions.push({ start: match.index + start, end: match.index + end, replacement: changed });
     }
-    if (config.auditLog && count > 0) stats.push({ pattern: pattern.toString(), count });
+    if (config.auditLog && count > 0) stats.push({ label, count });
   };
 
   // Apply built-in patterns
-  for (const { pattern, replacement } of SECRET_PATTERNS) {
-    collectPattern(pattern, replacement, true);
+  for (const [index, { pattern, replacement }] of SECRET_PATTERNS.entries()) {
+    collectPattern(pattern, replacement, `built-in pattern ${index + 1}`, true);
   }
 
   // Apply extra patterns
   if (config.extraPatterns) {
-    const rawExtra = config.extraPatterns;
-    const compiled =
-      Array.isArray(rawExtra) && rawExtra.length > 0 && rawExtra.every((p) => p instanceof RegExp)
-        ? (rawExtra as RegExp[]).filter((pattern) => {
-            if (isRegexPatternSafe(pattern.source)) return true;
-            warn(`[sanitize] Skipped potentially unsafe regex pattern: ${pattern.source}`);
-            return false;
-          })
-        : compileExtraPatterns(rawExtra);
-    for (const pattern of compiled) {
-      collectPattern(pattern, "[REDACTED]");
+    const compiled = compileExtraPatterns(config.extraPatterns);
+    for (const [index, pattern] of compiled.entries()) {
+      collectPattern(pattern, "[REDACTED]", `custom pattern ${index + 1}`);
     }
   }
 
@@ -263,7 +256,7 @@ export function sanitizeWithBoundaries(
     log(`${prefix} replaced ${total} matches`, true);
     if (config.auditLevel === "debug") {
       for (const stat of stats) {
-        log(`${prefix} ${stat.pattern}: ${stat.count}`, true);
+        log(`${prefix} ${stat.label}: ${stat.count}`, true);
       }
     }
   }

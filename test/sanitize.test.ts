@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import {
   compileExtraPatterns,
   isSemanticallyBlocked,
@@ -368,6 +368,25 @@ b3BlbnNzaC1rZXktdjEAAAAA
   });
 
   describe("audit logging", () => {
+    it("reports debug match counts without exposing a valid literal redaction pattern", () => {
+      const stdout = spyOn(console, "log").mockImplementation(() => {});
+      const stderr = spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const privateValue = "PRIVATE_AUDIT_LITERAL";
+        const text = `${privateValue} and ${privateValue}`;
+        expect(sanitize(text, {
+          enabled: true, extraPatterns: [privateValue], auditLog: true, auditLevel: "debug",
+        })).toBe("[REDACTED] and [REDACTED]");
+        const diagnostics = [...stdout.mock.calls, ...stderr.mock.calls].flat().join(" ");
+        expect(diagnostics).toContain("replaced 2 matches");
+        expect(diagnostics).toContain("custom pattern 1: 2");
+        expect(diagnostics).not.toContain(privateValue);
+      } finally {
+        stdout.mockRestore();
+        stderr.mockRestore();
+      }
+    });
+
     it("accepts auditLog option without throwing", () => {
       const text = "AKIA1234567890123456";
       const config = { enabled: true, auditLog: true };
@@ -417,6 +436,39 @@ b3BlbnNzaC1rZXktdjEAAAAA
 // compileExtraPatterns
 // =============================================================================
 describe("compileExtraPatterns", () => {
+  it.each([
+    ["invalid string", "PRIVATE_PATTERN_LITERAL[", "Invalid regex pattern"],
+    ["unsafe string", "(PRIVATE_PATTERN_LITERAL+)+", "Skipped potentially unsafe regex pattern"],
+    ["unsafe RegExp", /(PRIVATE_PATTERN_LITERAL+)+/, "Skipped potentially unsafe regex pattern"],
+    ["oversized RegExp", new RegExp("PRIVATE_PATTERN_LITERAL".repeat(20)), "Skipped potentially unsafe regex pattern"],
+  ] as const)("identifies an %s setting without exposing its protected literal", (_name, pattern, reason) => {
+    const stderr = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const compiled = compileExtraPatterns(["valid", pattern, /also-safe/]);
+      expect(compiled.map(value => value.source)).toEqual(["valid", "also-safe"]);
+      const diagnostics = stderr.mock.calls.flat().join(" ");
+      expect(diagnostics).toContain(reason);
+      expect(diagnostics).toContain("extraPatterns[1]");
+      expect(diagnostics).not.toContain("PRIVATE_PATTERN_LITERAL");
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
+  it("keeps direct RegExp sanitization diagnostics private while applying safe patterns", () => {
+    const stderr = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(sanitize("SAFE_VALUE", {
+        enabled: true, extraPatterns: [/SAFE_VALUE/, /(PRIVATE_PATTERN_LITERAL+)+/],
+      })).toBe("[REDACTED]");
+      const diagnostics = stderr.mock.calls.flat().join(" ");
+      expect(diagnostics).toContain("Skipped potentially unsafe regex pattern at extraPatterns[1]");
+      expect(diagnostics).not.toContain("PRIVATE_PATTERN_LITERAL");
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
   it("returns empty array for undefined input", () => {
     const result = compileExtraPatterns(undefined);
     expect(result).toEqual([]);
