@@ -14,7 +14,7 @@ import {
 } from "./cass.js";
 import { HOOK_ACTIVE_ENV } from "./commands/hook.js";
 import { getSanitizeConfig, loadConfig } from "./config.js";
-import { curatePlaybook, establishValidatedSuccessor, validateMergeSources } from "./curate.js";
+import { curatePlaybook, establishValidatedSuccessor, validateMergeSources, wouldAppendFeedback } from "./curate.js";
 import { generateDiaryFromContent } from "./diary.js";
 import { InputLimitError } from "./input-limits.js";
 import type { LLMIO } from "./llm.js";
@@ -29,6 +29,7 @@ import {
   persistOutcomeRecord,
 } from "./outcome.js";
 import {
+  feedbackDefinitionHash,
   deprecateBullet,
   findBullet,
   getActiveBullets,
@@ -334,6 +335,15 @@ interface ReflectionContext {
   ruleOwners: Map<string, string>;
   /** Includes retained historical rules with original transcript evidence. */
   outcomeOwners: Map<string, string>;
+  /** Definitions captured before any model call or concurrent rule edit. */
+  outcomeDefinitions: Map<string, string>;
+}
+
+class ReflectionFeedbackDefinitionError extends Error {
+  constructor(ruleId: string, ownerPath: string) {
+    super(`Rule ${ruleId} changed instruction in ${ownerPath} while reflection was running`);
+    this.name = "ReflectionFeedbackDefinitionError";
+  }
 }
 
 function acceptsRepositoryAdds(context: ReflectionContext): boolean {
@@ -610,6 +620,7 @@ async function reflectBatch(
           config: { ...scopedConfig, sanitization }, repoPath, repoExists, snapshot,
           ruleOwners: owners(snapshot.bullets),
           outcomeOwners: owners(applicable),
+          outcomeDefinitions: new Map(applicable.map(bullet => [bullet.id, feedbackDefinitionHash(bullet)])),
         };
       })();
       contexts.set(key, pending);
@@ -1462,7 +1473,8 @@ async function reflectBatch(
           // must not steal a global rule's feedback at preparation time.
           record.ruleTargets = (record.rulesUsed ?? []).map(ruleId => {
             const owner = context.outcomeOwners.get(ruleId);
-            return { ruleId, playbookPath: owner ? path.resolve(expandPath(owner)) : null };
+            return { ruleId, playbookPath: owner ? path.resolve(expandPath(owner)) : null,
+              definitionHash: context.outcomeDefinitions.get(ruleId) ?? null };
           });
           prepared.push(record);
         }
@@ -1596,7 +1608,8 @@ async function reflectBatch(
         if (target === repoPlaybook) localRepoResult = accumulateCurationResult(localRepoResult, result);
         else localGlobalResult = accumulateCurationResult(localGlobalResult, result);
       };
-      const boundOwner = (id: string, allowFeedbackRetired = false): Playbook | undefined => {
+      const boundOwner = (id: string, allowFeedbackRetired = false,
+        feedback?: Extract<PlaybookDelta, { type: "helpful" | "harmful" }>): Playbook | undefined => {
         const ownerPath = context.ruleOwners.get(id) ??
           (allowFeedbackRetired ? context.outcomeOwners.get(id) : undefined);
         if (!ownerPath) return undefined;
@@ -1605,6 +1618,15 @@ async function reflectBatch(
         if (!current) {
           if (layer && [...layer.excluded].some(b => b.id === id)) return undefined;
           throw new Error(`Rule ${id} is no longer available in its original playbook ${ownerPath}; reflection was not committed`);
+        }
+        if (feedback && context.outcomeDefinitions.get(id) !== feedbackDefinitionHash(current) &&
+            wouldAppendFeedback(current, feedback, feedbackAttribution)) {
+          // Feedback from an older instruction cannot follow an imported or
+          // concurrently rewritten same-ID rule. Abort the unpublished draft
+          // so its original session remains available for a fresh reflection.
+          // Consumed or retracted evidence is still a no-op, allowing the
+          // session's independent learning to commit through normal curation.
+          throw new ReflectionFeedbackDefinitionError(id, ownerPath);
         }
         return layer && (isActiveBullet(current) || (allowFeedbackRetired && isFeedbackRetired(current)))
           ? layer.playbook : undefined;
@@ -1664,7 +1686,8 @@ async function reflectBatch(
           } else globalDeltas.push(delta);
           continue;
         }
-        const target = boundOwner(delta.bulletId, delta.type === "harmful");
+        const target = boundOwner(delta.bulletId, delta.type === "harmful",
+          delta.type === "helpful" || delta.type === "harmful" ? delta : undefined);
         if (target && delta.type === "replace" && rejectBlockedText(target, "replace", delta.newContent)) continue;
         if (target === repoPlaybook && repoPlaybook) repoDeltas.push(delta);
         else if (target === globalPlaybook) globalDeltas.push(delta);
@@ -1887,14 +1910,15 @@ async function reflectBatch(
           // Prepared-only staging is disposable. Once the manifest is durable,
           // abort leaves it intact so a later run can finish the exact commit.
           const abandoned = await transaction.abort();
-          if (!(error instanceof InputLimitError || error instanceof PendingOutcomeTargetError) || !abandoned) throw error;
+          if (!(error instanceof InputLimitError || error instanceof PendingOutcomeTargetError
+            || error instanceof ReflectionFeedbackDefinitionError) || !abandoned) throw error;
 
           // Capacity or stale outcome ownership rejects this entire draft. Reporting
           // partially curated rules or advancing any successful watermark here
           // would discard unapplied learning. Keep proposals in the failure
           // response and preserve each session's last durable boundary so it
           // can be retried against the current state after operator review.
-          const message = error instanceof PendingOutcomeTargetError
+          const message = error instanceof PendingOutcomeTargetError || error instanceof ReflectionFeedbackDefinitionError
             ? `Reflection feedback targets changed before commit: ${error.message} `
               + "No playbook changes or successful session watermarks were committed. "
               + "Review the affected rule and any archive, then retry these sessions against the current playbook; "

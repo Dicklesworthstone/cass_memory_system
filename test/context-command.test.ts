@@ -1279,8 +1279,12 @@ describe("generateContextResult", () => {
     await withTempCassHome(async (env) => {
       const frontend = path.join(env.home, "frontend");
       const backend = path.join(env.home, "backend");
-      mkdirSync(frontend, { recursive: true });
-      mkdirSync(backend, { recursive: true });
+      mkdirSync(frontend);
+      mkdirSync(backend);
+      writeFileSync(env.configPath, JSON.stringify(createTestConfig({
+        playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        semanticSearchEnabled: false, maxHistoryInContext: 0,
+      })));
       const bullets = [
         createTestBullet({ id: "b-global", content: "Global API rule", scope: "global" }),
         createTestBullet({
@@ -1300,7 +1304,9 @@ describe("generateContextResult", () => {
 
       const capture = captureConsole();
       try {
-        const { result } = await generateContextResult("build API", { workspace: frontend });
+        const { result } = await generateContextResult("build API", {
+          workspace: path.relative(process.cwd(), frontend),
+        });
 
         const ids = result.relevantBullets.map((b) => b.id);
         // Global should be included, frontend should be included, backend should be excluded

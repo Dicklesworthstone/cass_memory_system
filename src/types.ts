@@ -1079,6 +1079,9 @@ export const OutcomeRecordSchema = OutcomeInputObjectSchema.extend({
   ruleTargets: z.array(z.object({
     ruleId: z.string().min(1),
     playbookPath: z.string().min(1).nullable(),
+    // A briefing or accepted outcome freezes the instruction as well as its
+    // owner. Null is an explicitly missing definition; omission is legacy.
+    definitionHash: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
   })).optional(),
 }).superRefine(validateTranscriptEvidence);
 

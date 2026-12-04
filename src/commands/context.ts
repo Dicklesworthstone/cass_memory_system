@@ -15,7 +15,7 @@ import {
   iconPrefix,
   wrapText,
 } from "../output.js";
-import { getActiveBullets, groupRulesAndPitfalls, isAntiPattern, loadMergedPlaybookWithSources, type MergedPlaybookWithSources, ruleWorkspace } from "../playbook.js";
+import { feedbackDefinitionHash, getActiveBullets, groupRulesAndPitfalls, isAntiPattern, loadMergedPlaybookWithSources, type MergedPlaybookWithSources, ruleWorkspace } from "../playbook.js";
 import { createProgress, type ProgressReporter } from "../progress.js";
 import { sanitize } from "../sanitize.js";
 import { getEffectiveScore, getFeedbackMultiplier } from "../scoring.js";
@@ -893,9 +893,10 @@ export async function generateContextResult(
     await appendContextLog({
       task: displayed.task,
       ruleIds,
-      ruleTargets: ruleIds.map(ruleId => ({
-        ruleId,
-        playbookPath: sources.repoRoot && sources.repoBulletIds.has(ruleId)
+      ruleTargets: rules.map(rule => ({
+        ruleId: rule.id,
+        definitionHash: feedbackDefinitionHash(rule),
+        playbookPath: sources.repoRoot && sources.repoBulletIds.has(rule.id)
           ? path.join(sources.repoRoot, ".cass", "playbook.yaml")
           : path.resolve(expandPath(config.playbookPath)),
       })),
@@ -923,7 +924,7 @@ export async function generateContextResult(
 async function appendContextLog(entry: {
   task: string;
   ruleIds: string[];
-  ruleTargets: Array<{ ruleId: string; playbookPath: string }>;
+  ruleTargets: Array<{ ruleId: string; playbookPath: string; definitionHash: string }>;
   antiPatternIds: string[];
   workspace?: string;
   session?: string;

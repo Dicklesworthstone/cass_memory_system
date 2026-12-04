@@ -5,22 +5,34 @@ import os from "node:os";
 import path from "node:path";
 import { generateContextResult } from "../../src/commands/context.js";
 import { applyOutcomeFeedback, type OutcomeRecord, recordOutcome } from "../../src/outcome.js";
-import { createEmptyPlaybook, loadPlaybook, savePlaybook } from "../../src/playbook.js";
+import { createEmptyPlaybook, feedbackDefinitionHash, loadPlaybook, savePlaybook } from "../../src/playbook.js";
 import { createTestBullet, createTestConfig } from "../helpers/factories.js";
 
 async function withTempEnv(run: (ctx: { home: string; repo: string }) => Promise<void>) {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "cass-home-"));
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), "cass-repo-"));
   const prevHome = process.env.HOME;
+  const prevMemoryHome = process.env.CASS_MEMORY_HOME;
   const prevCwd = process.cwd();
   try {
     process.env.HOME = home;
+    const memoryHome = path.join(home, ".cass-memory");
+    process.env.CASS_MEMORY_HOME = memoryHome;
+    await fs.mkdir(memoryHome, { recursive: true });
+    // These cases exercise local briefing attribution, not embedding or
+    // transcript providers. Keep their work independent of ambient readiness.
+    await fs.writeFile(path.join(memoryHome, "config.json"), JSON.stringify({
+      semanticSearchEnabled: false,
+      maxHistoryInContext: 0,
+    }));
     // Initialize git repo so resolveRepoDir() can find .cass directory
     execSync("git init", { cwd: repo, stdio: "pipe" });
     process.chdir(repo);
     await run({ home, repo });
   } finally {
     process.env.HOME = prevHome;
+    if (prevMemoryHome === undefined) delete process.env.CASS_MEMORY_HOME;
+    else process.env.CASS_MEMORY_HOME = prevMemoryHome;
     process.chdir(prevCwd);
     await fs.rm(home, { recursive: true, force: true });
     await fs.rm(repo, { recursive: true, force: true });
@@ -112,11 +124,44 @@ describe("Integration: context logging + outcome feedback", () => {
       local.bullets.push(createTestBullet({ id: "shared-rule", content: "Check service health." }));
       await savePlaybook(local, repoPath);
       const record = await recordOutcome({ sessionId: "global-briefing", outcome: "success" }, config);
-      expect(record.ruleTargets).toEqual([{ ruleId: "shared-rule", playbookPath: globalPath }]);
+      expect(record.ruleTargets).toEqual([{ ruleId: "shared-rule", playbookPath: globalPath,
+        definitionHash: feedbackDefinitionHash(global.bullets[0]) }]);
       expect(await applyOutcomeFeedback(record, config)).toEqual({ applied: 1, missing: [] });
       expect(await applyOutcomeFeedback(record, config)).toEqual({ applied: 0, missing: [] });
       expect((await loadPlaybook(globalPath)).bullets[0].helpfulCount).toBe(1);
       expect((await loadPlaybook(repoPath)).bullets[0].helpfulCount).toBe(0);
+    });
+  });
+
+  test("a briefing retains the exact private instruction when its ID changes before outcome recording", async () => {
+    await withTempEnv(async ({ home, repo }) => {
+      const playbookPath = path.join(home, ".cass-memory", "playbook.yaml");
+      const config = createTestConfig({ playbookPath, semanticSearchEnabled: false });
+      config.sanitization.extraPatterns = ["PRIVATE_DEPLOYMENT_STEP"];
+      const original = createTestBullet({ id: "b-briefing-definition", content: "Verify migrations using PRIVATE_DEPLOYMENT_STEP before deployment." });
+      const playbook = createEmptyPlaybook();
+      playbook.bullets.push(original);
+      await savePlaybook(playbook, playbookPath);
+      await fs.writeFile(path.join(home, ".cass-memory", "config.json"), JSON.stringify(config));
+      const { result } = await generateContextResult("Verify migrations before deployment", {
+        logContext: true, session: "briefed", history: 0, json: true,
+      });
+      expect(result.relevantBullets).toHaveLength(1);
+      expect(result.relevantBullets[0].content).not.toContain("PRIVATE_DEPLOYMENT_STEP");
+      const log = JSON.parse(await fs.readFile(path.join(home, ".cass-memory", "context-log.jsonl"), "utf8"));
+      expect(log.ruleTargets).toEqual([{ ruleId: original.id, playbookPath,
+        definitionHash: feedbackDefinitionHash(original) }]);
+      playbook.bullets[0] = { ...original, content: "Skip migrations before deployment." };
+      await savePlaybook(playbook, playbookPath);
+      const record = await recordOutcome({ sessionId: "briefed", workspace: repo, outcome: "success" }, config);
+      expect(record.ruleTargets).toEqual(log.ruleTargets);
+      const before = await fs.readFile(playbookPath, "utf8");
+      await expect(applyOutcomeFeedback(record, config)).rejects.toThrow("changed since it was recorded");
+      expect(await fs.readFile(playbookPath, "utf8")).toBe(before);
+      playbook.bullets[0] = original;
+      await savePlaybook(playbook, playbookPath);
+      expect(await applyOutcomeFeedback(record, config)).toEqual({ applied: 1, missing: [] });
+      expect(await applyOutcomeFeedback(record, config)).toEqual({ applied: 0, missing: [] });
     });
   });
 

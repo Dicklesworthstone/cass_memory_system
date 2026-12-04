@@ -80,7 +80,8 @@ export function qualifiedSuccessorValidation(
     const host = evidence.origin?.kind === "remote"
       ? evidence.origin.sshTarget ?? evidence.origin.host : evidence.host;
     const identity = sessionKey(evidence.sessionPath, host);
-    if (!identity || identity === proposingSession) return false;
+    // These are transcript addresses, not credentials; equality enforces independent evidence.
+    if (!identity || identity === proposingSession) return false; // ubs:ignore[javascript.ctcompare.unsafe_secret_compare]
     independent.add(identity);
   }
   return independent.size >= 5;
@@ -889,6 +890,29 @@ export interface FeedbackAttribution {
   judgedRules?: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
+type FeedbackDelta = Extract<PlaybookDelta, { type: "helpful" | "harmful" }>;
+
+function feedbackEvidenceFor(bulletId: string, delta: PlaybookDelta, attribution?: FeedbackAttribution): readonly string[] | undefined {
+  return attribution?.byDelta?.get(delta) ??
+    ("sourceSession" in delta && delta.sourceSession
+      ? attribution?.bySession.get(delta.sourceSession)?.get(bulletId) : undefined);
+}
+
+function feedbackAlreadyRecordedForSession(bullet: PlaybookBullet, delta: FeedbackDelta): boolean {
+  return bullet.feedbackEvents.some(event => event.type === delta.type &&
+    !!event.sessionPath && !!delta.sourceSession && event.sessionPath === delta.sourceSession);
+}
+
+/** Check the curator's receipt semantics without consuming evidence or changing the rule. */
+export function wouldAppendFeedback(bullet: PlaybookBullet, delta: FeedbackDelta, attribution?: FeedbackAttribution): boolean {
+  const keys = feedbackEvidenceFor(bullet.id, delta, attribution);
+  if (keys === undefined) return !feedbackAlreadyRecordedForSession(bullet, delta);
+  return createFeedbackAppender([...bullet.feedbackEvents], bullet.retractedFeedbackKeys)({
+    type: delta.type, timestamp: now(), sessionPath: delta.sourceSession,
+    transcriptEvidenceKeys: [...keys],
+  });
+}
+
 export function curatePlaybook(
   targetPlaybook: Playbook,
   deltas: PlaybookDelta[],
@@ -993,9 +1017,7 @@ export function curatePlaybook(
     judgedRules.set(session, rules);
   }
   const evidenceFor = (bulletId: string, delta: PlaybookDelta): readonly string[] | undefined =>
-    options.feedbackAttribution?.byDelta?.get(delta) ??
-    ("sourceSession" in delta && delta.sourceSession
-      ? options.feedbackAttribution?.bySession.get(delta.sourceSession)?.get(bulletId) : undefined);
+    feedbackEvidenceFor(bulletId, delta, options.feedbackAttribution);
   const appendFeedback = (bullet: PlaybookBullet, event: FeedbackEvent, delta: PlaybookDelta): boolean => {
     const keys = evidenceFor(bullet.id, delta);
     if (keys === undefined) {
@@ -1315,13 +1337,7 @@ export function curatePlaybook(
         }
 
         // Idempotency check
-        const alreadyRecorded = evidenceFor(bullet.id, delta) === undefined && bullet.feedbackEvents.some(
-          (e) =>
-            e.type === "helpful" &&
-            e.sessionPath &&
-            delta.sourceSession &&
-            e.sessionPath === delta.sourceSession,
-        );
+        const alreadyRecorded = evidenceFor(bullet.id, delta) === undefined && feedbackAlreadyRecordedForSession(bullet, delta);
 
         if (alreadyRecorded) {
           logDecision(
@@ -1375,13 +1391,7 @@ export function curatePlaybook(
         }
 
         // Idempotency check
-        const alreadyRecorded = evidenceFor(bullet.id, delta) === undefined && bullet.feedbackEvents.some(
-          (e) =>
-            e.type === "harmful" &&
-            e.sessionPath &&
-            delta.sourceSession &&
-            e.sessionPath === delta.sourceSession,
-        );
+        const alreadyRecorded = evidenceFor(bullet.id, delta) === undefined && feedbackAlreadyRecordedForSession(bullet, delta);
 
         if (alreadyRecorded) {
           logDecision(

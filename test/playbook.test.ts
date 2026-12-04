@@ -964,21 +964,20 @@ describe("embedding-free playbook persistence (#99)", () => {
         createTestBullet({ id: "b-cache-first", content: "Inspect errors from the reflection job." }),
         createTestBullet({ id: "b-cache-second", content: "Keep backups before migrating learned rules." }),
       ];
-      // Cache hashes bind the exact provider text, not normalized rule identity.
-      const exactInputHash = (text: string) => createHash("sha256").update(text).digest("hex");
       const cache = {
         ...createEmptyEmbeddingCache("none"),
+        // External cache receipts identify the exact provider text.
         bullets: {
           "b-cache-first": {
-            contentHash: exactInputHash(retained.bullets[0].content),
+            contentHash: createHash("sha256").update(retained.bullets[0].content).digest("hex"),
             embedding: [1, 0, 0], computedAt: "2026-10-01T00:00:00.000Z",
           },
           "b-cache-second": {
-            contentHash: exactInputHash(retained.bullets[1].content),
+            contentHash: createHash("sha256").update(retained.bullets[1].content).digest("hex"),
             embedding: [0, 1, 0], computedAt: "2026-10-02T00:00:00.000Z",
           },
           "b-other-playbook": {
-            contentHash: exactInputHash("A rule owned by another playbook"),
+            contentHash: createHash("sha256").update("A rule owned by another playbook").digest("hex"),
             embedding: [0, 0, 1], computedAt: "2026-10-03T00:00:00.000Z",
           },
         },

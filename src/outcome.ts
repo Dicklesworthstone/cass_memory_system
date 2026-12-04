@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { formatSessionRecordParts, formatSessionRecords, isCmSubprocessSession, readSessionWorkspace } from "./cass.js";
 import { getSanitizeConfig, loadConfig, loadSourceRedactions, resolvePlaybookStoragePath } from "./config.js";
 import { withLock } from "./lock.js";
-import { applyFeedbackInversion, createFeedbackAppender, loadPlaybook, loadRuleBlockFilter, resolveRepoPlaybookPath, savePlaybook } from "./playbook.js";
+import { applyFeedbackInversion, createFeedbackAppender, feedbackDefinitionHash, loadPlaybook, loadRuleBlockFilter, resolveRepoPlaybookPath, savePlaybook } from "./playbook.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
 import { updateFeedbackMaturity } from "./scoring.js";
 import { containsCmSubprocessPayload } from "./subprocess-tag.js";
@@ -110,7 +110,7 @@ export interface OutcomeRecord extends OutcomeInput {
   recordedAt: string;
   path: string;
   globalPlaybookPath?: string;
-  ruleTargets?: Array<{ ruleId: string; playbookPath: string | null }>;
+  ruleTargets?: Array<{ ruleId: string; playbookPath: string | null; definitionHash?: string | null }>;
 }
 
 export interface ContextLogEntry {
@@ -412,6 +412,32 @@ export async function prepareOutcome(input: OutcomeInput, config: Config): Promi
       ruleId,
       playbookPath: targets.get(ruleId) ?? null,
     }));
+  }
+  // Keep briefing-time definitions when available. Older briefings knew only
+  // the owner, so new outcomes bind that owner's current instruction at
+  // acceptance instead of pretending to reconstruct the earlier wording.
+  // Already-persisted legacy outcomes remain unchanged during replay.
+  const definitions = new Map<string, Map<string, PlaybookBullet | null>>();
+  for (const target of record.ruleTargets) {
+    if (target.definitionHash !== undefined) continue;
+    if (!target.playbookPath) {
+      target.definitionHash = null;
+      continue;
+    }
+    let byId = definitions.get(target.playbookPath);
+    if (!byId) {
+      const playbook = await loadPlaybook(target.playbookPath, {
+        untrusted: path.resolve(expandPath(target.playbookPath)) !== path.resolve(expandPath(config.playbookPath)),
+      });
+      byId = new Map();
+      for (const bullet of playbook.bullets) byId.set(bullet.id, byId.has(bullet.id) ? null : bullet);
+      definitions.set(target.playbookPath, byId);
+    }
+    const bullet = byId.get(target.ruleId);
+    if (bullet === null) {
+      throw new Error(`Ambiguous bullet ID ${target.ruleId}; resolve duplicate IDs before recording an outcome`);
+    }
+    target.definitionHash = bullet ? feedbackDefinitionHash(bullet) : null;
   }
   return sanitizeOutcome(record, config);
 }
@@ -792,6 +818,7 @@ export async function applyOutcomeFeedback(
     workspace: string;
     projectDir: string | null;
     bulletId: string;
+    definitionHash?: string;
     feedback: FeedbackEvent;
   }>>();
   const projectDirs = new Map<string, string | null>();
@@ -827,14 +854,16 @@ export async function applyOutcomeFeedback(
       lookup = resolved;
     }
 
+    const definitions = new Map(enriched.ruleTargets?.map(target => [target.ruleId, target.definitionHash]));
     for (const ruleId of new Set(enriched.rulesUsed)) {
       const recordKeys = transcriptEvidence?.get(ruleId);
       // A transcript-backed outcome cannot attribute a rule to evidence it
       // did not observe. Missing evidence is not the legacy/manual fallback.
       if (transcriptEvidence !== undefined && !recordKeys?.length) continue;
       const targetPath = lookup.get(ruleId);
+      const definitionHash = definitions.get(ruleId);
 
-      if (!targetPath) {
+      if (!targetPath || definitionHash === null) {
         missing.push(ruleId);
         continue;
       }
@@ -847,6 +876,7 @@ export async function applyOutcomeFeedback(
         workspace: owner,
         projectDir: projectDirs.get(owner) ?? null,
         bulletId: ruleId,
+        ...(definitionHash !== undefined ? { definitionHash } : {}),
         feedback: {
           type: scored.type,
           ...(enriched.id ? { outcomeId: enriched.id } : {}),
@@ -916,6 +946,23 @@ export async function applyOutcomeFeedback(
         bullets.set(bullet.id, bullet);
       }
       snapshots.set(targetPath, { playbook, bullets });
+    }
+
+    // Verify every instruction before publishing any destination. Importing
+    // a different rule under the same ID must not redirect an older outcome.
+    // Events already consumed or explicitly retracted remain no-op retries:
+    // an edit cannot resurrect them, and their existing image is re-flushed
+    // below before the durable recovery queue acknowledges success.
+    for (const [targetPath, items] of updates) {
+      const { bullets } = snapshots.get(targetPath)!;
+      for (const item of items) {
+        const bullet = bullets.get(item.bulletId);
+        if (!bullet || !item.definitionHash || item.definitionHash === feedbackDefinitionHash(bullet)) continue;
+        const wouldAppend = createFeedbackAppender([...bullet.feedbackEvents], bullet.retractedFeedbackKeys)(item.feedback);
+        if (wouldAppend) {
+          throw new Error(`Outcome feedback rule ${item.bulletId} changed since it was recorded; restore the original instruction before retrying this outcome`);
+        }
+      }
     }
 
     for (const [targetPath, items] of updates.entries()) {

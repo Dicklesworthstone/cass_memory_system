@@ -1571,7 +1571,8 @@ describe("successful tool calls", () => {
       await withEmbeddings((input) => {
         const texts = Array.isArray(input) ? input : [input];
         embedded.push(...texts);
-        return Response.json({ embeddings: texts.map(text => text === query || text === target ? [1, 0] : [0, 1]) });
+        // Public fixture text selects deterministic mock vectors.
+        return Response.json({ embeddings: texts.map(text => text === query || text === target ? [1, 0] : [0, 1]) }); // ubs:ignore[javascript.ctcompare.unsafe_secret_compare]
       }, async ({ env, search }) => {
         await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
           createTestBullet({ id: "b-distant", content: "Use positional parameters for SQL statements" }),
@@ -1597,8 +1598,9 @@ describe("successful tool calls", () => {
       const requests: Array<string | string[]> = [];
       await withEmbeddings(input => {
         requests.push(input);
+        // This public instruction selects a mock vector, not an authentication result.
         return Response.json({ embeddings: Array.isArray(input)
-          ? input.map(text => text === targetContent ? [0, 1] : [1, 0])
+          ? input.map(text => text === targetContent ? [0, 1] : [1, 0]) // ubs:ignore[javascript.ctcompare.unsafe_secret_compare]
           : [[1, 0]] });
       }, async ({ env, configure, search }) => {
         await configure({ semanticWeight: 1, minRelevanceScore: 0, minRelativeRelevance: 0, maxHistoryInContext: 0 });
@@ -1712,12 +1714,14 @@ describe("successful tool calls", () => {
       let corpusRequests = 0;
       await withEmbeddings((input) => {
         const texts = Array.isArray(input) ? input : [input];
-        const isQuery = texts.every(text => text === query);
+        // Public fixture text routes simulated query versus corpus failures.
+        const isQuery = texts.every(text => text === query); // ubs:ignore[javascript.ctcompare.unsafe_secret_compare]
         if (!isQuery) corpusRequests++;
         if ((failure === "query" && isQuery) || (failure === "corpus" && !isQuery)) {
           return new Response("embedding service unavailable", { status: 503 });
         }
-        return Response.json({ embeddings: texts.map(text => text === query || text === synonym ? [1, 0] : [0, 1]) });
+        // Public fixture text selects deterministic mock vectors.
+        return Response.json({ embeddings: texts.map(text => text === query || text === synonym ? [1, 0] : [0, 1]) }); // ubs:ignore[javascript.ctcompare.unsafe_secret_compare]
       }, async ({ env, search }) => {
         await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
           createTestBullet({ id: "b-lexical", content: "Inspect memory reclamation with a profiler" }),
@@ -1746,10 +1750,12 @@ describe("successful tool calls", () => {
       const exact = query.toUpperCase();
       await withEmbeddings((input) => {
         if (!Array.isArray(input)) {
-          if (input === query || input === "b-keyword") return Response.json({ embeddings: [[1, 0]] });
+          // Public query text and a rule ID select a mock provider response.
+          if (input === query || input === "b-keyword") return Response.json({ embeddings: [[1, 0]] }); // ubs:ignore[javascript.ctcompare.unsafe_secret_compare]
           return new Response("embedding unavailable for this input", { status: 422 });
         }
-        return Response.json({ embeddings: input.map(text => text === synonym ? [1, 0] : text === exact || text === lexical ? [] : [0, 1]) });
+        // Public fixture phrases select valid or deliberately empty mock vectors.
+        return Response.json({ embeddings: input.map(text => text === synonym ? [1, 0] : text === exact || text === lexical ? [] : [0, 1]) }); // ubs:ignore[javascript.ctcompare.unsafe_secret_compare]
       }, async ({ env, search }) => {
         await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
           createTestBullet({ id: "b-distant", content: "Persist audit receipts for each release" }),

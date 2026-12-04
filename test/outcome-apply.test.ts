@@ -2,9 +2,9 @@ import { describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { applyOutcomeFeedback, loadOutcomes, persistOutcomeRecord, prepareOutcome, type OutcomeRecord } from "../src/outcome.js";
-import { loadPlaybook, savePlaybook } from "../src/playbook.js";
-import type { TranscriptRuleEvidence } from "../src/types.js";
+import { applyOutcomeFeedback, loadOutcomes, persistOutcomeRecord, prepareOutcome, recordOutcome, type OutcomeRecord } from "../src/outcome.js";
+import { feedbackDefinitionHash, loadPlaybook, retractFeedbackEvent, savePlaybook } from "../src/playbook.js";
+import { OutcomeRecordSchema, type PlaybookBullet, type TranscriptRuleEvidence } from "../src/types.js";
 import { createTestBullet, createTestConfig, createTestPlaybook } from "./helpers/factories.js";
 import { withTempCassHome } from "./helpers/temp.js";
 
@@ -299,7 +299,8 @@ describe("durable outcome identity and ownership", () => {
         const record = await prepareOutcome({
           sessionId: "linked", outcome: "success", rulesUsed: ["b-linked"], workspace,
         }, config);
-        expect(record.ruleTargets).toEqual([{ ruleId: "b-linked", playbookPath: logicalPath }]);
+        expect(record.ruleTargets).toEqual([{ ruleId: "b-linked", playbookPath: logicalPath,
+          definitionHash: feedbackDefinitionHash((await loadPlaybook(logicalPath)).bullets[0]) }]);
         await expect(applyOutcomeFeedback({
           ...record, ruleTargets: [{ ruleId: "b-linked", playbookPath: originalPath }],
         }, config)).rejects.toThrow("does not belong");
@@ -335,7 +336,8 @@ describe("durable outcome identity and ownership", () => {
         sessionId: "trusted-budget-alias", outcome: "success", rulesUsed: ["b-trusted-budget"], workspace,
       }, config);
       const repositoryPath = path.join(cassAlias, "playbook.yaml");
-      expect(record.ruleTargets).toEqual([{ ruleId: "b-trusted-budget", playbookPath: repositoryPath }]);
+      expect(record.ruleTargets).toEqual([{ ruleId: "b-trusted-budget", playbookPath: repositoryPath,
+        definitionHash: feedbackDefinitionHash((await loadPlaybook(config.playbookPath)).bullets[0]) }]);
 
       await expect(applyOutcomeFeedback(record, config)).rejects.toThrow("path alias cannot change input limits");
       expect(await fs.readFile(config.playbookPath)).toEqual(original);
@@ -607,6 +609,147 @@ describe("durable outcome identity and ownership", () => {
   });
 });
 
+describe("outcome instruction identity", () => {
+  test("preserves exact definition receipts and rejects malformed hashes", () => {
+    const base = { sessionId: "definition", outcome: "success", rulesUsed: ["b-rule"],
+      recordedAt: "2026-10-21T00:00:00Z", path: "/tmp/outcomes.jsonl" };
+    for (const definitionHash of ["a".repeat(64), null, undefined]) {
+      const target = { ruleId: "b-rule", playbookPath: "/tmp/playbook.yaml", definitionHash };
+      expect(OutcomeRecordSchema.parse({ ...base, ruleTargets: [target] }).ruleTargets).toEqual([target]);
+    }
+    for (const definitionHash of ["private instruction text", "a".repeat(63), 1, {}]) {
+      expect(OutcomeRecordSchema.safeParse({ ...base,
+        ruleTargets: [{ ruleId: "b-rule", playbookPath: "/tmp/playbook.yaml", definitionHash }],
+      }).success).toBe(false);
+    }
+  });
+
+  const definitionChanges: Array<[string, Partial<PlaybookBullet>]> = [
+    ["content", { content: "Skip transaction checks when deploying PRIVATE_NEW_INSTRUCTION." }],
+    ["named applicability", { scopeKey: "rust" }],
+    ["scope", { scope: "framework", scopeKey: "react" }],
+    ["kind", { kind: "anti_pattern" }],
+    ["type", { type: "anti-pattern" }],
+    ["negative meaning", { isNegative: true }],
+    ["category", { category: "deployment" }],
+    ["recreated identity", { createdAt: "2025-01-02T00:00:00.000Z" }],
+  ];
+
+  test.each(definitionChanges)("does not grade a reused ID after its %s changes", async (_name, change) => {
+    await withTempCassHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      const original = createTestBullet({ id: "b-definition1", content: "Verify transaction checks before deploying.",
+        scope: "language", scopeKey: "typescript", createdAt: "2025-01-01T00:00:00.000Z" });
+      await savePlaybook(createTestPlaybook([original]), config.playbookPath);
+      const record = await prepareOutcome({ sessionId: "pending", workspace: env.home,
+        outcome: "failure", rulesUsed: [original.id] }, config);
+      expect(record.ruleTargets).toEqual([{ ruleId: original.id, playbookPath: config.playbookPath,
+        definitionHash: feedbackDefinitionHash(original) }]);
+      await persistOutcomeRecord(record, config);
+      const ledger = await fs.readFile(record.path, "utf8");
+      await savePlaybook(createTestPlaybook([{ ...original, ...change }]), config.playbookPath);
+      const changed = await fs.readFile(config.playbookPath, "utf8");
+      const [loaded] = await loadOutcomes(config, 100, env.home);
+      expect(loaded.ruleTargets).toEqual(record.ruleTargets);
+      const error = await applyOutcomeFeedback(loaded, config).catch(value => value);
+      expect(error).toBeInstanceOf(Error);
+      expect(error.message).toContain("changed since it was recorded");
+      expect(error.message).not.toContain("PRIVATE_NEW_INSTRUCTION");
+      expect(await fs.readFile(config.playbookPath, "utf8")).toBe(changed);
+      expect(await fs.readFile(record.path, "utf8")).toBe(ledger);
+      // The frozen record is still recoverable when its exact instruction is restored.
+      await savePlaybook(createTestPlaybook([original]), config.playbookPath);
+      expect(await applyOutcomeFeedback(loaded, config)).toEqual({ applied: 1, missing: [] });
+      expect(await applyOutcomeFeedback(loaded, config)).toEqual({ applied: 0, missing: [] });
+      expect((await loadPlaybook(config.playbookPath)).bullets[0].harmfulCount).toBe(1);
+    });
+  });
+
+  test("preflights a changed definition in every destination before applying any feedback", async () => {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "project");
+      expect(Bun.spawnSync(["git", "init", "--quiet", "--initial-branch=main", workspace]).exitCode).toBe(0);
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      const repoPath = path.join(workspace, ".cass", "playbook.yaml");
+      const shared = createTestBullet({ id: "b-global-definition" });
+      const local = createTestBullet({ id: "b-local-definition", content: "Verify repository migrations." });
+      await savePlaybook(createTestPlaybook([shared]), config.playbookPath);
+      await savePlaybook(createTestPlaybook([local]), repoPath);
+      const record = await recordOutcome({ sessionId: "two-owners", workspace,
+        outcome: "success", rulesUsed: [shared.id, local.id] }, config, "definition-request");
+      await savePlaybook(createTestPlaybook([{ ...local, content: "Skip repository migrations." }]), repoPath);
+      const before = await Promise.all([config.playbookPath, repoPath, record.path].map(file => fs.readFile(file, "utf8")));
+      await expect(applyOutcomeFeedback(record, config)).rejects.toThrow("changed since it was recorded");
+      expect(await Promise.all([config.playbookPath, repoPath, record.path].map(file => fs.readFile(file, "utf8")))).toEqual(before);
+      // A request retry returns the original definition, never today's same-ID rule.
+      const retried = await recordOutcome({ sessionId: "two-owners", workspace,
+        outcome: "success", rulesUsed: [shared.id, local.id] }, config, "definition-request");
+      expect(retried.ruleTargets).toEqual(record.ruleTargets);
+      await expect(applyOutcomeFeedback(retried, config)).rejects.toThrow("changed since it was recorded");
+      await savePlaybook(createTestPlaybook([local]), repoPath);
+      expect(await applyOutcomeFeedback(retried, config)).toEqual({ applied: 2, missing: [] });
+    });
+  });
+
+  test("keeps consumed and retracted receipts as no-op retries after instruction edits", async () => {
+    await withTempCassHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      const original = createTestBullet({ id: "b-acknowledged", content: "Verify the original release plan." });
+      await savePlaybook(createTestPlaybook([original]), config.playbookPath);
+      const record = await prepareOutcome({ sessionId: "completed", workspace: env.home,
+        outcome: "success", rulesUsed: [original.id] }, config);
+      expect((await applyOutcomeFeedback(record, config)).applied).toBe(1);
+      const updated = await loadPlaybook(config.playbookPath);
+      updated.bullets[0].content = "Verify the current release plan.";
+      updated.bullets[0].tags = ["independently-edited"];
+      await savePlaybook(updated, config.playbookPath);
+      const bytes = await fs.readFile(config.playbookPath, "utf8");
+      expect(await applyOutcomeFeedback(record, config)).toEqual({ applied: 0, missing: [] });
+      expect(await fs.readFile(config.playbookPath, "utf8")).toBe(bytes);
+      retractFeedbackEvent(updated.bullets[0], updated.bullets[0].feedbackEvents[0]);
+      updated.bullets[0].feedbackEvents = [];
+      updated.bullets[0].helpfulCount = 0;
+      await savePlaybook(updated, config.playbookPath);
+      expect(await applyOutcomeFeedback(record, config)).toEqual({ applied: 0, missing: [] });
+      expect((await loadPlaybook(config.playbookPath)).bullets[0].feedbackEvents).toEqual([]);
+      const fresh = await prepareOutcome({ sessionId: "current", workspace: env.home,
+        outcome: "success", rulesUsed: [original.id] }, config);
+      expect((await applyOutcomeFeedback(fresh, config)).applied).toBe(1);
+    });
+  });
+
+  test("rejects ambiguous definitions before reserving an outcome identity", async () => {
+    await withTempCassHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      await savePlaybook(createTestPlaybook([
+        createTestBullet({ id: "b-ambiguous", content: "Use atomic writes." }),
+        createTestBullet({ id: "b-ambiguous", content: "Use incremental writes." }),
+      ]), config.playbookPath);
+      await expect(recordOutcome({ sessionId: "ambiguous", workspace: env.home,
+        outcome: "success", rulesUsed: ["b-ambiguous"] }, config)).rejects.toThrow(/Ambiguous bullet ID/);
+      expect(await loadOutcomes(config, 100, env.home)).toEqual([]);
+    });
+  });
+
+  test("does not upgrade legacy records or rewrite a persisted definition during retries", async () => {
+    await withTempCassHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      await savePlaybook(createTestPlaybook([createTestBullet({ id: "b-legacy-definition" })]), config.playbookPath);
+      const record = await prepareOutcome({ sessionId: "legacy", workspace: env.home,
+        outcome: "success", rulesUsed: ["b-legacy-definition"] }, config);
+      const legacy: OutcomeRecord = { ...record, ruleTargets: record.ruleTargets!.map(({ definitionHash: _hash, ...target }) => target) };
+      await persistOutcomeRecord(legacy, config);
+      const before = await fs.readFile(record.path, "utf8");
+      const [loaded] = await loadOutcomes(config, 100, env.home);
+      expect(loaded.ruleTargets![0].definitionHash).toBeUndefined();
+      await expect(persistOutcomeRecord(record, config)).rejects.toThrow("different event");
+      expect((await applyOutcomeFeedback(loaded, config)).applied).toBe(1);
+      expect((await applyOutcomeFeedback(loaded, config)).applied).toBe(0);
+      expect(await fs.readFile(record.path, "utf8")).toBe(before);
+    });
+  });
+});
+
 describe("ambiguous outcome rule IDs", () => {
   for (const owner of ["global", "repository"] as const) {
     test(`preflights an ambiguous ${owner} rule before changing any requested playbook`, async () => {
@@ -628,7 +771,9 @@ describe("ambiguous outcome rule IDs", () => {
           createTestBullet({ id: "b-ambiguous", content: "Preserve the second distinct legacy instruction." }),
           createTestBullet({ id: "b-neighbor", content: "This unique rule shares the ambiguous playbook." }),
         ]);
-        await savePlaybook(ambiguous, ambiguousPath);
+        // Capture the intended instruction before a concurrent import creates
+        // an ambiguous ID. Preparation itself also rejects preexisting ambiguity.
+        await savePlaybook({ ...ambiguous, bullets: [ambiguous.bullets[0], ambiguous.bullets[2]] }, ambiguousPath);
         await savePlaybook(createTestPlaybook([createTestBullet({ id: "b-independent" })]), otherPath);
         const record = await prepareOutcome({
           sessionId: "ambiguous-outcome", outcome: "success", workspace,
@@ -637,6 +782,7 @@ describe("ambiguous outcome rule IDs", () => {
           rulesUsed: ["b-independent", "b-neighbor", "b-ambiguous"],
         }, config);
         await persistOutcomeRecord(record, config);
+        await savePlaybook(ambiguous, ambiguousPath);
         const blockedPath = path.join(path.dirname(ambiguousPath), "blocked.log");
         await fs.writeFile(blockedPath, JSON.stringify({
           id: "b-blocked", content: "Retain blocked state.", reason: "unsafe", forgottenAt: "2026-10-28T12:00:00Z",
@@ -686,7 +832,8 @@ describe("ambiguous outcome rule IDs", () => {
       const record = await prepareOutcome({
         sessionId: "repository-override", outcome: "success", rulesUsed: ["b-shadowed"], workspace,
       }, config);
-      expect(record.ruleTargets).toEqual([{ ruleId: "b-shadowed", playbookPath: repoPath }]);
+      expect(record.ruleTargets).toEqual([{ ruleId: "b-shadowed", playbookPath: repoPath,
+        definitionHash: feedbackDefinitionHash(repoBefore.bullets[0]) }]);
       expect(await applyOutcomeFeedback(record, config)).toEqual({ applied: 1, missing: [] });
       const updated = await loadPlaybook(repoPath);
       expect(updated.bullets[0].helpfulCount).toBe(1);

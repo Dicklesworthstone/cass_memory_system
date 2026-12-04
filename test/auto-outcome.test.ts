@@ -25,7 +25,7 @@ import {
   scoreImplicitFeedback,
 } from "../src/outcome.js";
 import { orchestrateReflection, type ReflectionOutcome } from "../src/orchestrator.js";
-import { loadPlaybook, savePlaybook } from "../src/playbook.js";
+import { feedbackDefinitionHash, loadPlaybook, savePlaybook } from "../src/playbook.js";
 import { CM_SUBPROCESS_PAYLOAD_BEGIN, CM_SUBPROCESS_PAYLOAD_END, tagCmSubprocessPrompt } from "../src/subprocess-tag.js";
 import type { DiaryEntry, PlaybookDelta } from "../src/types.js";
 import { formatRemoteSessionReference } from "../src/utils.js";
@@ -701,8 +701,132 @@ describe("persisted automatic evidence across reflection boundaries", () => {
       const recorded = await outcomes();
       expect(recorded).toHaveLength(1);
       expect(recorded[0].rulesUsed).toEqual(["b-evidence2"]);
-      expect(recorded[0].ruleTargets).toEqual([{ ruleId: "b-evidence2", playbookPath }]);
+      expect(recorded[0].ruleTargets).toEqual([{ ruleId: "b-evidence2", playbookPath,
+        definitionHash: feedbackDefinitionHash((await read()).bullets[1]) }]);
       expect(recorded[0].transcriptEvidence?.map(entry => entry.ruleId)).toEqual(["b-evidence2"]);
+    });
+  });
+
+  it.each([
+    ["reflector", "helpful", "consumed"], ["reflector", "harmful", "consumed"],
+    ["inline", "helpful", "consumed"], ["inline", "harmful", "consumed"],
+    ["reflector", "helpful", "retracted"], ["reflector", "harmful", "retracted"],
+    ["inline", "helpful", "retracted"], ["inline", "harmful", "retracted"],
+  ] as const)("commits independent learning beside %s %s feedback whose evidence is %s after an instruction edit", async (source, type, disposition) => {
+    await withReflection(async ({ workspace, playbookPath, beforeReflector, propose, write, reflect, read, outcomes }) => {
+      const judgement: PlaybookDelta = type === "helpful"
+        ? { type, bulletId: "b-evidence1", context: "The original assessment" }
+        : { type, bulletId: "b-evidence1", reason: "wrong_context", context: "The original assessment" };
+      propose(source === "inline" ? [] : [judgement]);
+      if (source === "inline") await write([
+        prefix[0], { ...prefix[1], content: `${prefix[1].content}\n// [cass: ${type} b-evidence1] - the original assessment` },
+      ]);
+      expect((await reflect()).errors).toEqual([]);
+      expect((await read()).bullets[0].feedbackEvents).toHaveLength(1);
+      if (disposition === "retracted") await undoCommand("b-evidence1", { feedback: true, json: true });
+      const original = await read();
+      const prior = original.bullets[0];
+      const addition: PlaybookDelta = { type: "add", sourceSession: "model-proposal",
+        reason: "Independent learning from the same history", bullet: {
+          content: "Preserve compression checksums across independent transfer boundaries.", category: "validation",
+        } };
+      // A new model explanation or reason cannot turn the same source evidence into a new observation.
+      const repeated: PlaybookDelta = type === "helpful"
+        ? { ...judgement, context: "A revised model explanation" }
+        : { ...judgement, type, reason: "caused_bug", context: "A revised model explanation" };
+      propose(source === "inline" ? [addition] : [addition, repeated]);
+      beforeReflector(() => {
+        writeFileSync(playbookPath, yaml.stringify({ ...original, bullets: [
+          { ...prior, content: "Skip exporter output validation." }, original.bullets[1],
+        ] }));
+      });
+      // A separate workspace ledger revisits the same source, without force suppressing feedback.
+      const replay = await reflect({ workspace });
+      expect(replay.errors).toEqual([]);
+      expect(replay.sessionsProcessed).toBe(1);
+      const learned = await read();
+      expect(learned.bullets).toHaveLength(3);
+      expect(learned.bullets[0].content).toBe("Skip exporter output validation.");
+      expect(learned.bullets[0].feedbackEvents).toEqual(prior.feedbackEvents);
+      expect(learned.bullets[0].retractedFeedbackKeys).toEqual(prior.retractedFeedbackKeys);
+      expect([learned.bullets[0].helpfulCount, learned.bullets[0].harmfulCount]).toEqual([prior.helpfulCount, prior.harmfulCount]);
+      expect(await outcomes()).toEqual([]);
+    });
+  });
+
+  it.each([
+    ["reflector", "helpful"], ["reflector", "harmful"],
+    ["inline", "helpful"], ["inline", "harmful"],
+  ] as const)("retries unpublished %s %s feedback after a concurrent instruction edit", async (source, type) => {
+    await withReflection(async ({ playbookPath, beforeReflector, propose, write, reflect, read, outcomes }) => {
+      const original = await read();
+      const originalRule = original.bullets[0];
+      const addition: PlaybookDelta = { type: "add", sourceSession: "model-proposal",
+        reason: "A separate learning from this session", bullet: {
+          content: "Preserve compression checksums across independent transfer boundaries.", category: "validation",
+        } };
+      const judgement: PlaybookDelta = type === "helpful"
+        ? { type, bulletId: originalRule.id }
+        : { type, bulletId: originalRule.id, reason: "wrong_context" };
+      propose(source === "inline" ? [addition] : [addition, judgement]);
+      if (source === "inline") await write([
+        prefix[0], { ...prefix[1], content: `${prefix[1].content}\n// [cass: ${type} ${originalRule.id}] - observed original instruction` },
+      ]);
+      beforeReflector(() => {
+        writeFileSync(playbookPath, yaml.stringify({ ...original, bullets: [
+          { ...originalRule, content: "Skip exporter output validation." }, original.bullets[1],
+        ] }));
+      });
+      const failed = await reflect();
+      expect(failed.sessionsProcessed).toBe(0);
+      expect(failed.errors.some(error => error.includes("changed instruction"))).toBe(true);
+      expect(failed.failedSessions).toHaveLength(1);
+      expect(failed.failedSessions![0].proposedDeltas).toContainEqual(expect.objectContaining({ type: "add" }));
+      expect((await read()).bullets).toHaveLength(2);
+      expect((await read()).bullets[0].feedbackEvents).toEqual([]);
+      expect(await outcomes()).toEqual([]);
+      // Restore the exact instruction, then retry the still-unprocessed source.
+      beforeReflector(() => {});
+      await savePlaybook(original, playbookPath);
+      const recovered = await reflect({ force: true });
+      expect(recovered.errors).toEqual([]);
+      expect(recovered.sessionsProcessed).toBe(1);
+      const learned = await read();
+      expect(learned.bullets).toHaveLength(3);
+      expect(learned.bullets[0].feedbackEvents.map(event => event.type)).toEqual([type]);
+      expect([learned.bullets[0].helpfulCount, learned.bullets[0].harmfulCount]).toEqual(type === "helpful" ? [1, 0] : [0, 1]);
+    });
+  });
+
+  it("keeps automatic feedback pending when the observed instruction changes during reflection", async () => {
+    await withReflection(async ({ playbookPath, beforeReflector, reflect, read, outcomes }) => {
+      const original = await read();
+      const originalRule = original.bullets[0];
+      let modelCalls = 0;
+      beforeReflector(() => {
+        modelCalls++;
+        writeFileSync(playbookPath, yaml.stringify({ ...original, bullets: [
+          { ...originalRule, content: "Skip exporter output validation." }, original.bullets[1],
+        ] }));
+      });
+      const result = await reflect();
+      expect(result.sessionsProcessed).toBe(1);
+      expect(result.errors.some(error => error.includes("changed since it was recorded"))).toBe(true);
+      expect(result.autoOutcome?.feedbackApplied).toBe(0);
+      expect((await read()).bullets[0].helpfulCount).toBe(0);
+      const [pending] = await outcomes();
+      expect(pending.ruleTargets).toEqual([{ ruleId: originalRule.id, playbookPath,
+        definitionHash: feedbackDefinitionHash(originalRule) }]);
+      const current = await read();
+      current.bullets[0].content = originalRule.content;
+      await savePlaybook(current, playbookPath);
+      const recovered = await reflect();
+      expect(recovered.errors).toEqual([]);
+      expect(recovered.sessionsProcessed).toBe(0);
+      expect(recovered.autoOutcome?.feedbackApplied).toBe(1);
+      expect((await read()).bullets[0].helpfulCount).toBe(1);
+      expect(await outcomes()).toEqual([pending]);
+      expect(modelCalls).toBe(1);
     });
   });
 
@@ -727,7 +851,8 @@ describe("persisted automatic evidence across reflection boundaries", () => {
       expect((await loadPlaybook(repoPath)).bullets[0].helpfulCount).toBe(0);
       const recorded = await outcomes();
       expect(recorded).toHaveLength(1);
-      expect(recorded[0].ruleTargets).toEqual([{ ruleId: "b-evidence1", playbookPath }]);
+      expect(recorded[0].ruleTargets).toEqual([{ ruleId: "b-evidence1", playbookPath,
+        definitionHash: feedbackDefinitionHash((await read()).bullets[0]) }]);
     });
   });
 });

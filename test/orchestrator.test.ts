@@ -19,7 +19,7 @@ import { withLock } from "../src/lock.js";
 import type { LLMIO } from "../src/llm.js";
 import { orchestrateReflection, type ReflectionOptions } from "../src/orchestrator.js";
 import { prepareOutcome } from "../src/outcome.js";
-import { archiveRetiredPlaybook, loadPlaybook, repairPlaybookEmbeddings, snapshotRuleDefinition, validationMatchesRule } from "../src/playbook.js";
+import { archiveRetiredPlaybook, feedbackDefinitionHash, loadPlaybook, repairPlaybookEmbeddings, snapshotRuleDefinition, validationMatchesRule } from "../src/playbook.js";
 import { pendingOutcomeRegistryPath, reflectionCommitPendingPath } from "../src/reflection-commit.js";
 import { slugifyProjectDir, tagCmSubprocessPrompt } from "../src/subprocess-tag.js";
 import { getProcessedLogPath, getRemoteProcessedLogPath, ProcessedLog } from "../src/tracking.js";
@@ -579,7 +579,18 @@ async function withMergeReflection(
     await withEnv({ CASS_MEMORY_LLM: "none", CM_FORCE_CASS_SEARCH: "1" }, async () => {
       await withLlmShim({ reflector: { deltas } }, async (io) => {
         const validatingIO: LLMIO = { ...io, generateObject: async <T>(request: any) => {
-          if (!request.prompt.includes("<proposed_rule>")) return io.generateObject<T>(request);
+          if (!request.prompt.includes("<proposed_rule>")) {
+            const response = await io.generateObject<{ deltas: PlaybookDelta[] }>(request);
+            // The generic shim omits successor IDs. Preserve the actual model
+            // proposal here so the retirement guard receives that claim too.
+            for (const delta of response.object.deltas) {
+              if (delta.type !== "deprecate") continue;
+              const proposed = deltas.find((value): value is Extract<PlaybookDelta, { type: "deprecate" }> =>
+                value.type === "deprecate" && value.bulletId === delta.bulletId);
+              if (proposed?.replacedBy !== undefined) delta.replacedBy = proposed.replacedBy;
+            }
+            return { ...response, object: response.object as T };
+          }
           const content = request.prompt.match(/<proposed_rule>\s*([\s\S]*?)\s*<\/proposed_rule>/)?.[1];
           const proposal = proposals.find(delta => delta.mergedContent === content);
           expect(proposal).toBeDefined();
@@ -644,6 +655,43 @@ describe("orchestrator merge applicability and retention", () => {
       expect(global.find(b => b.id === unrelated.id)?.replacedBy).toBeUndefined();
       expect(outcome.globalResult?.decisionLog?.some(entry => entry.bulletId === unrelated.id &&
         entry.action === "rejected" && entry.reason.includes("unproven learned draft"))).toBe(true);
+    });
+  });
+
+  test.each(["global", "repository"] as const)("validated %s merges retire their sources without authorizing unrelated model deprecations", async (layer) => {
+    const scope = layer === "global" ? "global" : "workspace";
+    const content = "Validate database migrations against the current schema.";
+    const replacement = createBullet({ content, scope });
+    const protectedRule = createBullet({
+      content: "Keep a database backup before deployment.", scope,
+      pinned: true, maturity: "proven", helpfulCount: 10,
+    });
+    const sources = [
+      createBullet({ content: "Review SQL migration files.", scope }),
+      createBullet({ content: "Check compatibility before deploying.", scope }),
+    ];
+    const rules = [replacement, protectedRule, ...sources];
+    await withMergeReflection(layer === "global" ? rules : [], layer === "repository" ? rules : undefined, [
+      { type: "deprecate", bulletId: protectedRule.id, reason: "Discard this safeguard too", replacedBy: replacement.id },
+      { type: "merge", bulletIds: sources.map(rule => rule.id), mergedContent: content },
+    ], ({ global, repo, outcome }) => {
+      const savedRules = layer === "global" ? global : repo;
+      const result = layer === "global" ? outcome.globalResult : outcome.repoResult;
+      expect(savedRules.find(rule => rule.id === replacement.id)).toMatchObject({ state: "active", deprecated: false });
+      expect(savedRules.find(rule => rule.id === protectedRule.id)).toMatchObject({
+        content: protectedRule.content, state: "active", deprecated: false, pinned: true, helpfulCount: 10,
+      });
+      expect(savedRules.find(rule => rule.id === protectedRule.id)?.replacedBy).toBeUndefined();
+      expect(result?.decisionLog?.some(entry => entry.bulletId === protectedRule.id &&
+        entry.action === "rejected" && entry.reason.includes("deprecate cannot assign replacedBy"))).toBe(true);
+      for (const source of sources) {
+        expect(savedRules.find(rule => rule.id === source.id)).toMatchObject({
+          content: source.content, state: "retired", deprecated: true, replacedBy: replacement.id,
+          deprecationReason: `Merged into ${replacement.id}`,
+        });
+        expect(result?.decisionLog?.some(entry => entry.bulletId === source.id && entry.action === "accepted" &&
+          entry.phase === "demotion" && entry.details?.replacedBy === replacement.id)).toBe(true);
+      }
     });
   });
 
@@ -4417,14 +4465,18 @@ describe("orchestrateReflection session workspace ownership", () => {
       const result = await f.run(() => {
         const next = path.join(f.beta, ".cass", "next-playbook.yaml");
         const playbook = readPlaybook(detached);
-        playbook.bullets[0].content = "CURRENT_BETA: use the verified integration command.";
+        // Atomic replacement may update metadata, but feedback still belongs
+        // to the unchanged instruction that this session actually observed.
+        playbook.bullets[0].tags.push("CURRENT_BETA");
         writeFileSync(next, yaml.stringify(playbook));
         renameSync(next, f.betaPath);
         return { deltas: [] };
       });
       expect(result.errors).toEqual([]);
       expect(result.projectResults?.[0]?.playbookPath).toBe(f.betaPath);
-      expect(readPlaybook(f.betaPath).bullets[0].content).toContain("CURRENT_BETA");
+      expect(readPlaybook(f.betaPath).bullets[0].content).toBe(readPlaybook(detached).bullets[0].content);
+      expect(readPlaybook(f.betaPath).bullets[0].tags).toContain("CURRENT_BETA");
+      expect(readPlaybook(detached).bullets[0].tags).not.toContain("CURRENT_BETA");
       expect(readPlaybook(f.betaPath).bullets[0].helpfulCount).toBe(1);
       expect(readPlaybook(detached).bullets[0].helpfulCount).toBe(0);
       expect(readPlaybook(f.alphaPath).bullets[0].helpfulCount).toBe(0);
@@ -5313,7 +5365,8 @@ describe("orchestrateReflection durable outcome recovery", () => {
         task: "Verified RECOVERY_DESTINATION_SECRET before deployment.",
       }, config);
       expect(prepared.task).toContain("RECOVERY_DESTINATION_SECRET");
-      expect(prepared.ruleTargets).toEqual([{ ruleId, playbookPath: repoPath }]);
+      expect(prepared.ruleTargets).toEqual([{ ruleId, playbookPath: repoPath,
+        definitionHash: feedbackDefinitionHash((await loadPlaybook(repoPath)).bullets[0]) }]);
       const logPath = getRemoteProcessedLogPath();
       await new ProcessedLog(logPath).append({
         sessionPath: reference, processedAt: prepared.recordedAt, deltasGenerated: 0,
@@ -5372,7 +5425,8 @@ describe("orchestrateReflection durable outcome recovery", () => {
     await withQueuedAutoOutcome(async ({ env, config, io, sessionPath, logPath, outcomePath, entry, reflectorCalls }) => {
       const pending = (await entry()).pendingOutcomes![0]!;
       expect(pending.id).toBeDefined();
-      expect(pending.ruleTargets).toEqual([{ ruleId: "b-global1", playbookPath: env.playbookPath }]);
+      expect(pending.ruleTargets).toEqual([{ ruleId: "b-global1", playbookPath: env.playbookPath,
+        definitionHash: feedbackDefinitionHash(readPlaybook(env.playbookPath).bullets.find((b: PlaybookBullet) => b.id === "b-global1")) }]);
       expect(readPlaybook(env.playbookPath).bullets.find((b: PlaybookBullet) => b.id === "b-inline1").helpfulCount).toBe(1);
       const beforeLog = readFileSync(logPath, "utf8");
       const beforePlaybook = readFileSync(env.playbookPath, "utf8");

@@ -792,18 +792,22 @@ describe("E2E: outcome workspace ownership", () => {
     });
   });
 
-  it("returns exact CLI recovery arguments after recording a blocked outcome", async () => {
+  it("returns exact CLI recovery arguments for an accepted outcome blocked before application", async () => {
     await withOutcomeWorkspaces(async ({ launch, requested, requestedPlaybook, globalPlaybook }) => {
       const original = await loadPlaybook(requestedPlaybook);
+      const sessionId = "retry-one-of-two";
+      const requestId = "accepted-before-concurrent-import";
+      const accepted = await callOutcomeTool({ workspace: requested, sessionId, requestId,
+        outcome: "success", rulesUsed: [SHARED_OUTCOME_RULE], apply: false });
       const conflictingRule = { ...original.bullets[0], content: "Use a distinct migration procedure" };
       await savePlaybook({ ...original, bullets: [...original.bullets, conflictingRule] }, requestedPlaybook);
-      const sessionId = "retry-one-of-two";
       const failed = runOutcomeCli(launch, "outcome", "success", SHARED_OUTCOME_RULE,
-        "--workspace", requested, "--session", sessionId);
+        "--workspace", requested, "--session", sessionId, "--request-id", requestId);
       expect(failed.result.exitCode).not.toBe(0);
       expect(failed.payload.error.cause).toContain("Ambiguous bullet ID");
       const logPath = path.join(requested, ".cass", "outcomes.jsonl");
       const event = JSON.parse((await readFile(logPath, "utf8")).trim());
+      expect(event.id).toBe(accepted.id);
       const args = ["outcome-apply", "--workspace", requested, "--outcome-id", event.id, "--playbook", globalPlaybook];
       expect(failed.payload.error.details).toMatchObject({
         recorded: true, outcomeId: event.id, path: logPath, feedback: { status: "pending" }, argv: args,
@@ -991,8 +995,8 @@ describe("E2E: MCP outcome learning and recovery", () => {
       const stored = JSON.parse(logBefore.trim());
       expect(stored.id).toBe(failed.id);
       expect(stored.ruleTargets).toEqual([
-        { ruleId: globalId, playbookPath: globalPlaybook },
-        { ruleId: SHARED_OUTCOME_RULE, playbookPath: requestedPlaybook },
+        { ruleId: globalId, playbookPath: globalPlaybook, definitionHash: expect.stringMatching(/^[0-9a-f]{64}$/) },
+        { ruleId: SHARED_OUTCOME_RULE, playbookPath: requestedPlaybook, definitionHash: expect.stringMatching(/^[0-9a-f]{64}$/) },
       ]);
       expect(findBullet(await loadPlaybook(globalPlaybook), globalId)?.helpfulCount).toBe(1);
       expect(await feedbackCount(requestedPlaybook)).toBe(0);
