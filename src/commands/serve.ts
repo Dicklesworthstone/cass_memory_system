@@ -798,7 +798,7 @@ async function searchPlaybookRules(
   // Share context's bounded embedding hydration, partial-vector fallback and
   // configured lexical/semantic blend. Score before limiting so paraphrases
   // with no shared words can enter the result set.
-  const scored = await scoreBulletsEnhanced(documents, query, extractKeywords(query, Infinity), config, { json: true, meta });
+  const scored = await scoreBulletsEnhanced(documents, query, extractKeywords(query, Infinity), config, { json: true, meta, ...options });
   const scores = new Map(scored.map(bullet => [bullet.id, bullet.relevanceScore]));
   const selected = bullets.map((bullet, index) => {
     const { content, tags } = documents[index];

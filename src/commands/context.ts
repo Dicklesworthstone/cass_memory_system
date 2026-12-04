@@ -498,6 +498,8 @@ export async function scoreBulletsEnhanced(
   config: Config,
   options: {
     json?: boolean;
+    workspace?: string;
+    repoRoot?: string | null;
     queryEmbedding?: number[];
     skipEmbeddingLoad?: boolean;
     onSemanticProgress?: (event: {
@@ -544,6 +546,7 @@ export async function scoreBulletsEnhanced(
       queryEmbedding = await prepareQueryEmbeddings(task, bullets, {
         model: embeddingModel, config, queryEmbedding: options.queryEmbedding,
         ensureEmbeddings: !options.skipEmbeddingLoad, onProgress: options.onSemanticProgress,
+        workspace: options.workspace, repoRoot: options.repoRoot,
       });
       comparableEmbeddings = bullets.filter((bullet) =>
         isValidEmbedding(bullet.embedding, queryEmbedding!.length),
@@ -554,6 +557,7 @@ export async function scoreBulletsEnhanced(
         );
       }
     } catch (err: any) {
+      if (err instanceof RulePrivacyError) throw err;
       // Best-effort: ensure any pending progress UI is finalized to avoid stray spinners/logs.
       try {
         options.onSemanticProgress?.({
@@ -717,11 +721,14 @@ export async function generateContextResult(
   task: string,
   flags: ContextFlags,
   options: {
+    /** Preserve complete CLI input for privacy matching while ranking the normalized task. */
+    originalTask?: string;
     onProgress?: (event: ContextProgressEvent) => void;
     onTraumaWarning?: (warning: NonNullable<ContextResult["traumaWarning"]>) => void;
   } = {},
 ): Promise<ContextComputation> {
   const filters = parseContextFilters(flags);
+  const privacyTask = options.originalTask ?? task;
 
   // Default workspace to cwd and canonicalize so repo-local (workspace-scoped)
   // rules surface automatically, and `--workspace .`/relative paths match the
@@ -749,8 +756,10 @@ export async function generateContextResult(
 
   const selectionOptions = contextSelectionOptions(config, flags);
   const scoringMeta: ScoreBulletsMeta = { semanticMode: "keyword" };
-  const scoredBullets = selectionOptions.maxBullets === 0 ? [] : await scoreBulletsEnhanced(activeBullets, task, keywords, config, {
+  const scoredBullets = selectionOptions.maxBullets === 0 ? [] : await scoreBulletsEnhanced(activeBullets, privacyTask, keywords, config, {
     json: flags.json,
+    workspace: effectiveWorkspace,
+    repoRoot: sources.repoRoot,
     meta: scoringMeta,
     onSemanticProgress: options.onProgress
       ? (event) =>
@@ -838,11 +847,11 @@ export async function generateContextResult(
     .slice(0, 2)
     .map((q) => cassSearchCommand(q, config.historyLookbackDays));
   const suggestedQueries = Array.from(
-    new Set([...pointerQueries, ...generateSuggestedQueries(redact(task), extractKeywords(redact(task), Infinity), { maxSuggestions: 5 })]),
+    new Set([...pointerQueries, ...generateSuggestedQueries(redact(privacyTask), extractKeywords(redact(privacyTask), Infinity), { maxSuggestions: 5 })]),
   ).slice(0, 6);
 
   const result = buildContextResult(
-    task,
+    privacyTask,
     rules,
     antiPatterns,
     cassHits,
@@ -872,6 +881,9 @@ export async function generateContextResult(
   }
 
   const displayed = redactContextResult(result, redact);
+  // Match the CLI's existing whitespace normalization after source privacy
+  // has seen the complete value, including anchors at its outer boundaries.
+  if (options.originalTask !== undefined) displayed.task = displayed.task.trim();
 
   const shouldLog = flags.logContext ??
     (process.env.CASS_CONTEXT_LOG === "1" || process.env.CASS_CONTEXT_LOG === "true");
@@ -1239,6 +1251,7 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
   try {
     const { result, rules, antiPatterns, cassHits, warnings, suggestedQueries, historySkipped } =
       await generateContextResult(normalizedTask, normalizedFlags, {
+        originalTask: task,
         onTraumaWarning: (warning) => {
           // Emit before retrieval work, including for JSON/TOON callers.
           // The shared builder includes the same sanitized warning in data.

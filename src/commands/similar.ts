@@ -3,7 +3,7 @@ import { loadConfig } from "../config.js";
 import { formatRule, formatTipPrefix, getOutputStyle, wrapText } from "../output.js";
 import { getActiveBullets, isAntiPattern, loadMergedPlaybookWithSources } from "../playbook.js";
 import { getEffectiveScore } from "../scoring.js";
-import { createRuleRedactor } from "../rule-privacy.js";
+import { createRuleRedactor, RulePrivacyError } from "../rule-privacy.js";
 import {
   findSimilarBulletsSemantic,
   formatSemanticModeMessage,
@@ -155,12 +155,15 @@ export async function generateSimilarResults(
         threshold,
         model: embeddingModel,
         config,
+        workspace,
+        repoRoot: sources.repoRoot,
       });
       // Hydration clears stale vectors and only attaches vectors compatible with
       // this query. Indexed rules keep their cosine score, even below threshold.
       keywordCandidates = bullets.filter((bullet) => !bullet.embedding);
       mode = keywordCandidates.length ? "hybrid" : "semantic";
     } catch (err: any) {
+      if (err instanceof RulePrivacyError) throw err;
       // Caller decides whether to display warnings; we fall back silently here.
       warn(
         `[similar] Semantic search failed: ${err.message || String(err)}. Falling back to keyword search.`,

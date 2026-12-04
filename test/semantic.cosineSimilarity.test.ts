@@ -67,6 +67,15 @@ function embeddingResponse(request: EmbedRequest, vector: number[]): Response {
   return Response.json({ embeddings: inputs.map(() => vector) });
 }
 
+async function writeSourcePolicy(home: string, name: string, patterns: string[]): Promise<string> {
+  const workspace = path.join(home, name);
+  await fs.mkdir(path.join(workspace, ".git"), { recursive: true });
+  await fs.mkdir(path.join(workspace, ".cass"), { recursive: true });
+  await fs.writeFile(path.join(workspace, ".cass", "config.json"),
+    JSON.stringify({ sanitization: { extraPatterns: patterns } }));
+  return workspace;
+}
+
 describe("semantic: cosineSimilarity", () => {
   test("returns 1 for identical vectors", () => {
     expect(cosineSimilarity([1, 2, 3], [1, 2, 3])).toBeCloseTo(1);
@@ -468,7 +477,7 @@ describe("semantic: source privacy at the provider boundary", () => {
   }
 
   test("context, similar and MCP search send only current source-redacted text while retaining exact rule identities", async () => {
-    const { generateContextResult } = await import("../src/commands/context.js");
+    const { contextCommand, generateContextResult } = await import("../src/commands/context.js");
     const { generateSimilarResults } = await import("../src/commands/similar.js");
     const { __test } = await import("../src/commands/serve.js");
     await withTempCassHome(async env => {
@@ -515,6 +524,23 @@ describe("semantic: source privacy at the provider boundary", () => {
         const padded = await generateSimilarResults("  QUERY_ONLY_PRIVATE  ", { workspace: env.home, threshold: 0 });
         expect(padded.query).toBe("[REDACTED]");
         expect(requests.at(-1)).toBe("[REDACTED]");
+
+        const stdout = spyOn(console, "log").mockImplementation(() => {});
+        try {
+          for (const [originalTask, expected] of [
+            ["  QUERY_ONLY_PRIVATE  ", "[REDACTED]"],
+            ["  public migration query  ", "public migration query"],
+          ]) {
+            stdout.mockClear();
+            await contextCommand(originalTask, { workspace: env.home, history: 0, json: true });
+            const output = stdout.mock.calls.flat().join("\n");
+            expect(JSON.parse(output).data.task).toBe(expected);
+            expect(output).not.toContain("QUERY_ONLY_PRIVATE");
+            expect(requests.at(-1)).toBe(expected);
+          }
+        } finally {
+          stdout.mockRestore();
+        }
 
         const sent = requests.length;
         await fs.writeFile(policy, "{");
@@ -650,7 +676,8 @@ describe("semantic: source privacy at the provider boundary", () => {
             .rejects.toThrow("source sanitization policy could not be verified");
           await expect(loadOrComputeEmbeddingsForBullets(bullets, { config }))
             .rejects.toThrow("source sanitization policy could not be verified");
-          expect(await buildSemanticDedupIndex(bullets, ["Check the migration boundaries"], config)).toBeUndefined();
+          await expect(buildSemanticDedupIndex(bullets, ["Check the migration boundaries"], config))
+            .rejects.toThrow("source sanitization policy could not be verified");
           expect(requests).toBe(0);
           expect(await fs.stat(getEmbeddingCachePath({ config })).catch(() => null)).toBeNull();
         });
@@ -949,6 +976,214 @@ describe("semantic: cache provenance", () => {
     await expect(findSimilarBulletsSemantic("query", [bullet], 5, { ...options, queryEmbedding: [0, 0] }))
       .rejects.toThrow("invalid embedding");
     expect(await findSimilarBulletsSemantic("query", [], 5, options)).toEqual([]);
+  });
+});
+
+describe("semantic: source-aware provider inputs", () => {
+  test("protects the query and complete corpus with combined current source policies before trimming", async () => {
+    await withTempCassHome(async env => {
+      const workspace = await writeSourcePolicy(env.home, "rule-source", [
+        "^CALLER-secret SOURCE-secret$", "^  PADDED-secret  $",
+      ]);
+      const transcriptWorkspace = await writeSourcePolicy(env.home, "transcript-source", ["TRANSCRIPT-secret"]);
+      const session = path.join(env.home, "source-session.jsonl");
+      await fs.writeFile(session, JSON.stringify({ type: "session_meta", payload: { cwd: transcriptWorkspace } }) + "\n");
+      const bullets = [
+        createTestBullet({ id: "b-whole", content: "CALLER-secret SOURCE-secret", workspace }),
+        createTestBullet({ id: "b-padded", content: "  PADDED-secret  ", workspace }),
+        createTestBullet({ id: "b-transcript", content: "Use TRANSCRIPT-secret", sourceSessions: [session] }),
+      ];
+      const definitions = structuredClone(bullets);
+      const requests: EmbedRequest[] = [];
+      await withOllamaServer(request => {
+        requests.push(request);
+        return embeddingResponse(request, [1, 0]);
+      }, async runtime => {
+        const config = createTestConfig({ ...runtime, diaryDir: env.diaryDir,
+          sanitization: { enabled: true, extraPatterns: ["CALLER-secret"], auditLog: false, auditLevel: "off" } });
+        const matches = await findSimilarBulletsSemantic("CALLER-secret SOURCE-secret", bullets, 1, { config });
+        expect(matches.map(match => match.bullet.id)).toEqual(["b-whole"]);
+        expect(requests.map(request => request.input)).toEqual([
+          "[REDACTED]", ["[REDACTED]", "[REDACTED]", "Use [REDACTED]"],
+        ]);
+        for (const [index, bullet] of bullets.entries()) {
+          const { embedding: _embedding, ...unchanged } = bullet;
+          expect(unchanged).toEqual(definitions[index]);
+        }
+      });
+    });
+  });
+
+  test("protects direct single and batch APIs and honors an explicit sanitization opt-out", async () => {
+    await withTempCassHome(async env => {
+      const workspace = await writeSourcePolicy(env.home, "selected-project", ["PROJECT-secret"]);
+      const requests: EmbedRequest[] = [];
+      await withOllamaServer(request => {
+        requests.push(request);
+        return embeddingResponse(request, [1, 0]);
+      }, async config => {
+        await embedText("Use PROJECT-secret", { config, workspace });
+        await batchEmbed(["Use PROJECT-secret", "  PROJECT-secret  "], 32, { config, workspace });
+        await fs.writeFile(path.join(workspace, ".cass", "config.json"), "{broken source policy");
+        const disabled = createTestConfig({ ...config,
+          sanitization: { enabled: false, extraPatterns: [], auditLog: false, auditLevel: "off" } });
+        await embedText("Use PROJECT-secret", { config: disabled, workspace });
+        expect(requests.map(request => request.input)).toEqual([
+          "Use [REDACTED]", ["Use [REDACTED]", "[REDACTED]"], "Use PROJECT-secret",
+        ]);
+      });
+    });
+  });
+
+  test("refreshes tightened source policies and only reuses vectors for the exact sanitized provider input", async () => {
+    await withTempCassHome(async env => {
+      const workspace = await writeSourcePolicy(env.home, "changing-source", []);
+      const requests: EmbedRequest[] = [];
+      await withOllamaServer(request => {
+        requests.push(request);
+        return embeddingResponse(request, JSON.stringify(request.input).includes("[REDACTED]") ? [0, 1] : [1, 0]);
+      }, async config => {
+        const bullet = createTestBullet({ id: "b-refresh", content: "Use CASE-secret", workspace });
+        const first = await loadOrComputeEmbeddingsForBullets([bullet], { config });
+        expect(first.stats.computed).toBe(1);
+        expect(bullet.embedding).toEqual([1, 0]);
+        await writeSourcePolicy(env.home, "changing-source", ["CASE-secret"]);
+        const protectedResult = await loadOrComputeEmbeddingsForBullets([bullet], { config });
+        expect(protectedResult.stats).toEqual({ reused: 0, computed: 1, skipped: 0 });
+        expect(bullet.embedding).toEqual([0, 1]);
+        expect(bullet.content).toBe("Use CASE-secret");
+        expect(protectedResult.cache.bullets[bullet.id].contentHash)
+          .not.toBe(first.cache.bullets[bullet.id].contentHash);
+        expect((await loadOrComputeEmbeddingsForBullets([bullet], { config })).stats.reused).toBe(1);
+        await writeSourcePolicy(env.home, "changing-source", ["CASE-secret", "UNRELATED-secret"]);
+        expect((await loadOrComputeEmbeddingsForBullets([bullet], { config })).stats.reused).toBe(1);
+
+        // Case and interior whitespace can alter the provider's result, even
+        // though lexical deduplication deliberately normalizes both.
+        bullet.content = "use  CASE-secret";
+        expect((await loadOrComputeEmbeddingsForBullets([bullet], { config })).stats.computed).toBe(1);
+        expect(requests.map(request => request.input)).toEqual([
+          ["Use CASE-secret"], ["Use [REDACTED]"], ["use  [REDACTED]"],
+        ]);
+      });
+    });
+  });
+
+  test("does not share a rule vector between concurrent callers with different redaction policies", async () => {
+    await withTempCassHome(async () => {
+      const requests: EmbedRequest[] = [];
+      await withOllamaServer(request => {
+        requests.push(request);
+        return embeddingResponse(request, JSON.stringify(request.input).includes("[REDACTED]") ? [0, 1] : [1, 0]);
+      }, async runtime => {
+        const protectedConfig = createTestConfig({ ...runtime,
+          sanitization: { enabled: true, extraPatterns: ["CALLER-secret"], auditLog: false, auditLevel: "off" } });
+        const unrestrictedConfig = createTestConfig({ ...runtime,
+          sanitization: { enabled: false, extraPatterns: [], auditLog: false, auditLevel: "off" } });
+        const protectedBullet = createTestBullet({ id: "b-shared", content: "Use CALLER-secret" });
+        const unrestrictedBullet = structuredClone(protectedBullet);
+        const [protectedResult, unrestrictedResult] = await Promise.all([
+          loadOrComputeEmbeddingsForBullets([protectedBullet], { config: protectedConfig }),
+          loadOrComputeEmbeddingsForBullets([unrestrictedBullet], { config: unrestrictedConfig }),
+        ]);
+        expect(protectedResult.stats.computed).toBe(1);
+        expect(unrestrictedResult.stats.computed).toBe(1);
+        expect(protectedBullet.embedding).toEqual([0, 1]);
+        expect(unrestrictedBullet.embedding).toEqual([1, 0]);
+        expect(requests.map(request => request.input).flat().sort())
+          .toEqual(["Use CALLER-secret", "Use [REDACTED]"].sort());
+        expect(protectedBullet.content).toBe(unrestrictedBullet.content);
+      });
+    });
+  });
+
+  test("keeps individual retries sanitized after a provider rejects the corpus batch", async () => {
+    await withTempCassHome(async env => {
+      const workspace = await writeSourcePolicy(env.home, "retry-source", ["PRIVATE-[a-z]+"]);
+      const bullets = [
+        createTestBullet({ content: "Check PRIVATE-alpha", workspace }),
+        createTestBullet({ content: "Check PRIVATE-beta", workspace }),
+      ];
+      const requests: EmbedRequest[] = [];
+      await withOllamaServer(request => {
+        requests.push(request);
+        return Array.isArray(request.input) ? new Response("batch rejected", { status: 400 })
+          : embeddingResponse(request, [1, 0]);
+      }, async config => {
+        const result = await loadOrComputeEmbeddingsForBullets(bullets, { config });
+        expect(result.stats).toEqual({ reused: 0, computed: 2, skipped: 0 });
+        expect(requests.map(request => request.input)).toEqual([
+          ["Check [REDACTED]", "Check [REDACTED]"], "Check [REDACTED]", "Check [REDACTED]",
+        ]);
+        expect(bullets.map(bullet => bullet.content)).toEqual(["Check PRIVATE-alpha", "Check PRIVATE-beta"]);
+      });
+    });
+  });
+
+  test("rejects unverifiable source policies before query, corpus, duplicate or proposal requests", async () => {
+    await withTempCassHome(async env => {
+      const workspace = await writeSourcePolicy(env.home, "invalid-source", []);
+      const bullets = [
+        createTestBullet({ id: "b-first", content: "Ordinary public guidance" }),
+        createTestBullet({ id: "b-invalid", content: "Use PRIVATE-secret", workspace }),
+      ];
+      const requests: EmbedRequest[] = [];
+      await withOllamaServer(request => {
+        requests.push(request);
+        return embeddingResponse(request, [1, 0]);
+      }, async config => {
+        for (const invalid of ["{invalid JSON", JSON.stringify({ sanitization: { extraPatterns: ["(broken"] } })]) {
+          await fs.writeFile(path.join(workspace, ".cass", "config.json"), invalid);
+          await expect(prepareQueryEmbeddings("query", bullets, { config }))
+            .rejects.toThrow("source sanitization policy could not be verified");
+          await expect(loadOrComputeEmbeddingsForBullets(bullets, { config }))
+            .rejects.toThrow("source sanitization policy could not be verified");
+          await expect(findSemanticDuplicates(bullets, 0.85, { config }))
+            .rejects.toThrow("source sanitization policy could not be verified");
+          await expect(buildSemanticDedupIndex(bullets, ["A new public rule"], config))
+            .rejects.toThrow("source sanitization policy could not be verified");
+        }
+        expect(requests).toEqual([]);
+        expect(bullets.every(bullet => bullet.embedding === undefined)).toBe(true);
+      });
+    });
+  });
+
+  test("never lets redacted embeddings merge distinct private rules during curation", async () => {
+    await withTempCassHome(async env => {
+      const workspace = await writeSourcePolicy(env.home, "dedup-source", ["PRIVATE-[a-z]+"]);
+      const privateRule = createTestBullet({ id: "b-private", content: "Use PRIVATE-alpha", workspace });
+      const publicRule = createTestBullet({ id: "b-public", content: "Verify transaction boundaries", workspace });
+      const definitions = structuredClone([privateRule, publicRule]);
+      const proposals = ["Use PRIVATE-beta", "Check database transaction boundaries"];
+      const requests: EmbedRequest[] = [];
+      await withOllamaServer(request => {
+        requests.push(request);
+        return embeddingResponse(request, [1, 0]);
+      }, async config => {
+        const index = await buildSemanticDedupIndex([privateRule, publicRule], proposals, config);
+        expect(index?.embeddings.get(hashContent(publicRule.content))).toEqual([1, 0]);
+        expect(index?.embeddings.get(hashContent(proposals[1]))).toEqual([1, 0]);
+        expect(index?.embeddings.has(hashContent(privateRule.content))).toBe(false);
+        expect(index?.embeddings.has(hashContent(proposals[0]))).toBe(false);
+        expect(requests.map(request => request.input)).toEqual([
+          ["Check database transaction boundaries"], ["Verify transaction boundaries"],
+        ]);
+        expect([privateRule, publicRule]).toEqual(definitions);
+        expect(await buildSemanticDedupIndex([privateRule], [proposals[0]], config)).toBeUndefined();
+        expect(requests).toHaveLength(2);
+
+        // Whitespace-normalized lookup keys cannot reintroduce a withheld
+        // proposal through an unmasked existing spelling of that same key.
+        await writeSourcePolicy(env.home, "dedup-source", ["^Use PRIVATE-alpha$"]);
+        const twin = createTestBullet({ content: "Use  PRIVATE-alpha", workspace });
+        const collision = await buildSemanticDedupIndex([twin],
+          [privateRule.content, "Check independent public guidance"], config);
+        expect(collision?.embeddings.has(hashContent(privateRule.content))).toBe(false);
+        expect(collision?.embeddings.get(hashContent("Check independent public guidance"))).toEqual([1, 0]);
+        expect(requests.slice(2).map(request => request.input)).toEqual([["Check independent public guidance"]]);
+      });
+    });
   });
 });
 

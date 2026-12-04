@@ -47,6 +47,8 @@ export interface EmbeddingOptions {
   model?: string;
   config?: SemanticConfigInput;
   signal?: AbortSignal;
+  workspace?: string;
+  repoRoot?: string | null;
 }
 
 interface EmbeddingRuntime {
@@ -175,8 +177,9 @@ async function protectEmbeddingRuntime(
   runtime: EmbeddingRuntime,
   bullets: readonly PlaybookBullet[],
   config: RulePrivacyConfig = {},
+  options: Pick<EmbeddingOptions, "workspace" | "repoRoot"> = {},
 ): Promise<EmbeddingRuntime> {
-  return { ...runtime, redact: await createRuleRedactor(bullets, config) };
+  return { ...runtime, redact: await createRuleRedactor(bullets, config, options) };
 }
 
 function embeddingText(text: string, runtime: EmbeddingRuntime): string {
@@ -484,7 +487,9 @@ export async function getEmbedder(
 }
 
 export async function embedText(text: string, options: EmbeddingOptions = {}): Promise<number[]> {
-  const runtime = await protectEmbeddingRuntime(startEmbeddingRuntime(options), [], options.config);
+  const initialRuntime = startEmbeddingRuntime(options);
+  if (initialRuntime.model === "none") return [];
+  const runtime = await protectEmbeddingRuntime(initialRuntime, [], options.config, options);
   return embedTextWithRuntime(embeddingText(text, runtime), runtime);
 }
 
@@ -522,7 +527,9 @@ export async function batchEmbed(
     onProgress?: (event: { processed: number; total: number }) => void;
   } = {},
 ): Promise<number[][]> {
-  const runtime = await protectEmbeddingRuntime(startEmbeddingRuntime(options), [], options.config);
+  const initialRuntime = startEmbeddingRuntime(options);
+  if (initialRuntime.model === "none") return texts.map(() => []);
+  const runtime = await protectEmbeddingRuntime(initialRuntime, [], options.config, options);
   return batchEmbedWithRuntime(texts.map(text => embeddingText(text, runtime)), batchSize, runtime, options.onProgress);
 }
 
@@ -740,7 +747,7 @@ export async function loadOrComputeEmbeddingsForBullets(
   bullets: PlaybookBullet[],
   options: BulletEmbeddingOptions = {},
 ): Promise<{ cache: EmbeddingCache; stats: EmbeddingStats }> {
-  const runtime = await protectEmbeddingRuntime(startEmbeddingRuntime(options), bullets, options.config);
+  const runtime = await protectEmbeddingRuntime(startEmbeddingRuntime(options), bullets, options.config, options);
   return loadOrComputeEmbeddingsWithRuntime(bullets, options, runtime);
 }
 
@@ -750,6 +757,11 @@ async function loadOrComputeEmbeddingsWithRuntime(
   runtime: EmbeddingRuntime,
 ): Promise<{ cache: EmbeddingCache; stats: EmbeddingStats }> {
   const cachePath = expandPath(options.cachePath || embeddingCachePathForIdentity(runtime.cacheIdentity));
+  // Capture complete sanitized inputs before waiting for a shared cache lock.
+  // Retrying an input later must not reread an altered raw rule definition.
+  const inputs = bullets.map(bullet => ({
+    bullet, text: embeddingText(bullet?.content, runtime),
+  }));
 
   // Use lock to prevent concurrent cache corruption
   return withLock(cachePath, async () => {
@@ -780,17 +792,16 @@ async function loadOrComputeEmbeddingsWithRuntime(
 
     const toCompute: Array<{ bullet: PlaybookBullet; contentHash: string; text: string }> = [];
 
-    for (const bullet of bullets) {
+    for (const { bullet, text } of inputs) {
       // Inline vectors carry no content or runtime provenance. Only the cache
       // validated for this operation may rehydrate them; failed recomputation
       // must never leave an old vector attached to changed content.
       if (bullet) bullet.embedding = undefined;
-      if (!bullet?.id || !bullet?.content) {
+      if (!bullet?.id || !text) {
         skipped++;
         continue;
       }
 
-      const text = embeddingText(bullet.content, runtime);
       // A tightened policy changes the provider input and must invalidate the
       // old vector even when the persisted rule definition itself is unchanged.
       const contentHash = createHash("sha256").update(text).digest("hex");
@@ -931,7 +942,7 @@ export async function prepareQueryEmbeddings(
   bullets: PlaybookBullet[],
   options: BulletEmbeddingOptions & { queryEmbedding?: number[]; ensureEmbeddings?: boolean } = {},
 ): Promise<number[]> {
-  const runtime = await protectEmbeddingRuntime(startEmbeddingRuntime(options), bullets, options.config);
+  const runtime = await protectEmbeddingRuntime(startEmbeddingRuntime(options), bullets, options.config, options);
   const queryEmbedding = requireValidEmbedding(
     options.queryEmbedding ?? await embedTextWithRuntime(embeddingText(query, runtime), runtime), undefined, "Query embedder",
   );
@@ -1003,7 +1014,7 @@ export async function findSemanticDuplicates(
 
   const corpus = bullets.filter((b) => Boolean(b?.id) && Boolean(b?.content));
   if (corpus.length < 2) return [];
-  const runtime = await protectEmbeddingRuntime(startEmbeddingRuntime(options), corpus, options.config);
+  const runtime = await protectEmbeddingRuntime(startEmbeddingRuntime(options), corpus, options.config, options);
   // A redacted identifier is not evidence that two original instructions agree.
   // Apply this even when the caller supplies already-computed vectors.
   const candidates = corpus.filter(b => embeddingText(b.content, runtime) === b.content.trim());
@@ -1011,9 +1022,7 @@ export async function findSemanticDuplicates(
 
   const ensureEmbeddings = options.ensureEmbeddings !== false;
   if (ensureEmbeddings) {
-    await loadOrComputeEmbeddingsWithRuntime(candidates, {
-      cachePath: options.cachePath,
-    }, runtime);
+    await loadOrComputeEmbeddingsWithRuntime(candidates, options, runtime);
   }
 
   const pairs: SemanticDuplicatePair[] = [];
@@ -1370,13 +1379,14 @@ export function formatSemanticModeMessage(
 export async function warmupEmbeddings(
   options: EmbeddingOptions & { showProgress?: boolean } = {},
 ): Promise<WarmupResult> {
-  const runtime = startEmbeddingRuntime(options);
+  let runtime = startEmbeddingRuntime(options);
   const startTime = Date.now();
 
   try {
+    runtime = await protectEmbeddingRuntime(runtime, [], options.config, options);
     // Availability means an actual usable vector, not just a successful HTTP
     // response or pipeline allocation. Disabled/empty outputs fail this probe.
-    requireValidEmbedding(await embedTextWithRuntime("warmup test", runtime, {
+    requireValidEmbedding(await embedTextWithRuntime(embeddingText("warmup test", runtime), runtime, {
       showProgress: options.showProgress,
     }));
 
@@ -1387,7 +1397,7 @@ export async function warmupEmbeddings(
     return {
       success: false,
       durationMs,
-      error: error?.message || String(error),
+      error: embeddingDiagnostic(error?.message || String(error), runtime),
     };
   }
 }
@@ -1454,6 +1464,7 @@ export async function buildSemanticDedupIndex(
   existing: PlaybookBullet[],
   newContents: string[],
   config: SemanticConfigInput & { embeddingModel?: string; semanticDedupThreshold?: number },
+  options: Pick<EmbeddingOptions, "workspace" | "repoRoot"> = {},
 ): Promise<SemanticDedupIndex | undefined> {
   if (newContents.length === 0) return undefined;
   const initialRuntime = startEmbeddingRuntime({ config });
@@ -1462,22 +1473,27 @@ export async function buildSemanticDedupIndex(
   const threshold =
     typeof config.semanticDedupThreshold === "number" ? config.semanticDedupThreshold : 0.75;
 
-  let runtime = initialRuntime;
+  // Unverifiable privacy is an input error, not a provider outage eligible
+  // for a silent word-overlap fallback.
+  const runtime = await protectEmbeddingRuntime(initialRuntime, existing, config, options);
   try {
-    const incoming = Array.from(new Set(newContents.filter((content) => content?.trim())));
+    // A privacy-masked definition must not reappear through an unmasked
+    // whitespace/case variant sharing the curator's normalized lookup key.
+    const protectedKeys = new Set([...existing.map(bullet => bullet.content), ...newContents]
+      .filter(content => typeof content === "string" && runtime.redact!(content) !== content)
+      .map(hashContent));
+    const incoming = Array.from(new Set(newContents.filter(content =>
+      content?.trim() && !protectedKeys.has(hashContent(content)))));
     if (incoming.length === 0) return undefined;
     // Like a retrieval query, fresh incoming text establishes the current
     // runtime's dimensions before old cached rules are hydrated. Otherwise a
     // model with a changed output size could pin dedup to lexical fallback.
-    runtime = await protectEmbeddingRuntime(initialRuntime, existing, config);
     // Masked identifiers can make distinct instructions look identical. Their
     // vectors remain useful for retrieval, but cannot justify automated merges.
-    const comparableIncoming = incoming.filter(content => embeddingText(content, runtime) === content.trim());
-    if (comparableIncoming.length === 0) return undefined;
-    const vectors = await batchEmbedWithRuntime(comparableIncoming.map(content => embeddingText(content, runtime)), 32, runtime);
+    const vectors = await batchEmbedWithRuntime(incoming.map(content => embeddingText(content, runtime)), 32, runtime);
     const dimensions = requireValidEmbedding(vectors[0]).length;
     const clones = existing
-      .filter((b) => b?.id && b?.content && embeddingText(b.content, runtime) === b.content.trim())
+      .filter((b) => b?.id && b?.content && !protectedKeys.has(hashContent(b.content)))
       .map((b) => ({ ...b, embedding: undefined }) as PlaybookBullet);
     await loadOrComputeEmbeddingsWithRuntime(clones, { expectedDimensions: dimensions }, runtime);
     const embeddings = new Map<string, number[]>();
@@ -1486,7 +1502,7 @@ export async function buildSemanticDedupIndex(
         embeddings.set(hashContent(b.content), b.embedding);
       }
     }
-    comparableIncoming.forEach((content, i) => {
+    incoming.forEach((content, i) => {
       embeddings.set(hashContent(content), requireValidEmbedding(vectors[i], dimensions));
     });
     return embeddings.size > 0 ? { embeddings, threshold } : undefined;

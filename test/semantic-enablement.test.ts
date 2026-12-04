@@ -14,7 +14,8 @@
  * real Bun.serve stub on localhost.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import yaml from "yaml";
 import {
   contextCommand,
@@ -23,6 +24,7 @@ import {
   scoreBulletsEnhanced,
   scoreBulletsKeyword,
 } from "../src/commands/context.js";
+import { generateSimilarResults } from "../src/commands/similar.js";
 import {
   resetSemanticResolutionCache,
   resolveSemanticEnabled,
@@ -647,6 +649,71 @@ describe("context scoring recovers from unusable corpus embeddings", () => {
           .toBe(keywordScores.find((bullet) => bullet.id === "b-invalid")?.relevanceScore);
         expect(scored.find((bullet) => bullet.id === "b-valid")?.relevanceScore).toBeGreaterThan(0);
         expect(scored.every((bullet) => Number.isFinite(bullet.finalScore))).toBe(true);
+      } finally {
+        server.stop(true);
+      }
+    });
+  });
+});
+
+describe("semantic command input privacy", () => {
+  test("context and similar protect unselected source rules and fail before embedding when that policy breaks", async () => {
+    await withTempCassHome(async env => {
+      const source = path.join(env.home, "private-source");
+      mkdirSync(path.join(source, ".git"), { recursive: true });
+      mkdirSync(path.join(source, ".cass"), { recursive: true });
+      const sourceConfig = path.join(source, ".cass", "config.json");
+      const validPolicy = JSON.stringify({ sanitization: { extraPatterns: ["PRIVATE-secret"] } });
+      writeFileSync(sourceConfig, validPolicy);
+      const bullets = [
+        createTestBullet({ id: "b-public", content: "database indexing" }),
+        createTestBullet({ id: "b-private", content: "Unrelated PRIVATE-secret project notes", workspace: source }),
+      ];
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook(bullets)));
+      const persisted = readFileSync(env.playbookPath, "utf8");
+      const requests: Array<string | string[]> = [];
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: async request => {
+          if (request.method !== "POST" || new URL(request.url).pathname !== "/api/embed") {
+            return new Response("not found", { status: 404 });
+          }
+          const { input } = await request.json() as { input: string | string[] };
+          requests.push(input);
+          const texts = Array.isArray(input) ? input : [input];
+          return Response.json({ embeddings: texts.map(text => text.startsWith("Unrelated") ? [0, 1] : [1, 0]) });
+        },
+      });
+      try {
+        writeFileSync(env.configPath, JSON.stringify({
+          semanticSearchEnabled: true, embeddingBackend: "ollama", embeddingModel: "all-minilm",
+          ollamaBaseUrl: `http://127.0.0.1:${server.port}`, maxHistoryInContext: 0,
+          semanticWeight: 1, contextTokenBudget: 0,
+        }));
+        const query = "database PRIVATE-secret";
+        const context = await generateContextResult(query, { json: true, workspace: env.home, limit: 1, history: 0 });
+        expect(context.result.relevantBullets.map(bullet => bullet.id)).toEqual(["b-public"]);
+        const similar = await generateSimilarResults(query, { workspace: env.home, limit: 1, threshold: 0 });
+        expect(similar.results.map(bullet => bullet.id)).toEqual(["b-public"]);
+        expect(requests).toEqual([
+          "database [REDACTED]", ["database indexing", "Unrelated [REDACTED] project notes"],
+          "database [REDACTED]",
+        ]);
+        expect(readFileSync(env.playbookPath, "utf8")).toBe(persisted);
+
+        writeFileSync(sourceConfig, "{invalid private source policy");
+        await expect(generateContextResult(query, { json: true, workspace: env.home, limit: 1, history: 0 }))
+          .rejects.toThrow("source sanitization policy could not be verified");
+        await expect(generateSimilarResults(query, { workspace: env.home, limit: 1, threshold: 0 }))
+          .rejects.toThrow("source sanitization policy could not be verified");
+        expect(requests).toHaveLength(3);
+
+        writeFileSync(sourceConfig, validPolicy);
+        expect((await generateSimilarResults(query, { workspace: env.home, limit: 1, threshold: 0 })).results[0].id)
+          .toBe("b-public");
+        expect(requests.at(-1)).toBe("database [REDACTED]");
+        expect(readFileSync(env.playbookPath, "utf8")).toBe(persisted);
       } finally {
         server.stop(true);
       }
