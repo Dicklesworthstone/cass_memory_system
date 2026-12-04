@@ -29,6 +29,7 @@ import {
   persistOutcomeRecord,
 } from "./outcome.js";
 import {
+  deprecateBullet,
   findBullet,
   getActiveBullets,
   isFeedbackRetired,
@@ -1690,14 +1691,6 @@ async function reflectBatch(
         }));
       }
 
-      const applyToLayer = (target: Playbook, deltas: PlaybookDelta[]) => {
-        if (deltas.length === 0) return;
-        recordResult(target, curatePlaybook(
-          target, deltas, config, mergeContext(),
-          { semanticIndex, feedbackAttribution, allowImplicitWorkspace: target === repoPlaybook },
-        ));
-      };
-
       if (mergeDeltas.length > 0) {
         // Resolve harmful-rule inversion and retirement before selecting any
         // replacement. Otherwise a rule can look active during selection and
@@ -1777,14 +1770,25 @@ async function reflectBatch(
           decisionLog: [{ timestamp: now(), phase: "add", action: "accepted", bulletId: replacement.id,
             reason: "Established independently validated merge successor", details: { sourceIds: delta.bulletIds } }],
         });
-        const deprecations: PlaybookDelta[] = sources
-          .filter(bullet => bullet.id !== replacement.id)
-          .map(bullet => ({
-            type: "deprecate", bulletId: bullet.id,
-            reason: `Merged into ${replacement.id}`, replacedBy: replacement.id,
-          }));
-        applyToLayer(globalPlaybook, deprecations.filter(d => "bulletId" in d && owner(d.bulletId) === globalPlaybook));
-        if (repoPlaybook) applyToLayer(repoPlaybook, deprecations.filter(d => "bulletId" in d && owner(d.bulletId) === repoPlaybook));
+        // These exact sources and their successor were independently
+        // validated above. Retire them through the trusted internal path,
+        // just as the curator's merge operation does. Feeding synthetic
+        // deprecate proposals back to the curator would correctly reject
+        // their replacedBy fields as untrusted model instructions.
+        for (const [index, source] of sources.entries()) {
+          if (source.id === replacement.id) continue;
+          const layer = sourceOwners[index]!;
+          const reason = `Merged into ${replacement.id}`;
+          deprecateBullet(layer, source.id, reason, replacement.id);
+          // Repository retirements must participate in the same durable
+          // commit even when the successor belongs to the global layer.
+          recordResult(layer, {
+            playbook: layer, applied: 1, skipped: 0, conflicts: [], promotions: [], inversions: [], pruned: 0,
+            decisionLog: [{ timestamp: now(), phase: "demotion", action: "accepted", bulletId: source.id,
+              reason: "Original instruction retired after independently validated merge",
+              details: { reason, replacedBy: replacement.id } }],
+          });
+        }
       }
 
       // Stage complete replacement images before changing any live file. The

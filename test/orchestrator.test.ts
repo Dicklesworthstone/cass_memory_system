@@ -617,6 +617,36 @@ async function withMergeReflection(
 }
 
 describe("orchestrator merge applicability and retention", () => {
+  test("validated merge retirement preserves source evidence and rejects unrelated model retirement", async () => {
+    const sources = [
+      createBullet({ content: "Run the database migration check.", state: "active", helpfulCount: 1,
+        feedbackEvents: [createTestFeedbackEvent("helpful", { sessionPath: "/sessions/earned-merge-help.jsonl" })] }),
+      createBullet({ content: "Check schema migration compatibility.", state: "active", pinned: true }),
+    ];
+    const unrelated = createBullet({ content: "Verify deployment permissions before release.", state: "active", pinned: true });
+    const content = "Validate database migrations against the project schema.";
+    await withMergeReflection([...sources, unrelated], undefined, [
+      { type: "deprecate", bulletId: unrelated.id, reason: "The model claims this instruction is obsolete" },
+      { type: "merge", bulletIds: sources.map(b => b.id), mergedContent: content },
+    ], ({ global, outcome }) => {
+      const replacement = global.find(b => b.content === content)!;
+      expect(replacement).toMatchObject({ state: "active", helpfulCount: 0, harmfulCount: 0, feedbackEvents: [] });
+      for (const source of sources) {
+        const saved = global.find(b => b.id === source.id)!;
+        expect(saved).toMatchObject({ content: source.content, state: "retired", deprecated: true,
+          replacedBy: replacement.id, helpfulCount: source.helpfulCount, pinned: source.pinned });
+        expect(saved.feedbackEvents).toEqual(JSON.parse(JSON.stringify(source.feedbackEvents)));
+        expect(outcome.globalResult?.decisionLog?.some(entry => entry.bulletId === source.id &&
+          entry.phase === "demotion" && entry.action === "accepted")).toBe(true);
+      }
+      expect(global.find(b => b.id === unrelated.id)).toMatchObject({ content: unrelated.content,
+        state: "active", deprecated: false, pinned: true });
+      expect(global.find(b => b.id === unrelated.id)?.replacedBy).toBeUndefined();
+      expect(outcome.globalResult?.decisionLog?.some(entry => entry.bulletId === unrelated.id &&
+        entry.action === "rejected" && entry.reason.includes("unproven learned draft"))).toBe(true);
+    });
+  });
+
   test("a new workspace replacement retains the original project scope", async () => {
     const sources = [
       createBullet({ content: "Run the database migration check.", scope: "workspace", workspace: "/projects/alpha" }),
