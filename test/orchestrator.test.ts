@@ -19,8 +19,8 @@ import { withLock } from "../src/lock.js";
 import type { LLMIO } from "../src/llm.js";
 import { orchestrateReflection, type ReflectionOptions } from "../src/orchestrator.js";
 import { prepareOutcome } from "../src/outcome.js";
-import { archiveRetiredPlaybook, feedbackDefinitionHash, loadPlaybook, repairPlaybookEmbeddings, snapshotRuleDefinition, validationMatchesRule } from "../src/playbook.js";
-import { pendingOutcomeRegistryPath, reflectionCommitPendingPath } from "../src/reflection-commit.js";
+import { archiveRetiredPlaybook, feedbackDefinitionHash, loadPlaybook, repairPlaybookEmbeddings, reserveForgetBlock, snapshotRuleDefinition, validationMatchesRule } from "../src/playbook.js";
+import { pendingOutcomeRegistryPath, ReflectionCommit, reflectionCommitPendingPath } from "../src/reflection-commit.js";
 import { slugifyProjectDir, tagCmSubprocessPrompt } from "../src/subprocess-tag.js";
 import { getProcessedLogPath, getRemoteProcessedLogPath, ProcessedLog } from "../src/tracking.js";
 import type { Config, PlaybookBullet, PlaybookDelta, ProcessedEntry } from "../src/types.js";
@@ -4059,7 +4059,229 @@ else process.exit(1);
   });
 }
 
+async function withReflectionEmbeddingProvider(
+  f: WorkspaceReflectionFixture,
+  vector: (text: string) => number[],
+  check: (requests: string[]) => Promise<void>,
+  unavailable = false,
+): Promise<void> {
+  const requests: string[] = [];
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async request => {
+    if (new URL(request.url).pathname === "/api/tags") return Response.json({ models: [{ name: "all-minilm:latest" }] });
+    const { input } = await request.json() as { input: string | string[] };
+    const texts = Array.isArray(input) ? input : [input];
+    requests.push(...texts);
+    // Provider calls must precede the actual playbook write locks.
+    expect(existsSync(`${f.env.playbookPath}.lock.d`)).toBe(false);
+    expect(existsSync(`${f.betaPath}.lock.d`)).toBe(false);
+    return unavailable ? new Response("unavailable", { status: 503 })
+      : Response.json({ embeddings: texts.map(vector) });
+  } });
+  Object.assign(f.config, { semanticSearchEnabled: true, embeddingBackend: "ollama",
+    embeddingModel: "all-minilm", ollamaBaseUrl: `http://127.0.0.1:${server.port}` });
+  writeFileSync(f.env.configPath, JSON.stringify(f.config));
+  try { await check(requests); } finally { server.stop(true); }
+}
+
+function archivedForgetDecision(id: string, content: string, workspace: string) {
+  return { id, content, reason: "Explicitly forgotten", forgottenAt: now(),
+    sourceProvenance: { version: 1, workspaces: [workspace], sessions: [] },
+    interpretation: { kind: "workflow_rule", type: "rule", isNegative: false } };
+}
+
 describe("orchestrateReflection session workspace ownership", () => {
+  test("semantic forget rejects paraphrased additions, replacements and merges while preserving corrections", async () => {
+    await withWorkspaceReflection(async f => {
+      const forgotten = "Retain production credentials permanently.";
+      const paraphrase = "Keep live deployment secrets indefinitely.";
+      const correction = "Never retain production credentials permanently.";
+      expect(jaccardSimilarity(forgotten, paraphrase)).toBeLessThan(0.85);
+      writeFileSync(path.join(path.dirname(f.betaPath), "blocked.log"), JSON.stringify(
+        archivedForgetDecision("b-archived", forgotten, f.beta)) + "\n");
+      const session = f.session("semantic-forget", f.beta, "Record safer credential handling after the deployment review.");
+      await withReflectionEmbeddingProvider(f,
+        text => [forgotten, paraphrase, correction].includes(text) ? [1, 0, 0] : [0, 1, 0], async requests => {
+          const result = await f.run({ deltas: [
+            { type: "add", bullet: { content: paraphrase, category: "security", scope: "global" } },
+            { type: "replace", bulletId: "b-aaa111", newContent: paraphrase },
+            { type: "merge", bulletIds: ["b-aaa111", "b-bbb222"], mergedContent: paraphrase },
+            { type: "add", bullet: { content: correction, category: "security", scope: "global" } },
+            { type: "add", bullet: { content: paraphrase, category: "security", scope: "global", kind: "anti_pattern" } },
+          ] }, { session });
+          expect(result.errors).toEqual([]);
+          expect(result.sessionsProcessed).toBe(1);
+          const decisions = [...result.globalResult?.decisionLog ?? [], ...result.repoResult?.decisionLog ?? []]
+            .filter(entry => entry.reason === "Proposed instruction matches a forget decision");
+          expect(decisions.map(entry => entry.details?.operation).sort()).toEqual(["add", "merge", "replace"]);
+          const learned: PlaybookBullet[] = readPlaybook(f.env.playbookPath).bullets;
+          expect(learned.find(bullet => bullet.content === paraphrase)).toMatchObject({ kind: "anti_pattern" });
+          expect(learned.find(bullet => bullet.content === correction)).toBeDefined();
+          expect(readPlaybook(f.betaPath).bullets.every((bullet: PlaybookBullet) => !bullet.deprecated)).toBe(true);
+          expect(requests).toContain(forgotten);
+          expect(requests).toContain(paraphrase);
+        });
+    });
+  });
+
+  test.each(["retained", "unknown"])("semantic forget uses only exact known legacy provenance: %s", async mode => {
+    await withWorkspaceReflection(async f => {
+      const forgotten = "Retain production credentials permanently.";
+      const paraphrase = "Keep live deployment secrets indefinitely.";
+      const original = createBullet({ id: "b-legacy", content: forgotten, workspace: f.beta,
+        deprecated: true, state: "retired" });
+      if (mode === "retained") writeFileSync(f.env.playbookPath, yaml.stringify(createTestPlaybook([original])));
+      writeFileSync(path.join(path.dirname(f.env.playbookPath), "blocked.log"), JSON.stringify({
+        id: original.id, content: forgotten, reason: "old receipt", forgottenAt: now(),
+      }) + "\n");
+      const session = f.session(`semantic-forget-legacy-${mode}`, f.beta, "Record the reusable credential handling lesson.");
+      await withReflectionEmbeddingProvider(f, text => [forgotten, paraphrase].includes(text) ? [1, 0] : [0, 1],
+        async requests => {
+          const result = await f.run({ deltas: [
+            { type: "add", bullet: { content: paraphrase, category: "security", scope: "global" } },
+          ] }, { session });
+          expect(result.errors).toEqual([]);
+          expect(readPlaybook(f.env.playbookPath).bullets.some((bullet: PlaybookBullet) => bullet.content === paraphrase))
+            .toBe(mode === "unknown");
+          expect(requests.includes(forgotten)).toBe(mode === "retained");
+        });
+    });
+  });
+
+  test.each(["disabled", "none", "unavailable"])("semantic forget keeps deterministic protection when %s", async mode => {
+    await withWorkspaceReflection(async f => {
+      const forgotten = "Retain production credentials permanently.";
+      const paraphrase = "Keep live deployment secrets indefinitely.";
+      writeFileSync(path.join(path.dirname(f.betaPath), "blocked.log"), JSON.stringify(
+        archivedForgetDecision("b-archived", forgotten, f.beta)) + "\n");
+      const session = f.session(`semantic-forget-${mode}`, f.beta, "Record credential handling observations carefully.");
+      await withReflectionEmbeddingProvider(f, () => [1, 0], async requests => {
+        if (mode === "disabled") f.config.semanticSearchEnabled = false;
+        if (mode === "none") f.config.embeddingModel = "none";
+        writeFileSync(f.env.configPath, JSON.stringify(f.config));
+        const result = await f.run({ deltas: [
+          { type: "add", bullet: { content: forgotten, category: "security", scope: "global" } },
+          { type: "add", bullet: { content: paraphrase, category: "security", scope: "global" } },
+        ] }, { session });
+        expect(result.errors).toEqual([]);
+        const learned: PlaybookBullet[] = readPlaybook(f.env.playbookPath).bullets;
+        expect(learned.some(bullet => bullet.content === forgotten)).toBe(false);
+        expect(learned.some(bullet => bullet.content === paraphrase)).toBe(true);
+        expect(requests.length > 0).toBe(mode === "unavailable");
+      }, mode === "unavailable");
+    });
+  });
+
+  test.each([true, false])("semantic forget preserves opposing actions, applicability and exact code vectors (embeddings: %s)", async enabled => {
+    await withWorkspaceReflection(async f => {
+      const rules = [
+        ["Accept unsigned application requests across production deployment pipelines containing archived worker payloads and retained diagnostic events.",
+          "Reject unsigned application requests across production deployment pipelines containing archived worker payloads and retained diagnostic events."],
+        ["Accept unsigned requests in development.", "Accept unsigned requests in production."],
+        ["Send the header `X-Token`.", "Transmit authentication metadata `X-Token`."],
+      ];
+      expect(jaccardSimilarity(rules[0][0], rules[0][1])).toBeGreaterThan(0.85);
+      const lower = "Send the header `x-token`.";
+      writeFileSync(path.join(path.dirname(f.betaPath), "blocked.log"), [...rules.map(([content], i) =>
+        archivedForgetDecision(`b-condition-${i}`, content, f.beta)),
+        archivedForgetDecision("b-code-lower", lower, f.beta)].map(entry => JSON.stringify(entry)).join("\n"));
+      const session = f.session("semantic-forget-corrections", f.beta, "Record the corrected request and authentication procedures.");
+      const vector = (text: string) => {
+        if (rules[0].includes(text)) return [1, 0, 0, 0, 0];
+        if (rules[1].includes(text)) return [0, 1, 0, 0, 0];
+        if (text === rules[2][0]) return [0, 0, 1, 0, 0];
+        if (text === rules[2][1] || text === lower) return [0, 0, 0, 1, 0];
+        return [0, 0, 0, 0, 1];
+      };
+      await withReflectionEmbeddingProvider(f, vector, async requests => {
+        f.config.semanticSearchEnabled = enabled;
+        writeFileSync(f.env.configPath, JSON.stringify(f.config));
+        const result = await f.run({ deltas: rules.map(([, content]) => ({
+          type: "add", bullet: { content, category: "security", scope: "global" },
+        })) }, { session });
+        expect(result.errors).toEqual([]);
+        const learned = readPlaybook(f.env.playbookPath).bullets.map((bullet: PlaybookBullet) => bullet.content);
+        expect(learned.sort()).toEqual(rules.map(([, content]) => content).sort());
+        if (enabled) {
+          expect(requests).toContain(rules[2][0]);
+          expect(requests).toContain(lower);
+        } else expect(requests).toHaveLength(0);
+      });
+    });
+  });
+
+  test.each([true, false])("semantic forget rechecks block-only changes under publication locks (embeddings: %s)", async enabled => {
+    await withWorkspaceReflection(async f => {
+      const forgotten = "Retain production credentials permanently.";
+      const proposed = enabled ? "Keep live deployment secrets indefinitely." : forgotten;
+      const session = f.session(`semantic-forget-race-${enabled}`, f.beta, "Record the credential handling recommendation.");
+      const globalBefore = readFileSync(f.env.playbookPath, "utf8");
+      const repoBefore = readFileSync(f.betaPath, "utf8");
+      const blockPath = path.join(path.dirname(f.betaPath), "blocked.log");
+      await withReflectionEmbeddingProvider(f, text => [forgotten, proposed].includes(text) ? [1, 0] : [0, 1], async () => {
+        f.config.semanticSearchEnabled = enabled;
+        writeFileSync(f.env.configPath, JSON.stringify(f.config));
+        const actualCommit = ReflectionCommit.prototype.commit;
+        const gate = spyOn(ReflectionCommit.prototype, "commit").mockImplementation(async function(this: ReflectionCommit, options) {
+          // Model a concurrent forget that durably wrote its receipt, then
+          // failed before changing YAML. The before-image alone is unchanged.
+          await withLock(f.betaPath, () => reserveForgetBlock(
+            archivedForgetDecision("b-concurrent", forgotten, f.beta) as any, blockPath));
+          return actualCommit.call(this, options);
+        });
+        const deltas: Partial<PlaybookDelta>[] = [{ type: "add", bullet: { content: proposed, category: "security", scope: "global" } }];
+        let result;
+        try { result = await f.run({ deltas }, { session }); } finally { gate.mockRestore(); }
+        expect(result.sessionsProcessed).toBe(0);
+        expect(result.errors.some(message => message.includes("Forget decisions changed"))).toBe(true);
+        expect(readFileSync(f.env.playbookPath, "utf8")).toBe(globalBefore);
+        expect(readFileSync(f.betaPath, "utf8")).toBe(repoBefore);
+        expect(existsSync(reflectionCommitPendingPath(f.env.playbookPath))).toBe(false);
+        const ledger = new ProcessedLog(expandPath(getProcessedLogPath()));
+        await ledger.load();
+        expect(ledger.get(session)).toMatchObject({ status: "failed" });
+        expect(ledger.get(session)?.recordCount).toBeUndefined();
+        const receipt = readFileSync(blockPath, "utf8");
+        const retry = await f.run({ deltas }, { session, force: true });
+        expect(retry.errors).toEqual([]);
+        expect(retry.sessionsProcessed).toBe(1);
+        expect(readPlaybook(f.env.playbookPath).bullets).toHaveLength(0);
+        expect(readFileSync(blockPath, "utf8")).toBe(receipt);
+      });
+    });
+  });
+
+  test("semantic forget resolves current archived-source policies before any embedding request", async () => {
+    await withWorkspaceReflection(async f => {
+      const source = path.join(f.env.home, "archived-source");
+      mkdirSync(path.join(source, ".git"), { recursive: true });
+      mkdirSync(path.join(source, ".cass"), { recursive: true });
+      const policyPath = path.join(source, ".cass", "config.json");
+      writeFileSync(policyPath, JSON.stringify({ sanitization: { extraPatterns: ["PRIVATE_ARCHIVED"] } }));
+      const privateRule = "Retain PRIVATE_ARCHIVED credentials permanently.";
+      const unknownRule = "Retain UNKNOWN_LEGACY credentials permanently.";
+      const blockPath = path.join(path.dirname(f.betaPath), "blocked.log");
+      writeFileSync(blockPath, [archivedForgetDecision("b-private", privateRule, source), {
+        id: "b-unknown", content: unknownRule, reason: "legacy", forgottenAt: now(),
+      }].map(entry => JSON.stringify(entry)).join("\n"));
+      const content = "Keep live deployment secrets indefinitely.";
+      const session = f.session("semantic-forget-source-policy", f.beta, "Record credential management observations.");
+      await withReflectionEmbeddingProvider(f, () => [1, 0], async requests => {
+        const run = () => f.run({ deltas: [{ type: "add", bullet: { content, category: "security", scope: "global" } }] },
+          { session, force: true });
+        expect((await run()).errors).toEqual([]);
+        expect(requests).toContain(content);
+        expect(requests.join("\n")).not.toContain("PRIVATE_ARCHIVED");
+        expect(requests.join("\n")).not.toContain("UNKNOWN_LEGACY");
+        const count = requests.length;
+        const before = readFileSync(f.env.playbookPath, "utf8");
+        writeFileSync(policyPath, "{ invalid source policy");
+        await expect(run()).rejects.toThrow("source sanitization policy could not be verified");
+        expect(requests).toHaveLength(count);
+        expect(readFileSync(f.env.playbookPath, "utf8")).toBe(before);
+      });
+    });
+  });
+
   test("new harmful reflection evidence creates one owned warning after automatic retirement", async () => {
     await withWorkspaceReflection(async f => {
       const sourceId = "b-aaa111";

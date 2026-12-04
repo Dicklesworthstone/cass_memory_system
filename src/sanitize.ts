@@ -304,8 +304,8 @@ export function isSemanticallyBlocked(content: string, blockedEntries: string[])
   const clauses = splitDirectiveClauses(content);
 
   for (const blocked of blockedEntries) {
-    if (directivesDisagree(clauses, splitDirectiveClauses(blocked))) continue;
     if (contentKey === ruleTextKey(blocked)) return true;
+    if (directivesDisagree(clauses, splitDirectiveClauses(blocked), { semantic: true })) continue;
 
     // Jaccard similarity check (threshold 0.85)
     if (jaccardSimilarity(content, blocked) > 0.85) {

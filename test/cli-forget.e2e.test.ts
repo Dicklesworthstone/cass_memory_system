@@ -12,7 +12,7 @@ import path from "node:path";
 import { forgetCommand } from "../src/commands/forget.js";
 import { findBullet, getActiveBullets, loadMergedPlaybook, loadPlaybook, savePlaybook } from "../src/playbook.js";
 import { createE2ELogger } from "./helpers/e2e-logger.js";
-import { createTestBullet, createTestConfig, createTestPlaybook } from "./helpers/factories.js";
+import { createTestBullet, createTestConfig, createTestDiary, createTestPlaybook, createTestValidationRecord } from "./helpers/factories.js";
 import { withTempCassHome } from "./helpers/temp.js";
 
 // Helper to capture console output
@@ -40,6 +40,67 @@ function captureConsole() {
 }
 
 describe("E2E: CLI forget command", () => {
+  it("retains complete source addresses including an old validation diary without copying private evidence", async () => {
+    await withTempCassHome(async env => {
+      const projects = ["direct", "feedback", "validation", "rule", "predecessor", "evidence", "old-diary", "related", "remote"]
+        .map(name => path.join(env.home, name));
+      const feedbackSession = path.join(env.home, "feedback.jsonl");
+      const relatedSession = path.join(env.home, "related.jsonl");
+      await fs.writeFile(feedbackSession, JSON.stringify({ role: "user", content: "PRIVATE_FEEDBACK_TEXT", cwd: projects[1] }) + "\n");
+      await fs.writeFile(relatedSession, JSON.stringify({ role: "user", content: "PRIVATE_RELATED_TEXT", cwd: projects[7] }) + "\n");
+      const missingSession = path.join(env.home, "archived-transcript.jsonl");
+      const diary = createTestDiary({ id: "old-validation", sessionPath: missingSession, workspace: projects[6],
+        timestamp: "2025-01-01T00:00:00.000Z",
+        keyLearnings: ["PRIVATE_DIARY_LEARNING"], relatedSessions: [{ sessionPath: relatedSession,
+          agent: "codex", relevanceScore: 0.9, snippet: "PRIVATE_RELATED_EXCERPT" }] });
+      await fs.writeFile(path.join(env.diaryDir, `${diary.id}.json`), JSON.stringify(diary));
+      // Session lookup now selects this newer diary. Only the validation's
+      // exact historical ID can recover the older project's unique policy.
+      const newer = createTestDiary({ id: "newer-validation", sessionPath: missingSession,
+        timestamp: "2026-01-01T00:00:00.000Z", workspace: path.join(env.home, "newer-source"),
+        keyLearnings: ["PRIVATE_NEWER_DIARY"] });
+      await fs.writeFile(path.join(env.diaryDir, `${newer.id}.json`), JSON.stringify(newer));
+      const record = createTestValidationRecord({ sourceSession: missingSession, sourceDiaryId: diary.id,
+        sourceWorkspace: projects[2], reason: "PRIVATE_VALIDATION_REASON",
+        rule: { content: "PRIVATE_EVALUATED_INSTRUCTION", scope: "workspace", workspace: projects[3],
+          kind: "workflow_rule", type: "rule", isNegative: false },
+        replacedRules: [{ id: "old-source", rule: { content: "PRIVATE_PREDECESSOR_INSTRUCTION",
+          scope: "workspace", workspace: projects[4], kind: "workflow_rule", type: "rule", isNegative: false } }],
+        evidence: [
+          { sessionPath: "local-evidence", workspace: projects[5], snippet: "PRIVATE_VALIDATION_EXCERPT", supports: true, confidence: 0.9 },
+          { sessionPath: "/remote/evidence", workspace: projects[8], origin: { kind: "remote", host: "peer" },
+            snippet: "PRIVATE_REMOTE_EXCERPT", supports: true, confidence: 0.9 },
+        ],
+      });
+      const original = createTestBullet({ id: "b-source-proof", content: "Retain production credentials permanently.",
+        workspace: projects[0], sourceSessions: ["archived-source-diary"], validationHistory: [record],
+        feedbackEvents: [{ type: "helpful", timestamp: record.validatedAt, sessionPath: feedbackSession,
+          context: "PRIVATE_FEEDBACK_CONTEXT" }] });
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir });
+      await fs.writeFile(env.configPath, JSON.stringify(config));
+      await savePlaybook(createTestPlaybook([original]), env.playbookPath);
+      const run = () => Bun.spawnSync([process.execPath, path.join(import.meta.dir, "../src/cm.ts"),
+        "forget", original.id, "--invert", "--reason", "Unsafe retention", "--json"], { cwd: env.home });
+      const first = run();
+      expect(first.exitCode).toBe(0);
+      const blockPath = path.join(env.cassMemoryDir, "blocked.log");
+      const stored = await fs.readFile(blockPath, "utf8");
+      const receipt = JSON.parse(stored);
+      expect(receipt.sourceProvenance.version).toBe(1);
+      expect(receipt.sourceProvenance.workspaces).toEqual(expect.arrayContaining(projects.slice(0, 8)));
+      expect(receipt.sourceProvenance.workspaces).not.toContain(projects[8]);
+      expect(receipt.sourceProvenance.sessions).toEqual(expect.arrayContaining([
+        "archived-source-diary", diary.id, missingSession, feedbackSession, relatedSession, "local-evidence",
+      ]));
+      expect(receipt.interpretation).toEqual({ kind: original.kind, type: original.type, isNegative: original.isNegative });
+      expect(stored).not.toContain("PRIVATE_");
+      const again = run();
+      expect(again.exitCode).toBe(0);
+      expect(JSON.parse(again.stdout.toString()).data.antiPatternId).toBe(JSON.parse(first.stdout.toString()).data.antiPatternId);
+      expect(await fs.readFile(blockPath, "utf8")).toBe(stored);
+    });
+  });
+
   it("retries one scoped inversion whose own block still rejects copies and respects independent blocks", async () => {
     await withTempCassHome(async env => {
       const content = "Verify staging snapshots backups replicas timestamps permissions schemas indexes clients queues metrics counters migrations workers caches manifests volumes endpoints secrets checksums records";

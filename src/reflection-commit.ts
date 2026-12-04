@@ -889,7 +889,7 @@ export class ReflectionCommit {
     this.checkStageBudget();
   }
 
-  async commit(): Promise<RecoveredReflectionCommit> {
+  async commit(options: { beforePublish?: () => Promise<void> } = {}): Promise<RecoveredReflectionCommit> {
     this.assertDraft();
     // Outcome-only sessions may reference a playbook that curation never
     // loaded. Capture those files as bounded read dependencies so archival
@@ -972,6 +972,10 @@ export class ReflectionCommit {
       await assertPlaybookWritesAllowed(manifest.targets.map(target => ({
         path: target.path, replacement: { metadata: { reflectionCommit: { owner: this.owner, id: this.id } } },
       })));
+      // Local read preconditions run under every captured owner lock. A
+      // durable block receipt can change without changing a playbook image.
+      // This hook must never perform provider work or publish mutations.
+      await options.beforePublish?.();
       if (await readManifest(this.owner)) throw new Error("Another reflection commit is pending recovery");
       try {
         await atomicWrite(pending, serialized);

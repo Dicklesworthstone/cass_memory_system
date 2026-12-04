@@ -27,25 +27,47 @@ export function isRemoteValidationEvidence(evidence: RuleValidationRecord["evide
     /^cass-remote:/i.test(evidence.sessionPath.trim());
 }
 
+/** Source addresses only: no instruction text, private excerpts or feedback notes. */
+export interface RuleSourceProvenance {
+  version: 1;
+  workspaces: string[];
+  sessions: string[];
+}
+
+function directRuleSources(bullets: readonly PlaybookBullet[]): RuleSourceProvenance {
+  const workspaces = new Set<string>();
+  const sessions = new Set<string>();
+  const workspace = (value?: string) => { if (value) workspaces.add(value); };
+  const session = (value?: string) => { if (value) sessions.add(value); };
+  for (const bullet of bullets) {
+    workspace(bullet.workspace);
+    for (const source of bullet.sourceSessions) session(source);
+    for (const event of bullet.feedbackEvents) session(event.sessionPath);
+    for (const record of bullet.validationHistory ?? []) {
+      session(record.sourceSession);
+      session(record.sourceDiaryId);
+      if (!/^cass-remote:/i.test(record.sourceSession.trim())) workspace(record.sourceWorkspace);
+      if (record.rule.scope === "workspace") workspace(record.rule.workspace);
+      for (const replaced of record.replacedRules ?? []) {
+        if (replaced.rule.scope === "workspace") workspace(replaced.rule.workspace);
+      }
+      for (const evidence of record.evidence) {
+        if (isRemoteValidationEvidence(evidence)) continue;
+        workspace(evidence.workspace);
+        session(evidence.sessionPath);
+      }
+    }
+  }
+  return { version: 1, workspaces: [...workspaces], sessions: [...sessions] };
+}
+
 /** Resolve all known source diaries in one batch, before limiting any displayed evidence. */
 export async function loadRuleSourceDiaries(
   bullets: readonly PlaybookBullet[],
   config: RulePrivacyConfig,
 ): Promise<Map<string, DiaryEntry>> {
   const sourceDiaries = new Map<string, DiaryEntry>();
-  const references = new Set<string>();
-  for (const bullet of bullets) {
-    for (const session of bullet.sourceSessions) references.add(session);
-    for (const event of bullet.feedbackEvents) {
-      if (event.sessionPath) references.add(event.sessionPath);
-    }
-    for (const record of bullet.validationHistory ?? []) {
-      references.add(record.sourceSession);
-      for (const evidence of record.evidence) {
-        if (!isRemoteValidationEvidence(evidence)) references.add(evidence.sessionPath);
-      }
-    }
-  }
+  const references = new Set(directRuleSources(bullets).sessions);
   if (references.size === 0) return sourceDiaries;
 
   const sessionRefs: string[] = [];
@@ -76,6 +98,30 @@ export async function loadRuleSourceDiaries(
     sourceDiaries.set(ref, diary);
   }
   return sourceDiaries;
+}
+
+/** Keep known source projects after a forgotten rule or its diaries are archived. */
+export async function snapshotRuleSourceProvenance(
+  bullets: readonly PlaybookBullet[], config: RulePrivacyConfig, diaries?: Iterable<DiaryEntry>,
+): Promise<RuleSourceProvenance> {
+  const direct = directRuleSources(bullets);
+  const workspaces = new Set([process.cwd(), ...direct.workspaces]);
+  const sessions = new Set(direct.sessions);
+  for (const diary of diaries ?? (await loadRuleSourceDiaries(bullets, config)).values()) {
+    if (!/^cass-remote:/i.test(diary.sessionPath.trim()) && diary.workspace) workspaces.add(diary.workspace);
+    sessions.add(diary.sessionPath);
+    for (const related of diary.relatedSessions) {
+      if (related.origin?.kind !== "remote") sessions.add(related.sessionPath);
+    }
+  }
+  for (const source of sessions) {
+    if (!source || /^cass-remote:/i.test(source.trim())) continue;
+    const expanded = expandPath(source);
+    if (!path.isAbsolute(expanded)) continue;
+    const workspace = readSessionWorkspace(path.resolve(expanded));
+    if (workspace) workspaces.add(workspace);
+  }
+  return { version: 1, workspaces: [...workspaces], sessions: [...sessions] };
 }
 
 interface RulePrivacyOptions {

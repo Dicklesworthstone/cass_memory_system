@@ -1367,6 +1367,23 @@ cm undo b-xyz789 --feedback
 cm audit --days 30
 ```
 
+`cm forget` records a durable content ban before retiring the rule. Exact and
+high-overlap copies remain blocked offline, while instruction guards preserve
+opposite advice, different numeric limits, code literals, and conditions.
+`--invert` retains one receipt-bound anti-pattern across retries; copying its ID
+or text into another owner does not grant the same exemption.
+
+During `cm reflect`, an available embedding backend also rejects comparable
+paraphrases above 0.85 cosine similarity in additions, replacements, and merges.
+Current source privacy policies apply before embedding, including sources retained
+after a forgotten rule is archived. Legacy receipts without recoverable exact
+source provenance are checked deterministically and are not sent to a provider.
+Explicit `semanticSearchEnabled: false` or `embeddingModel: "none"` stays offline;
+backend failures retain exact and lexical protection. Privacy-masked definitions
+are excluded from semantic comparisons because masking can make distinct advice
+look identical. If forget decisions change during a reflection, the unpublished
+draft remains retryable against the new decisions.
+
 Session audits preserve each rule's applicability and whether it is an instruction
 or a pitfall to avoid. A `followed` or `violated` verdict must quote text that is
 present in the sanitized session excerpt supplied to the model. Missing verdicts,

@@ -18,6 +18,7 @@ import {
   readBoundedFile,
 } from "./input-limits.js";
 import { withLock } from "./lock.js";
+import type { RuleSourceProvenance } from "./rule-privacy.js";
 import { isAntiPattern, normalizeWorkspacePath, resolveProjectRoot, sameRuleScope } from "./workspace.js";
 import { formatMaturityIcon, iconPrefix } from "./output.js";
 import { calculateMaturityState, FEEDBACK_DEPRECATION_REASON, getDecayedCounts, getEffectiveScore, isStale, updateFeedbackMaturity } from "./scoring.js";
@@ -68,6 +69,9 @@ export interface BlockedEntry {
   reason: string;
   forgottenAt: string;
   replacementId?: string;
+  /** Source addresses retained for current privacy policy checks, never excerpts. */
+  sourceProvenance?: RuleSourceProvenance;
+  interpretation?: Pick<PlaybookBullet, "kind" | "type" | "isNegative">;
 }
 
 export function forgottenAntiPatternContent(content: string, reason: string): string {
@@ -1366,29 +1370,45 @@ export async function loadMergedPlaybookWithSources(
   return { playbook: merged, repoRoot, repoBulletIds, blockedBulletIds };
 }
 
-type BlockCandidate = Pick<PlaybookBullet, "content"> & Partial<Pick<PlaybookBullet, "type" | "id" | "isNegative">>;
+export type BlockCandidate = Pick<PlaybookBullet, "content"> & Partial<Pick<PlaybookBullet, "kind" | "type" | "id" | "isNegative">>;
 
-/** Compile the same project and global forget decisions for retrieval and learning. */
-export async function loadRuleBlockFilter(repoDir: string | null): Promise<(bullet: BlockCandidate, repository?: boolean) => boolean> {
+export interface RuleBlockDecision {
+  entry: BlockedEntry;
+  repo: boolean;
+}
+
+/** Snapshot all applicable decisions before optional provider work. */
+export async function loadRuleBlockDecisions(repoDir: string | null): Promise<RuleBlockDecision[]> {
   const globalBlocked = await loadBlockedLog(path.join(resolveGlobalDir(), "blocked.log"));
   const globalToxic = await loadBlockedLog(path.join(resolveGlobalDir(), "toxic_bullets.log"));
-
-  const repoBlockedPath = repoDir ? path.join(repoDir, "blocked.log") : null;
-  const repoBlocked = repoBlockedPath ? await loadBlockedLog(repoBlockedPath) : [];
-
-  const repoToxicPath = repoDir ? path.join(repoDir, "toxic.log") : null;
-  const repoToxic = repoToxicPath ? await loadBlockedLog(repoToxicPath) : [];
-
-  const allBlocked = [
+  const repoBlocked = repoDir ? await loadBlockedLog(path.join(repoDir, "blocked.log")) : [];
+  const repoToxic = repoDir ? await loadBlockedLog(path.join(repoDir, "toxic.log")) : [];
+  return [
     ...[...globalBlocked, ...globalToxic].map(entry => ({ entry, repo: false })),
     ...[...repoBlocked, ...repoToxic].map(entry => ({ entry, repo: true })),
   ];
+}
 
+/** Include receipts and provenance, so a stale semantic preparation cannot commit. */
+export function ruleBlockDecisionKey(decisions: readonly RuleBlockDecision[]): string {
+  return crypto.createHash("sha256").update(JSON.stringify(decisions)).digest("hex");
+}
+
+/** Compile the same project and global forget decisions for retrieval and learning. */
+export async function loadRuleBlockFilter(repoDir: string | null): Promise<(bullet: BlockCandidate, repository?: boolean) => boolean> {
+  return createRuleBlockFilter(await loadRuleBlockDecisions(repoDir));
+}
+
+/** Pure decisions only; optional semantic vectors must be prepared before write locks. */
+export function createRuleBlockFilter(
+  allBlocked: readonly RuleBlockDecision[],
+  semanticMatch?: (candidate: BlockCandidate, blocked: string) => boolean,
+): (bullet: BlockCandidate, repository?: boolean) => boolean {
   if (!allBlocked.length) return () => false;
 
   // Identical blocks share tokenization, while each decision still matters
   // when checking whether a stored inversion is the authorized replacement.
-  const groups = new Map<string, typeof allBlocked>();
+  const groups = new Map<string, RuleBlockDecision[]>();
   for (const block of allBlocked) {
     const key = ruleTextKey(block.entry.content);
     const group = groups.get(key);
@@ -1411,10 +1431,13 @@ export async function loadRuleBlockFilter(repoDir: string | null): Promise<(bull
           entry.replacementId === b.id && repo === repository
           && b.content === forgottenAntiPatternContent(entry.content, entry.reason)));
       }
-      // Similar wording cannot turn a ban into a ban on its correction.
-      // Check before normalized equality too: code literals retain case and spacing.
-      if (directivesDisagree(clauses, meta.clauses)) return false;
+      // Exact instructions remain blocked even when their own clauses give
+      // opposing advice in different contexts. This key preserves code literals.
       if (meta.key === key) return true;
+      // A known change of action or applicability also vetoes high word
+      // overlap; lexical fallback must not override a meaningful correction.
+      if (directivesDisagree(clauses, meta.clauses, { semantic: true })) return false;
+      if (semanticMatch && meta.blocks.some(({ entry }) => semanticMatch(b, entry.content))) return true;
       // The smaller/larger ratio bounds the best possible Jaccard score.
       const maxOverlap = Math.min(tokens.size, meta.tokens.size);
       return maxOverlap > 0.85 * Math.max(tokens.size, meta.tokens.size)

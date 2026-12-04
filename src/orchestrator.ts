@@ -35,11 +35,15 @@ import {
   getActiveBullets,
   isFeedbackRetired,
   loadMergedPlaybookWithSources,
-  loadRuleBlockFilter,
+  loadPlaybook,
+  createRuleBlockFilter,
+  loadRuleBlockDecisions,
   mergePlaybooks,
   recordReflectionRun,
   resolveRepoPlaybookPath,
   snapshotRuleDefinition,
+  ruleBlockDecisionKey,
+  type BlockCandidate,
 } from "./playbook.js";
 import { reflectOnSession } from "./reflect.js";
 import { resolveRuleSanitization } from "./rule-privacy.js";
@@ -48,7 +52,7 @@ import {
   ReflectionCommit, recoverReflectionCommit, reflectionCommitPendingPath, registerPendingOutcomeLog,
 } from "./reflection-commit.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
-import { buildSemanticDedupIndex, type SemanticDedupIndex } from "./semantic.js";
+import { buildSemanticDedupIndex, semanticRuleBlockMatcher, semanticRuleBlockSources, type SemanticDedupIndex } from "./semantic.js";
 import { containsCmSubprocessPayload, stripCmSubprocessPayloads } from "./subprocess-tag.js";
 import {
   classifySessionForReflection,
@@ -343,6 +347,13 @@ class ReflectionFeedbackDefinitionError extends Error {
   constructor(ruleId: string, ownerPath: string) {
     super(`Rule ${ruleId} changed instruction in ${ownerPath} while reflection was running`);
     this.name = "ReflectionFeedbackDefinitionError";
+  }
+}
+
+class ReflectionBlockDecisionError extends Error {
+  constructor() {
+    super("Forget decisions changed while reflection was preparing its commit");
+    this.name = "ReflectionBlockDecisionError";
   }
 }
 
@@ -1526,13 +1537,38 @@ async function reflectBatch(
     // Embedding work stays outside storage locks and sees only this session
     // context's rules, never a different repository's colliding IDs.
     const semanticIndexes = new Map<ReflectionContext, SemanticDedupIndex | undefined>();
+    const preparedBlocks = new Map<ReflectionContext, {
+      decisionKey: string; match: ReturnType<typeof semanticRuleBlockMatcher>;
+    }>();
     for (const [context, deltas] of batches) {
+      const decisions = await loadRuleBlockDecisions(context.repoPath ? path.dirname(context.repoPath) : null);
+      preparedBlocks.set(context, { decisionKey: ruleBlockDecisionKey(decisions), match: undefined });
+      const deterministicBlock = createRuleBlockFilter(decisions);
       const incoming = deltas.flatMap(delta => delta.type === "add" ? [delta.bullet.content]
-        : delta.type === "merge" ? [delta.mergedContent] : []);
-      if (incoming.length > 0) semanticIndexes.set(context,
-        await buildSemanticDedupIndex(context.snapshot.bullets, incoming, context.config, {
+        : delta.type === "merge" ? [delta.mergedContent]
+        : delta.type === "replace" ? [delta.newContent] : []).filter(content => !deterministicBlock({ content }));
+      if (incoming.length > 0) {
+        // Read original owner layers, before ID shadowing or retirement
+        // projections. Ambiguous legacy receipts get no semantic authority.
+        const retained: Array<{ bullet: PlaybookBullet; repo: boolean }> = [];
+        if (decisions.some(({ entry }) => !entry.sourceProvenance || !entry.interpretation)) {
+          retained.push(...(await loadPlaybook(globalPath)).bullets.map(bullet => ({ bullet, repo: false })));
+          if (context.repoPath && await fileExists(context.repoPath)) {
+            retained.push(...(await loadPlaybook(context.repoPath, { untrusted: true })).bullets
+              .map(bullet => ({ bullet, repo: true })));
+          }
+        }
+        const sources = semanticRuleBlockSources(decisions, retained);
+        const index = await buildSemanticDedupIndex([...context.snapshot.bullets, ...sources.bullets], incoming, context.config, {
           workspace: context.workspace, repoRoot: context.projectRoot,
-        }));
+        });
+        semanticIndexes.set(context, index);
+        // Even an empty decision set matters: a concurrent first forget must
+        // be evaluated on retry instead of bypassing semantic preparation.
+        if (index) preparedBlocks.set(context, {
+          decisionKey: ruleBlockDecisionKey(decisions), match: semanticRuleBlockMatcher(index, sources.interpretations),
+        });
+      }
     }
 
     const findDestructiveConflicts = async (): Promise<Map<string, string>> => {
@@ -1595,9 +1631,19 @@ async function reflectBatch(
       const storedGlobal = await transaction.loadPlaybook(globalPath);
       const storedRepo = repoPath && (context.repoExists || repoAcceptsAdds)
         ? await transaction.loadPlaybook(repoPath) : null;
+      if (repoPath && !storedRepo && preparedBlocks.has(context)) {
+        // A project ban also constrains global additions. Lock its owner at
+        // publication even when that repository receives no playbook write.
+        await transaction.loadPlaybook(repoPath);
+      }
       // Recheck current decisions after the model returns. A project block may
       // hide a global rule here without changing that rule for other projects.
-      const isBlocked = await loadRuleBlockFilter(repoDir);
+      const currentDecisions = await loadRuleBlockDecisions(repoDir);
+      const prepared = preparedBlocks.get(context);
+      if (prepared && prepared.decisionKey !== ruleBlockDecisionKey(currentDecisions)) {
+        throw new ReflectionBlockDecisionError();
+      }
+      const isBlocked = createRuleBlockFilter(currentDecisions, prepared?.match);
       const globalLayer = curationLayer(storedGlobal, context, false, isBlocked);
       const repoLayer = storedRepo ? curationLayer(storedRepo, context, true, isBlocked) : null;
       const globalPlaybook = globalLayer.playbook;
@@ -1631,8 +1677,8 @@ async function reflectBatch(
         return layer && (isActiveBullet(current) || (allowFeedbackRetired && isFeedbackRetired(current)))
           ? layer.playbook : undefined;
       };
-      const rejectBlockedText = (target: Playbook, operation: string, content: string): boolean => {
-        if (!isBlocked({ content })) return false;
+      const rejectBlockedText = (target: Playbook, operation: string, candidate: BlockCandidate): boolean => {
+        if (!isBlocked(candidate, target === repoPlaybook)) return false;
         recordResult(target, {
           playbook: target, applied: 0, skipped: 1, conflicts: [], promotions: [], inversions: [], pruned: 0,
           decisionLog: [{ timestamp: now(), phase: "add", action: "rejected",
@@ -1665,7 +1711,8 @@ async function reflectBatch(
       const mergeDeltas = deltas.filter(delta => delta.type === "merge").filter(delta => {
         const target = repoPlaybook && delta.bulletIds.every(id => context.ruleOwners.get(id) === repoPath)
           ? repoPlaybook : globalPlaybook;
-        return !rejectBlockedText(target, "merge", delta.mergedContent);
+        const first = context.snapshot.bullets.find(bullet => bullet.id === delta.bulletIds[0]);
+        return !rejectBlockedText(target, "merge", { ...first, id: undefined, content: delta.mergedContent });
       });
 
       // Partition deltas (Routing Logic)
@@ -1676,7 +1723,10 @@ async function reflectBatch(
         if (delta.type === "add") {
           const target = delta.bullet.scope === "workspace" && repoAcceptsAdds && repoPlaybook
             ? repoPlaybook : globalPlaybook;
-          if (rejectBlockedText(target, "add", delta.bullet.content)) continue;
+          if (rejectBlockedText(target, "add", {
+            content: delta.bullet.content, kind: delta.bullet.kind ?? "workflow_rule",
+            type: delta.bullet.type ?? "rule", isNegative: delta.bullet.isNegative ?? false,
+          })) continue;
           if (target === repoPlaybook) {
             const { workspace: _workspace, ...bullet } = delta.bullet;
             const routed = { ...delta, bullet };
@@ -1688,7 +1738,9 @@ async function reflectBatch(
         }
         const target = boundOwner(delta.bulletId, delta.type === "harmful",
           delta.type === "helpful" || delta.type === "harmful" ? delta : undefined);
-        if (target && delta.type === "replace" && rejectBlockedText(target, "replace", delta.newContent)) continue;
+        if (target && delta.type === "replace" && rejectBlockedText(target, "replace", {
+          ...findBullet(target, delta.bulletId), id: undefined, content: delta.newContent,
+        })) continue;
         if (target === repoPlaybook && repoPlaybook) repoDeltas.push(delta);
         else if (target === globalPlaybook) globalDeltas.push(delta);
         else {
@@ -1903,7 +1955,13 @@ async function reflectBatch(
           const globalToSave = await transaction.loadPlaybook(globalPath);
           recordReflectionRun(globalToSave, committedSessionCount);
           await transaction.savePlaybook(globalToSave, globalPath, { updateLastReflection: true });
-          await transaction.commit();
+          await transaction.commit({ beforePublish: async () => {
+            for (const [context, prepared] of preparedBlocks) {
+              if (!batches.has(context)) continue;
+              const current = await loadRuleBlockDecisions(context.repoPath ? path.dirname(context.repoPath) : null);
+              if (prepared.decisionKey !== ruleBlockDecisionKey(current)) throw new ReflectionBlockDecisionError();
+            }
+          } });
           if (globalResult) globalResult.playbook = globalToSave;
           break;
         } catch (error) {
@@ -1911,14 +1969,17 @@ async function reflectBatch(
           // abort leaves it intact so a later run can finish the exact commit.
           const abandoned = await transaction.abort();
           if (!(error instanceof InputLimitError || error instanceof PendingOutcomeTargetError
-            || error instanceof ReflectionFeedbackDefinitionError) || !abandoned) throw error;
+            || error instanceof ReflectionFeedbackDefinitionError || error instanceof ReflectionBlockDecisionError) || !abandoned) throw error;
 
           // Capacity or stale outcome ownership rejects this entire draft. Reporting
           // partially curated rules or advancing any successful watermark here
           // would discard unapplied learning. Keep proposals in the failure
           // response and preserve each session's last durable boundary so it
           // can be retried against the current state after operator review.
-          const message = error instanceof PendingOutcomeTargetError || error instanceof ReflectionFeedbackDefinitionError
+          const message = error instanceof ReflectionBlockDecisionError
+            ? `${error.message}. No playbook changes or successful session watermarks were committed. `
+              + "Retry these sessions against the current forget decisions; their unapplied proposals are retained in this failure response."
+            : error instanceof PendingOutcomeTargetError || error instanceof ReflectionFeedbackDefinitionError
             ? `Reflection feedback targets changed before commit: ${error.message} `
               + "No playbook changes or successful session watermarks were committed. "
               + "Review the affected rule and any archive, then retry these sessions against the current playbook; "

@@ -365,7 +365,9 @@ function sameTopic(a: Set<string>, b: Set<string>): boolean {
  * similar their words or embeddings (opposite directives score 0.88-0.98
  * cosine on all-MiniLM-L6-v2).
  */
-export function directivesDisagree(a: DirectiveClause[], b: DirectiveClause[]): boolean {
+export function directivesDisagree(
+  a: DirectiveClause[], b: DirectiveClause[], options: { semantic?: boolean } = {},
+): boolean {
   if (a.some(c => c.literals.length) || b.some(c => c.literals.length)) {
     const left = a.flatMap(c => c.literals);
     const right = b.flatMap(c => c.literals);
@@ -374,6 +376,47 @@ export function directivesDisagree(a: DirectiveClause[], b: DirectiveClause[]): 
   const aNeg = a.some((c) => c.polarity === "negative");
   const bNeg = b.some((c) => c.polarity === "negative");
   if (aNeg !== bNeg || clauseConflict(a, b, { guard: true }) !== null) return true;
+  if (options.semantic) {
+    const opposites = [
+      ["accept", "reject"], ["allow", "block"], ["include", "exclude"],
+      ["enable", "disable"], ["retain", "delete"], ["retain", "remove"],
+      ["keep", "delete"], ["keep", "remove"], ["create", "delete"],
+      ["add", "remove"], ["store", "delete"], ["start", "stop"],
+    ];
+    const leadingAction = (clause: DirectiveClause) => clause.directive?.verb
+      ?? actionVerb(/^(?:(?:always|never)\s+)?([a-z]+)\b/i.exec(clause.text)?.[1].toLowerCase() ?? "");
+    for (const left of a) for (const right of b) {
+      // Compound prose may be too ambiguous for full conflict reporting but
+      // its explicit leading accept/reject still forbids treating it as a copy.
+      const av = leadingAction(left);
+      const bv = leadingAction(right);
+      if (av && bv && opposites.some(([x, y]) => av === x && bv === y || av === y && bv === x)) return true;
+    }
+    // Similarity cannot erase a condition, even when wording or actions
+    // differ. Plain extra prose such as a trailing "Nightly." is not itself
+    // a new condition; retain only clauses carrying an actual restriction.
+    const applicabilityShape = (clauses: DirectiveClause[]) => clauses.map(clause => ({
+      negative: clause.polarity === "negative", exception: clause.exception,
+      condition: clause.directive?.condition ?? null,
+      qualifier: /\b(?:if|when|unless|except|with|without|before|after|only|until|during|once|while|in|for|on|at|to|from|using)\b.*$/i
+        .exec(clause.directive?.object ?? clause.text)?.[0].toLowerCase().replace(/\s+/g, " ") ?? "",
+    })).filter(clause => clause.negative || clause.exception || clause.condition || clause.qualifier);
+    const overlappingContext = (left: string, right: string) => {
+      if (left === right) return true;
+      const [base, extended] = left.length <= right.length ? [left, right] : [right, left];
+      // A bare generic descriptor such as "in TypeScript code" still names
+      // the same context. Do not accept arbitrary prefixes: extra adjectives,
+      // restrictions, alternatives or negation can narrow its applicability.
+      if (!/^(?:in|for|on|at|to|from|using)\b/.test(base) || !extended.startsWith(`${base} `)) return false;
+      const added = extended.slice(base.length + 1);
+      return /^(?:(?:source )?code|codebase|environment)s?$/.test(added);
+    };
+    const left = applicabilityShape(a);
+    const right = applicabilityShape(b);
+    if (left.length !== right.length || left.some((clause, index) =>
+      clause.negative !== right[index].negative || clause.exception !== right[index].exception
+      || clause.condition !== right[index].condition || !overlappingContext(clause.qualifier, right[index].qualifier))) return true;
+  }
   // The evidence needed to *merge* is stronger than the evidence needed to
   // abstain from reporting a conflict. Preserve uncertain polarity/exception
   // differences and differently qualified versions of the same action.

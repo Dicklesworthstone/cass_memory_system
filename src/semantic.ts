@@ -3,12 +3,14 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { withLock } from "./lock.js";
 import { getOutputStyle } from "./output.js";
+import type { BlockCandidate, RuleBlockDecision } from "./playbook.js";
 import { createRuleRedactor, type RulePrivacyConfig } from "./rule-privacy.js";
 import {
   type EmbeddingCache,
   EmbeddingCacheSchema,
   type Playbook,
   type PlaybookBullet,
+  PlaybookBulletSchema,
 } from "./types.js";
 import {
   atomicWrite,
@@ -19,6 +21,7 @@ import {
   warn,
 } from "./utils.js";
 import { ensureOnnxWasmRuntime, getTransformersCacheDir } from "./wasm-runtime.js";
+import { ruleInterpretationKey } from "./workspace.js";
 
 export const DEFAULT_EMBEDDING_MODEL = "Xenova/all-MiniLM-L6-v2";
 // Transformers 4 uses a newer quantized runtime; old batch vectors must be recomputed.
@@ -1447,8 +1450,82 @@ export async function isModelCached(model = DEFAULT_EMBEDDING_MODEL): Promise<bo
 /** Embeddings by content hash, for the curator's semantic duplicate check. */
 export interface SemanticDedupIndex {
   embeddings: Map<string, number[]>;
+  /** Exact provider inputs remain independently comparable when normalized keys collide. */
+  exactEmbeddings?: Map<string, number[]>;
   /** Cosine similarity at or above which two rules are the same rule reworded. */
   threshold: number;
+}
+
+/**
+ * Recover privacy provenance without copying private evidence into block logs.
+ * Legacy receipts may use their exact retained definition and original owner;
+ * unknown provenance never authorizes transmitting forgotten text to a provider.
+ */
+export function semanticRuleBlockSources(
+  decisions: readonly RuleBlockDecision[],
+  retained: readonly { bullet: PlaybookBullet; repo: boolean }[],
+): { bullets: PlaybookBullet[]; interpretations: Map<string, Set<string>> } {
+  const bullets: PlaybookBullet[] = [];
+  const ineligibleKeys = new Set<string>();
+  const interpretations = new Map<string, Set<string>>();
+  for (const [index, { entry, repo }] of decisions.entries()) {
+    const key = hashContent(entry.content);
+    const originals = retained.filter(source => source.repo === repo
+      && source.bullet.id === entry.id && source.bullet.content === entry.content);
+    const meaning = entry.interpretation ?? (originals.length === 1 ? originals[0].bullet : undefined);
+    if (!meaning || !PlaybookBulletSchema.shape.kind.safeParse(meaning.kind).success
+      || !PlaybookBulletSchema.shape.type.safeParse(meaning.type).success || typeof meaning.isNegative !== "boolean") {
+      ineligibleKeys.add(key);
+      continue;
+    }
+    const kinds = interpretations.get(entry.content) ?? new Set<string>();
+    kinds.add(ruleInterpretationKey(meaning));
+    interpretations.set(entry.content, kinds);
+    const sources = entry.sourceProvenance;
+    if (sources === undefined) {
+      if (originals.length === 1) bullets.push(originals[0].bullet);
+      else ineligibleKeys.add(key);
+      continue;
+    }
+    if (!sources || sources.version !== 1 || !Array.isArray(sources.workspaces)
+      || !sources.workspaces.every(value => typeof value === "string")
+      || !Array.isArray(sources.sessions) || !sources.sessions.every(value => typeof value === "string")) {
+      ineligibleKeys.add(key);
+      continue;
+    }
+    // Each known project participates in the same privacy resolution, even
+    // after its diary or the original retired rule has been archived.
+    for (const [sourceIndex, workspace] of (sources.workspaces.length ? sources.workspaces : [undefined]).entries()) {
+      bullets.push(PlaybookBulletSchema.parse({
+        id: `blocked:${repo ? "repo" : "global"}:${index}:${sourceIndex}:${key}`,
+        category: "forgotten", content: entry.content, workspace,
+        sourceSessions: sources.sessions, createdAt: entry.forgottenAt, updatedAt: entry.forgottenAt,
+        deprecated: true, state: "retired",
+      }));
+    }
+  }
+  // A second receipt with missing provenance cannot borrow another source's
+  // policy merely because both definitions share the embedding lookup key.
+  const eligible = bullets.filter(bullet => !ineligibleKeys.has(hashContent(bullet.content)));
+  for (const content of interpretations.keys()) {
+    if (ineligibleKeys.has(hashContent(content))) interpretations.delete(content);
+  }
+  return { bullets: eligible, interpretations };
+}
+
+/** Pure cosine comparison; instruction guards and inversion receipts stay in the block filter. */
+export function semanticRuleBlockMatcher(
+  index: SemanticDedupIndex | undefined,
+  interpretations: ReadonlyMap<string, ReadonlySet<string>>,
+): ((candidate: BlockCandidate, blocked: string) => boolean) | undefined {
+  if (!index?.exactEmbeddings || interpretations.size === 0) return undefined;
+  return (candidate, blocked) => {
+    if (candidate.kind === undefined && candidate.type === undefined && candidate.isNegative === undefined) return false;
+    if (!interpretations.get(blocked)?.has(ruleInterpretationKey(candidate))) return false;
+    const prior = index.exactEmbeddings!.get(blocked);
+    const proposed = index.exactEmbeddings!.get(candidate.content);
+    return !!prior && !!proposed && cosineSimilarity(prior, proposed) > 0.85;
+  };
 }
 
 /**
@@ -1497,15 +1574,19 @@ export async function buildSemanticDedupIndex(
       .map((b) => ({ ...b, embedding: undefined }) as PlaybookBullet);
     await loadOrComputeEmbeddingsWithRuntime(clones, { expectedDimensions: dimensions }, runtime);
     const embeddings = new Map<string, number[]>();
+    const exactEmbeddings = new Map<string, number[]>();
     for (const b of clones) {
       if (isValidEmbedding(b.embedding, dimensions)) {
         embeddings.set(hashContent(b.content), b.embedding);
+        exactEmbeddings.set(b.content, b.embedding);
       }
     }
     incoming.forEach((content, i) => {
-      embeddings.set(hashContent(content), requireValidEmbedding(vectors[i], dimensions));
+      const vector = requireValidEmbedding(vectors[i], dimensions);
+      embeddings.set(hashContent(content), vector);
+      exactEmbeddings.set(content, vector);
     });
-    return embeddings.size > 0 ? { embeddings, threshold } : undefined;
+    return embeddings.size > 0 ? { embeddings, exactEmbeddings, threshold } : undefined;
   } catch (err: any) {
     warn(
       embeddingDiagnostic(`[curate] Semantic dedup unavailable; using word overlap only. ${err?.message ?? String(err)}`, runtime),

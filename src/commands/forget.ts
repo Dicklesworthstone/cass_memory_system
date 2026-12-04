@@ -4,6 +4,7 @@ import { loadConfig } from "../config.js";
 import { withLock } from "../lock.js";
 import { icon } from "../output.js";
 import { assertPlaybookWriteAllowed } from "../reflection-commit.js";
+import { snapshotRuleSourceProvenance } from "../rule-privacy.js";
 import {
   addBullet,
   reserveForgetBlock,
@@ -113,6 +114,12 @@ export async function forgetCommand(
 
       // Publish the block first and remember its one replacement ID. A retry
       // after a failed playbook write must complete that same replacement.
+      const sourceProvenance = await snapshotRuleSourceProvenance([bullet], config);
+      if (savePath === repoPath) {
+        sourceProvenance.workspaces = [...new Set([
+          ...sourceProvenance.workspaces, path.dirname(path.dirname(repoPath!)),
+        ])];
+      }
       const receipt = await reserveForgetBlock(
         {
           id: bullet.id,
@@ -120,6 +127,8 @@ export async function forgetCommand(
           reason,
           forgottenAt: now(),
           replacementId: previous?.id ?? (flags.invert ? generateBulletId() : undefined),
+          sourceProvenance,
+          interpretation: { kind: bullet.kind, type: bullet.type, isNegative: bullet.isNegative },
         },
         blockedLogPath,
       );
