@@ -17,6 +17,7 @@ import {
 } from "../src/commands/context.js";
 import { createE2ELogger } from "./helpers/e2e-logger.js";
 import { createTestConfig } from "./helpers/factories.js";
+import { PlaybookBulletSchema } from "../src/types.js";
 import { makeCassStub, TestEnv, withTempCassHome } from "./helpers/temp.js";
 
 // Helper to capture console output
@@ -75,7 +76,9 @@ function createTestBullet(
   }> = {},
 ) {
   const now = new Date().toISOString();
-  return {
+  // Direct scoring calls need the same complete rule/provenance shape that
+  // persisted fixtures receive from the playbook loader.
+  return PlaybookBulletSchema.parse({
     id: overrides.id || `test-${Date.now()}-${Math.random().toString(36).slice(2)}`,
     content: overrides.content || "Test bullet content",
     kind: overrides.kind || "workflow_rule",
@@ -92,7 +95,7 @@ function createTestBullet(
     harmfulCount: 0,
     createdAt: now,
     updatedAt: now,
-  };
+  });
 }
 
 describe("E2E: CLI context command", () => {
@@ -377,6 +380,10 @@ describe("E2E: CLI context command", () => {
 
     it("respects workspace filtering", async () => {
       await withTempCassHome(async (env) => {
+        const frontend = path.join(env.home, "frontend");
+        const backend = path.join(env.home, "backend");
+        await mkdir(frontend, { recursive: true });
+        await mkdir(backend, { recursive: true });
         const playbook = createTestPlaybook([
           createTestBullet({
             id: "global-1",
@@ -393,7 +400,7 @@ describe("E2E: CLI context command", () => {
             kind: "stack_pattern",
             category: "frontend",
             scope: "workspace",
-            workspace: "frontend",
+            workspace: frontend,
             tags: ["api", "react"],
             effectiveScore: 0.8,
           }),
@@ -403,7 +410,7 @@ describe("E2E: CLI context command", () => {
             kind: "stack_pattern",
             category: "backend",
             scope: "workspace",
-            workspace: "backend",
+            workspace: backend,
             tags: ["api", "node"],
             effectiveScore: 0.8,
           }),
@@ -411,13 +418,12 @@ describe("E2E: CLI context command", () => {
         await writeFile(env.playbookPath, yaml.stringify(playbook));
 
         const { result } = await generateContextResult("build API endpoint", {
-          workspace: "frontend",
+          workspace: frontend,
         });
 
         const ids = result.relevantBullets.map((b) => b.id);
-        if (ids.includes("global-1")) {
-          expect(ids).toContain("global-1");
-        }
+        expect(ids).toContain("global-1");
+        expect(ids).toContain("workspace-1");
         expect(ids).not.toContain("workspace-2");
       });
     });

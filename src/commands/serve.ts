@@ -787,7 +787,7 @@ export { computePlaybookStats };
 /** Search only the eligible corpus so another project's vocabulary cannot affect ranking. */
 async function searchPlaybookRules(
   bullets: PlaybookBullet[], query: string, limit: number, config: Config,
-  options: { workspace?: string; repoRoot?: string | null } = {},
+  options: { workspace?: string; repoRoot?: string | null; originalQuery?: string } = {},
 ) {
   const q = query.toLowerCase();
   const documents = bullets.map((b) => ({
@@ -798,7 +798,8 @@ async function searchPlaybookRules(
   // Share context's bounded embedding hydration, partial-vector fallback and
   // configured lexical/semantic blend. Score before limiting so paraphrases
   // with no shared words can enter the result set.
-  const scored = await scoreBulletsEnhanced(documents, query, extractKeywords(query, Infinity), config, { json: true, meta, ...options });
+  const scored = await scoreBulletsEnhanced(documents, options.originalQuery ?? query,
+    extractKeywords(query, Infinity), config, { json: true, meta, ...options });
   const scores = new Map(scored.map(bullet => [bullet.id, bullet.relevanceScore]));
   const selected = bullets.map((bullet, index) => {
     const { content, tags } = documents[index];
@@ -880,7 +881,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
           session: sessionId.value,
           logContext: args?.logContext,
           json: true,
-        });
+        }, { originalTask: args.task });
       const context =
         history.value === 0
           ? await computeContext()
@@ -1121,7 +1122,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
           bulletAppliesToWorkspace(b, effectiveWorkspace, sources) && bulletAppliesToNamedScopes(b, namedScopes),
         );
         Object.assign(result, await searchPlaybookRules(bullets, queryCheck.value, limit, config, {
-          workspace: effectiveWorkspace, repoRoot: sources.repoRoot,
+          workspace: effectiveWorkspace, repoRoot: sources.repoRoot, originalQuery: args.query,
         }));
         maybeProfile("memory_search playbook scan", t0);
       }

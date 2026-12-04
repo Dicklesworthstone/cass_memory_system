@@ -1277,29 +1277,35 @@ describe("generateContextResult", () => {
 
   test("filters bullets by workspace when provided", async () => {
     await withTempCassHome(async (env) => {
+      const frontend = path.join(env.home, "frontend");
+      const backend = path.join(env.home, "backend");
+      mkdirSync(frontend, { recursive: true });
+      mkdirSync(backend, { recursive: true });
       const bullets = [
         createTestBullet({ id: "b-global", content: "Global API rule", scope: "global" }),
         createTestBullet({
           id: "b-frontend",
           content: "Frontend API rule",
           scope: "workspace",
-          workspace: "frontend",
+          workspace: frontend,
         }),
         createTestBullet({
           id: "b-backend",
           content: "Backend API rule",
           scope: "workspace",
-          workspace: "backend",
+          workspace: backend,
         }),
       ];
       writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook(bullets)));
 
       const capture = captureConsole();
       try {
-        const { result } = await generateContextResult("build API", { workspace: "frontend" });
+        const { result } = await generateContextResult("build API", { workspace: frontend });
 
         const ids = result.relevantBullets.map((b) => b.id);
         // Global should be included, frontend should be included, backend should be excluded
+        expect(ids).toContain("b-global");
+        expect(ids).toContain("b-frontend");
         expect(ids).not.toContain("b-backend");
       } finally {
         capture.restore();

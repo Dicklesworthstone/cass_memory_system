@@ -1591,6 +1591,69 @@ describe("successful tool calls", () => {
       });
     });
 
+    it("protects complete MCP inputs before embedding while preserving normalized ID and phrase ranking", async () => {
+      const secret = "  MCP_INPUT_PRIVATE  ";
+      const targetContent = "Check migration boundaries";
+      const requests: Array<string | string[]> = [];
+      await withEmbeddings(input => {
+        requests.push(input);
+        return Response.json({ embeddings: Array.isArray(input)
+          ? input.map(text => text === targetContent ? [0, 1] : [1, 0])
+          : [[1, 0]] });
+      }, async ({ env, configure, search }) => {
+        await configure({ semanticWeight: 1, minRelevanceScore: 0, minRelativeRelevance: 0, maxHistoryInContext: 0 });
+        const source = path.join(env.home, "original-query-source");
+        await mkdir(path.join(source, ".git"), { recursive: true });
+        await mkdir(path.join(source, ".cass"), { recursive: true });
+        await writeFile(path.join(source, ".cass", "config.json"), JSON.stringify({
+          sanitization: { extraPatterns: ["^  MCP_INPUT_PRIVATE  $"] },
+        }));
+        const session = path.join(env.home, "original-query-source.jsonl");
+        await writeFile(session, JSON.stringify({ type: "session_meta", payload: { cwd: source } }) + "\n");
+        const stored = yaml.stringify(createTestPlaybook([
+          createTestBullet({ id: "b-semantic", content: "Review fallback procedures", sourceSessions: [session] }),
+          createTestBullet({ id: "b-target", content: targetContent }),
+        ]));
+        await writeFile(env.playbookPath, stored);
+
+        const contextResponse = await routeRequest({
+          jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name: "cm_context", arguments: { task: secret, workspace: env.home, history: 0 } },
+        });
+        if (!("result" in contextResponse)) throw new Error(JSON.stringify(contextResponse));
+        const context = unwrapToolResult(contextResponse.result);
+        expect(context.task).toBe("[REDACTED]");
+        expect(context.relevantBullets[0].id).toBe("b-semantic");
+        expect(JSON.stringify(contextResponse)).not.toContain("MCP_INPUT_PRIVATE");
+
+        const searched = await search(secret, { limit: 1 });
+        expect(searched.playbook[0].id).toBe("b-semantic");
+        expect(JSON.stringify(searched)).not.toContain("MCP_INPUT_PRIVATE");
+        expect(requests.filter(input => !Array.isArray(input))).toEqual(["[REDACTED]", "[REDACTED]"]);
+
+        // The provider deliberately favors b-semantic. Normalized literal
+        // lookups must still put b-target first for a padded ID or phrase.
+        expect((await search("  b-target  ", { limit: 1 })).playbook[0].id).toBe("b-target");
+        expect((await search(`  ${targetContent}  `, { limit: 1 })).playbook[0].id).toBe("b-target");
+        expect(requests.filter(input => !Array.isArray(input)))
+          .toEqual(["[REDACTED]", "[REDACTED]", "b-target", targetContent]);
+        expect(requests.flat().every(input => !input.includes("MCP_INPUT_PRIVATE"))).toBe(true);
+
+        const sent = requests.length;
+        for (const name of ["cm_context", "memory_search"]) {
+          const rejected = await routeRequest({
+            jsonrpc: "2.0", id: 2, method: "tools/call",
+            params: { name, arguments: name === "cm_context"
+              ? { task: "   ", history: 0, workspace: env.home }
+              : { query: "   ", scope: "playbook", workspace: env.home } },
+          });
+          expect("error" in rejected).toBe(true);
+        }
+        expect(requests).toHaveLength(sent);
+        expect(await readFile(env.playbookPath, "utf8")).toBe(stored);
+      });
+    });
+
     it("honors explicit semantic opt-outs without contacting the embedding provider", async () => {
       let requests = 0;
       await withEmbeddings(() => {
