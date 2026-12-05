@@ -55,6 +55,87 @@ nodeImport.default = "./src/transformers.js";
 // Validate every input and output before mutating any dependency file.
 const changes = [
   prepareSource(
+    "src/tokenization_utils.js",
+    "8a61ccb4da1cc1cf5655d808b19662308bd4770945218286cd9c25928256ecba",
+    "3d5b9ff5a2b7689cc02ea6c7b88c919137e6319f73c13668843d3027c36f8467",
+    source => replaceOnce(source, "get_tokenizer_files(pretrained_model_name_or_path);",
+      "get_tokenizer_files(pretrained_model_name_or_path, options);"),
+  ),
+  // Discovery chooses pipelines' tokenizers and processors before loading
+  // weights. Carry the same offline, revision and cache options through
+  // the registry's config and metadata reads, including progress totals.
+  prepareSource(
+    "src/pipelines.js",
+    "79914461be74f6468328e7cf50a171484b3805f9b186dc2b39a2fb32867bbb31",
+    "7232439ef8efd4151c1b01447b9aec13774a2277b7195ddaa663f0129c0d7c66",
+    (source) => {
+      source = replaceOnce(source,
+        "const expected_files = await get_pipeline_files(task, model, {\n        device,",
+        "const discoveryOptions = { cache_dir, local_files_only, revision };\n    const expected_files = await get_pipeline_files(task, model, {\n        ...discoveryOptions,\n        config,\n        device,");
+      return replaceOnce(source,
+        "get_file_metadata(model, file)",
+        "get_file_metadata(model, file, discoveryOptions)");
+    },
+  ),
+  prepareSource(
+    "src/utils/model_registry/get_files.js",
+    "ae3cac79c24e5b52bfa48d89e08a2dec7e11c36f921c526a9a182b002ca5012b",
+    "3df4c1a3f1bd3b0119b0492659ebf119f162eb4b9b5274e5b298b8331ad33b1f",
+    (source) => {
+      source = replaceOnce(source,
+        "        include_processor = true,\n",
+        "        include_processor = true,\n        ...pretrainedOptions\n");
+      source = replaceOnce(source,
+        "get_model_files(modelId, { config,",
+        "get_model_files(modelId, { ...pretrainedOptions, config,");
+      source = replaceOnce(source,
+        "get_tokenizer_files(modelId);",
+        "get_tokenizer_files(modelId, pretrainedOptions);");
+      return replaceOnce(source,
+        "get_processor_files(modelId);",
+        "get_processor_files(modelId, pretrainedOptions);");
+    },
+  ),
+  prepareSource(
+    "src/utils/model_registry/get_model_files.js",
+    "25e8d057bc95905b40ad5405c5cc0d803f6078e4f8fdda95e7aa1802f36170c5",
+    "c07523cec4c7b03a710a9614fe82caedad3b70ee076ffa39b017c2dc5b00bf93",
+    (source) => {
+      source = replaceOnce(source,
+        "model_file_name = null } = {},",
+        "model_file_name = null, ...pretrainedOptions } = {},");
+      return replaceOnce(source,
+        "get_config(modelId, { config });",
+        "get_config(modelId, { ...pretrainedOptions, config });");
+    },
+  ),
+  prepareSource(
+    "src/utils/model_registry/get_tokenizer_files.js",
+    "ab2ec7d5352465cd161244f7a4586d83da2bcab5119500c4687195e0c2bc55bc",
+    "020b5a80717b90871e5d4b6caf807fe31e147bc966abc41823e7125f8714fcaa",
+    (source) => {
+      source = replaceOnce(source,
+        "get_tokenizer_files(modelId) {",
+        "get_tokenizer_files(modelId, options = {}) {");
+      return replaceOnce(source,
+        "'tokenizer_config.json', {}",
+        "'tokenizer_config.json', options");
+    },
+  ),
+  prepareSource(
+    "src/utils/model_registry/get_processor_files.js",
+    "195fc09f90e747a1f8a5f38b7dc34872920e815b7269b07cebd85a0ae92af9c0",
+    "9769e90fc3ed12f65946e9347b5046491c674013067ad7ba1feee8ea83230ec3",
+    (source) => {
+      source = replaceOnce(source,
+        "get_processor_files(modelId) {",
+        "get_processor_files(modelId, options = {}) {");
+      return replaceOnce(source,
+        "IMAGE_PROCESSOR_NAME, {}",
+        "IMAGE_PROCESSOR_NAME, options");
+    },
+  ),
+  prepareSource(
     "src/backends/onnx.js",
     "b3956d30ca190ca25379c5a1a3e878427571c66a20c8ca4de120448ec207f7e4",
     "665ea2e5ed1d88241aacd7addbc7be24e17e2f2e81975b07e248a9c0d723e6c4",

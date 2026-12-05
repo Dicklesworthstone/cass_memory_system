@@ -18,6 +18,7 @@ import {
   contextWithoutCass,
   generateContextResult,
   resolveWorkspaceFilter,
+  type ScoreBulletsMeta,
 } from "../src/commands/context.js";
 import { createTestBullet, createTestConfig, createTestDiary, createTestPlaybook, createTestValidationRecord } from "./helpers/factories.js";
 import { withTempGitRepo } from "./helpers/git.js";
@@ -1200,10 +1201,11 @@ describe("scoreBulletsEnhanced", () => {
     await withTempCassHome(async (env) => {
       const { scoreBulletsEnhanced } = await import("../src/commands/context.js");
       const bullets = [createTestBullet({ id: "b-1", content: "Test bullet", tags: ["test"] })];
-      // Enable semantic but with invalid model to trigger error
+      // A missing local model exercises the real loader failure without
+      // looking up a synthetic Hub model or waiting for a network timeout.
       const config = createTestConfig({
         semanticSearchEnabled: true,
-        embeddingModel: "invalid-nonexistent-model",
+        embeddingModel: path.join(env.home, "missing-model"),
         playbookPath: env.playbookPath,
       });
       writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook(bullets)));
@@ -1211,14 +1213,18 @@ describe("scoreBulletsEnhanced", () => {
       const progressEvents: any[] = [];
       const capture = captureConsole();
       try {
+        const meta: ScoreBulletsMeta = { semanticMode: "keyword" };
         const result = await scoreBulletsEnhanced(bullets, "test query", ["test"], config, {
           json: false,
+          meta,
           onSemanticProgress: (event) => progressEvents.push(event),
         });
 
         // Should still return scored bullets using keyword-only fallback
         expect(result.length).toBe(1);
         expect(result[0].relevanceScore).toBeGreaterThanOrEqual(0);
+        expect(meta.semanticMode).toBe("keyword");
+        expect(meta.semanticError).toBeTruthy();
       } finally {
         capture.restore();
       }

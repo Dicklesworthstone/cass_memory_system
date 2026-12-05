@@ -129,11 +129,47 @@ describe("wasm-runtime: embedded ORT WASM files (issue #42)", () => {
 
 describe("standalone dependency patch contract", () => {
   const root = path.resolve(import.meta.dir, "..");
+  test("offline pipeline discovery honors the requested cache and revision without network metadata probes", async () => {
+    await withTempDir("cm-offline-discovery", async cacheDir => {
+      const model = "offline-fixture/bert";
+      const cached = path.join(cacheDir, model, "pinned");
+      await mkdir(cached, { recursive: true });
+      await writeFile(path.join(cached, "config.json"), JSON.stringify({ model_type: "bert" }));
+      await writeFile(path.join(cached, "tokenizer_config.json"), "{}");
+      const child = Bun.spawnSync([process.execPath, "--eval", `
+        import { env, ModelRegistry, pipeline } from "@huggingface/transformers";
+        const urls = [];
+        env.fetch = async url => { urls.push(String(url)); throw new Error("unexpected network access"); };
+        const model = ${JSON.stringify(model)};
+        const options = { cache_dir: ${JSON.stringify(cacheDir)}, revision: "pinned",
+          local_files_only: true, device: "wasm", dtype: "q8" };
+        const files = await ModelRegistry.get_files(model, options);
+        let error;
+        try { await pipeline("feature-extraction", model, { ...options, progress_callback() {} }); }
+        catch (err) { error = String(err); }
+        console.log(JSON.stringify({ files, urls, error }));
+      `], { cwd: root, stdout: "pipe", stderr: "pipe" });
+      expect(child.exitCode, child.stderr.toString()).toBe(0);
+      const result = JSON.parse(child.stdout.toString());
+      expect(result.urls).toEqual([]);
+      expect(result.files).toContain("tokenizer.json");
+      expect(result.files).toContain("onnx/model_quantized.onnx");
+      expect(result.files).not.toContain("preprocessor_config.json");
+      expect(result.error).toContain("file was not found locally");
+    });
+  });
+
   const fixtureFiles = [
     "scripts/patch-standalone-deps.mjs",
     "node_modules/@huggingface/transformers/package.json",
     "node_modules/@huggingface/transformers/src/backends/onnx.js",
     "node_modules/@huggingface/transformers/src/utils/image.js",
+    "node_modules/@huggingface/transformers/src/pipelines.js",
+    "node_modules/@huggingface/transformers/src/tokenization_utils.js",
+    "node_modules/@huggingface/transformers/src/utils/model_registry/get_files.js",
+    "node_modules/@huggingface/transformers/src/utils/model_registry/get_model_files.js",
+    "node_modules/@huggingface/transformers/src/utils/model_registry/get_tokenizer_files.js",
+    "node_modules/@huggingface/transformers/src/utils/model_registry/get_processor_files.js",
     "node_modules/onnxruntime-web/package.json",
   ];
 
