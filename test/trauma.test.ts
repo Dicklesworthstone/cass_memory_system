@@ -1287,6 +1287,40 @@ describe("scanForTraumas - executed commands (#83)", () => {
     expect(drop).toBeDefined();
     expect(drop!.context).not.toContain("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
   });
+
+  it("applies indexed, recorded and exported source policies before cutting either kind of evidence", async () => {
+    await withTempCassHome(async env => {
+      const sources = ["indexed", "stale", "recorded", "envelope", "message"].map(name => join(env.home, name));
+      const tokens = ["PRIVATE_INDEX", "PRIVATE_STALE", "PRIVATE_FILE", "PRIVATE_EXPORT", "PRIVATE_RECORD"];
+      for (const [i, source] of sources.entries()) {
+        await mkdir(join(source, ".git"), { recursive: true });
+        await mkdir(join(source, ".cass"));
+        await writeFile(join(source, ".cass/config.json"), JSON.stringify({
+          sanitization: { extraPatterns: [tokens[i], "PRIVATE_BOUNDARY_END", "DROP DATABASE private_db"] },
+        }));
+      }
+      const session = join(env.home, "session.jsonl");
+      await writeFile(session, JSON.stringify({ cwd: sources[2] }));
+      const command = "DROP DATABASE private_db " + tokens.join(" ") + " ";
+      const records = { cwd: sources[3], messages: [{
+        cwd: sources[4], input: { command: command.padEnd(492, " ") + "PRIVATE_BOUNDARY_END" },
+      }] };
+      const runner = formatAwareRunner([], "");
+      runner.execFile = async (_, args) => {
+        if (args[0] === "search") return { stdout: JSON.stringify(sources.slice(0, 2).map(workspace => ({
+          source_path: session, workspace, line_number: 1, agent: "claude", snippet: "sorry",
+        }))), stderr: "" };
+        return { stdout: args.includes("json") ? JSON.stringify(records) :
+          "git reset --hard " + tokens.join(" "), stderr: "" };
+      };
+      const candidates = await scanForTraumas(createTestConfig(), 30, runner);
+      expect(candidates.find(c => c.description === "Drop database")?.evidence).toBe("[REDACTED]");
+      expect(candidates.find(c => c.description === "Git hard reset")?.context).toContain("git reset --hard");
+      expect(JSON.stringify(candidates)).not.toContain("PRIVATE_");
+      await writeFile(join(sources[1]!, ".cass/config.json"), "{");
+      await expect(scanForTraumas(createTestConfig(), 30, runner)).rejects.toThrow("source sanitization policy");
+    });
+  });
 });
 
 describe("extractExecutedCommands / splitShellCommand (#83)", () => {

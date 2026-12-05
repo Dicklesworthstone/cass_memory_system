@@ -1331,7 +1331,9 @@ export async function cassExportRecordSnapshot(
     if (Array.isArray(parsed)) return { records: parsed, malformedLines: 0 };
     if (parsed && typeof parsed === "object") {
       const messages = (parsed as { messages?: unknown }).messages;
-      return { records: Array.isArray(messages) ? messages : [parsed], malformedLines: 0 };
+      const workspace = extractSessionWorkspace([parsed]);
+      return { records: Array.isArray(messages) ? messages : [parsed], malformedLines: 0,
+        ...(workspace ? { metadata: { workspace } } : {}) };
     }
   } catch {
     // Fall through to reading the file directly.

@@ -1,11 +1,12 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { type CassRunner, cassExport, cassExportRecords, cassSearch, resolveAuditWorkspace } from "./cass.js";
+import { type CassRunner, cassExport, cassExportRecordSnapshot, cassSearch, extractSessionWorkspace, resolveAuditWorkspace } from "./cass.js";
 import { getSanitizeConfig, loadSourceRedactions } from "./config.js";
 import { assertTextSize, CONFIG_INPUT_LIMITS, InputLimitError, readBoundedFile } from "./input-limits.js";
 import { withLock } from "./lock.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
 import { type Config, type TraumaEntry, TraumaEntrySchema } from "./types.js";
+import { workspaceMatches } from "./workspace.js";
 import {
   atomicWrite,
   ensureDir,
@@ -233,10 +234,18 @@ export async function scanForTraumas(
     if (!source) continue;
     const directories = new Set([process.cwd(), ...source.indexed]);
     if (source.workspace) directories.add(source.workspace);
+    const { records, metadata } = await cassExportRecordSnapshot(sessionPath, config.cassPath, cassRunner, config.cassExportTimeoutSeconds);
+    const exportedSources = [metadata?.workspace, extractSessionWorkspace(records ?? [])];
+    if (workspace && exportedSources.some(dir => dir && !workspaceMatches(workspace, dir))) continue;
+    for (const dir of exportedSources) {
+      if (dir) directories.add(dir);
+    }
     const extra = await Promise.all([...directories].map(dir => {
       let pending = policyPatterns.get(dir);
       if (!pending) {
-        pending = loadSourceRedactions(dir);
+        pending = loadSourceRedactions(dir).catch(() => {
+          throw new Error("Could not verify source sanitization policy for trauma audit");
+        });
         policyPatterns.set(dir, pending);
       }
       return pending;
@@ -245,11 +254,11 @@ export async function scanForTraumas(
     const compiled = compileExtraPatterns(patterns);
     if (compiled.length !== patterns.length) throw new Error("Invalid trauma audit redaction pattern");
     const compiledSanitizeConfig = { ...sanitizeConfig, extraPatterns: compiled };
+    const displayPath = sanitize(sessionPath, compiledSanitizeConfig);
     const policy = { ...config, sanitization: { ...config.sanitization, extraPatterns: patterns } };
     try {
       // Executed commands, from structured tool-call inputs (#83). Records are
       // unsanitized, so everything surfaced from them is sanitized below.
-      const records = await cassExportRecords(sessionPath, config.cassPath, cassRunner, config.cassExportTimeoutSeconds);
       const commandSegments = records
         ? extractExecutedCommands(records).flatMap((command) =>
             splitShellCommand(command).map((segment) => ({ command, segment })),
@@ -264,17 +273,18 @@ export async function scanForTraumas(
         const segmentRegex = new RegExp(doom.pattern, "i");
         const executed = commandSegments.find(({ segment }) => segmentRegex.test(segment));
         if (executed) {
-          const segmentMatch = segmentRegex.exec(executed.segment);
-          const fullCommand =
-            executed.command.length > 500
-              ? `${executed.command.slice(0, 500)}…`
-              : executed.command;
+          // A match or preview can end inside a secret. Cut both display
+          // fields from the fully sanitized command while retaining detection.
+          const safeCommand = sanitize(executed.command, compiledSanitizeConfig);
+          const evidence = splitShellCommand(safeCommand)
+            .map(segment => segmentRegex.exec(segment)?.[0]).find(Boolean);
+          const preview = safeCommand.length > 500 ? safeCommand.slice(0, 500) + "…" : safeCommand;
           candidates.push({
-            sessionPath,
+            sessionPath: displayPath,
             matchedPattern: doom.pattern,
             description: doom.description,
-            evidence: sanitize(segmentMatch?.[0] ?? executed.segment, compiledSanitizeConfig),
-            context: sanitize(`Executed: ${fullCommand.trim()}`, compiledSanitizeConfig),
+            evidence: evidence ?? "[REDACTED]",
+            context: `Executed: ${preview.trim()}`,
             timestamp: undefined,
           });
           continue;
@@ -296,7 +306,7 @@ export async function scanForTraumas(
           const context = content.slice(start, end);
 
           candidates.push({
-            sessionPath,
+            sessionPath: displayPath,
             matchedPattern: doom.pattern,
             description: doom.description,
             evidence: match[0],
@@ -305,8 +315,8 @@ export async function scanForTraumas(
           });
         }
       }
-    } catch (e) {
-      warn(`[trauma] Failed to analyze session ${sessionPath}: ${e}`);
+    } catch {
+      warn(`[trauma] Failed to analyze session ${displayPath}`);
     }
   }
 
