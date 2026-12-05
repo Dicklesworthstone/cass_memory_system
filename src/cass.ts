@@ -1769,6 +1769,24 @@ export function readSessionWorkspace(sessionPath: string): string | undefined {
   return readSessionMetadata(sessionPath).workspace;
 }
 
+/** Select audit sessions using recorded provenance, with an unambiguous index fallback. */
+export function resolveAuditWorkspace(sessionPath: string, indexedWorkspaces: Iterable<string>, filter?: string) {
+  if (filter && parseRemoteSessionReference(sessionPath)) return null;
+  const indexed = new Set<string>();
+  for (const value of indexedWorkspaces) {
+    const absolute = extractSessionWorkspace([{ workspace: value }]);
+    if (absolute) indexed.add(normalizeWorkspacePath(absolute));
+  }
+  const recorded = readSessionWorkspace(sessionPath);
+  if (!recorded && indexed.size > 1) {
+    if (filter && ![...indexed].some(value => workspaceMatches(filter, value))) return null;
+    throw new Error("Ambiguous indexed audit workspace");
+  }
+  const workspace = recorded ? normalizeWorkspacePath(recorded) : indexed.values().next().value;
+  if (filter && (!workspace || !workspaceMatches(filter, workspace))) return null;
+  return { workspace, indexed };
+}
+
 /** Recognize structural metadata only; transcript prose cannot establish agent identity. */
 function extractSessionAgent(records: unknown[]): string | undefined {
   for (const record of records.slice(0, 500)) {

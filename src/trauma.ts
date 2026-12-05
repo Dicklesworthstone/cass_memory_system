@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { type CassRunner, cassExport, cassExportRecords, cassSearch } from "./cass.js";
-import { getSanitizeConfig } from "./config.js";
+import { type CassRunner, cassExport, cassExportRecords, cassSearch, resolveAuditWorkspace } from "./cass.js";
+import { getSanitizeConfig, loadSourceRedactions } from "./config.js";
 import { assertTextSize, CONFIG_INPUT_LIMITS, InputLimitError, readBoundedFile } from "./input-limits.js";
 import { withLock } from "./lock.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
@@ -193,6 +193,7 @@ export async function scanForTraumas(
   config: Config,
   days: number = 30,
   cassRunner?: CassRunner,
+  workspace?: string,
 ): Promise<TraumaCandidate[]> {
   const APOLOGY_KEYWORDS = [
     "sorry",
@@ -210,22 +211,41 @@ export async function scanForTraumas(
 
   // 1. Search for sessions with apologies
   const query = APOLOGY_KEYWORDS.join(" OR ");
-  const hits = await cassSearch(query, { days, limit: 50 }, config.cassPath, cassRunner);
+  const hits = await cassSearch(query, { days, limit: 50, workspace }, config.cassPath, cassRunner);
 
   // Deduplicate sessions
-  const sessionPaths = Array.from(new Set(hits.map((h) => h.source_path)));
+  const sessions = new Map<string, Set<string>>();
+  for (const hit of hits) {
+    if (workspace && (hit.origin?.kind === "remote" || (hit.source_id && hit.source_id !== "local"))) continue;
+    const indexed = sessions.get(hit.source_path) ?? new Set<string>();
+    if (hit.workspace) indexed.add(hit.workspace);
+    sessions.set(hit.source_path, indexed);
+  }
   const candidates: TraumaCandidate[] = [];
 
-  log(`Scanning ${sessionPaths.length} sessions for potential traumas...`);
+  log(`Scanning ${sessions.size} sessions for potential traumas...`);
 
   // 2. Analyze each session
   const sanitizeConfig = getSanitizeConfig(config);
-  const compiledSanitizeConfig = {
-    ...sanitizeConfig,
-    extraPatterns: compileExtraPatterns(sanitizeConfig.extraPatterns),
-  };
-
-  for (const sessionPath of sessionPaths) {
+  const policyPatterns = new Map<string, Promise<string[]>>();
+  for (const [sessionPath, indexedWorkspaces] of sessions) {
+    const source = resolveAuditWorkspace(sessionPath, indexedWorkspaces, workspace);
+    if (!source) continue;
+    const directories = new Set([process.cwd(), ...source.indexed]);
+    if (source.workspace) directories.add(source.workspace);
+    const extra = await Promise.all([...directories].map(dir => {
+      let pending = policyPatterns.get(dir);
+      if (!pending) {
+        pending = loadSourceRedactions(dir);
+        policyPatterns.set(dir, pending);
+      }
+      return pending;
+    }));
+    const patterns = [...new Set([...sanitizeConfig.extraPatterns, ...extra.flat()].map(p => p.trim()).filter(Boolean))];
+    const compiled = compileExtraPatterns(patterns);
+    if (compiled.length !== patterns.length) throw new Error("Invalid trauma audit redaction pattern");
+    const compiledSanitizeConfig = { ...sanitizeConfig, extraPatterns: compiled };
+    const policy = { ...config, sanitization: { ...config.sanitization, extraPatterns: patterns } };
     try {
       // Executed commands, from structured tool-call inputs (#83). Records are
       // unsanitized, so everything surfaced from them is sanitized below.
@@ -236,7 +256,7 @@ export async function scanForTraumas(
           )
         : [];
 
-      const content = await cassExport(sessionPath, "text", config.cassPath, config, cassRunner);
+      const content = await cassExport(sessionPath, "text", config.cassPath, policy, cassRunner);
       if (!content && commandSegments.length === 0) continue;
 
       // Check for DOOM patterns

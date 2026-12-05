@@ -1365,6 +1365,9 @@ cm undo b-xyz789 --feedback
 
 # Check sessions for rule violations
 cm audit --days 30
+
+# Audit this project's sessions against its merged playbook
+cm audit --workspace . --days 30 --json
 ```
 
 `cm forget` records a durable content ban before retiring the rule. Exact and
@@ -1389,6 +1392,9 @@ or a pitfall to avoid. A `followed` or `violated` verdict must quote text that i
 present in the sanitized session excerpt supplied to the model. Missing verdicts,
 ambiguous scope, invented evidence, and failed exports produce an incomplete audit
 instead of an all-clear result; findings from completed batches remain available.
+Use `--workspace <path>` to select a project's sessions in rule or trauma mode.
+The recorded session directory takes precedence over the index. Sessions with
+unknown provenance are skipped when a workspace is requested.
 
 For automated feedback, supply `--request-id` (or `requestId` to MCP
 `cm_feedback`) and reuse it with the same workspace, rule, polarity, session and

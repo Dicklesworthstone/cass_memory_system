@@ -772,12 +772,13 @@ export function createProgram(argv: string[] = process.argv): Command {
     .command("audit")
     .description("Audit recent sessions against playbook rules")
     .option("--days <n>", "Lookback days for sessions", toInt)
+    .option("--workspace <path>", "Scan sessions from this workspace and use its playbook")
     .option("--trauma", "Scan cass history for catastrophic patterns (Project Hot Stove)")
     .option("-j, --json", "Output JSON")
     .addHelpText("after", () =>
       formatCommandExamples([
         "audit --days 30",
-        "audit --days 14 --json",
+        "audit --days 14 --workspace . --json",
         "audit --json",
         "audit --trauma --days 90",
         "audit --trauma --days 30 --json",

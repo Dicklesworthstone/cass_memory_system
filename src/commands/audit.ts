@@ -7,10 +7,11 @@ import { iconPrefix } from "../output.js";
 import { loadMergedPlaybookWithSources } from "../playbook.js";
 import { scanForTraumas } from "../trauma.js";
 import { type AuditResult, ErrorCode } from "../types.js";
-import { getCliName, printJsonResult, reportError, validatePositiveInt } from "../utils.js";
+import { getCliName, printJsonResult, reportError, validateNonEmptyString, validatePositiveInt } from "../utils.js";
+import { normalizeWorkspacePath } from "../workspace.js";
 
 export async function auditCommand(
-  flags: { days?: number; json?: boolean; trauma?: boolean },
+  flags: { days?: number; json?: boolean; trauma?: boolean; workspace?: string },
   deps: { io?: LLMIO; cassRunner?: CassRunner } = {},
 ) {
   const startedAtMs = Date.now();
@@ -31,7 +32,14 @@ export async function auditCommand(
     }
 
     const days = daysCheck.value ?? 7;
-    const config = await loadConfig();
+    const workspaceCheck = validateNonEmptyString(flags.workspace, "workspace", { allowUndefined: true });
+    if (!workspaceCheck.ok) {
+      reportError(workspaceCheck.message, { code: ErrorCode.INVALID_INPUT, details: workspaceCheck.details,
+        json: flags.json, command, startedAtMs });
+      return;
+    }
+    const workspace = workspaceCheck.value ? normalizeWorkspacePath(workspaceCheck.value) : undefined;
+    const config = await loadConfig({}, { cwd: workspace });
 
     // === TRAUMA SCAN MODE ===
     if (flags.trauma) {
@@ -43,7 +51,7 @@ export async function auditCommand(
         );
       }
 
-      const candidates = await scanForTraumas(config, days, deps.cassRunner);
+      const candidates = await scanForTraumas(config, days, deps.cassRunner, workspace);
 
       if (flags.json) {
         printJsonResult(command, { candidates }, { startedAtMs });
@@ -89,7 +97,7 @@ export async function auditCommand(
       return;
     }
 
-    const sources = await loadMergedPlaybookWithSources(config);
+    const sources = await loadMergedPlaybookWithSources(config, { cwd: workspace });
 
     // Get recent sessions
     const timeline = cassRunner
@@ -146,6 +154,7 @@ export async function auditCommand(
       deps.io,
       cassRunner,
       sources,
+      workspace,
     );
 
     // Stats
@@ -185,7 +194,7 @@ export async function auditCommand(
     } else {
       console.log(chalk.bold(`AUDIT RESULTS (last ${days} days)`));
       console.log(`Sessions scanned: ${stats.sessionsScanned}`);
-      if (sessionsSkipped) console.log(`Sessions with no applicable rules: ${sessionsSkipped}`);
+      if (sessionsSkipped) console.log(`Sessions skipped: ${sessionsSkipped}`);
       console.log(`Violations found: ${stats.violationsFound}`);
       console.log("");
 

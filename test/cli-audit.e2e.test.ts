@@ -10,7 +10,9 @@
  * Uses isolated temp directories and mocked dependencies.
  */
 import { describe, expect, it } from "bun:test";
-import { writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
 import type { CassRunner } from "../src/cass.js";
 import { auditCommand } from "../src/commands/audit.js";
 import type { LLMIO } from "../src/llm.js";
@@ -106,6 +108,59 @@ function createMockLLMIO(results: {
 // --- Test Suites ---
 
 describe("E2E: CLI audit command", () => {
+  it("uses the selected project's playbook and verifies session provenance before either audit mode exports", async () => {
+    await withTempCassHome(async env => {
+      const project = path.join(env.home, "project");
+      const other = path.join(env.home, "other");
+      for (const dir of [project, other]) {
+        await mkdir(path.join(dir, ".cass"), { recursive: true });
+        execFileSync("git", ["init", "-q", dir]);
+      }
+      await writeFile(path.join(other, ".cass/config.json"), JSON.stringify({ sanitization: { extraPatterns: ["STALE_SECRET"] } }));
+      const rule = createTestBullet({ id: "project-only", scope: "workspace", content: "Review changes before publishing." });
+      await savePlaybook(createTestPlaybook([rule]), path.join(project, ".cass/playbook.yaml"));
+      await savePlaybook(createTestPlaybook([]), env.playbookPath);
+      await writeFile(env.configPath, JSON.stringify({ apiKey: "test-api-key" }));
+      const recorded = path.join(env.home, "recorded.jsonl");
+      const unrelated = path.join(env.home, "unrelated.jsonl");
+      await writeFile(recorded, JSON.stringify({ cwd: path.join(project, "src") }));
+      await writeFile(unrelated, JSON.stringify({ cwd: other }));
+      const sessions = [
+        { path: recorded, workspace: other }, { path: unrelated, workspace: project },
+        { path: "/archive/indexed-only", workspace: project }, { path: "/archive/unknown" },
+      ];
+      const hit = (s: typeof sessions[number]) => ({ source_path: s.path, workspace: s.workspace,
+        line_number: 1, agent: "codex", snippet: "mistake" });
+      const runner = createMockCassRunner({ timeline: { groups: [{ sessions }] }, searchResults: sessions.map(hit),
+        exportContent: "Published before review.\nDROP DATABASE STALE_SECRET;" });
+      const original = runner.execFile;
+      const exports: string[] = [];
+      runner.execFile = (file, args, opts) => {
+        if (args[0] === "export") exports.push(args.at(-1)!);
+        return original(file, args, opts);
+      };
+      const io = createMockLLMIO({ results: [{ ruleId: rule.id, status: "violated", evidence: "Published before review." }] });
+      for (const trauma of [false, true]) {
+        exports.length = 0;
+        const capture = captureConsole();
+        try {
+          await auditCommand({ workspace: project, trauma, json: true }, { cassRunner: runner, io });
+        } finally {
+          capture.restore();
+        }
+        const result = JSON.parse(capture.logs.join("\n")).data;
+        expect([...new Set(exports)].sort()).toEqual([recorded, "/archive/indexed-only"].sort());
+        if (trauma) {
+          const finding = result.candidates.find((c: { sessionPath: string }) => c.sessionPath === recorded);
+          expect(finding.context).toContain("[REDACTED]");
+          expect(finding.context).not.toContain("STALE_SECRET");
+        } else {
+          expect(result.stats).toMatchObject({ sessionsDiscovered: 4, sessionsScanned: 2, sessionsSkipped: 2 });
+          expect(result.violations.map((v: { bulletId: string }) => v.bulletId)).toEqual([rule.id, rule.id]);
+        }
+      }
+    });
+  });
   describe("audit --trauma mode", () => {
     it("finds no trauma candidates when sessions are clean", async () => {
       const log = createE2ELogger("audit --trauma: clean sessions");

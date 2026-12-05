@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { type CassRunner, cassExport, readSessionMetadata } from "./cass.js";
+import { type CassRunner, cassExport, resolveAuditWorkspace } from "./cass.js";
 import { loadConfig, loadSourceRedactions } from "./config.js";
 import { fillPrompt, getValidationScopeIssue, type LLMIO, llmWithFallback, PROMPTS } from "./llm.js";
 import { getActiveBullets, isAntiPattern, type MergedPlaybookWithSources, ruleWorkspace } from "./playbook.js";
@@ -58,6 +58,7 @@ export async function auditSessions(
   io?: LLMIO,
   cassRunner?: CassRunner,
   sources?: Pick<MergedPlaybookWithSources, "repoRoot" | "repoBulletIds">,
+  workspaceFilter?: string,
 ) {
   const violations: AuditViolation[] = [];
   type Stage = "policy" | "export" | "evaluation";
@@ -122,11 +123,11 @@ export async function auditSessions(
         const checked: string[] = [];
         let stage: Stage = "policy";
         try {
-          const recorded = readSessionMetadata(sessionPath).workspace;
-          const indexed = new Set(Array.from(session.indexedWorkspaces ?? [], normalizeWorkspacePath));
-          if (session.workspace) indexed.add(normalizeWorkspacePath(session.workspace));
-          if (!recorded && indexed.size > 1) throw new Error("Ambiguous indexed audit workspace");
-          const workspace = recorded ? normalizeWorkspacePath(recorded) : indexed.values().next().value;
+          const reported = new Set(session.indexedWorkspaces);
+          if (session.workspace) reported.add(session.workspace);
+          const provenance = resolveAuditWorkspace(sessionPath, reported, workspaceFilter);
+          if (!provenance) return { skipped: true } as const;
+          const { workspace, indexed } = provenance;
           const applicable = activeBullets.filter(bullet => {
             const scope = ruleWorkspace(bullet, sources);
             if (getValidationScopeIssue({ ...bullet, workspace: scope })) {
