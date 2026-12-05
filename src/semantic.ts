@@ -20,7 +20,7 @@ import {
   resolveGlobalDir,
   warn,
 } from "./utils.js";
-import { ensureOnnxWasmRuntime, getTransformersCacheDir } from "./wasm-runtime.js";
+import { ensureOnnxWasmRuntime, getTransformersCacheDir, isColdTransformersStoreEmpty } from "./wasm-runtime.js";
 import { ruleInterpretationKey } from "./workspace.js";
 
 export const DEFAULT_EMBEDDING_MODEL = "Xenova/all-MiniLM-L6-v2";
@@ -1419,6 +1419,9 @@ export async function isModelCached(model = DEFAULT_EMBEDDING_MODEL): Promise<bo
   if (!pending) {
     const probe = async (): Promise<boolean> => {
       try {
+        // Custom model IDs can be absolute or relative paths outside the
+        // managed store. Only apply the cold-store proof to our known Hub ID.
+        if (model === DEFAULT_EMBEDDING_MODEL && await isColdTransformersStoreEmpty()) return false;
         // Import first: transformers' env.js otherwise clobbers wasmPaths.
         const { pipeline } = await import("@huggingface/transformers");
         await ensureOnnxWasmRuntime();

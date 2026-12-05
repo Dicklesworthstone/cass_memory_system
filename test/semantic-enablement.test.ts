@@ -217,6 +217,50 @@ describe("local embedding runtime ownership", () => {
     });
   });
 
+  test("skips loading ONNX for an empty default store and runs the real probe when the store changes", async () => {
+    await withTempCassHome(async () => {
+      const child = Bun.spawnSync([process.execPath, "--eval", `
+        import { mkdirSync, writeFileSync } from "node:fs";
+        import { join } from "node:path";
+        import { env } from "./node_modules/@huggingface/transformers/src/env.js";
+        import { getTransformersCacheDir } from "./src/wasm-runtime.ts";
+        import { isModelCached } from "./src/semantic.ts";
+        env.fetch = globalThis.fetch = async () => { throw new Error("offline"); };
+        const root = getTransformersCacheDir();
+        const absent = await isModelCached();
+        mkdirSync(root, { recursive: true });
+        const empty = await isModelCached();
+        const coldLoaded = Boolean(env.backends.onnx.wasm);
+        writeFileSync(join(root, "incomplete-model"), "partial");
+        const incomplete = await isModelCached();
+        const loaded = Boolean(env.backends.onnx.wasm);
+        const sameEnv = env === (await import("@huggingface/transformers")).env;
+        console.log(JSON.stringify({absent, empty, coldLoaded, incomplete, loaded, sameEnv}));
+      `], { cwd: `${import.meta.dir}/..`, stdout: "pipe", stderr: "pipe" });
+      expect(child.exitCode, child.stderr.toString()).toBe(0);
+      expect(JSON.parse(child.stdout.toString())).toEqual({
+        absent: false, empty: false, coldLoaded: false, incomplete: false, loaded: true, sameEnv: true,
+      });
+    });
+  });
+
+  test("probes a custom cache even when the managed store is absent", async () => {
+    await withTempCassHome(async () => {
+      const child = Bun.spawnSync([process.execPath, "--eval", `
+        import { env } from "./node_modules/@huggingface/transformers/src/env.js";
+        import { isModelCached } from "./src/semantic.ts";
+        let reads = 0;
+        env.fetch = globalThis.fetch = async () => { throw new Error("offline"); };
+        env.useCustomCache = true;
+        env.customCache = { match: async () => { reads++; }, put: async () => {} };
+        const ready = await isModelCached();
+        console.log(JSON.stringify({ready, consulted: reads > 0}));
+      `], { cwd: `${import.meta.dir}/..`, stdout: "pipe", stderr: "pipe" });
+      expect(child.exitCode, child.stderr.toString()).toBe(0);
+      expect(JSON.parse(child.stdout.toString())).toEqual({ ready: false, consulted: true });
+    });
+  });
+
   test("concurrent local-only probes share and dispose their temporary pipeline, and retry failures", () => {
     const child = Bun.spawnSync([process.execPath, "--eval", `
       import { spyOn } from "bun:test";

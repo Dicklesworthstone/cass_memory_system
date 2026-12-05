@@ -9,6 +9,7 @@
  */
 
 import path from "node:path";
+import { opendir } from "node:fs/promises";
 import ortWasmPath from "onnxruntime-web/ort-wasm-simd-threaded.wasm" with {
   type: "file",
 };
@@ -32,6 +33,35 @@ export function getTransformersCacheDir(): string | null {
   const home = process.env.HOME || process.env.USERPROFILE;
   if (!home) return null;
   return path.join(home, ".cache", "cass-memory", "transformers");
+}
+
+/** Preflight for the default Hub model on a cold install. Only an empty store proves absence. */
+export async function isColdTransformersStoreEmpty(): Promise<boolean> {
+  const root = getTransformersCacheDir();
+  if (!root || !path.isAbsolute(root) || configurationPromise) return false;
+  // The pinned postinstall selects src/transformers.js, whose env singleton
+  // lives here. Loading env.js alone doesn't load the pipeline or ONNX.
+  try {
+    const { env }: Pick<typeof import("@huggingface/transformers"), "env"> =
+      // @ts-expect-error Transformers publishes declarations only for its public entry.
+      await import("../node_modules/@huggingface/transformers/src/env.js");
+    if (Object.keys(env.backends.onnx).length || !env.useFS || env.useCustomCache ||
+        env.useBrowserCache || env.experimental_useCrossOriginStorage) return false;
+  } catch {
+    return false; // Unrecognized settings cannot establish an empty store.
+  }
+  // configureOnnxWasmRuntime redirects both localModelPath and the filesystem
+  // cache here. Every file for the default Hub ID is below this directory.
+  try {
+    const dir = await opendir(root);
+    try {
+      return (await dir.read()) === null;
+    } finally {
+      await dir.close();
+    }
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
 }
 
 /**
