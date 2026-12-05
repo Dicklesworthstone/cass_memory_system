@@ -2683,6 +2683,37 @@ describe("curatePlaybook semantic dedup polarity guard", () => {
 });
 
 describe("curatePlaybook lexical dedup polarity guard", () => {
+  for (const mode of ["lexical", "semantic"] as const) {
+    it(`keeps opposing actions and their feedback separate under ${mode} matching`, () => {
+      const stored = "Accept signed release manifests from the migration staging service";
+      const proposed = "Reject signed release manifests from the migration staging service";
+      const original = createTestBullet({ content: stored });
+      const result = curatePlaybook(createTestPlaybook([original]), [{
+        type: "add", bullet: { content: proposed, category: "release" },
+        sourceSession: "/sessions/second", reason: "Independent guidance",
+      }], createTestConfig({ dedupSimilarityThreshold: mode === "lexical" ? 0.5 : 1 }), undefined, {
+        semanticIndex: mode === "semantic" ? {
+          threshold: 0.9, embeddings: new Map([[hashContent(stored), [1, 0]], [hashContent(proposed), [1, 0]]]),
+        } : undefined,
+      });
+      expect(result.playbook.bullets.map(b => b.content)).toEqual([stored, proposed]);
+      expect(original.helpfulCount).toBe(0);
+      expect(original.feedbackEvents).toEqual([]);
+    });
+  }
+
+  it("still reinforces the same action when its rationale mentions the opposite operation", () => {
+    const stored = "Accept signed release manifests because the worker rejects invalid signatures";
+    const proposed = "Accept signed release manifests because the worker can reject invalid signatures";
+    const original = createTestBullet({ content: stored });
+    const result = curatePlaybook(createTestPlaybook([original]), [{
+      type: "add", bullet: { content: proposed, category: "release" },
+      sourceSession: "/sessions/second", reason: "Repeated observation",
+    }], createTestConfig({ dedupSimilarityThreshold: 0.5 }));
+    expect(result.playbook.bullets).toHaveLength(1);
+    expect(original.helpfulCount).toBe(1);
+  });
+
   it("does not merge 'Never X' into 'X' even with near-total word overlap", () => {
     const existing = createTestBullet({ id: "b-mock", content: "Mock the database in unit tests" });
     const playbook = createTestPlaybook([existing]);

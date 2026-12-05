@@ -372,6 +372,16 @@ function sameTopic(a: Set<string>, b: Set<string>): boolean {
   return shared >= DEDUP_GUARD_MIN_SHARED && shared / Math.min(a.size, b.size) >= DEDUP_GUARD_MIN_OVERLAP;
 }
 
+const OPPOSING_ACTIONS: Readonly<Record<string, readonly string[]>> = {
+  accept: ["reject"], allow: ["block"], include: ["exclude"], enable: ["disable"],
+  retain: ["delete", "remove"], keep: ["delete", "remove"], create: ["delete"],
+  add: ["remove"], store: ["delete"], start: ["stop"],
+};
+
+function actionsOppose(a: string, b: string): boolean {
+  return OPPOSING_ACTIONS[a]?.includes(b) === true || OPPOSING_ACTIONS[b]?.includes(a) === true;
+}
+
 /**
  * Whether two rules point opposite ways: a negating clause on one side only,
  * or a clause-level conflict. Such rules are never duplicates, however
@@ -390,12 +400,6 @@ export function directivesDisagree(
   const bNeg = b.some((c) => c.polarity === "negative");
   if (aNeg !== bNeg || clauseConflict(a, b, { guard: true }) !== null) return true;
   if (options.semantic) {
-    const opposites = [
-      ["accept", "reject"], ["allow", "block"], ["include", "exclude"],
-      ["enable", "disable"], ["retain", "delete"], ["retain", "remove"],
-      ["keep", "delete"], ["keep", "remove"], ["create", "delete"],
-      ["add", "remove"], ["store", "delete"], ["start", "stop"],
-    ];
     const leadingAction = (clause: DirectiveClause) => clause.directive?.verb
       ?? actionVerb(/^(?:(?:always|never)\s+)?([a-z]+)\b/i.exec(clause.text)?.[1].toLowerCase() ?? "");
     for (const left of a) for (const right of b) {
@@ -403,7 +407,7 @@ export function directivesDisagree(
       // its explicit leading accept/reject still forbids treating it as a copy.
       const av = leadingAction(left);
       const bv = leadingAction(right);
-      if (av && bv && opposites.some(([x, y]) => av === x && bv === y || av === y && bv === x)) return true;
+      if (av && bv && actionsOppose(av, bv)) return true;
     }
     // Similarity cannot erase a condition, even when wording or actions
     // differ. Plain extra prose such as a trailing "Nightly." is not itself
@@ -435,10 +439,16 @@ export function directivesDisagree(
   // differences and differently qualified versions of the same action.
   for (const ca of a) {
     for (const cb of b) {
-      if (!sameTopic(ca.topic, cb.topic)) continue;
-      if (ca.exception !== cb.exception || (ca.polarity === "negative") !== (cb.polarity === "negative")) return true;
       const da = ca.directive;
       const db = cb.directive;
+      // Two affirmative instructions can prescribe opposite operations on
+      // the same object. Keep their evidence independent even when the only
+      // changed word is the verb. A verb in a rationale or another actor's
+      // instruction does not establish this relationship.
+      if (da && db && da.actor === db.actor && da.object === db.object &&
+          da.negative === db.negative && actionsOppose(da.verb, db.verb)) return true;
+      if (!sameTopic(ca.topic, cb.topic)) continue;
+      if (ca.exception !== cb.exception || (ca.polarity === "negative") !== (cb.polarity === "negative")) return true;
       if (da && db && da.verb === db.verb && da.actor === db.actor) {
         if (da.negative !== db.negative || da.condition !== db.condition) return true;
         const qualifiers = (object: string) => {
