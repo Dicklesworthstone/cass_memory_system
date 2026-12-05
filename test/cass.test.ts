@@ -210,6 +210,41 @@ describe("cass.ts core functions (runner stubbed)", () => {
     });
   }
 
+  it("retains exact local query and filters while withholding protected searches from all SSH archives", async () => {
+    const config = createTestConfig({
+      remoteCass: { enabled: true, hosts: [{ host: "peer-a" }, { host: "peer-b" }] },
+    });
+    config.sanitization.extraPatterns = ["Archive Secret"];
+    const row = { source_path: "/local.jsonl", line_number: 1, agent: "test", snippet: "public" };
+    const runner = createCassRunnerStub({});
+    const calls: Array<{ file: string; args: string[] }> = [];
+    runner.execFile = async (file, args) => {
+      calls.push({ file, args });
+      return { stdout: JSON.stringify([row]), stderr: "" };
+    };
+    const cases: Array<[string, { workspace?: string; agent?: string | string[] }]> = [
+      ['"Archive Secret" OR timeout', { workspace: "/project" }],
+      ["timeout", { workspace: "/Archive Secret", agent: "codex" }],
+      ["timeout", { agent: ["claude", "Archive Secret"] }],
+    ];
+    for (const [query, options] of cases) {
+      calls.length = 0;
+      const result = await safeCassSearchWithDegraded(query, options, "cass", config, runner);
+      expect(calls.map(call => call.file)).toEqual(["cass"]);
+      expect(calls[0].args.at(-1)).toBe(query);
+      if (options.workspace) expect(calls[0].args).toContain(options.workspace);
+      for (const agent of [options.agent ?? []].flat()) expect(calls[0].args).toContain(agent);
+      expect(result.hits.map(hit => hit.source_path)).toEqual([row.source_path]);
+      expect(result.remoteDegraded?.map(info => info.host)).toEqual(["peer-a", "peer-b"]);
+      expect(JSON.stringify(result)).not.toContain("Archive Secret");
+    }
+    calls.length = 0;
+    await safeCassSearchWithDegraded('"public phrase" OR timeout', {}, "cass", config, runner);
+    expect(calls.filter(call => call.file === "ssh")).toHaveLength(2);
+    expect(calls.filter(call => call.file === "ssh").every(call =>
+      call.args.at(-1)?.endsWith(`'"public phrase" OR timeout'`))).toBe(true);
+  });
+
   it("keeps remote identity distinct from display labels and local transcript paths", async () => {
     const config = createTestConfig({ remoteCass: { enabled: true,
       hosts: [{ host: "peer-a", label: "work" }, { host: "peer-b", label: "work" }] } });

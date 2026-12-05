@@ -2160,6 +2160,8 @@ priced API usage and remain outside this monetary accounting.
 
 Remote cass is **opt-in** and queries other machines via SSH (using your existing SSH config/keys). Remote hits are tagged with `historySnippets[].origin.kind="remote"`, `origin.host` (the display label), and `origin.sshTarget` (the configured SSH target).
 
+`cm context` removes protected text before building its history query. If a task contains only protected text, it skips history search. For an explicit `memory_search` query, a protected search expression, workspace, or agent filter keeps the search local. The response identifies each withheld SSH archive in `degraded.remoteCass`.
+
 | Option | Default | Description |
 |--------|---------|-------------|
 | `remoteCass.enabled` | `false` | Enable SSH-based remote cass history |

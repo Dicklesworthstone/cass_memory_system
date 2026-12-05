@@ -2072,6 +2072,47 @@ describe("successful tool calls", () => {
     }, "serve-search-cass-scope");
   });
 
+  it("memory_search keeps protected structured queries local under caller and selected rule policies", async () => {
+    await withTempCassHome(async env => {
+      const row = [{ source_path: "/sessions/safe", line_number: 1, agent: "codex", snippet: "public" }];
+      const cassPath = await makeCassStub(env.home, { search: JSON.stringify(row) });
+      await makeCassStub(env.home, 0, JSON.stringify(row), "ssh");
+      const source = path.join(env.home, "Archive Project");
+      await mkdir(path.join(source, ".git"), { recursive: true });
+      await mkdir(path.join(source, ".cass"), { recursive: true });
+      await writeFile(path.join(source, ".cass", "config.json"), JSON.stringify({
+        sanitization: { extraPatterns: ["^ +release OR archive$", "Archive Project"] },
+      }));
+      await writeFile(env.configPath, JSON.stringify({
+        cassPath, semanticSearchEnabled: false, remoteCass: { enabled: true, hosts: [{ host: "peer" }] },
+        sanitization: { extraPatterns: ["^ +caller only$"] },
+      }));
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createTestBullet({ id: "b-release", workspace: source, content: "Review releases in the archive" }),
+      ])));
+      const originalPath = process.env.PATH;
+      process.env.PATH = env.home + path.delimiter + originalPath;
+      try {
+        for (const [scope, query] of [["both", "  release OR archive"], ["cass", "  caller only"]]) {
+          const response = await routeRequest({ jsonrpc: "2.0", method: "tools/call", id: 1,
+            params: { name: "memory_search", arguments: { scope, query } } });
+          if (!("result" in response)) throw new Error(JSON.stringify(response));
+          const payload = unwrapToolResult(response.result);
+          expect(payload.cass.map((hit: any) => hit.origin.kind)).toEqual(["local"]);
+          expect(payload.degraded.remoteCass[0]).toMatchObject({ host: "peer", available: false });
+          expect(payload.degraded.remoteCass[0].message).toContain("sanitization policy");
+          expect(payload.policy).toBeUndefined();
+          if (scope === "both") expect(payload.playbook[0]).toMatchObject({
+            id: "b-release", workspace: path.join(env.home, "[REDACTED]"),
+          });
+        }
+      } finally {
+        if (originalPath === undefined) delete process.env.PATH;
+        else process.env.PATH = originalPath;
+      }
+    });
+  });
+
   it("memory_search returns available hits and identifies local and remote history failures", async () => {
     await withTempCassHome(async env => {
       const cassPath = await makeCassStub(env.home, { exitCode: 3, search: "[]" });

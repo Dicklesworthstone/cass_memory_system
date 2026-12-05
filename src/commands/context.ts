@@ -814,7 +814,7 @@ export async function generateContextResult(
         timeout: config.cassHistoryTimeoutSeconds ?? DEFAULT_CASS_HISTORY_TIMEOUT_SECONDS,
       },
       config.cassPath,
-      config,
+      { ...config, sanitization: policy },
     );
     options.onProgress?.({ phase: "cass_search", kind: "done", message: "History search complete" });
     cassHits = cassResult.hits.slice(0, historyLimit);

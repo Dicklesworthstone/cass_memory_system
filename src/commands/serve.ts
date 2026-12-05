@@ -15,7 +15,7 @@ import {
   loadMergedPlaybook,
   loadMergedPlaybookWithSources,
 } from "../playbook.js";
-import { createRuleRedactor, redactPlaybookForDisplay } from "../rule-privacy.js";
+import { createRuleRedactor, redactPlaybookForDisplay, resolveRuleSanitization } from "../rule-privacy.js";
 import { analyzeScoreDistribution, getEffectiveScore, isStale } from "../scoring.js";
 import { compileExtraPatterns, sanitize, type SanitizationConfig } from "../sanitize.js";
 import { type Config, type ContextResult, type CurationResult, ErrorCode, type PlaybookBullet } from "../types.js";
@@ -815,20 +815,21 @@ async function searchPlaybookRules(
   }).filter((hit) => hit.match > 0 || hit.relevance > 0)
     .sort((a, b) => b.match - a.match || (a.match >= 2 ? 0 : b.relevance - a.relevance))
     .slice(0, limit);
-  const redact = await createRuleRedactor(selected.map(hit => hit.bullet), config, options);
+  const policy = await resolveRuleSanitization(selected.map(hit => hit.bullet), config, options);
+  const redact = (text: string) => sanitize(text, policy);
   const playbook = selected.map(({ bullet }) => ({
     id: bullet.id,
     content: redact(bullet.content),
     category: redact(bullet.category),
     scope: bullet.scope,
     ...(bullet.scopeKey ? { scopeKey: redact(bullet.scopeKey) } : {}),
-    ...(bullet.workspace ? { workspace: bullet.workspace } : {}),
+    ...(bullet.workspace ? { workspace: redact(bullet.workspace) } : {}),
     maturity: bullet.maturity,
     type: isAntiPattern(bullet) ? "anti-pattern" : "rule",
     kind: bullet.kind,
   }));
   return {
-    playbook, ...meta,
+    policy, playbook, ...meta,
     ...(meta.semanticError !== undefined ? { semanticError: redact(meta.semanticError) } : {}),
     ...(meta.semanticNotice !== undefined ? { semanticNotice: redact(meta.semanticNotice) } : {}),
   };
@@ -1114,6 +1115,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       const config = await loadConfig({}, { cwd: effectiveWorkspace });
 
       const result: { playbook?: any[]; cass?: any[]; degraded?: ContextResult["degraded"] } & Partial<ScoreBulletsMeta> = {};
+      let policy: Config["sanitization"] | undefined;
 
       if (scope === "playbook" || scope === "both") {
         const t0 = performance.now();
@@ -1121,22 +1123,27 @@ async function handleToolCall(name: string, args: any): Promise<any> {
         const bullets = getActiveBullets(sources.playbook).filter((b) =>
           bulletAppliesToWorkspace(b, effectiveWorkspace, sources) && bulletAppliesToNamedScopes(b, namedScopes),
         );
-        Object.assign(result, await searchPlaybookRules(bullets, queryCheck.value, limit, config, {
+        const { policy: selectedPolicy, ...found } = await searchPlaybookRules(bullets, queryCheck.value, limit, config, {
           workspace: effectiveWorkspace, repoRoot: sources.repoRoot, originalQuery: args.query,
-        }));
+        });
+        Object.assign(result, found);
+        policy = selectedPolicy;
         maybeProfile("memory_search playbook scan", t0);
       }
 
       if (scope === "cass" || scope === "both") {
         const t0 = performance.now();
+        policy ??= await resolveRuleSanitization([], config, { workspace: effectiveWorkspace });
+        const historyConfig = { ...config, sanitization: policy };
         // Only the cass-backed branch contends on `cassPath`; a playbook-only
         // search stays unbounded and fast.
         const history = await withCassAdmission("memory_search", () =>
           safeCassSearchWithDegraded(
             queryCheck.value,
-            { limit, days, agent, workspace },
+            { limit, days, agent, workspace, originalSearchValues: [args.query, args.agent, args.workspace]
+              .filter((value): value is string => typeof value === "string") },
             config.cassPath,
-            config,
+            historyConfig,
           ),
         );
         maybeProfile("memory_search cass search", t0);

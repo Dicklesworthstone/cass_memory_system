@@ -539,6 +539,8 @@ export function cassSessionReference(hit: CassHit): string {
 }
 
 export interface CassSearchOptions {
+  /** Original input values for privacy checks before a caller normalized its search arguments. */
+  originalSearchValues?: string[];
   limit?: number;
   offset?: number;
   days?: number;
@@ -951,7 +953,17 @@ export async function safeCassSearchWithDegraded(
     timeout: Math.min(options.timeout || 15, 15),
   };
 
-  if (remoteEnabled) {
+  // Do not rewrite structured FTS queries or remove an applicability filter:
+  // both can broaden the search. Keep the original local lookup and withhold
+  // a protected request in full from every configured SSH archive.
+  const agents = typeof options.agent === "string" ? [options.agent] : options.agent ?? [];
+  const searchValues = [query, options.workspace, ...agents, ...(options.fields ?? []),
+    ...(options.originalSearchValues ?? [])];
+  const privateRequest = compiledConfig.enabled && (
+    compiledConfig.extraPatterns.length !== sanitizeConfig.extraPatterns.length ||
+    searchValues.some(value => value !== undefined && sanitize(value, compiledConfig) !== value)
+  );
+  if (remoteEnabled && !privateRequest) {
     for (const hostConfig of activeConfig.remoteCass.hosts) {
       const label = coerceRemoteHostLabel(hostConfig);
       remoteSearchPromises.push(
@@ -978,6 +990,9 @@ export async function safeCassSearchWithDegraded(
       localHits = await cassSearch(query, options, resolvedCassPath, runner);
     } catch (err) {
       degraded = classifyCassSearchError(err, query);
+      if (privateRequest && degraded.reason === "OTHER") {
+        degraded.message = "Local history search failed for a protected request.";
+      }
       if (degraded.reason === "TIMEOUT") {
         degraded.suggestedFix = [
           `cass search "<query>" --robot --limit ${Math.max(1, Math.min(5, options.limit || 5))} --days ${Math.max(1, Math.min(30, options.days || 7))}`,
@@ -996,7 +1011,8 @@ export async function safeCassSearchWithDegraded(
           const output = alt.stdout?.toString("utf-8");
           if (output?.trim()) localHits = parseCassSearchHits(output);
         } catch (fallbackErr) {
-          log(`cass search force fallback failed: ${String(fallbackErr)}`, true);
+          log(privateRequest ? "Local history fallback failed for a protected request."
+            : `cass search force fallback failed: ${String(fallbackErr)}`, true);
         }
       }
     }
@@ -1007,6 +1023,12 @@ export async function safeCassSearchWithDegraded(
     host: r.host,
     ...classifyRemoteCassSearchFailure(r.error, r.host, r.label, query, remoteSearchOptions),
   }));
+  if (remoteEnabled && privateRequest) {
+    for (const { host } of activeConfig.remoteCass.hosts) {
+      remoteDegraded.push({ host, available: false, reason: "OTHER",
+        message: "Remote search withheld by sanitization policy. The original search was limited to local history." });
+    }
+  }
   // Keep the whole merged page for callers that paginate each host. Context
   // and MCP apply the display limit after ranking. Stable sort preserves
   // local-first ties and each host's native order on equal scores.
