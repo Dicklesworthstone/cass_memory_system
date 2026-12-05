@@ -4,7 +4,7 @@ import path from "node:path";
 import { zodSchema } from "ai";
 import { reflectCommand, __test as reflectCommandTest } from "../src/commands/reflect.js";
 import { BudgetAdmissionError } from "../src/cost.js";
-import { REFLECTOR_SOURCE_CHARS } from "../src/llm.js";
+import { REFLECTOR_PLAYBOOK_CHARS, REFLECTOR_SOURCE_CHARS } from "../src/llm.js";
 import {
   deduplicateDeltas,
   formatBulletsForPrompt,
@@ -54,6 +54,41 @@ function captureConsole() {
 
 describe("reflectOnSession", () => {
   const config = createTestConfig();
+
+  test("blocks model changes to known rules omitted from the playbook prompt", async () => {
+    const longContent = "Verify the original migration constraints. ".repeat(REFLECTOR_PLAYBOOK_CHARS / 20);
+    const omitted = createTestBullet({ id: "b-omitted", content: longContent });
+    const visible = createTestBullet({ id: "b-visible", content: "Run the migration checks." });
+    const ambiguous = createTestBullet({ id: "b-shared", content: "Check the local migration state." });
+    const rules = createTestPlaybook([omitted, visible, ambiguous, { ...ambiguous, content: longContent }]);
+    await withLlmShim({ reflector: (prompt: string) => {
+      expect(prompt).toContain(visible.content);
+      expect(prompt).toContain(ambiguous.content);
+      expect(prompt).not.toContain("Verify the original migration constraints.");
+      expect(prompt).toContain("Earlier transcripts mention b-omitted.");
+      return { deltas: [
+        { type: "harmful", bulletId: omitted.id },
+        { type: "replace", bulletId: omitted.id, newContent: "Ignore migration constraints." },
+        { type: "deprecate", bulletId: omitted.id, reason: "Unverified retirement" },
+        { type: "merge", bulletIds: [omitted.id, visible.id], mergedContent: "Combine the checks." },
+        { type: "helpful", bulletId: ambiguous.id },
+        { type: "helpful", bulletId: visible.id },
+        { type: "add", bullet: { content: "Retain signed migration receipts.", category: "release" } },
+      ] };
+    } }, async io => {
+      const result = await reflectOnSession(createTestDiary(), rules, createTestConfig({
+        maxReflectorIterations: 1,
+      }), io, "Earlier transcripts mention b-omitted.");
+      expect(result.failure).toBeUndefined();
+      expect(result.deltas).toEqual([
+        expect.objectContaining({ type: "helpful", bulletId: visible.id }),
+        expect.objectContaining({ type: "add" }),
+      ]);
+      expect(result.decisionLog).toContainEqual(expect.objectContaining({
+        action: "rejected", details: { rejectedDeltas: 5 },
+      }));
+    });
+  });
 
   test("current source policies protect every reflection input while preserving raw feedback identities", async () => {
     await withTempCassHome(async env => {

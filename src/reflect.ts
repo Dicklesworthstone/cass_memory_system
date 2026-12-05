@@ -24,9 +24,14 @@ import { ruleInterpretationKey, ruleScopeKey } from "./workspace.js";
 // --- Helper: Summarize Playbook for Prompt ---
 
 export function formatBulletsForPrompt(bullets: PlaybookBullet[], diary?: DiaryEntry): string {
-  if (bullets.length === 0) return "(Playbook is empty)";
+  return selectBulletsForPrompt(bullets, diary).text;
+}
+
+function selectBulletsForPrompt(bullets: PlaybookBullet[], diary?: DiaryEntry) {
+  const included = new Set<PlaybookBullet>();
+  if (bullets.length === 0) return { text: "(Playbook is empty)", included };
   const active = getActiveBullets({ bullets });
-  if (active.length === 0) return "(Playbook contains no current rules)";
+  if (active.length === 0) return { text: "(Playbook contains no current rules)", included };
 
   const rows = active.map((bullet, index) => {
     const icon = bullet.maturity === "proven" ? "★" : bullet.maturity === "established" ? "●" : "○";
@@ -65,16 +70,18 @@ export function formatBulletsForPrompt(bullets: PlaybookBullet[], diary?: DiaryE
   }
 
   const groups = new Map<string, string[]>();
-  for (const { header, line } of candidates) {
+  for (const { bullet, header, line } of candidates) {
     const group = groups.get(header);
     const cost = line.length + (group ? 0 : header.length + 1);
     if (cost > remaining) continue;
     remaining -= cost;
+    included.add(bullet);
     if (group) group.push(line);
     else groups.set(header, [line]);
   }
-  if (groups.size === 0) return "(Playbook contains rules, but none fit in the reflection prompt.)";
-  return note + [...groups].map(([header, lines]) => header + lines.join("") + "\n").join("");
+  const text = groups.size === 0 ? "(Playbook contains rules, but none fit in the reflection prompt.)"
+    : note + [...groups].map(([header, lines]) => header + lines.join("") + "\n").join("");
+  return { text, included };
 }
 
 // --- Helper: Summarize Diary for Prompt ---
@@ -496,7 +503,7 @@ export async function reflectOnSession(
   let failure: string | undefined;
   let inputConfig = config;
   let inputDiary = diary;
-  let inputBullets = playbook.bullets;
+  let existingBullets: string;
   const protectedRuleIds = new Set<string>();
   try {
     const diaries = getSanitizeConfig(config).enabled
@@ -513,7 +520,7 @@ export async function reflectOnSession(
         bullet.workspace, bullet.kind, bullet.type].some(value =>
         typeof value === "string" && redact(value) !== value)) protectedRuleIds.add(bullet.id);
     }
-    inputBullets = playbook.bullets.filter(bullet => !protectedRuleIds.has(bullet.id));
+    const inputBullets = playbook.bullets.filter(bullet => !protectedRuleIds.has(bullet.id));
     inputDiary = {
       ...diary,
       sessionPath: redact(diary.sessionPath),
@@ -538,20 +545,27 @@ export async function reflectOnSession(
     // A policy can match only the rendered context (for example a bracketed
     // ID, or a category followed by a directive). The provider must not see
     // a masked interpretation that still authorizes edits to its raw rule.
-    const renderedRules = formatBulletsForPrompt(inputBullets, inputDiary);
-    if (redact(renderedRules) !== renderedRules) {
+    const rendered = selectBulletsForPrompt(inputBullets, inputDiary);
+    existingBullets = rendered.text;
+    if (redact(rendered.text) !== rendered.text) {
       for (const bullet of inputBullets) protectedRuleIds.add(bullet.id);
-      inputBullets = [];
+      existingBullets = "(Playbook is empty)";
     }
     if (protectedRuleIds.size > 0) decisionLog.push({
       timestamp: now(), phase: "add", action: "skipped",
       reason: "Withheld protected rule definitions from reflection; their exact instructions cannot be evaluated under the current source policies.",
       details: { protectedRules: protectedRuleIds.size },
     });
+    // A real ID can still appear in the transcript or related history when
+    // its current instruction didn't fit in the playbook prompt. Such an ID
+    // does not authorize a grade or edit. Track occurrences so a partial
+    // selection of legacy rules sharing an ID can't authorize either one.
+    for (const bullet of inputBullets) {
+      if (!rendered.included.has(bullet)) protectedRuleIds.add(bullet.id);
+    }
   } catch {
     return { deltas: allDeltas, decisionLog, failure: new RulePrivacyError().message };
   }
-  const existingBullets = formatBulletsForPrompt(inputBullets, inputDiary);
   const cassHistory = await getCassHistoryForDiary(inputDiary, inputConfig);
 
   const maxIterations = config.maxReflectorIterations ?? 3;
@@ -600,7 +614,7 @@ export async function reflectOnSession(
             : !protectedRuleIds.has(delta.bulletId)));
         if (validDeltas.length !== proposedDeltas.length) decisionLog.push({
           timestamp: now(), phase: "add", action: "rejected",
-          reason: "Ignored model changes to rules withheld by source privacy policy.",
+          reason: "Ignored model changes to rules whose complete definitions were withheld from the prompt.",
           details: { rejectedDeltas: proposedDeltas.length - validDeltas.length },
         });
 
