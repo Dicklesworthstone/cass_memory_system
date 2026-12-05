@@ -1878,6 +1878,63 @@ describe("context read-time privacy", () => {
     return workspace;
   }
 
+  test("searches local and SSH history with only public task terms", async () => {
+    await withTempCassHome(async env => {
+      const config = privacyConfig(env);
+      const source = sourcePolicy(env, "QUERY_SOURCE_PRIVATE", ["^ +Cobalt Bridge", "QUERY_SOURCE_PRIVATE"]);
+      const rule = createTestBullet({ id: "b-query", workspace: source, content: "Review migrations" });
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([rule])));
+      const cass = path.join(env.home, "cass");
+      const ssh = path.join(env.home, "ssh");
+      const log = path.join(env.home, "search-args");
+      // Record exactly what crosses each process boundary. Availability
+      // probes succeed without adding any entries to the search log.
+      writeFileSync(cass, `#!/bin/sh
+if [ "$1" = search ]; then
+  for arg do query="$arg"; done
+  printf 'local %s\\n' "$query" >> "$(dirname "$0")/search-args"
+  echo '[]'
+fi
+`, { mode: 0o755 });
+      writeFileSync(ssh, `#!/bin/sh
+for arg do command="$arg"; done
+printf 'remote %s\\n' "$command" >> "$(dirname "$0")/search-args"
+echo '[]'
+`, { mode: 0o755 });
+      writeFileSync(env.configPath, JSON.stringify({
+        ...config, cassPath: cass, remoteCass: { enabled: true, hosts: [{ host: "peer" }] },
+      }));
+      const originalPath = process.env.PATH;
+      process.env.PATH = env.home + path.delimiter + originalPath;
+      try {
+        const task = "  Cobalt Bridge migrations Bearer " + "Z".repeat(30);
+        const capture = captureConsole();
+        try {
+          await contextCommand(task, { history: 1, json: true });
+          expect(JSON.parse(capture.getOutput()).data.relevantBullets[0]).toMatchObject({
+            id: rule.id, workspace: path.join(env.home, "[REDACTED]"),
+          });
+        } finally {
+          capture.restore();
+        }
+        const calls = readFileSync(log, "utf8").trim().split("\n");
+        expect(calls).toContain("local migrations");
+        expect(calls.some(line => line.startsWith("remote ") && line.endsWith("'migrations'"))).toBe(true);
+        expect(calls.length).toBe(2);
+
+        const response = await serveTest.routeRequest({
+          jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name: "cm_context", arguments: { task: "  Cobalt Bridge", history: 1 } },
+        });
+        expect(JSON.stringify(response)).toContain(rule.id);
+        expect(readFileSync(log, "utf8").trim().split("\n")).toEqual(calls);
+      } finally {
+        if (originalPath === undefined) delete process.env.PATH;
+        else process.env.PATH = originalPath;
+      }
+    });
+  });
+
   test("redacts rules, pitfalls, metadata and suggested searches in CLI, MCP and degraded context", async () => {
     await withTempCassHome(async env => {
       const config = privacyConfig(env, ["MEMORY_PRIVATE", "LONG_[A-Z]+_END"]);

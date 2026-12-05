@@ -694,7 +694,7 @@ describe("similar read-time privacy", () => {
         semanticSearchEnabled: false,
         sanitization: { enabled: true, extraPatterns: [], auditLog: false, auditLevel: "off" },
       }));
-      const source = path.join(env.home, "similar-source");
+      const source = path.join(env.home, "SIMILAR_PRIVATE_PROJECT_END");
       await mkdir(path.join(source, ".git"), { recursive: true });
       await mkdir(path.join(source, ".cass"), { recursive: true });
       const policyPath = path.join(source, ".cass", "config.json");
@@ -705,7 +705,7 @@ describe("similar read-time privacy", () => {
       const content = "Review " + privateText + " migrations before deployment";
       await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([{
         ...createBullet({ id: "b-similar-private", content, category: privateText }),
-        scope: "framework", scopeKey: privateText, sourceSessions: [sessionPath],
+        scope: "framework", scopeKey: privateText, workspace: source, sourceSessions: [sessionPath],
       }])));
       const stored = await readFile(env.playbookPath, "utf8");
       const before = await generateSimilarResults(content, { workspace: env.home, threshold: 1 });
@@ -719,7 +719,7 @@ describe("similar read-time privacy", () => {
       expect(after.results[0].effectiveScore).toBe(before.results[0].effectiveScore);
       expect(after.results[0]).toMatchObject({
         content: "Review [REDACTED] migrations before deployment",
-        category: "[REDACTED]", scopeKey: "[REDACTED]",
+        category: "[REDACTED]", scopeKey: "[REDACTED]", workspace: path.join(env.home, "[REDACTED]"),
         preview: "Review [REDACTED] migrations before deployment",
       });
       expect(after.query).toBe(after.results[0].content);

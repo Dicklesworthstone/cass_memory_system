@@ -5,7 +5,7 @@ import chalk from "chalk";
 import { safeCassSearchWithDegraded } from "../cass.js";
 import { findBulletConflicts } from "../curate.js";
 import { getSanitizeConfig, loadConfig } from "../config.js";
-import { createRuleRedactor, RulePrivacyError } from "../rule-privacy.js";
+import { createRuleRedactor, resolveRuleSanitization, RulePrivacyError } from "../rule-privacy.js";
 import { withLock } from "../lock.js";
 import {
   agentIconPrefix,
@@ -17,7 +17,7 @@ import {
 } from "../output.js";
 import { feedbackDefinitionHash, getActiveBullets, groupRulesAndPitfalls, isAntiPattern, loadMergedPlaybookWithSources, type MergedPlaybookWithSources, ruleWorkspace } from "../playbook.js";
 import { createProgress, type ProgressReporter } from "../progress.js";
-import { sanitize } from "../sanitize.js";
+import { sanitize, sanitizeWithBoundaries } from "../sanitize.js";
 import { getEffectiveScore, getFeedbackMultiplier } from "../scoring.js";
 import {
   cosineSimilarity,
@@ -201,7 +201,7 @@ export function toContextBullet(
     id: b.id,
     scope: b.scope,
     ...(b.scopeKey ? { scopeKey: redact(b.scopeKey) } : {}),
-    ...(b.workspace ? { workspace: b.workspace } : {}),
+    ...(b.workspace ? { workspace: redact(b.workspace) } : {}),
     category: redact(b.category),
     content: redact(b.content),
     type: negative ? "anti-pattern" : "rule",
@@ -748,7 +748,6 @@ export async function generateContextResult(
   const playbook = sources.playbook;
 
   const keywords = extractKeywords(task, Infinity);
-  const cassQuery = buildCassHistoryQuery(task);
 
   const activeBullets = getActiveBullets(playbook).filter((b) =>
     bulletAppliesToWorkspace(b, effectiveWorkspace, sources) && bulletAppliesToNamedScopes(b, filters),
@@ -785,10 +784,11 @@ export async function generateContextResult(
     selectionStats.droppedByLimit = activeBullets.length;
   }
 
-  const redact = await createRuleRedactor(topBullets, config, {
+  const policy = await resolveRuleSanitization(topBullets, config, {
     workspace: effectiveWorkspace,
     repoRoot: sources.repoRoot,
   });
+  const redact = (text: string) => sanitize(text, policy);
   const { rules, antiPatterns } = groupRulesAndPitfalls(topBullets);
 
   let cassHits: CassSearchHit[] = [];
@@ -800,6 +800,10 @@ export async function generateContextResult(
   const historyLimit = flags.history ?? config.maxHistoryInContext;
   const historySkipped = historyLimit === 0;
   if (!historySkipped) {
+    // The same query goes to every configured archive. Apply the current
+    // policies to the complete task before tokenization changes its spelling.
+    const publicTask = sanitizeWithBoundaries(privacyTask, [], policy, "search").text;
+    const cassQuery = buildCassHistoryQuery(publicTask);
     options.onProgress?.({ phase: "cass_search", kind: "start", message: "Searching history..." });
     const cassResult = await safeCassSearchWithDegraded(
       cassQuery,

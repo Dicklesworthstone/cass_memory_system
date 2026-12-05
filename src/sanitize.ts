@@ -154,6 +154,7 @@ export function sanitizeWithBoundaries(
   text: string,
   boundaries: readonly number[],
   config: SanitizationConfig = { enabled: true },
+  mode: "display" | "search" = "display",
 ): { text: string; boundaries: number[] } {
   let previousBoundary = 0;
   for (const boundary of boundaries) {
@@ -181,7 +182,9 @@ export function sanitizeWithBoundaries(
       let start = 0;
       let end = match[0].length;
       let renderedEnd = rendered.length;
-      if (preserveSyntax) {
+      // Queries need the remaining useful words, without searching for a
+      // redaction marker or the syntax of a matched credential assignment.
+      if (preserveSyntax && mode === "display") {
         // Keep unchanged keys, quotes and URL delimiters outside the secret
         // span. Overlapping secret detectors must not break JSON structure.
         while (start < end && start < renderedEnd && match[0][start] === rendered[start]) start++;
@@ -190,7 +193,7 @@ export function sanitizeWithBoundaries(
           renderedEnd--;
         }
       }
-      const changed = rendered.slice(start, renderedEnd);
+      const changed = mode === "search" ? " " : rendered.slice(start, renderedEnd);
       if (start === end && changed.length === 0) continue;
       redactions.push({ start: match.index + start, end: match.index + end, replacement: changed });
     }
@@ -220,7 +223,7 @@ export function sanitizeWithBoundaries(
         // Partially overlapping policies protect the union of their spans.
         // A contained match is already covered by the outer replacement.
         previous.end = redaction.end;
-        previous.replacement = "[REDACTED]";
+        previous.replacement = mode === "search" ? " " : "[REDACTED]";
       }
     } else {
       merged.push({ ...redaction });

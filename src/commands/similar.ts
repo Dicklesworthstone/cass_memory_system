@@ -206,7 +206,7 @@ export async function generateSimilarResults(
       category: redact(bullet.category),
       scope: bullet.scope,
       ...(bullet.scopeKey ? { scopeKey: redact(bullet.scopeKey) } : {}),
-      ...(bullet.workspace ? { workspace: bullet.workspace } : {}),
+      ...(bullet.workspace ? { workspace: redact(bullet.workspace) } : {}),
       type: isAntiPattern(bullet) ? "anti-pattern" : "rule",
       isNegative: isAntiPattern(bullet),
       effectiveScore,
