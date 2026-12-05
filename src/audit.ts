@@ -3,6 +3,7 @@ import { type CassRunner, cassExport, resolveAuditWorkspace } from "./cass.js";
 import { loadConfig, loadSourceRedactions } from "./config.js";
 import { fillPrompt, getValidationScopeIssue, type LLMIO, llmWithFallback, PROMPTS } from "./llm.js";
 import { getActiveBullets, isAntiPattern, type MergedPlaybookWithSources, ruleWorkspace } from "./playbook.js";
+import { resolveRuleSanitization } from "./rule-privacy.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
 import type { AuditViolation, Config, Playbook, PlaybookBullet } from "./types.js";
 import { truncateForContext } from "./utils.js";
@@ -94,6 +95,8 @@ export async function auditSessions(
   const callerWorkspace = normalizeWorkspacePath(process.cwd());
   const policies = new Map<string, Promise<Config>>();
   const sourcePatterns = new Map<string, Promise<string[]>>();
+  // Sessions in one workspace use the same applicable rules from this snapshot.
+  const rulePolicies = new Map<string | undefined, ReturnType<typeof resolveRuleSanitization>>();
   function strictPatterns(directory: string): Promise<string[]> {
     let pending = sourcePatterns.get(directory);
     if (!pending) {
@@ -146,8 +149,17 @@ export async function auditSessions(
           if (workspace) directories.add(workspace);
           const extra = await Promise.all([...directories].map(strictPatterns));
           const source = await sourcePolicy(workspace);
+          let rulePolicy = rulePolicies.get(workspace);
+          if (!rulePolicy) {
+            // A rule may have been learned in other projects. Resolve its
+            // current policy using the diary store that supplied the playbook.
+            rulePolicy = resolveRuleSanitization(applicable, {
+              diaryDir: config.diaryDir, sanitization: source.sanitization,
+            }, { repoRoot: sources?.repoRoot });
+            rulePolicies.set(workspace, rulePolicy);
+          }
           const patterns = [...new Set([...config.sanitization.extraPatterns,
-            ...source.sanitization.extraPatterns, ...extra.flat()].map(p => p.trim()).filter(Boolean))];
+            ...(await rulePolicy).extraPatterns, ...extra.flat()].map(p => p.trim()).filter(Boolean))];
           const compiled = compileExtraPatterns(patterns);
           if (compiled.length !== patterns.length) throw new Error("Invalid audit redaction pattern");
           const policy = { ...source, sanitization: { ...source.sanitization, extraPatterns: patterns } };

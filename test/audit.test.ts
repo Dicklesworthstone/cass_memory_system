@@ -245,6 +245,55 @@ describe("audit command - Unit Tests", () => {
     });
   });
 
+  test("protects cross-project rule content and audit evidence with the learned rule's source policy", async () => {
+    await withTempCassHome(async (env) => {
+      const project = path.join(env.home, "origin");
+      mkdirSync(path.join(project, ".cass"), { recursive: true });
+      execFileSync("git", ["init", "-q", project]);
+      const policyFile = path.join(project, ".cass", "config.json");
+      writeFileSync(policyFile, JSON.stringify({ sanitization: { extraPatterns: ["ORIGIN_ONLY"] } }));
+      const sourceSession = path.join(env.home, "origin-session.jsonl");
+      writeFileSync(sourceSession, JSON.stringify({ cwd: project }));
+      const learned = createTestBullet({
+        id: "b-learned", content: "Review ORIGIN_ONLY before shipping.", sourceSessions: [sourceSession],
+      });
+      const session = { path: "/sessions/other-project", workspace: env.home };
+      // The audited session resolves its own operator settings, even if the
+      // caller supplied an older config snapshot with sanitization disabled.
+      writeFileSync(env.configPath, JSON.stringify({ apiKey: "audit-fixture-key" }));
+      const config = createTestConfig();
+      config.sanitization.enabled = false;
+      const runner = createCassRunnerStub({ timeline: "", exportText: "Skipped review of ORIGIN_ONLY." });
+      let exports = 0;
+      const exec = runner.execFile;
+      runner.execFile = async (...args) => {
+        if (args[1][0] === "export") exports++;
+        return exec(...args);
+      };
+      const prompts: string[] = [];
+      const io: LLMIO = {
+        generateObject: async <T>(opts: any) => {
+          prompts.push(opts.prompt);
+          return { object: { results: [{ ruleId: learned.id, status: "violated",
+            evidence: "Skipped review of [REDACTED]." }], summary: null } as T };
+        },
+      };
+      const run = () => auditSessions([session], createTestPlaybook([learned]), config, io, runner);
+
+      expect(await run()).toMatchObject({ sessionsScanned: 1, failures: [], violations: [{
+        bulletContent: "Review [REDACTED] before shipping.", evidence: "Skipped review of [REDACTED].",
+      }] });
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).not.toContain("ORIGIN_ONLY");
+      expect(exports).toBe(1);
+
+      writeFileSync(policyFile, "{");
+      expect(await run()).toMatchObject({ rulesChecked: 0, failures: [{ stage: "policy" }] });
+      expect(exports).toBe(1);
+      expect(prompts).toHaveLength(1);
+    });
+  });
+
   test("accepts exact source quotes with formatting differences and rejects invented verdict evidence", async () => {
     await withTempCassHome(async () => {
       const rule = createTestBullet({ id: "b-grounded", content: "Complete review before deployment." });
