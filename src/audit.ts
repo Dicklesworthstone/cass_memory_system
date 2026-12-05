@@ -128,15 +128,15 @@ export async function auditSessions(
           if (!recorded && indexed.size > 1) throw new Error("Ambiguous indexed audit workspace");
           const workspace = recorded ? normalizeWorkspacePath(recorded) : indexed.values().next().value;
           const applicable = activeBullets.filter(bullet => {
-            if (bullet.scope !== "workspace") return true;
             const scope = ruleWorkspace(bullet, sources);
-            return !!scope && !!workspace && workspaceMatches(scope, workspace);
-          });
-          if (applicable.length === 0) return { skipped: true } as const;
-          for (const bullet of applicable) {
-            if (getValidationScopeIssue({ ...bullet, workspace: ruleWorkspace(bullet, sources) })) {
+            if (getValidationScopeIssue({ ...bullet, workspace: scope })) {
               throw new Error("Audit rule applicability is incomplete");
             }
+            return bullet.scope !== "workspace" || (!!scope && !!workspace && workspaceMatches(scope, workspace));
+          });
+          if (applicable.length === 0) return { skipped: true } as const;
+          if (new Set(applicable.map(bullet => bullet.id)).size !== applicable.length) {
+            throw new Error("Ambiguous audit rule ID");
           }
           // Recorded provenance selects provider, spending and rule scope.
           // All known origins can add privacy requirements, even when a stale
@@ -157,12 +157,14 @@ export async function auditSessions(
           stage = "evaluation";
 
           const originalEvidence = normalizeAuditEvidence(content);
-          const batches = auditRuleBatches(applicable, bullet => {
+          // Validate every applicable definition before sending any transcript to a provider.
+          const batches = Array.from(auditRuleBatches(applicable, bullet => {
             const scopeValue = bullet.scope === "workspace"
               ? ruleWorkspace(bullet, sources)
               : bullet.scope === "global" ? undefined : bullet.scopeKey!.trim();
-            if (scopeValue && sanitize(scopeValue, redaction) !== scopeValue) {
-              throw new Error("Audit rule applicability contains protected text");
+            if (sanitize(bullet.id, redaction) !== bullet.id ||
+                (scopeValue && sanitize(scopeValue, redaction) !== scopeValue)) {
+              throw new Error("Audit rule identity or applicability contains protected text");
             }
             const applicability = bullet.scope === "workspace"
               ? { scope: bullet.scope, workspace: scopeValue }
@@ -174,7 +176,7 @@ export async function auditSessions(
               applicability,
             }).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").replaceAll("&", "\\u0026");
             return "- [" + bullet.id + "] " + definition;
-          });
+          }));
           for (const batch of batches) {
             const rulesList = batch.map(item => item.line).join("\n");
             const sessionContent = truncateForContext(content, { maxChars: 30_000 - rulesList.length });
@@ -186,7 +188,6 @@ export async function auditSessions(
             const result = await llmWithFallback(AuditOutputSchema, prompt, policy, io);
             const remaining = new Map(batch.map(({ bullet }) => [bullet.id, bullet] as const));
             const requested = new Set(remaining.keys());
-            if (requested.size !== batch.length) throw new Error("Ambiguous audit rule ID");
             const batchFindings: AuditViolation[] = [];
             for (const res of result.results) {
               // Stray IDs are never evidence for a rule outside this batch.

@@ -214,6 +214,37 @@ describe("audit command - Unit Tests", () => {
     });
   });
 
+  test("preflights the entire applicable rule set before sending audit prompts", async () => {
+    await withTempCassHome(async () => {
+      const rules = Array.from({ length: 65 }, (_, i) => createTestBullet({
+        id: `audit-${i}`, content: `Review change ${i} before release.`,
+      }));
+      const config = createTestConfig({ apiKey: "audit-fixture-key",
+        sanitization: { enabled: true, extraPatterns: ["PRIVATE_NAME"], auditLog: false, auditLevel: "info" } });
+      let exports = 0;
+      let calls = 0;
+      const runner = createCassRunnerStub({ timeline: "", exportText: "" });
+      runner.execFile = async () => { exports++; return { stdout: "Review completed.", stderr: "" }; };
+      const io: LLMIO = {
+        generateObject: async <T>() => { calls++; return { object: { results: [], summary: null } as T }; },
+      };
+      const run = (last: typeof rules[number]) => auditSessions([{ path: "/sessions/preflight" }],
+        createTestPlaybook([...rules, last]), config, io, runner);
+      // An unresolved workspace rule must not disappear as "not applicable".
+      expect(await run(createTestBullet({ id: "unresolved", scope: "workspace", workspace: undefined })))
+        .toMatchObject({ sessionsScanned: 0, sessionsSkipped: 0, failures: [{ stage: "policy" }] });
+      expect(await run({ ...rules[0]! })).toMatchObject({ failures: [{ stage: "policy" }] });
+      expect(exports).toBe(0);
+      for (const last of [
+        createTestBullet({ id: "late", scope: "framework", scopeKey: "PRIVATE_NAME" }),
+        createTestBullet({ id: "PRIVATE_NAME", scope: "global" }),
+      ]) {
+        expect(await run(last)).toMatchObject({ rulesChecked: 0, failures: [{ stage: "evaluation" }] });
+      }
+      expect(calls).toBe(0);
+    });
+  });
+
   test("accepts exact source quotes with formatting differences and rejects invented verdict evidence", async () => {
     await withTempCassHome(async () => {
       const rule = createTestBullet({ id: "b-grounded", content: "Complete review before deployment." });
