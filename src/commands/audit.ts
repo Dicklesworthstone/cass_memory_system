@@ -100,9 +100,9 @@ export async function auditCommand(
     const sources = await loadMergedPlaybookWithSources(config, { cwd: workspace });
 
     // Get recent sessions
-    const timeline = cassRunner
-      ? await cassTimeline(days, config.cassPath, cassRunner)
-      : await cassTimeline(days, config.cassPath);
+    const timeline = await cassTimeline(days, config.cassPath, cassRunner, {
+      timeoutSeconds: config.cassTimelineTimeoutSeconds,
+    });
 
     if (timeline.error !== undefined) {
       throw new Error(timeline.timedOut ? "Session discovery timed out." : "Could not read the session timeline.");

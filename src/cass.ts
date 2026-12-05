@@ -1579,6 +1579,23 @@ export function timelineTimeToIso(value: unknown): string {
 /** Default `cass timeline` budget when no config is supplied (#78). */
 export const DEFAULT_CASS_TIMELINE_TIMEOUT_SECONDS = 120;
 
+function normalizeTimelineSession(row: unknown): CassTimelineGroup["sessions"][number] {
+  if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error("Invalid session in cass timeline");
+  const s = row as Record<string, unknown>;
+  const sessionPath = typeof s.path === "string" && s.path.trim() ? s.path : s.source_path;
+  if (typeof sessionPath !== "string" || !sessionPath.trim()) throw new Error("Missing session path in cass timeline");
+  const workspace = extractSessionWorkspace([s]) || (typeof s.workspace === "string" && s.workspace.trim());
+  const count = s.messageCount ?? s.message_count;
+  return {
+    path: sessionPath,
+    agent: typeof s.agent === "string" && s.agent ? s.agent : "unknown",
+    ...(workspace ? { workspace } : {}),
+    messageCount: typeof count === "number" ? count : 0,
+    startTime: timelineTimeToIso(s.startTime || s.start_time || s.started_at || s.created_at),
+    endTime: timelineTimeToIso(s.endTime || s.end_time || s.ended_at),
+  };
+}
+
 export async function cassTimeline(
   days: number,
   cassPath = "cass",
@@ -1602,42 +1619,28 @@ export async function cassTimeline(
     );
     const parsed = parseCassJsonOutput(stdout);
 
-    // cass timeline returns { groups: {}, range: {...}, total_sessions: N }
-    // where groups is an object keyed by date, not an array
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      const result = parsed as any;
-      // Transform object groups into array format expected by consumers
-      if (result.groups && typeof result.groups === "object" && !Array.isArray(result.groups)) {
-        const groupsArray: CassTimelineGroup[] = [];
-        for (const [date, sessions] of Object.entries(result.groups)) {
-          if (Array.isArray(sessions)) {
-            groupsArray.push({
-              date,
-              sessions: sessions.map((s: any) => ({
-                path: s.path || s.source_path || "",
-                agent: s.agent || "unknown",
-                ...(typeof s.workspace === "string" && s.workspace.trim() ? { workspace: s.workspace.trim() } : {}),
-                messageCount: s.messageCount || s.message_count || 0,
-                // cass >= 0.8 emits `started_at` / `ended_at` as epoch ms (#85).
-                startTime: timelineTimeToIso(
-                  s.startTime || s.start_time || s.started_at || s.created_at,
-                ),
-                endTime: timelineTimeToIso(s.endTime || s.end_time || s.ended_at),
-              })),
-            });
-          }
-        }
-        // cass builds `groups` from a HashMap, so key order changes on every
-        // run (#85). Sort so every consumer sees a stable, chronological order.
-        groupsArray.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
-        return { groups: groupsArray };
-      }
-      // Already in expected format
-      if (Array.isArray(result.groups)) {
-        return result as CassTimelineResult;
-      }
+    // Older archives signal an empty timeline with null, [] or {}.
+    if (parsed === null || (typeof parsed === "object" && Object.keys(parsed).length === 0)) return { groups: [] };
+    if (!parsed || typeof parsed !== "object" || !("groups" in parsed) ||
+        !parsed.groups || typeof parsed.groups !== "object") throw new Error("Invalid cass timeline response");
+    if (Array.isArray(parsed.groups)) {
+      // Some archives use array groups with the same snake_case rows as
+      // date-keyed timelines. Keep additional row metadata and group order.
+      const groups = parsed.groups.map(group => {
+        if (!Array.isArray(group?.sessions)) throw new Error("Invalid session group in cass timeline");
+        return { ...group, sessions: group.sessions.map((s: Record<string, unknown>) => ({
+          ...s, ...normalizeTimelineSession(s),
+        })) };
+      });
+      return { ...parsed, groups };
     }
-    return { groups: [] };
+    // cass constructs date-keyed groups from a HashMap (#85).
+    const groups = Object.entries(parsed.groups).map(([date, sessions]) => {
+      if (!Array.isArray(sessions)) throw new Error("Invalid session group in cass timeline");
+      return { date, sessions: sessions.map(normalizeTimelineSession) };
+    });
+    groups.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+    return { groups };
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     warn(`[cass] Timeline query failed; session counts may be incomplete. ${message}`);

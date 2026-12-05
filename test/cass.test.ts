@@ -477,6 +477,30 @@ describe("cass.ts core functions (runner stubbed)", () => {
     expect(result.groups[0].date).toBe("2025-01-01");
   });
 
+  it("recovers session identity, workspace and chronology from either timeline group format", async () => {
+    const row = { source_path: "/archive/session.jsonl", agent: "codex", payload: { cwd: "/project" },
+      message_count: 4, started_at: 1_700_000_000, ended_at: 1_700_000_007_000 };
+    for (const groups of [{ day: [row] }, [{ date: "day", sessions: [row] }]]) {
+      const runner = createCassRunnerStub({ execStdout: { timeline: JSON.stringify({ groups }) } });
+      const result = await cassTimeline(1, "cass", runner);
+      expect(result.error).toBeUndefined();
+      expect(result.groups[0]!.sessions[0]).toMatchObject({
+        path: row.source_path, workspace: "/project", agent: "codex", messageCount: 4,
+        startTime: "2023-11-14T22:13:20.000Z", endTime: "2023-11-14T22:13:27.000Z",
+      });
+    }
+  });
+
+  it("reports unreadable inventory instead of silently returning an empty or partial timeline", async () => {
+    for (const data of [{ diagnostic: "archive unavailable" }, { groups: { bad: {} } },
+      { groups: [{ sessions: [{ agent: "codex" }] }] }]) {
+      const runner = createCassRunnerStub({ execStdout: { timeline: JSON.stringify(data) } });
+      const result = await cassTimeline(1, "cass", runner);
+      expect(result.error).toContain("cass timeline");
+      expect(result.groups).toEqual([]);
+    }
+  });
+
   it("cassTimeline allows large JSON output and bounds execution time", async () => {
     let capturedOptions: { maxBuffer?: number; timeout?: number } | undefined;
     const runner = createCassRunnerStub({
