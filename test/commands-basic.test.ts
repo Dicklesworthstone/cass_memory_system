@@ -186,6 +186,7 @@ describe("commands basic unit coverage (JSON + validation)", () => {
   test("similarCommand returns JSON results for valid query", async () => {
     await withKeepTemp(async () => {
       await withTempCassHome(async (env) => {
+        writeFileSync(env.configPath, JSON.stringify({ semanticSearchEnabled: false }));
         const bullets = [
           createTestBullet({ id: "b-logs", content: "Prefer structured logs", scope: "global" }),
           createTestBullet({
@@ -212,6 +213,7 @@ describe("commands basic unit coverage (JSON + validation)", () => {
           const data = parseJsonSuccess(capture.output());
           expect(data.query).toBe("Prefer structured logs");
           expect(data.results.length).toBeGreaterThan(0);
+          expect(data.results[0].id).toBe("b-logs");
         });
       });
     });

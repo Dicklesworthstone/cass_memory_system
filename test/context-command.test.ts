@@ -351,6 +351,7 @@ describe("contextCommand input validation", () => {
 
   test("accepts valid inputs and returns success", async () => {
     await withTempCassHome(async (env) => {
+      writeFileSync(env.configPath, JSON.stringify({ semanticSearchEnabled: false }));
       const bullets = [
         createTestBullet({ id: "b-auth", content: "Use JWT for authentication", tags: ["auth"] }),
       ];
@@ -358,12 +359,13 @@ describe("contextCommand input validation", () => {
 
       const capture = captureConsole();
       try {
-        await contextCommand("implement auth", { json: true, limit: 5, days: 30 });
+        await contextCommand("implement auth", { json: true, limit: 5, days: 30, history: 0, workspace: env.home });
         const output = capture.getOutput();
         const result = JSON.parse(output);
 
         expect(result.success).toBe(true);
         expect(result.data.task).toBe("implement auth");
+        expect(result.data.relevantBullets).toContainEqual(expect.objectContaining({ id: "b-auth" }));
       } finally {
         capture.restore();
       }
@@ -929,6 +931,7 @@ describe("contextCommand output modes", () => {
 
   test("human output mode shows playbook rules section", async () => {
     await withTempCassHome(async (env) => {
+      writeFileSync(env.configPath, JSON.stringify({ semanticSearchEnabled: false }));
       const bullets = [
         createTestBullet({ id: "b-test", content: "Test rule content", tags: ["test"] }),
       ];
@@ -936,10 +939,11 @@ describe("contextCommand output modes", () => {
 
       const capture = captureConsole();
       try {
-        await contextCommand("test task", {});
+        await contextCommand("test task", { history: 0, workspace: env.home });
         const output = capture.getOutput();
 
         expect(output).toContain("PLAYBOOK RULES");
+        expect(output).toContain("Test rule content");
       } finally {
         capture.restore();
       }

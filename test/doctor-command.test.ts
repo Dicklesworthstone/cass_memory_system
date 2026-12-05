@@ -138,9 +138,10 @@ describe("doctorCommand", () => {
           await withTempCassHome(async (env) => {
             await withCwd(env.home, async () => {
               // Create valid config and playbook
+              const cassPath = await makeCassStub(env.home, { exitCode: 0 });
               await writeFile(
                 env.configPath,
-                JSON.stringify({ cassPath: "cass", apiKey: "sk-ant-test-key" }, null, 2),
+                JSON.stringify({ cassPath, apiKey: "sk-ant-test-key", embeddingModel: "none" }, null, 2),
               );
               await writeFile(env.playbookPath, createValidPlaybookYaml());
 
@@ -175,7 +176,8 @@ describe("doctorCommand", () => {
           await withTempCassHome(async (env) => {
             await withCwd(env.home, async () => {
               // Create valid config and playbook
-              await writeFile(env.configPath, JSON.stringify({ cassPath: "cass" }, null, 2));
+              const cassPath = await makeCassStub(env.home, { exitCode: 0 });
+              await writeFile(env.configPath, JSON.stringify({ cassPath, embeddingModel: "none" }, null, 2));
               await writeFile(env.playbookPath, createValidPlaybookYaml());
 
               process.exitCode = 0;
@@ -211,7 +213,7 @@ describe("doctorCommand", () => {
               await writeFile(
                 env.configPath,
                 JSON.stringify(
-                  { cassPath: "/nonexistent/cass", apiKey: "sk-ant-test-key" },
+                  { cassPath: "/nonexistent/cass", apiKey: "sk-ant-test-key", embeddingModel: "none" },
                   null,
                   2,
                 ),

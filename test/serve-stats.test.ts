@@ -418,7 +418,10 @@ describe("serve module tool calls", () => {
   });
 
   test("memory_search succeeds with valid query", async () => {
-    await withTempCassHome(async () => {
+    await withTempCassHome(async (env) => {
+      writeFileSync(env.configPath, JSON.stringify({ semanticSearchEnabled: false }));
+      const rule = createTestBullet({ id: "b-auth", content: "Require authentication on private endpoints." });
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([rule])));
       await withTempGitRepo(async (repoDir) => {
         const originalCwd = process.cwd();
         process.chdir(repoDir);
@@ -439,6 +442,7 @@ describe("serve module tool calls", () => {
             const result = parseToolResult<{ playbook: unknown[] }>(response.result);
             expect(result).toHaveProperty("playbook");
             expect(Array.isArray(result.playbook)).toBe(true);
+            expect(result.playbook).toContainEqual(expect.objectContaining({ id: rule.id }));
           }
         } finally {
           process.chdir(originalCwd);
