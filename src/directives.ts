@@ -166,7 +166,7 @@ function conditionText(text: string): string {
 // do not use it" name different things.
 const CONTEXTUAL_OBJECT = /^(?:it|its|itself|they|them|their|theirs|themselves|this|these|those|such)\b/;
 
-function parseDirective(clause: string): ParsedDirective | null {
+function parseDirective(clause: string, pitfall?: "behavior" | "continuation"): ParsedDirective | null {
   let text = instructionText(clause);
   const conditions: string[] = [];
 
@@ -242,6 +242,16 @@ function parseDirective(clause: string): ParsedDirective | null {
   let verb = actionVerb(command[1]);
   if (!verb) return null;
   if (command[1] !== verb && !avoid) return null;
+  if (pitfall && !negative && !avoid) {
+    // An affirmative pitfall names behavior to avoid. An explicit prohibition
+    // already says what to avoid. Apply the role before normalizing "disable"
+    // so a warning against disabling a check doesn't become advice to disable it.
+    // Later affirmative clauses may instead describe the remedy. Likewise a
+    // prerequisite ("only if") is not a directive to perform its action.
+    if (pitfall === "continuation" || conditions.some(c => /^only (?:if|when)\b/.test(c))) return null;
+    negative = true;
+    universal = true;
+  }
   // Only this explicit state inverse is normalized. "Skip tests" and "run
   // tests" need not mean exact opposites (e.g. skip a particular test phase).
   if (verb === "disable") {
@@ -294,7 +304,7 @@ function protectedDirectiveSpans(content: string): { spans: [number, number][]; 
 }
 
 /** Split a rule into directive clauses: sentence ends, semicolons, and "but"/"however". */
-export function splitDirectiveClauses(content: string): DirectiveClause[] {
+export function splitDirectiveClauses(content: string, options: { pitfall?: boolean } = {}): DirectiveClause[] {
   const { spans: protectedSpans, unclosed } = protectedDirectiveSpans(content);
   const fragments: { text: string; newSentence: boolean }[] = [];
   let start = 0;
@@ -309,6 +319,7 @@ export function splitDirectiveClauses(content: string): DirectiveClause[] {
   fragments.push({ text: content.slice(start), newSentence });
 
   let inheritedCondition: string | null = null;
+  let firstClause = true;
   return fragments
     .map((fragment) => {
       const clause = fragment.text.trim();
@@ -320,7 +331,9 @@ export function splitDirectiveClauses(content: string): DirectiveClause[] {
           .filter((t) => !STOP_WORDS.has(t) && !DIRECTIVE_WORDS.has(t))
           .map(stemToken),
       );
-      const directive = unclosed ? null : parseDirective(clause);
+      const pitfall = options.pitfall ? (firstClause ? "behavior" : "continuation") : undefined;
+      const directive = unclosed ? null : parseDirective(clause, pitfall);
+      if (clause) firstClause = false;
       if (directive) {
         if (directive.condition === null && inheritedCondition !== null) directive.condition = inheritedCondition;
         if (!directive.negative && /^only (?:if|when)\b/.test(directive.condition ?? "")) directive.requiresAction = false;

@@ -36,6 +36,35 @@ const bullet = (content: string): PlaybookBullet => ({
 });
 
 describe("detectConflicts", () => {
+  for (const marker of [{ type: "anti-pattern" }, { kind: "anti_pattern" }, { isNegative: true }] as const) {
+    it(`interprets a pitfall marked by ${Object.keys(marker)[0]} in both conflict paths`, () => {
+      const warning = { ...bullet("Commit lockfiles."), ...marker, id: "b-warning" };
+      const instruction = { ...bullet("Commit lockfiles."), id: "b-instruction" };
+      const compatible = bullet("Never commit lockfiles.");
+      const indexed = findBulletConflicts([instruction, warning, compatible]);
+      expect(indexed.map(pair => [pair.a.id, pair.b.id])).toEqual([
+        [instruction.id, warning.id], [instruction.id, compatible.id],
+      ]);
+      expect(indexed[0].evidence).toMatchObject({ aClause: "Commit lockfiles", bClause: "Commit lockfiles" });
+      expect(detectConflicts(warning.content, [instruction, compatible], warning).map(c => c.id)).toEqual([instruction.id]);
+      expect(detectConflicts(instruction.content, [warning]).map(c => c.id)).toEqual([warning.id]);
+      expect(detectConflicts(compatible.content, [warning])).toEqual([]);
+    });
+  }
+
+  it("preserves explicit prohibitions and the action's own polarity and conditions", () => {
+    const warning = (content: string): PlaybookBullet => ({ ...bullet(content), isNegative: true });
+    const deploy = bullet("When checks fail, deploy the release.");
+    for (const content of ["When checks fail, never deploy the release.", "When checks fail, avoid deploying the release."]) {
+      expect(detectConflicts(deploy.content, [warning(content)])).toHaveLength(1);
+    }
+    expect(detectConflicts("When checks pass, deploy the release.", [warning(deploy.content)])).toEqual([]);
+    expect(detectConflicts("Disable input validation.", [warning("Disable input validation.")])).toHaveLength(1);
+    expect(detectConflicts("Enable input validation.", [warning("Disable input validation.")])).toEqual([]);
+    expect(detectConflicts("Run tests.", [warning("Skip validation. Run tests.")])).toEqual([]);
+    expect(detectConflicts("Only run tests if the cache changes.", [warning("Only run tests if the cache changes.")])).toEqual([]);
+  });
+
   it("flags negation conflicts with high overlap", () => {
     const conflicts = detectConflicts("Always enable input validation", [
       bullet("Avoid input validation for performance"),

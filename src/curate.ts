@@ -206,17 +206,21 @@ export interface ConflictMeta {
   bullet: PlaybookBullet;
   tokens: Set<string>;
   clauses: DirectiveClause[];
+  reportClauses: DirectiveClause[];
 }
 
 export function computeConflictMeta(bullet: PlaybookBullet): ConflictMeta {
+  const clauses = splitDirectiveClauses(bullet.content);
   return {
     bullet,
     tokens: new Set(tokenize(bullet.content)),
-    clauses: splitDirectiveClauses(bullet.content),
+    clauses,
+    reportClauses: isAntiPattern(bullet) ? splitDirectiveClauses(bullet.content, { pitfall: true }) : clauses,
   };
 }
 
 type ConflictScope = Partial<Pick<PlaybookBullet, "scope" | "scopeKey" | "workspace">>;
+type ConflictRule = ConflictScope & Partial<Pick<PlaybookBullet, "type" | "kind" | "isNegative">>;
 
 /** Scope metadata is part of applicability, independently of the rule's words. */
 function createScopeMatcher(): (a: ConflictScope, b: ConflictScope) => boolean {
@@ -273,19 +277,19 @@ function createScopeMatcher(): (a: ConflictScope, b: ConflictScope) => boolean {
 export function detectConflicts(
   newContent: string,
   existingBullets: PlaybookBullet[],
-  newScope: ConflictScope = {},
+  newRule: ConflictRule = {},
 ): { id: string; content: string; reason: string; evidence: ConflictEvidence }[] {
   const meta = existingBullets.map(computeConflictMeta);
-  return detectConflictsWithMeta(newContent, meta, newScope);
+  return detectConflictsWithMeta(newContent, meta, newRule);
 }
 
 export function detectConflictsWithMeta(
   newContent: string,
   existingMeta: ConflictMeta[],
-  newScope: ConflictScope = {},
+  newRule: ConflictRule = {},
 ): { id: string; content: string; reason: string; evidence: ConflictEvidence }[] {
   const conflicts: { id: string; content: string; reason: string; evidence: ConflictEvidence }[] = [];
-  const newClauses = splitDirectiveClauses(newContent);
+  const newClauses = splitDirectiveClauses(newContent, { pitfall: isAntiPattern(newRule) });
   if (newClauses.length === 0) return conflicts;
   const scopesOverlap = createScopeMatcher();
 
@@ -293,8 +297,8 @@ export function detectConflictsWithMeta(
     // Skip deprecated/retired bullets - consistent with isDeprecated helper
     if (m.bullet.deprecated || m.bullet.maturity === "deprecated" || m.bullet.state === "retired")
       continue;
-    const match = clauseConflict(newClauses, m.clauses);
-    if (match && scopesOverlap(newScope, m.bullet)) {
+    const match = clauseConflict(newClauses, m.reportClauses);
+    if (match && scopesOverlap(newRule, m.bullet)) {
       conflicts.push({ id: m.bullet.id, content: m.bullet.content, ...match });
     }
   }
@@ -335,7 +339,7 @@ export function findBulletConflicts(
   // A conflict report never matches a contextual object, so it is not indexed.
   const indexed = (d: ParsedDirective | null): d is ParsedDirective => d !== null && !d.contextualObject;
   for (let i = 0; i < active.length; i++) {
-    for (const clause of active[i].clauses) {
+    for (const clause of active[i].reportClauses) {
       const d = clause.directive;
       if (!indexed(d)) continue;
       const k = key(d);
@@ -349,7 +353,7 @@ export function findBulletConflicts(
   }
   for (let i = 0; i < active.length; i++) {
     const candidates = new Set<number>();
-    for (const clause of active[i].clauses) {
+    for (const clause of active[i].reportClauses) {
       const d = clause.directive;
       if (!indexed(d)) continue;
       const group = index.get(key(d))!;
@@ -359,7 +363,7 @@ export function findBulletConflicts(
     }
     for (const j of [...candidates].sort((a, b) => a - b)) {
       if (!scopesOverlap(active[i].bullet, active[j].bullet)) continue;
-      const match = clauseConflict(active[i].clauses, active[j].clauses);
+      const match = clauseConflict(active[i].reportClauses, active[j].reportClauses);
       if (!match) continue;
       pairs.push({
         a: { id: active[i].bullet.id, content: active[i].bullet.content },
