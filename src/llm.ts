@@ -2012,23 +2012,19 @@ function serializeValidatorMetadata(value: object): string {
   return JSON.stringify(value).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").replaceAll("&", "\\u0026");
 }
 
-export async function runValidator(
+/** Check the complete inputs before either history retrieval or model evaluation. */
+export function getValidatorInputIssue(
   proposedRule: string,
-  formattedEvidence: string,
   config: Config,
-  io: LLMIO = DEFAULT_LLM_IO,
   applicability: ValidatorApplicability = { scope: "global" },
-): Promise<ValidatorResult> {
+): string | undefined {
   const scopeIssue = getValidationScopeIssue(applicability);
-  if (scopeIssue) {
-    return { valid: false, verdict: "ACCEPT_WITH_CAUTION", confidence: 0, reason: scopeIssue, evidence: [] };
-  }
+  if (scopeIssue) return scopeIssue;
   const sanitization = getSanitizeConfig(config);
   if ([proposedRule, applicability.scope, applicability.scopeKey, applicability.workspace,
     applicability.kind, applicability.type].some(value =>
     typeof value === "string" && sanitize(value, sanitization) !== value)) {
-    return { valid: false, verdict: "ACCEPT_WITH_CAUTION", confidence: 0,
-      reason: "Proposed rule or applicability contains protected text and cannot be evaluated completely; retain it as an unevaluated draft.", evidence: [] };
+    return "Proposed rule or applicability contains protected text and cannot be evaluated completely; retain it as an unevaluated draft.";
   }
   const protectedSources = applicability.replacedRules?.some(source =>
     [source.id, ...Object.values(source.rule)].some(value =>
@@ -2037,16 +2033,25 @@ export async function runValidator(
   // it would expose protected text; judging a redacted version could omit the
   // condition the successor must preserve. Keep the originals in either case.
   if (protectedSources) {
-    return { valid: false, verdict: "ACCEPT_WITH_CAUTION", confidence: 0,
-      reason: "Source rules contain protected text and cannot be evaluated completely; preserve the originals.", evidence: [] };
+    return "Source rules contain protected text and cannot be evaluated completely; preserve the originals.";
   }
-  const replacementSources = serializeValidatorMetadata(applicability.replacedRules ?? []);
   // Retiring a rule requires evaluating its complete instruction. Truncation
   // could silently drop the very condition the successor must preserve.
-  if (replacementSources.length > VALIDATOR_EVIDENCE_CHARS) {
-    return { valid: false, verdict: "ACCEPT_WITH_CAUTION", confidence: 0,
-      reason: "Source rules exceed the replacement context limit; preserve the originals.", evidence: [] };
+  if (serializeValidatorMetadata(applicability.replacedRules ?? []).length > VALIDATOR_EVIDENCE_CHARS) {
+    return "Source rules exceed the replacement context limit; preserve the originals.";
   }
+}
+
+export async function runValidator(
+  proposedRule: string,
+  formattedEvidence: string,
+  config: Config,
+  io: LLMIO = DEFAULT_LLM_IO,
+  applicability: ValidatorApplicability = { scope: "global" },
+): Promise<ValidatorResult> {
+  const issue = getValidatorInputIssue(proposedRule, config, applicability);
+  if (issue) return { valid: false, verdict: "ACCEPT_WITH_CAUTION", confidence: 0, reason: issue, evidence: [] };
+  const sanitization = getSanitizeConfig(config);
   const safeEvidence = truncateForContext(sanitize(formattedEvidence, sanitization), { maxChars: VALIDATOR_EVIDENCE_CHARS });
   const scope = applicability.scope;
   const ruleApplicability = scope === "global" ? { scope }
@@ -2067,7 +2072,7 @@ export async function runValidator(
       ...interpretation,
       semanticRole: isAntiPattern(interpretation) ? "pitfall" : "instruction",
     }),
-    replacementSources,
+    replacementSources: serializeValidatorMetadata(applicability.replacedRules ?? []),
     evidence: safeEvidence,
   });
 

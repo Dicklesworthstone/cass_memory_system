@@ -1,5 +1,7 @@
 import { type CassRunner, cassSessionKey, safeCassSearchWithDegraded } from "./cass.js";
-import { getValidationScopeIssue, type LLMIO, runValidator, VALIDATOR_EVIDENCE_CHARS, type ValidatorResult } from "./llm.js";
+import { getSanitizeConfig } from "./config.js";
+import { getValidatorInputIssue, type LLMIO, runValidator, VALIDATOR_EVIDENCE_CHARS, type ValidatorResult } from "./llm.js";
+import { sanitize } from "./sanitize.js";
 import { containsCmSubprocessPayload, isCmSubprocessTranscriptPath } from "./subprocess-tag.js";
 import {
   type CassHit,
@@ -75,12 +77,15 @@ export async function collectValidationEvidence(
   config: Config,
   runner?: CassRunner,
   proposal?: Extract<PlaybookDelta, { type: "add" }>,
+  replacedRules?: RuleValidationRecord["replacedRules"],
 ): Promise<{ gate: EvidenceGateResult; hits: CassHit[] }> {
   const scope = proposal?.bullet.scope ?? "global";
   const scopeKey = proposal?.bullet.scopeKey?.trim();
   const workspace = scope === "workspace" ? proposal?.bullet.workspace?.trim() : undefined;
-  const scopeIssue = getValidationScopeIssue({ scope, scopeKey, workspace });
-  if (scopeIssue) return { gate: assessEvidence([], scopeIssue), hits: [] };
+  // Tokenization and selector quoting can erase the delimiters that identify
+  // protected text. Check the original rule before deriving any archive query.
+  const issue = getValidatorInputIssue(content, config, { ...proposal?.bullet, scope, replacedRules });
+  if (issue) return { gate: assessEvidence([], issue), hits: [] };
 
   const keywords = extractKeywords(content);
   if (!keywords.length) {
@@ -379,32 +384,33 @@ export async function validateDelta(
     return { valid: true, decisionLog };
   }
 
+  const content = delta.bullet.content || "";
+  const preview = sanitize(content, getSanitizeConfig(config)).slice(0, 100);
   if (!config.validationEnabled) {
     decisionLog.push({
       timestamp: now(),
       phase: "add",
       action: "skipped",
       reason: "Validation disabled in config",
-      content: delta.bullet.content?.slice(0, 100),
+      content: preview,
     });
     return { valid: true, decisionLog };
   }
 
-  const content = delta.bullet.content || "";
   if (content.length < 15) {
     decisionLog.push({
       timestamp: now(),
       phase: "add",
       action: "skipped",
       reason: `Content too short (${content.length} chars < 15)`,
-      content: content.slice(0, 100),
+      content: preview,
     });
     return { valid: true, decisionLog };
   }
 
   // 1. Gather independent history. The gate never infers rule support from
   // session-level success/failure counts.
-  const { gate, hits } = await collectValidationEvidence(content, config, runner, delta);
+  const { gate, hits } = await collectValidationEvidence(content, config, runner, delta, replacedRules);
 
   // Novel lessons and uninformative search matches remain usable candidates
   // without paying an LLM to reject them for lack of corroboration (#54).
@@ -416,7 +422,7 @@ export async function validateDelta(
       phase: "add",
       action: "accepted",
       reason: gate.historyIssues?.length ? gate.reason : `Accepted as draft (novel/uncorroborated, no outcome signal): ${gate.reason}`,
-      content: content.slice(0, 100),
+      content: preview,
     });
     return {
       valid: true,
@@ -465,7 +471,7 @@ export async function validateDelta(
     phase: "add",
     action: result.valid ? "accepted" : "rejected",
     reason: `LLM validation: ${finalVerdict} - ${result.reason}`,
-    content: content.slice(0, 100),
+    content: preview,
     details: {
       verdict: finalVerdict,
       confidence: result.confidence,

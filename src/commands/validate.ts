@@ -1,7 +1,8 @@
 import chalk from "chalk";
 import type { CassRunner } from "../cass.js";
-import { loadConfig } from "../config.js";
+import { getSanitizeConfig, loadConfig } from "../config.js";
 import { type LLMIO, type ValidatorResult, runValidator } from "../llm.js";
+import { sanitize } from "../sanitize.js";
 import { printJsonResult } from "../utils.js";
 import { collectValidationEvidence, formatValidationEvidence, groundValidatorVerdict, hasValidationOutcomeSignal } from "../validate.js";
 
@@ -38,6 +39,7 @@ export async function validateCommand(
   }
 
   const config = await loadConfig();
+  const displayedRule = sanitize(proposedRule, getSanitizeConfig(config));
 
   // Step 1: collect independent history and observed outcomes. Outcome counts
   // do not tell us whether the proposed instruction was followed or correct.
@@ -54,7 +56,7 @@ export async function validateCommand(
   // consistently with reflection. Failure-only history still needs judgment.
   if (gate.historyIssues?.length || !hasValidationOutcomeSignal(gate)) {
     const output: ValidationOutput = {
-      proposedRule,
+      proposedRule: displayedRule,
       verdict: "ACCEPT_WITH_CAUTION",
       confidence: 0.6,
       reason: gate.reason,
@@ -73,7 +75,7 @@ export async function validateCommand(
   const { result: llmResult, suggestedState } = groundValidatorVerdict(rawResult, hits);
 
   const output: ValidationOutput = {
-    proposedRule,
+    proposedRule: displayedRule,
     verdict: llmResult.verdict as ValidationOutput["verdict"],
     confidence: llmResult.confidence,
     reason: llmResult.reason,

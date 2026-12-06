@@ -27,6 +27,34 @@ function createCassRunnerForSearch(stdout: string): CassRunner {
 }
 
 describe("validate.ts evidence gate", () => {
+  it("withholds complete protected instructions, selectors and predecessors before archive discovery", async () => {
+    const config = createTestConfig({ validationEnabled: true,
+      sanitization: { enabled: true, extraPatterns: ["internal::[A-Z]+"], auditLog: false, auditLevel: "off" },
+      remoteCass: { enabled: true, hosts: [{ host: "archive", label: "Archive" }] } });
+    const runner = createCassRunnerForSearch("[]");
+    let probes = 0;
+    runner.spawnSync = () => { probes++; return { status: 0, stdout: "", stderr: "" }; };
+    runner.execFile = async () => { probes++; return { stdout: "[]", stderr: "" }; };
+    const io: LLMIO = { generateObject: async () => { throw new Error("Protected proposal reached model"); } };
+    const instruction = "Verify restored records before serving reads.";
+    const predecessor = { id: "b-old", rule: { content: "Check internal::CHECKPOINT after restores.", scope: "global" as const,
+      kind: "workflow_rule" as const, type: "rule" as const, isNegative: false } };
+    for (const fixture of [
+      { content: "Verify internal::CHECKPOINT after restoring persisted records." },
+      { content: instruction, scopeKey: 'internal::CHECKPOINT "verify"' },
+      { content: instruction, replacedRules: [predecessor] },
+    ]) {
+      const result = await validateDelta({ type: "add", reason: "test", sourceSession: "/tmp/source",
+        bullet: { content: fixture.content, category: "testing", scope: fixture.scopeKey ? "task" : "global",
+          scopeKey: fixture.scopeKey } }, config, runner, io, fixture.replacedRules);
+      expect(result.valid).toBe(true);
+      expect(result.gate).toMatchObject({ suggestedState: "draft", sessionCount: 0 });
+      expect(result.gate?.reason).toContain("protected text");
+      expect(JSON.stringify(result)).not.toContain("internal::CHECKPOINT");
+    }
+    expect(probes).toBe(0);
+  });
+
   it("finds independent evidence behind pages of self-matches and prolific sessions", async () => {
     const sourceSession = "/archive/proposal.jsonl";
     const hit = (source_path: string, line_number: number, snippet: string, title?: string) =>

@@ -44,6 +44,29 @@ function captureConsole() {
 }
 
 describe("validateCommand", () => {
+  it("reports a protected rule as unevaluated without echoing the credential or looking up its keywords", async () => {
+    await withTempCassHome(async () => {
+      const credential = "example-archive-credential-for-validation";
+      const rule = `Renew Bearer ${credential} before validating the archive.`;
+      let calls = 0;
+      const cassRunner = {
+        execFile: async () => { calls++; return { stdout: "[]", stderr: "" }; },
+        spawnSync: () => { calls++; return { status: 0, stdout: "", stderr: "" }; },
+        spawn: () => { throw new Error("Unexpected process"); },
+      };
+      const capture = captureConsole();
+      try {
+        for (const json of [true, false]) await validateCommand(rule, { json }, { cassRunner });
+        expect(capture.getOutput()).not.toContain(credential);
+        expect(capture.getOutput()).toContain("[BEARER_TOKEN]");
+        expect(capture.getOutput()).toContain("protected text");
+        expect(calls).toBe(0);
+      } finally {
+        capture.restore();
+      }
+    });
+  });
+
   describe("input validation", () => {
     it("throws error for empty proposed rule", async () => {
       await withTempCassHome(async () => {
