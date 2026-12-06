@@ -22,6 +22,9 @@ export async function usageCommand(options: UsageOptions = {}): Promise<void> {
 
     // Human-readable output
     console.log(chalk.bold(`\n${iconPrefix("chart")}LLM Usage Statistics\n`));
+    if (stats.timeZone && stats.timeZone !== Intl.DateTimeFormat().resolvedOptions().timeZone) {
+      console.log(`Budget time zone: ${stats.timeZone}`);
+    }
 
     // Today's usage
     const todayPercent =

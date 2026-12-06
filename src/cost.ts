@@ -61,20 +61,11 @@ export async function recordCost(
   if (!Number.isFinite(cost) || cost < 0) {
     throw new Error("Reported usage must have a finite, non-negative cost");
   }
-  const fullEntry: CostEntry = {
-    ...entry,
-    timestamp: now(),
-    cost,
-  };
-
   const costDir = path.join(resolveGlobalDir(), "cost");
   await ensureDir(costDir);
 
-  const month = new Date().toISOString().slice(0, 7); // YYYY-MM
-  const logPath = path.join(costDir, `monthly-${month}.jsonl`);
-
   // Security: Do not log the full context (prompt) to disk as it may contain secrets
-  const { context, ...logEntry } = fullEntry;
+  const { context, ...usage } = entry;
 
   // All writers, including callers outside the LLM admission guard, use one
   // accounting lock. A partial append/update must not reopen stale headroom.
@@ -82,9 +73,14 @@ export async function recordCost(
   const pendingPath = path.join(costDir, "accounting-pending.json");
   await withLock(totalPath, async () => {
     await assertNoPending(pendingPath);
-    const total = await readTotalCost(costDir);
+    const total = await readTotalCost(costDir, true);
     await writePendingMarker(pendingPath);
 
+    // Take one instant after admission to the accounting lock. The log,
+    // UTC filename and ledger buckets all describe this exact charge.
+    const timestamp = now();
+    const logEntry = { ...usage, timestamp, cost };
+    const logPath = path.join(costDir, `monthly-${timestamp.slice(0, 7)}.jsonl`);
     const log = await fs.open(logPath, "a", 0o600);
     try {
       await log.writeFile(JSON.stringify(logEntry) + "\n");
@@ -92,12 +88,13 @@ export async function recordCost(
     } finally {
       await log.close();
     }
-    await updateTotalCost(totalPath, total, cost);
+    await updateTotalCost(totalPath, total, cost, timestamp);
     await fs.unlink(pendingPath);
   });
 }
 
 interface TotalCostData {
+  timeZone?: string;
   allTime: number;
   lastUpdated: string;
   currentMonth?: { month: string; cost: number };
@@ -107,10 +104,12 @@ interface TotalCostData {
 const validCost = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0;
 
-async function updateTotalCost(totalPath: string, total: TotalCostData, amount: number): Promise<void> {
-  const nowIso = now();
-  const date = new Date();
-  const today = date.toLocaleDateString("en-CA");
+const budgetCalendar = (timeZone: string) => new Intl.DateTimeFormat("en-CA", {
+  timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+});
+
+async function updateTotalCost(totalPath: string, total: TotalCostData & { timeZone: string }, amount: number, timestamp: string): Promise<void> {
+  const today = budgetCalendar(total.timeZone).format(new Date(timestamp));
   const month = today.slice(0, 7); // YYYY-MM
 
   total.allTime += amount;
@@ -122,8 +121,11 @@ async function updateTotalCost(totalPath: string, total: TotalCostData, amount: 
     total.currentDay = { day: today, cost: 0 };
   }
   total.currentDay.cost += amount;
-  total.lastUpdated = nowIso;
+  total.lastUpdated = timestamp;
+  await writeTotalCost(totalPath, total);
+}
 
+async function writeTotalCost(totalPath: string, total: TotalCostData): Promise<void> {
   await atomicWrite(totalPath, JSON.stringify(total, null, 2));
   const file = await fs.open(totalPath, "r");
   try {
@@ -153,7 +155,7 @@ async function writePendingMarker(pendingPath: string): Promise<void> {
   }
 }
 
-async function readTotalCost(costDir: string): Promise<TotalCostData> {
+async function readTotalCost(costDir: string, holdingTotalLock = false): Promise<TotalCostData & { timeZone: string }> {
   const totalPath = path.join(costDir, "total.json");
   let raw: string;
   try {
@@ -170,7 +172,11 @@ async function readTotalCost(costDir: string): Promise<TotalCostData> {
     if (names.some(name => /^monthly-.*\.jsonl$/.test(name))) {
       throw new Error("Cost totals are missing but usage logs exist; reconcile the cost ledger before making further requests");
     }
-    return { allTime: 0, lastUpdated: now() };
+    const empty = { allTime: 0, lastUpdated: now(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone };
+    // Reading an empty store stays side-effect free. The first admission or
+    // direct writer binds its calendar before it can incur any charge.
+    if (holdingTotalLock) await writeTotalCost(totalPath, empty);
+    return empty;
   }
 
   const total = JSON.parse(raw) as TotalCostData | null;
@@ -184,10 +190,24 @@ async function readTotalCost(costDir: string): Promise<TotalCostData> {
       !validCost(total.currentMonth.cost)))) {
     throw new Error(`Invalid cost totals in ${totalPath}`);
   }
-  if (total.allTime > 0 && (!total.currentDay || !total.currentMonth)) {
-    await restoreCurrentPeriods(costDir, total);
+  if (total.timeZone !== undefined && (typeof total.timeZone !== "string" || !total.timeZone)) {
+    throw new Error(`Invalid cost time zone in ${totalPath}`);
   }
-  return total;
+  if (total.timeZone === undefined && !holdingTotalLock) {
+    return withLock(totalPath, () => readTotalCost(costDir, true));
+  }
+  const timeZone = total.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+  // Intl rejects an invalid stored zone. Never substitute the caller's zone.
+  const calendar = budgetCalendar(timeZone);
+  const migrating = total.timeZone === undefined;
+  if (migrating) {
+    await assertNoPending(path.join(costDir, "accounting-pending.json"));
+    await assertNoPending(path.join(costDir, "admission-pending.json"));
+  }
+  await restoreCurrentPeriods(costDir, total, calendar, migrating);
+  const settled = { ...total, timeZone };
+  if (migrating) await writeTotalCost(totalPath, settled);
+  return settled;
 }
 
 /**
@@ -196,23 +216,31 @@ async function readTotalCost(costDir: string): Promise<TotalCostData> {
  * from the per-request usage logs instead. Every charge bumps `lastUpdated`,
  * so a period that began after it has no recorded spend. Spend in a period
  * that may include charges is rebuilt from those logs, never assumed to be 0.
- * The caller persists the result with its next charge.
+ * A legacy ledger with counters may have been written in a different zone.
+ * Rebuild affected periods from timestamped logs, retaining booked spend as
+ * a floor while the last charge is in the current period of the new calendar.
  */
-async function restoreCurrentPeriods(costDir: string, total: TotalCostData): Promise<void> {
-  const today = new Date().toLocaleDateString("en-CA");
+async function restoreCurrentPeriods(costDir: string, total: TotalCostData, calendar: Intl.DateTimeFormat, migrating: boolean): Promise<void> {
+  if (total.allTime === 0 || (!migrating && total.currentDay && total.currentMonth)) return;
+  const today = calendar.format(new Date());
   const month = today.slice(0, 7);
-  const lastChargeDay = new Date(total.lastUpdated).toLocaleDateString("en-CA");
-  const dayMayHaveSpend = !total.currentDay && lastChargeDay >= today;
-  const monthMayHaveSpend = !total.currentMonth && lastChargeDay.slice(0, 7) >= month;
+  const lastChargeDay = calendar.format(new Date(total.lastUpdated));
+  const lastChargeMonth = lastChargeDay.slice(0, 7);
+  const differentCalendar = migrating && (
+    (total.currentDay && total.currentDay.day !== lastChargeDay) ||
+    (total.currentMonth && total.currentMonth.month !== lastChargeMonth)
+  );
+  const dayMayHaveSpend = lastChargeDay >= today && (!total.currentDay || differentCalendar);
+  const monthMayHaveSpend = lastChargeMonth >= month && (!total.currentMonth || differentCalendar);
   const logged = dayMayHaveSpend || monthMayHaveSpend
-    ? await sumLoggedSpend(costDir, today)
+    ? await sumLoggedSpend(costDir, today, calendar)
     : { day: 0, month: 0 };
-  total.currentDay ??= { day: today, cost: dayMayHaveSpend ? logged.day : 0 };
-  total.currentMonth ??= { month, cost: monthMayHaveSpend ? logged.month : 0 };
+  if (!total.currentDay || dayMayHaveSpend) total.currentDay = { day: today, cost: Math.max(total.currentDay?.cost ?? 0, logged.day) };
+  if (!total.currentMonth || monthMayHaveSpend) total.currentMonth = { month, cost: Math.max(total.currentMonth?.cost ?? 0, logged.month) };
 }
 
 /** Sum the usage logs' charges on the local calendar day `today` and its month. */
-async function sumLoggedSpend(costDir: string, today: string): Promise<{ day: number; month: number }> {
+async function sumLoggedSpend(costDir: string, today: string, calendar: Intl.DateTimeFormat): Promise<{ day: number; month: number }> {
   const month = today.slice(0, 7);
   // Logs are named for the UTC month of each charge, so one local month can
   // draw on the UTC months on either side of it.
@@ -246,7 +274,7 @@ async function sumLoggedSpend(costDir: string, today: string): Promise<{ day: nu
       if (!entry || !Number.isFinite(chargedAt) || !validCost(entry.cost)) {
         throw new Error(`Invalid usage entry in ${logPath}; reconcile the cost ledger before making further requests`);
       }
-      const chargedDay = new Date(chargedAt).toLocaleDateString("en-CA");
+      const chargedDay = calendar.format(new Date(chargedAt));
       if (chargedDay.slice(0, 7) === month) monthSum += entry.cost;
       if (chargedDay === today) day += entry.cost;
     }
@@ -257,15 +285,14 @@ async function sumLoggedSpend(costDir: string, today: string): Promise<{ day: nu
   return { day, month: monthSum };
 }
 
-async function checkBudgetAt(config: Config, costDir: string): Promise<{ allowed: boolean; reason?: string }> {
+async function checkBudgetAt(config: Config, costDir: string, holdingTotalLock = false): Promise<{ allowed: boolean; reason?: string }> {
   try {
     await assertNoPending(path.join(costDir, "admission-pending.json"));
     await assertNoPending(path.join(costDir, "accounting-pending.json"));
-    const total = await readTotalCost(costDir);
+    const total = await readTotalCost(costDir, holdingTotalLock);
     const budget = config.budget;
     if (!budget) return { allowed: true };
-    const date = new Date();
-    const today = date.toLocaleDateString("en-CA");
+    const today = budgetCalendar(total.timeZone).format(new Date());
     const month = today.slice(0, 7);
 
     // Verify dates match current time to avoid using stale stats
@@ -333,7 +360,7 @@ export async function withBudgetAdmission<T>(
   try {
     return await withLock(path.join(costDir, "admission"), async () => {
       await withLock(path.join(costDir, "total.json"), async () => {
-        const budget = await checkBudgetAt(config, costDir);
+        const budget = await checkBudgetAt(config, costDir, true);
         if (!budget.allowed) throw new BudgetAdmissionError(`LLM budget exceeded or unavailable: ${budget.reason}`);
         controller.signal.throwIfAborted();
         await writePendingMarker(pendingPath);
@@ -366,6 +393,7 @@ export async function withBudgetAdmission<T>(
 }
 
 export async function getUsageStats(config: Config): Promise<{
+  timeZone?: string;
   today: number;
   month: number;
   total: number;
@@ -377,15 +405,16 @@ export async function getUsageStats(config: Config): Promise<{
   let dailyTotal = 0;
   let monthlyTotal = 0;
   let allTimeTotal = 0;
+  let timeZone: string | undefined;
 
   try {
     // Same reader as budget admission, so the report matches what is enforced.
     const total = await readTotalCost(costDir);
-    const date = new Date();
-    const today = date.toLocaleDateString("en-CA");
+    const today = budgetCalendar(total.timeZone).format(new Date());
     const month = today.slice(0, 7);
 
     allTimeTotal = total.allTime;
+    timeZone = total.timeZone;
 
     if (total.currentDay?.day === today) {
       dailyTotal = total.currentDay.cost;
@@ -397,6 +426,7 @@ export async function getUsageStats(config: Config): Promise<{
   } catch {}
 
   return {
+    ...(timeZone ? { timeZone } : {}),
     today: dailyTotal,
     month: monthlyTotal,
     total: allTimeTotal,

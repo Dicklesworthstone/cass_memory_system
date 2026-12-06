@@ -1452,8 +1452,9 @@ cm project --workspace ~/code/api --language typescript --framework express
 cm project --section --output AGENTS.md
 cm project --format claude.md --section --output CLAUDE.md
 
-# Show LLM cost and usage statistics
+# Show LLM cost and usage under the shared ledger's daily and monthly calendar
 cm usage
+cm usage --json               # Includes the ledger's IANA time zone
 
 # Run MCP HTTP server for agent integration (default: 127.0.0.1:8765)
 cm serve
@@ -2165,6 +2166,12 @@ therefore exhaust the budget and stop a retry or provider fallback. If local
 usage accounting cannot be saved, the request stops instead of repeating paid
 work. Costs use CM's model-rate estimates; responses without reported usage
 cannot be priced, and the ledger is not a provider invoice.
+
+Daily and monthly budgets follow the time zone saved in the cost ledger. A new
+ledger adopts the first paying process's local zone. Processes in other zones
+use the same midnight and month boundary. When an older ledger's dates disagree
+with the migrating process's calendar, CM checks the timestamped usage logs and
+keeps previously booked spend as a floor for any period containing the last charge.
 
 API requests sharing a cost directory take turns through budget admission and
 usage settlement. Every request checks the latest saved totals after acquiring

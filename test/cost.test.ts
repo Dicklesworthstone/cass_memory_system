@@ -320,6 +320,98 @@ describe("totals written before daily and monthly sums", () => {
     }
   }
 
+  it("keeps one shared budget across processes on opposite sides of the date line", async () => {
+    await withTempDir(async () => {
+      // These zones are 26 hours apart: the callers' local dates necessarily differ.
+      const script = `
+        import { recordCost, withBudgetAdmission, getUsageStats } from "./src/cost.ts";
+        const config = { budget: { dailyLimit: 0.0025, monthlyLimit: 1 } };
+        let calls = 0;
+        try {
+          await withBudgetAdmission(config, async () => {
+            calls++;
+            await recordCost(config, ${JSON.stringify(charge)});
+          });
+        } catch (error) {
+          if (!String(error).includes("Daily budget exceeded")) throw error;
+        }
+        console.log(JSON.stringify({ calls, stats: await getUsageStats(config) }));
+      `;
+      const run = (zone: string) => {
+        const proc = Bun.spawnSync([process.execPath, "-e", script], {
+          cwd: path.resolve(import.meta.dir, ".."), env: { ...process.env, TZ: zone }, stdout: "pipe", stderr: "pipe",
+        });
+        if (proc.exitCode !== 0) throw new Error(proc.stderr.toString());
+        return JSON.parse(proc.stdout.toString());
+      };
+      expect(run("Pacific/Kiritimati")).toMatchObject({ calls: 1, stats: { today: 0.0025, month: 0.0025, total: 0.0025 } });
+      expect(run("Etc/GMT+12")).toMatchObject({ calls: 0, stats: {
+        timeZone: "Pacific/Kiritimati", today: 0.0025, month: 0.0025, total: 0.0025,
+      } });
+    });
+  });
+
+  it("reports and resets both limits at the ledger's own midnight across a month boundary", async () => {
+    await withTempDir(async () => {
+      await withClock("2026-11-01T02:00:00Z", "America/New_York", () => recordCost(createTestConfig(), charge));
+      await withClock("2026-11-01T03:59:59Z", "UTC", async () => {
+        expect((await checkBudget(budget(0, 0.0025))).reason).toContain("Monthly budget exceeded");
+        expect(await getUsageStats(budget(0, 0))).toMatchObject({ today: 0.0025, month: 0.0025, total: 0.0025 });
+      });
+      await withClock("2026-11-01T04:00:00Z", "Asia/Tokyo", async () => {
+        expect(await checkBudget(budget(0.0025, 0.0025))).toEqual({ allowed: true });
+        await recordCost(createTestConfig(), charge);
+        expect(await getUsageStats(budget(0, 0))).toMatchObject({ today: 0.0025, month: 0.0025, total: 0.005 });
+      });
+    });
+  });
+
+  it("preserves charges when an unzoned ledger is first opened from a later calendar month", async () => {
+    await withTempDir(async dir => {
+      const lastUpdated = "2026-11-01T02:00:00Z";
+      const legacy = JSON.stringify({ lastUpdated, allTime: 15, currentDay: { day: "2026-10-31", cost: 4 },
+        currentMonth: { month: "2026-10", cost: 15 } });
+      const costDir = await seedLedger(dir, legacy, { "monthly-2026-11.jsonl": logLine(lastUpdated, 3) });
+      await withClock("2026-11-01T03:00:00Z", "UTC", async () => {
+        expect((await checkBudget(budget(4, 100))).reason).toContain("Daily budget exceeded");
+        expect(await getUsageStats(budget(0, 0))).toMatchObject({ today: 4, month: 15, total: 15 });
+      });
+      const saved = JSON.parse(await fs.readFile(path.join(costDir, "total.json"), "utf8"));
+      expect(saved.timeZone).toBe("UTC");
+      expect(saved.lastUpdated).toBe(lastUpdated);
+      await withClock("2026-11-01T03:05:00Z", "America/New_York", async () => {
+        expect((await checkBudget(budget(0, 15))).reason).toContain("Monthly budget exceeded");
+      });
+    });
+  });
+
+  it("does not replace an unusable persisted calendar with the current process's zone", async () => {
+    await withTempDir(async dir => {
+      const invalid = JSON.stringify({ allTime: 1, lastUpdated: now(), timeZone: "Invalid/Zone" });
+      const costDir = await seedLedger(dir, invalid, {});
+      expect((await checkBudget(budget(1, 1))).allowed).toBe(false);
+      await expect(recordCost(createTestConfig(), charge)).rejects.toThrow();
+      expect(await fs.readFile(path.join(costDir, "total.json"), "utf8")).toBe(invalid);
+    });
+  });
+
+  it("leaves an ambiguous legacy ledger intact without logs and can bind it in its original calendar", async () => {
+    await withTempDir(async dir => {
+      const lastUpdated = "2026-11-01T02:00:00Z";
+      const legacy = JSON.stringify({ lastUpdated, allTime: 3, currentDay: { day: "2026-10-31", cost: 2 },
+        currentMonth: { month: "2026-10", cost: 3 } });
+      const costDir = await seedLedger(dir, legacy, {});
+      await withClock("2026-11-01T03:00:00Z", "UTC", async () => {
+        expect((await checkBudget(budget(1, 1))).allowed).toBe(false);
+        await expect(recordCost(createTestConfig(), charge)).rejects.toThrow("no usage log");
+        expect(await fs.readFile(path.join(costDir, "total.json"), "utf8")).toBe(legacy);
+      });
+      await withClock("2026-11-01T03:00:00Z", "America/New_York", async () => {
+        expect(await getUsageStats(budget(1, 1))).toMatchObject({ timeZone: "America/New_York", today: 2, month: 3, total: 3 });
+      });
+    });
+  });
+
   it("accepts an old ledger last charged in an earlier month and keeps its all-time spend", async () => {
     await withTempDir(async (dir) => {
       const legacy = '{\n  "allTime": 0.00025,\n  "lastUpdated": "2025-12-08T02:06:36.881Z"\n}';
