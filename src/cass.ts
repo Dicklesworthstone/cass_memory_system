@@ -1805,7 +1805,7 @@ export function readSessionWorkspace(sessionPath: string): string | undefined {
 export function resolveAuditWorkspace(sessionPath: string, indexedWorkspaces: Iterable<string>, filter?: string) {
   const indexed = new Set<string>();
   // A directory on another host cannot select the same-named local playbook.
-  if (parseRemoteSessionReference(sessionPath)) return filter ? null : { workspace: undefined, indexed };
+  if (parseRemoteSessionReference(sessionPath)) return filter ? null : { workspace: undefined, indexed, recorded: undefined };
   for (const value of indexedWorkspaces) {
     const absolute = extractSessionWorkspace([{ workspace: value }]);
     if (absolute) indexed.add(normalizeWorkspacePath(absolute));
@@ -1817,7 +1817,7 @@ export function resolveAuditWorkspace(sessionPath: string, indexedWorkspaces: It
   }
   const workspace = recorded ? normalizeWorkspacePath(recorded) : indexed.values().next().value;
   if (filter && (!workspace || !workspaceMatches(filter, workspace))) return null;
-  return { workspace, indexed };
+  return { workspace, indexed, recorded };
 }
 
 /** Recognize structural metadata only; transcript prose cannot establish agent identity. */

@@ -1408,8 +1408,12 @@ present in the sanitized session excerpt supplied to the model. Missing verdicts
 ambiguous scope, invented evidence, and failed exports produce an incomplete audit
 instead of an all-clear result; findings from completed batches remain available.
 Use `--workspace <path>` to select a project's sessions in rule or trauma mode.
-The recorded session directory takes precedence over the index. Sessions with
-unknown provenance are skipped when a workspace is requested.
+Each session uses its own project's playbook and block decisions. The recorded
+directory and structured export take precedence over the index. Tool calls and
+results in the export can supply quotable evidence even when a text export
+omits their arguments. Conflicting recorded projects leave the audit incomplete.
+Unscoped audits use global rules for sessions without a known project. A
+workspace filter skips sessions whose provenance cannot be established.
 
 For automated feedback, supply `--request-id` (or `requestId` to MCP
 `cm_feedback`) and reuse it with the same workspace, rule, polarity, session and

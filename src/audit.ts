@@ -1,12 +1,12 @@
 import { z } from "zod";
-import { type CassRunner, cassExport, resolveAuditWorkspace } from "./cass.js";
+import { type CassRunner, cassExport, cassExportRecordSnapshot, extractSessionWorkspace, formatSessionRecords, resolveAuditWorkspace } from "./cass.js";
 import { loadConfig, loadSourceRedactions } from "./config.js";
 import { fillPrompt, getValidationScopeIssue, type LLMIO, llmWithFallback, PROMPTS } from "./llm.js";
 import { getActiveBullets, isAntiPattern, loadMergedPlaybookWithSources, type MergedPlaybookWithSources, ruleWorkspace } from "./playbook.js";
 import { resolveRuleSanitization } from "./rule-privacy.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
 import type { AuditViolation, Config, Playbook, PlaybookBullet } from "./types.js";
-import { truncateForContext } from "./utils.js";
+import { parseRemoteSessionReference, truncateForContext } from "./utils.js";
 import { normalizeWorkspacePath, resolveCheckoutRoot, workspaceMatches } from "./workspace.js";
 
 // Bound both prompt size and the number of verdicts a provider has to return.
@@ -92,12 +92,13 @@ export async function auditSessions(
   const callerWorkspace = normalizeWorkspacePath(process.cwd());
   const contexts = new Map<string | undefined, ReturnType<typeof loadContext>>();
   const sourcePatterns = new Map<string, Promise<string[]>>();
-  // Sessions in one workspace use the same applicable rules from this snapshot.
-  const rulePolicies = new Map<string | undefined, ReturnType<typeof resolveRuleSanitization>>();
   function strictPatterns(directory: string): Promise<string[]> {
     let pending = sourcePatterns.get(directory);
     if (!pending) {
-      pending = loadSourceRedactions(directory);
+      pending = loadSourceRedactions(directory).then(patterns => {
+        if (compileExtraPatterns(patterns).length !== patterns.length) throw new Error("Invalid audit redaction pattern");
+        return patterns;
+      });
       sourcePatterns.set(directory, pending);
     }
     return pending;
@@ -107,9 +108,18 @@ export async function auditSessions(
     const cwd = workspace && resolveCheckoutRoot(workspace);
     const source = !workspace || workspace === (workspaceFilter ?? callerWorkspace)
       ? config : await loadConfig({}, { cwd });
-    if (playbook) return { source, active: getActiveBullets(playbook), owners: sources };
-    const merged = await loadMergedPlaybookWithSources(source, { cwd, globalOnly: !workspace });
-    return { source, active: getActiveBullets(merged.playbook), owners: merged };
+    const snapshot = playbook ? { playbook, owners: sources }
+      : await loadMergedPlaybookWithSources(source, { cwd, globalOnly: !workspace })
+        .then(merged => ({ playbook: merged.playbook, owners: merged }));
+    const owners = snapshot.owners;
+    const applicable = getActiveBullets(snapshot.playbook).filter(bullet => {
+      const scope = ruleWorkspace(bullet, owners);
+      if (getValidationScopeIssue({ ...bullet, workspace: scope })) throw new Error("Audit rule applicability is incomplete");
+      return bullet.scope !== "workspace" || (!!scope && !!workspace && workspaceMatches(scope, workspace));
+    });
+    if (new Set(applicable.map(bullet => bullet.id)).size !== applicable.length) throw new Error("Ambiguous audit rule ID");
+    const rulePolicy = await resolveRuleSanitization(applicable, source, { repoRoot: owners?.repoRoot, workspace });
+    return { source, applicable, owners, rulePolicy };
   }
   function contextFor(workspace?: string) {
     let context = contexts.get(workspace);
@@ -135,42 +145,42 @@ export async function auditSessions(
           if (session.workspace) reported.add(session.workspace);
           const provenance = resolveAuditWorkspace(sessionPath, reported, workspaceFilter);
           if (!provenance) return { skipped: true } as const;
-          const { workspace, indexed } = provenance;
-          const { source, active, owners } = await contextFor(workspace);
-          const applicable = active.filter(bullet => {
-            const scope = ruleWorkspace(bullet, owners);
-            if (getValidationScopeIssue({ ...bullet, workspace: scope })) {
-              throw new Error("Audit rule applicability is incomplete");
+          // Verify known policies before touching transcript content. An export
+          // can identify a project the timeline omitted or misattributed.
+          let context = await contextFor(provenance.workspace);
+          const directories = new Set([callerWorkspace, ...provenance.indexed]);
+          if (provenance.workspace) directories.add(provenance.workspace);
+          const extra = (await Promise.all([...directories].map(strictPatterns))).flat();
+          stage = "export";
+          const snapshot = await cassExportRecordSnapshot(sessionPath, config.cassPath, cassRunner,
+            config.cassExportTimeoutSeconds, config);
+          if (snapshot.malformedLines) throw new Error("Incomplete audit transcript");
+          stage = "policy";
+          if (!parseRemoteSessionReference(sessionPath)) {
+            const exported = [snapshot.metadata?.workspace, extractSessionWorkspace(snapshot.records ?? [])]
+              .filter((dir): dir is string => !!dir).map(normalizeWorkspacePath);
+            if (workspaceFilter && exported.some(dir => !workspaceMatches(workspaceFilter, dir))) return { skipped: true } as const;
+            let recorded = provenance.recorded;
+            for (const dir of exported) {
+              if (recorded && !workspaceMatches(recorded, dir) && !workspaceMatches(dir, recorded)) {
+                throw new Error("Conflicting recorded audit workspaces");
+              }
+              extra.push(...await strictPatterns(dir));
+              if (!recorded || workspaceMatches(recorded, dir)) recorded = dir;
             }
-            return bullet.scope !== "workspace" || (!!scope && !!workspace && workspaceMatches(scope, workspace));
-          });
-          if (applicable.length === 0) return { skipped: true } as const;
-          if (new Set(applicable.map(bullet => bullet.id)).size !== applicable.length) {
-            throw new Error("Ambiguous audit rule ID");
+            if (recorded && recorded !== provenance.workspace) context = await contextFor(recorded);
           }
-          // Recorded provenance selects provider, spending and rule scope.
-          // All known origins can add privacy requirements, even when a stale
-          // timeline disagrees with the transcript's recorded project.
-          const directories = new Set([callerWorkspace, ...indexed]);
-          if (workspace) directories.add(workspace);
-          const extra = await Promise.all([...directories].map(strictPatterns));
-          let rulePolicy = rulePolicies.get(workspace);
-          if (!rulePolicy) {
-            // A rule may have been learned in other projects. Resolve its
-            // current policy using the diary store that supplied the playbook.
-            rulePolicy = resolveRuleSanitization(applicable, {
-              diaryDir: source.diaryDir, sanitization: source.sanitization,
-            }, { repoRoot: owners?.repoRoot });
-            rulePolicies.set(workspace, rulePolicy);
-          }
+          const { source, owners, applicable, rulePolicy } = context;
+          if (!applicable.length) return { skipped: true } as const;
           const patterns = [...new Set([...config.sanitization.extraPatterns,
-            ...(await rulePolicy).extraPatterns, ...extra.flat()].map(p => p.trim()).filter(Boolean))];
+            ...rulePolicy.extraPatterns, ...extra].map(p => p.trim()).filter(Boolean))];
           const compiled = compileExtraPatterns(patterns);
           if (compiled.length !== patterns.length) throw new Error("Invalid audit redaction pattern");
           const policy = { ...source, sanitization: { ...source.sanitization, extraPatterns: patterns } };
           const redaction = { ...policy.sanitization, extraPatterns: compiled };
           stage = "export";
-          const content = await cassExport(sessionPath, "text", config.cassPath, policy, cassRunner);
+          const structured = snapshot.records && formatSessionRecords(snapshot.records, policy, { includeToolEvidence: true });
+          const content = structured || await cassExport(sessionPath, "text", config.cassPath, policy, cassRunner);
           if (!content?.trim()) return { sessionPath, stage, checked, findings };
           stage = "evaluation";
 

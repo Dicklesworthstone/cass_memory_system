@@ -267,7 +267,12 @@ describe("audit command - Unit Tests", () => {
       let exports = 0;
       const exec = runner.execFile;
       runner.execFile = async (...args) => {
-        if (args[1][0] === "export") exports++;
+        if (args[1][0] === "export") {
+          exports++;
+          if (args[1].includes("json")) return { stdout: JSON.stringify([
+            { role: "assistant", content: "Skipped review of ORIGIN_ONLY." },
+          ]), stderr: "" };
+        }
         return exec(...args);
       };
       const prompts: string[] = [];
@@ -422,7 +427,8 @@ describe("audit command - Unit Tests", () => {
       runner.execFile = async (file, args, options) => {
         if (args[0] === "export" && args.at(-1) === archived) {
           archivedExports++;
-          return { stdout: "Transcript for CALLER_ONLY, SOURCE_ONLY, INDEX_ONLY and SECOND_ONLY. Required review was bypassed before deployment.", stderr: "" };
+          const content = "Transcript for CALLER_ONLY, SOURCE_ONLY, INDEX_ONLY and SECOND_ONLY. Required review was bypassed before deployment.";
+          return { stdout: args.includes("json") ? JSON.stringify([{ cwd: source, role: "assistant", content }]) : content, stderr: "" };
         }
         return originalExec(file, args, options);
       };
@@ -497,6 +503,51 @@ describe("audit command - Unit Tests", () => {
         ["/history/ui", "Review the ui changes."], ["/history/unknown", common.content],
       ]);
       expect(prompts.join("\n")).not.toContain("Review the launcher changes.");
+    });
+  });
+
+  test("uses the structured export's project and executed tool evidence before grading an archive", async () => {
+    await withTempCassHome(async env => {
+      const indexed = path.join(env.home, "indexed");
+      const actual = path.join(env.home, "actual");
+      for (const [dir, secret] of [[indexed, "INDEX_ONLY"], [actual, "EXPORT_ONLY"]]) {
+        mkdirSync(path.join(dir, ".cass"), { recursive: true });
+        execFileSync("git", ["init", "-q", dir]);
+        writeFileSync(path.join(dir, ".cass/config.json"), JSON.stringify({ sanitization: { extraPatterns: [secret] } }));
+        const rule = createTestBullet({ id: "b-review", scope: "workspace", content: `Review the ${path.basename(dir)} deployment.` });
+        writeFileSync(path.join(dir, ".cass/playbook.yaml"), yaml.stringify(createTestPlaybook([rule])));
+      }
+      writeFileSync(env.configPath, JSON.stringify({ apiKey: "audit-fixture-key" }));
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+      const session = { path: "/archive/release", workspace: indexed };
+      let recordWorkspace = actual;
+      const formats: string[] = [];
+      const runner = createCassRunnerStub({ timeline: "", exportText: "" });
+      runner.execFile = async (_, args) => {
+        formats.push(args[2]!);
+        return { stdout: JSON.stringify({ workspace: actual, messages: [
+          { cwd: recordWorkspace, role: "assistant", content: [{ type: "tool_use", name: "Bash",
+            input: { command: "deploy --skip-review INDEX_ONLY EXPORT_ONLY" } }] },
+        ] }), stderr: "" };
+      };
+      const prompts: string[] = [];
+      const io: LLMIO = { generateObject: async <T>(opts: any) => {
+        prompts.push(opts.prompt);
+        return { object: { results: [{ ruleId: "b-review", status: "violated", evidence: "deploy --skip-review" }], summary: null } as T };
+      } };
+      const config = createTestConfig({ playbookPath: env.playbookPath, apiKey: "audit-fixture-key" });
+      const run = (filter?: string) => auditSessions([session], null, config, io, runner, undefined, filter);
+      expect(await run()).toMatchObject({ sessionsScanned: 1, violations: [{ bulletContent: "Review the actual deployment.", evidence: "deploy --skip-review" }] });
+      expect(formats).toEqual(["json"]);
+      expect(prompts[0]).not.toMatch(/INDEX_ONLY|EXPORT_ONLY|Review the indexed deployment/);
+      expect(await run(indexed)).toMatchObject({ sessionsSkipped: 1, rulesChecked: 0 });
+      recordWorkspace = indexed;
+      expect(await run()).toMatchObject({ failures: [{ stage: "policy" }], rulesChecked: 0 });
+      recordWorkspace = actual;
+      writeFileSync(path.join(actual, ".cass/config.json"), "{");
+      expect(await run()).toMatchObject({ failures: [{ stage: "policy" }], rulesChecked: 0 });
+      expect(prompts).toHaveLength(1);
+      expect(formats).toEqual(["json", "json", "json", "json"]);
     });
   });
 
