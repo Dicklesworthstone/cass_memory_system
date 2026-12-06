@@ -7,7 +7,7 @@ import { getSanitizeConfig, loadConfig, resolvePlaybookStoragePath } from "../co
 import { CONFIG_INPUT_LIMITS, parseJsonInput, readBoundedFile } from "../input-limits.js";
 import { withLock } from "../lock.js";
 import { icon } from "../output.js";
-import { applyFeedbackInversion, createFeedbackAppender, loadPlaybook, resolveRepoPlaybookPath, savePlaybook } from "../playbook.js";
+import { applyFeedbackInversion, createFeedbackAppender, feedbackRequestKey, loadPlaybook, resolveRepoPlaybookPath, savePlaybook } from "../playbook.js";
 import { sanitize } from "../sanitize.js";
 import { getEffectiveScore, updateFeedbackMaturity } from "../scoring.js";
 import { BulletMaturityEnum, ErrorCode, type FeedbackEvent, type HarmfulReason, HarmfulReasonEnum, type PlaybookBullet } from "../types.js";
@@ -115,7 +115,7 @@ export async function recordFeedback(
   const fields = { type, sessionPath: flags.session, reason, ...(context ? { context } : {}) };
 
   const request = flags.requestId === undefined ? undefined : {
-    key: `fr1:${feedbackHash([workspace, flags.requestId])}`,
+    key: feedbackRequestKey(workspace, flags.requestId),
     // Hash the request rather than storing its ID or potentially sensitive note.
     digest: feedbackHash([bulletId, type, flags.session ?? null, reason ?? null, rawReason]),
     path: path.join(resolveGlobalDir(), "feedback", "requests", `${feedbackHash([workspace, flags.requestId])}.json`),

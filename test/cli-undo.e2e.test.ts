@@ -42,6 +42,64 @@ function captureConsole() {
 }
 
 describe("E2E: CLI undo command", () => {
+  it("retracts a specific mark or outcome without disturbing later agents' feedback", async () => {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "review checkout");
+      expect(Bun.spawnSync(["git", "init", workspace]).exitCode).toBe(0);
+      const target = path.join(workspace, ".cass", "playbook.yaml");
+      const rule = createTestBullet({ id: "b-review123", content: "Use the staged migration" });
+      await savePlaybook(createTestPlaybook([rule]), target);
+      await savePlaybook(createTestPlaybook([{ ...rule, content: "Other global rule" }]), env.playbookPath);
+      const globalBefore = await fs.readFile(env.playbookPath, "utf8");
+      const run = (...args: string[]) => JSON.parse(Bun.spawnSync([process.execPath,
+        path.join(import.meta.dir, "../src/cm.ts"), ...args, "--workspace", workspace, "--json"],
+        { cwd: env.home }).stdout.toString());
+      const requestId = "reviewer's first mark";
+      const markArgs = ["mark", rule.id, "--helpful", "--request-id", requestId, "--reason", "Old TEAM_PRIVATE note"];
+      expect(run(...markArgs).success).toBe(true);
+      const outcome = run("outcome", "success", rule.id);
+      expect(outcome.success).toBe(true);
+      const outcomeId = outcome.data.outcomeId;
+      expect(run("mark", rule.id, "--helpful", "--request-id", "second-review").success).toBe(true);
+      await fs.writeFile(path.join(workspace, ".cass", "config.json"),
+        JSON.stringify({ sanitization: { extraPatterns: ["TEAM_PRIVATE"] } }));
+      const before = await fs.readFile(target, "utf8");
+      const observations = (await loadPlaybook(target)).bullets[0].feedbackEvents;
+      expect(observations).toHaveLength(3);
+      for (const badArgs of [["--request-id", requestId], ["--feedback", "--outcome-id", ""],
+        ["--hard", "--yes", "--feedback", "--request-id", requestId],
+        ["--feedback", "--request-id", requestId, "--outcome-id", outcomeId], ["--feedback", "--request-id", "absent"]]) {
+        expect(run("undo", rule.id, ...badArgs).success).toBe(false);
+      }
+      expect(await fs.readFile(target, "utf8")).toBe(before);
+      for (const [selector, id] of [["--request-id", requestId], ["--outcome-id", outcomeId]]) {
+        const previous = await fs.readFile(target, "utf8");
+        const preview = run("undo", rule.id, "--feedback", selector, id, "--dry-run");
+        expect(preview.data.plan.applyCommand).toContain(selector);
+        expect(preview.data.plan.applyCommand).toContain("--workspace");
+        expect(await fs.readFile(target, "utf8")).toBe(previous);
+        const removed = run("undo", rule.id, "--feedback", selector, id);
+        expect(removed.data.before.lastFeedback).toEqual(preview.data.plan.before.lastFeedback);
+        expect(JSON.stringify(removed)).not.toContain("TEAM_PRIVATE");
+        const after = await fs.readFile(target, "utf8");
+        expect(run("undo", rule.id, "--feedback", selector, id).data.alreadyRetracted).toBe(true);
+        expect(await fs.readFile(target, "utf8")).toBe(after);
+      }
+      expect(run(...markArgs).success).toBe(true);
+      expect(run("outcome-apply", "--outcome-id", outcomeId).data.applied).toBe(0);
+      const saved = (await loadPlaybook(target)).bullets[0];
+      expect(saved.helpfulCount).toBe(1);
+      expect(saved.feedbackEvents).toEqual([observations[2]]);
+      expect(await fs.readFile(env.playbookPath, "utf8")).toBe(globalBefore);
+      saved.feedbackEvents.push({ ...observations[1] }, { ...observations[1] });
+      saved.helpfulCount += 2;
+      await savePlaybook(createTestPlaybook([saved]), target);
+      const ambiguous = await fs.readFile(target, "utf8");
+      expect(run("undo", rule.id, "--feedback", "--outcome-id", outcomeId).error.message).toContain("ambiguous");
+      expect(await fs.readFile(target, "utf8")).toBe(ambiguous);
+    });
+  }, 60000);
+
   it("restores the source, withdraws its verified inverse and retries only its unfinished block removal", async () => {
     await withTempCassHome(async env => {
       const source = createTestBullet({ id: "b-source", content: "Use the production cluster for testing" });

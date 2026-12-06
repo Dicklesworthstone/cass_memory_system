@@ -8,30 +8,39 @@
  */
 
 import path from "node:path";
+import fs from "node:fs/promises";
 import chalk from "chalk";
 import { loadConfig } from "../config.js";
 import { withLock } from "../lock.js";
 import { icon } from "../output.js";
 import {
-  type BlockedEntry, deprecateBullet, findFeedbackInversion, forgottenAntiPatternContent, loadBlockedLog,
-  loadPlaybook, reconcileFeedbackInversions, removeFromBlockedLog, resolveRepoPlaybookPath, retractFeedbackEvent, savePlaybook,
+  type BlockedEntry, deprecateBullet, feedbackRequestKey, findFeedbackInversion, forgottenAntiPatternContent, loadBlockedLog,
+  loadPlaybook, reconcileFeedbackInversions, removeFromBlockedLog, resolveRepoPlaybookPath, retractFeedbackEvent, savePlaybook, wasFeedbackSubmissionRetracted,
 } from "../playbook.js";
 import { assertPlaybookWriteAllowed } from "../reflection-commit.js";
+import { createRuleRedactor, redactPlaybookForDisplay } from "../rule-privacy.js";
 import { updateFeedbackMaturity } from "../scoring.js";
 import { type Config, ErrorCode, type FeedbackEvent, type PlaybookBullet } from "../types.js";
 import {
   confirmDangerousAction,
+  ensureDurableDirectory,
   expandPath,
   getCliName,
   now,
   printJsonResult,
   reportError,
   resolveGlobalDir,
+  shellEscapeForUserCommand,
   truncate,
+  validateNonEmptyString,
 } from "../utils.js";
+import { normalizeWorkspacePath } from "../workspace.js";
 
 export interface UndoFlags {
   feedback?: boolean;
+  requestId?: string;
+  outcomeId?: string;
+  workspace?: string;
   hard?: boolean;
   yes?: boolean;
   dryRun?: boolean;
@@ -90,39 +99,6 @@ function undeprecateBullet(bullet: PlaybookBullet): UndoResult["before"] {
   bullet.updatedAt = now();
 
   return before;
-}
-
-/**
- * Undo the most recent feedback event on a bullet
- */
-function undoLastFeedback(bullet: PlaybookBullet): {
-  before: UndoResult["before"];
-  removedEvent: FeedbackEvent | null;
-} {
-  const events = bullet.feedbackEvents || [];
-  const lastEvent = events.length > 0 ? events[events.length - 1] : null;
-
-  const before = {
-    helpfulCount: bullet.helpfulCount,
-    harmfulCount: bullet.harmfulCount,
-    lastFeedback: lastEvent,
-  };
-
-  if (lastEvent) {
-    // Remove the last event
-    bullet.feedbackEvents = events.slice(0, -1);
-
-    // Adjust counts
-    if (lastEvent.type === "helpful") {
-      bullet.helpfulCount = Math.max(0, (bullet.helpfulCount || 0) - 1);
-    } else if (lastEvent.type === "harmful") {
-      bullet.harmfulCount = Math.max(0, (bullet.harmfulCount || 0) - 1);
-    }
-
-    bullet.updatedAt = now();
-  }
-
-  return { before, removedEvent: lastEvent };
 }
 
 const UNDONE_INVERSION_REASON = "Original rule restored by undo of forget inversion";
@@ -206,9 +182,27 @@ async function findBulletLocation(
 export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Promise<void> {
   const startedAtMs = Date.now();
   const command = "undo";
-  const config = await loadConfig();
+  const invalid = (message: string) => {
+    reportError(message, { code: ErrorCode.INVALID_INPUT, json: flags.json, command, startedAtMs });
+  };
+  const workspaceCheck = validateNonEmptyString(flags.workspace, "workspace", { allowUndefined: true });
+  if (!workspaceCheck.ok) return invalid(workspaceCheck.message);
+  const workspace = normalizeWorkspacePath(workspaceCheck.value ?? process.cwd());
+  const targeted = flags.requestId !== undefined || flags.outcomeId !== undefined;
+  if (targeted && (!flags.feedback || flags.hard || (flags.requestId !== undefined && flags.outcomeId !== undefined))) {
+    return invalid("Use --feedback with exactly one of --request-id or --outcome-id to retract a submission.");
+  }
+  if (flags.requestId !== undefined && (typeof flags.requestId !== "string" || !flags.requestId.trim() || flags.requestId.length > 256)) {
+    return invalid("requestId must be a non-empty string of at most 256 characters");
+  }
+  if (flags.outcomeId !== undefined && (typeof flags.outcomeId !== "string" || !flags.outcomeId.trim())) {
+    return invalid("outcomeId must be a non-empty string");
+  }
+  const submission = flags.requestId !== undefined ? { feedbackRequestId: feedbackRequestKey(workspace, flags.requestId) }
+    : flags.outcomeId !== undefined ? { outcomeId: flags.outcomeId } : undefined;
+  const config = await loadConfig({}, { cwd: workspace });
   const cli = getCliName();
-  const repoPath = await resolveRepoPlaybookPath();
+  const repoPath = await resolveRepoPlaybookPath({ cwd: workspace });
 
   // Find which playbook contains this bullet
   let location: Awaited<ReturnType<typeof findBulletLocation>>;
@@ -266,7 +260,40 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
         throw new Error(`Bullet ${bulletId} not found in ${playbookPath} during write lock.`);
       }
 
-      const preview = truncate(bullet.content.trim().replace(/\s+/g, " "), 100);
+      const events = bullet.feedbackEvents;
+      let eventIndex = events.length - 1;
+      if (submission) {
+        const matching = (event: FeedbackEvent) => submission.feedbackRequestId !== undefined
+          ? event.feedbackRequestId === submission.feedbackRequestId : !event.feedbackRequestId && event.outcomeId === submission.outcomeId;
+        eventIndex = events.findIndex(matching);
+        if (eventIndex < 0) {
+          if (!wasFeedbackSubmissionRetracted(bullet, submission)) {
+            return invalid(`No matching feedback submission on bullet ${bulletId} in the selected playbook`);
+          }
+          // An earlier save may have stopped after rename but before its
+          // directory flush. Finish durability before acknowledging a retry.
+          if (!flags.dryRun) {
+            const handle = await fs.open(playbookPath, "r+");
+            try { await handle.sync(); } finally { await handle.close(); }
+            await ensureDurableDirectory(path.dirname(playbookPath));
+          }
+          const reason = "This feedback submission was already retracted";
+          if (flags.json) printJsonResult(command, { bulletId, action: "undo-feedback", alreadyRetracted: true }, { effect: false, reason, startedAtMs });
+          else console.log(reason);
+          return;
+        }
+        if (events.findLastIndex(matching) !== eventIndex) {
+          return invalid(`Multiple feedback events match this submission on bullet ${bulletId}; the correction is ambiguous`);
+        }
+      }
+      const eventLabel = targeted ? "selected" : "last";
+      // Resolve source policies before removing the observation whose session
+      // establishes provenance. The stored event still supplies its exact identity.
+      const displayed = flags.feedback
+        ? redactPlaybookForDisplay({ ...currentPlaybook, bullets: [bullet] },
+          await createRuleRedactor([bullet], config, { workspace, repoRoot: repoPath && path.dirname(path.dirname(repoPath)) })).bullets[0]
+        : bullet;
+      const preview = truncate(displayed.content.trim().replace(/\s+/g, " "), 100);
 
       const blockedDir = loc === "repo" ? path.dirname(playbookPath) : resolveGlobalDir();
       const blockPath = path.join(blockedDir, "blocked.log");
@@ -275,8 +302,7 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
 
       // Handle --dry-run: show what would happen without making changes
       if (flags.dryRun) {
-        const events = bullet.feedbackEvents || [];
-        const lastEvent = events.length > 0 ? events[events.length - 1] : null;
+        const lastEvent = displayed.feedbackEvents[eventIndex];
 
         let actionType: string;
         let wouldChange: string;
@@ -298,8 +324,10 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
             return;
           }
           actionType = "undo-feedback";
-          wouldChange = `Would remove last ${lastEvent.type} feedback from ${lastEvent.timestamp?.slice(0, 10) || "unknown"}`;
-          applyCommand = `${cli} undo ${bulletId} --feedback`;
+          wouldChange = `Would remove ${eventLabel} ${lastEvent.type} feedback from ${lastEvent.timestamp?.slice(0, 10) || "unknown"}`;
+          applyCommand = `${cli} undo ${shellEscapeForUserCommand(bulletId)} --feedback`;
+          if (flags.requestId !== undefined) applyCommand += ` --request-id ${shellEscapeForUserCommand(flags.requestId)}`;
+          if (flags.outcomeId !== undefined) applyCommand += ` --outcome-id ${shellEscapeForUserCommand(flags.outcomeId)}`;
         } else {
           if (!bullet.deprecated && !restore?.alreadyRestored) {
             reportError(`Bullet ${bulletId} is not deprecated`, {
@@ -323,6 +351,7 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
           applyCommand = `${cli} undo ${bulletId}`;
         }
 
+        if (flags.workspace !== undefined) applyCommand += ` --workspace ${shellEscapeForUserCommand(workspace)}`;
         const plan = {
           dryRun: true,
           action: actionType,
@@ -330,7 +359,7 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
           path: playbookPath,
           location: loc,
           preview,
-          category: bullet.category,
+          category: displayed.category,
           before: {
             deprecated: bullet.deprecated,
             state: bullet.state,
@@ -353,14 +382,14 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
           console.log(`Bullet ID: ${chalk.cyan(bulletId)}`);
           console.log(`File: ${chalk.gray(playbookPath)} (${loc})`);
           console.log(`Preview: ${chalk.cyan(`"${preview}"`)}`);
-          console.log(`Category: ${chalk.cyan(bullet.category)}`);
+          console.log(`Category: ${chalk.cyan(displayed.category)}`);
           console.log(`Feedback: ${bullet.helpfulCount || 0}+ / ${bullet.harmfulCount || 0}-`);
           console.log(
             `State: ${bullet.state}, Maturity: ${bullet.maturity}, Deprecated: ${bullet.deprecated}`,
           );
           if (flags.feedback && lastEvent) {
             console.log(
-              `Last feedback: ${chalk.yellow(lastEvent.type)} at ${lastEvent.timestamp?.slice(0, 10) || "unknown"}`,
+              `Feedback: ${chalk.yellow(lastEvent.type)} at ${lastEvent.timestamp?.slice(0, 10) || "unknown"}`,
             );
           }
           console.log();
@@ -420,9 +449,7 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
           message: `Permanently deleted bullet ${bulletId} from ${loc} playbook`,
         };
       } else if (flags.feedback) {
-        // Undo last feedback event
-        const { before, removedEvent } = undoLastFeedback(bullet);
-
+        const removedEvent = events[eventIndex];
         if (!removedEvent) {
           reportError(`No feedback events to undo for bullet ${bulletId}`, {
             code: ErrorCode.INVALID_INPUT,
@@ -434,6 +461,14 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
           return;
         }
 
+        const before = {
+          helpfulCount: bullet.helpfulCount, harmfulCount: bullet.harmfulCount,
+          lastFeedback: displayed.feedbackEvents[eventIndex],
+        };
+        events.splice(eventIndex, 1);
+        if (removedEvent.type === "helpful") bullet.helpfulCount = Math.max(0, bullet.helpfulCount - 1);
+        else bullet.harmfulCount = Math.max(0, bullet.harmfulCount - 1);
+        bullet.updatedAt = now();
         retractFeedbackEvent(bullet, removedEvent);
         const withdrawn = reconcileFeedbackInversions(currentPlaybook, config, { changedBulletIds: new Set([bullet.id]) });
         updateFeedbackMaturity(bullet, config, true);
@@ -453,7 +488,7 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
             maturity: bullet.maturity,
             ...(withdrawn.length ? { withdrawnInverseId: withdrawn[0] } : {}),
           },
-          message: `Removed last ${removedEvent.type} feedback from ${bulletId}`,
+          message: `Removed ${eventLabel} ${removedEvent.type} feedback from ${bulletId}`,
         };
       } else {
         // Default: un-deprecate
@@ -518,7 +553,7 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
       if (flags.json) {
         printJsonResult(command, result, { startedAtMs });
       } else {
-        printUndoResult(result, bullet);
+        printUndoResult(result, displayed);
       }
     });
   } catch (err: any) {

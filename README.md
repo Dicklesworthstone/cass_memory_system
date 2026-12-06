@@ -1930,6 +1930,12 @@ polluted sessions also withdraws unsupported warnings, but leaves retired
 originals retired. Imported corrections carry the same protection against stale
 copies reintroducing an unsupported warning.
 
+For an earlier observation, use `cm undo <rule-id> --feedback --request-id <mark-request-id>`
+or `--outcome-id <recorded-outcome-id>`. Supply the original `--workspace`
+when working from another directory. The selector applies to one rule in the
+selected playbook. `--dry-run` previews that observation, and a repeat
+acknowledges its retraction while preserving later feedback.
+
 Edited, pinned, or independently judged warnings retain their own lifecycle.
 Explicit `cm undo <rule-id>` restores a source and retires its verified,
 unchanged warning together; it reports an error when that pairing cannot be

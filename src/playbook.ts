@@ -1700,18 +1700,32 @@ export function reconcileFeedbackInversions(
 
 // --- Playbook Import Merge ---
 
-function feedbackIdentity(event: FeedbackEvent): string {
+/** Opaque identity of a mark submitted with a request ID in this canonical workspace. */
+export function feedbackRequestKey(workspace: string, requestId: string): string {
+  return "fr1:" + crypto.createHash("sha256").update(JSON.stringify([workspace, requestId])).digest("hex");
+}
+
+type FeedbackSubmission = Pick<FeedbackEvent, "feedbackRequestId" | "outcomeId">;
+
+function submissionIdentity(event: FeedbackSubmission): string | undefined {
   return event.feedbackRequestId
     ? JSON.stringify(["feedback-request", event.feedbackRequestId])
-    : event.outcomeId
-    ? JSON.stringify([event.outcomeId])
-    : event.transcriptEvidenceKeys
+    : event.outcomeId ? JSON.stringify([event.outcomeId]) : undefined;
+}
+
+function feedbackIdentity(event: FeedbackEvent): string {
+  return submissionIdentity(event) ?? (event.transcriptEvidenceKeys
       ? JSON.stringify(["transcript", [...new Set(event.transcriptEvidenceKeys)].sort()])
-      : JSON.stringify([event.type, event.timestamp, event.sessionPath ?? ""]);
+      : JSON.stringify([event.type, event.timestamp, event.sessionPath ?? ""]));
 }
 
 function retractionKey(identity: string): string {
   return "fe1:" + crypto.createHash("sha256").update(identity).digest("hex");
+}
+
+export function wasFeedbackSubmissionRetracted(bullet: PlaybookBullet, submission: FeedbackSubmission): boolean {
+  const identity = submissionIdentity(submission);
+  return identity !== undefined && (bullet.retractedFeedbackKeys?.includes(retractionKey(identity)) ?? false);
 }
 
 /** Preserve a correction through replay and import without retaining the removed event's text. */
