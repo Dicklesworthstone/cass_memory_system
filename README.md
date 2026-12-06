@@ -1458,6 +1458,13 @@ request receipt remains correctable when one authorized playbook contains the
 matching observation; multiple copies require the original receipt to resolve
 ownership. `--dry-run` previews the same owner, and retries preserve the correction.
 
+For recorded outcomes, use `--feedback --outcome-id <id>` in the recorded
+workspace. Undo checks the current and historical outcome logs for the original
+playbook and instruction, so a later repository or worktree override cannot
+receive another owner's correction. Conflicting or malformed matching ownership
+records stop the correction. Legacy and imported observations without a recorded
+target require one unambiguous matching owner, just like receiptless marks.
+
 Retracting feedback recalculates automatic retirement from the remaining evidence.
 A rule retired for a negative score can become active again when its score and
 harmful-feedback ratio recover, including when an imported correction removes

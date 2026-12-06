@@ -188,6 +188,243 @@ describe("E2E: CLI undo command", () => {
     });
   });
 
+  async function withOutcomeOwner(fn: (fixture: {
+    home: string; workspace: string; globalPath: string; repoPath: string;
+    logPath: string; outcomeId: string; run: (...args: string[]) => any;
+  }) => Promise<void>, requested = false): Promise<void> {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "outcome-owner");
+      expect(Bun.spawnSync(["git", "init", workspace]).exitCode).toBe(0);
+      await savePlaybook(createTestPlaybook([
+        createTestBullet({ id: "b-owned-outcome", content: "Keep the originally reviewed instruction" }),
+      ]), env.playbookPath);
+      const run = (...args: string[]) => JSON.parse(Bun.spawnSync([process.execPath,
+        path.join(import.meta.dir, "../src/cm.ts"), ...args, "--workspace", workspace, "--json"],
+        { cwd: env.home, timeout: 10000 }).stdout.toString());
+      const result = run("outcome", "failure", "b-owned-outcome", "--session", "original-review",
+        ...(requested ? ["--request-id", "original-outcome-request"] : []));
+      expect(result.success).toBe(true);
+      await fn({ home: env.home, workspace, globalPath: env.playbookPath,
+        repoPath: path.join(workspace, ".cass", "playbook.yaml"),
+        logPath: path.join(env.cassMemoryDir, "outcomes.jsonl"), outcomeId: result.data.outcomeId, run });
+    });
+  }
+
+  it.each([false, true])("outcome undo follows its original owner after a repository shadow appears (copy: %s)", async copy => {
+    await withOutcomeOwner(async ({ globalPath, repoPath, outcomeId, run }) => {
+      expect(run("mark", "b-owned-outcome", "--helpful").success).toBe(true);
+      const original = await loadPlaybook(globalPath);
+      await savePlaybook(copy ? original : createTestPlaybook([
+        createTestBullet({ id: "b-owned-outcome", content: "An independent repository instruction" }),
+      ]), repoPath);
+      const shadowBytes = await fs.readFile(repoPath, "utf8");
+      const globalBytes = await fs.readFile(globalPath, "utf8");
+      const args = ["undo", "b-owned-outcome", "--feedback", "--outcome-id", outcomeId];
+      const preview = run(...args, "--dry-run");
+      expect(preview.success).toBe(true);
+      expect(preview.data.plan.path).toBe(globalPath);
+      expect(await fs.readFile(globalPath, "utf8")).toBe(globalBytes);
+      expect(run(...args).success).toBe(true);
+      const corrected = (await loadPlaybook(globalPath)).bullets[0];
+      expect(corrected).toMatchObject({ harmfulCount: 0, helpfulCount: 1 });
+      expect(corrected.feedbackEvents).toEqual([original.bullets[0].feedbackEvents[1]]);
+      const correctedBytes = await fs.readFile(globalPath, "utf8");
+      expect(run(...args).data.alreadyRetracted).toBe(true);
+      expect(run("outcome-apply", "--outcome-id", outcomeId).data.applied).toBe(0);
+      expect(await fs.readFile(globalPath, "utf8")).toBe(correctedBytes);
+      expect(await fs.readFile(repoPath, "utf8")).toBe(shadowBytes);
+    });
+  });
+
+  it.each(["missing", "changed"])("outcome undo does not redirect when its original owner is %s", async state => {
+    await withOutcomeOwner(async ({ globalPath, repoPath, outcomeId, run }) => {
+      const original = await loadPlaybook(globalPath);
+      await savePlaybook(original, repoPath);
+      if (state === "missing") await fs.rename(globalPath, `${globalPath}.archived`);
+      else {
+        original.bullets[0].content = "The instruction changed after that outcome";
+        await savePlaybook(original, globalPath);
+      }
+      const shadowBytes = await fs.readFile(repoPath, "utf8");
+      expect(run("undo", "b-owned-outcome", "--feedback", "--outcome-id", outcomeId).success).toBe(false);
+      expect(await fs.readFile(repoPath, "utf8")).toBe(shadowBytes);
+      if (state === "missing") expect(await Bun.file(globalPath).exists()).toBe(false);
+      else expect((await loadPlaybook(globalPath)).bullets[0].harmfulCount).toBe(1);
+    });
+  });
+
+  it.each(["foreign workspace", "different global", "different ledger", "outside target", "null target", "duplicate target", "missing target", "malformed target", "uncited rule", "legacy uncited rule"])("outcome undo rejects a matching %s claim", async change => {
+    await withOutcomeOwner(async ({ home, globalPath, repoPath, logPath, outcomeId, run }) => {
+      const globalBytes = await fs.readFile(globalPath, "utf8");
+      await savePlaybook(await loadPlaybook(globalPath), repoPath);
+      const shadowBytes = await fs.readFile(repoPath, "utf8");
+      const outside = path.join(home, "unrelated-outcome-book.yaml");
+      await fs.writeFile(outside, globalBytes);
+      const record = JSON.parse((await fs.readFile(logPath, "utf8")).trim());
+      if (change === "foreign workspace") record.workspace = home;
+      if (change === "different global") record.globalPlaybookPath = outside;
+      if (change === "different ledger") record.path = path.join(home, "unrelated-outcomes.jsonl");
+      if (change === "outside target") record.ruleTargets[0].playbookPath = outside;
+      if (change === "null target") record.ruleTargets[0].playbookPath = null;
+      if (change === "duplicate target") record.ruleTargets.push({ ...record.ruleTargets[0] });
+      if (change === "missing target") record.ruleTargets = [];
+      if (change === "malformed target") record.ruleTargets[0].definitionHash = "invalid";
+      if (change === "uncited rule") record.rulesUsed = [];
+      if (change === "legacy uncited rule") { delete record.ruleTargets; record.rulesUsed = []; }
+      await fs.writeFile(logPath, JSON.stringify(record) + "\n");
+      expect(run("undo", "b-owned-outcome", "--feedback", "--outcome-id", outcomeId).success).toBe(false);
+      expect(await fs.readFile(globalPath, "utf8")).toBe(globalBytes);
+      expect(await fs.readFile(repoPath, "utf8")).toBe(shadowBytes);
+      expect(await fs.readFile(outside, "utf8")).toBe(globalBytes);
+    });
+  });
+
+  it("outcome undo rejects conflicting duplicate claims even when their target owner agrees", async () => {
+    await withOutcomeOwner(async ({ globalPath, logPath, outcomeId, run }) => {
+      const bytes = await fs.readFile(globalPath, "utf8");
+      const record = JSON.parse((await fs.readFile(logPath, "utf8")).trim());
+      await fs.appendFile(logPath, JSON.stringify({ ...record, outcome: "success" }) + "\n");
+      expect(run("undo", "b-owned-outcome", "--feedback", "--outcome-id", outcomeId).success).toBe(false);
+      expect(await fs.readFile(globalPath, "utf8")).toBe(bytes);
+    });
+  });
+
+  it("outcome undo tolerates identical claims and unrelated interrupted log tails", async () => {
+    await withOutcomeOwner(async ({ globalPath, logPath, outcomeId, run }) => {
+      const record = JSON.parse((await fs.readFile(logPath, "utf8")).trim());
+      await fs.appendFile(logPath, JSON.stringify({ ...record, notes: "A display-only correction" }) + "\n{ interrupted unrelated tail\n");
+      expect(run("undo", "b-owned-outcome", "--feedback", "--outcome-id", outcomeId).success).toBe(true);
+      expect((await loadPlaybook(globalPath)).bullets[0].harmfulCount).toBe(0);
+    });
+  });
+
+  it.each([false, true])("outcome undo without an authoritative ledger uses a unique imported owner (legacy: %s)", async legacy => {
+    await withOutcomeOwner(async ({ globalPath, repoPath, logPath, outcomeId, run }) => {
+      if (legacy) {
+        const record = JSON.parse((await fs.readFile(logPath, "utf8")).trim());
+        delete record.ruleTargets;
+        await fs.writeFile(logPath, JSON.stringify(record) + "\n");
+      } else await fs.rename(logPath, `${logPath}.archived`);
+      await savePlaybook(createTestPlaybook([
+        createTestBullet({ id: "b-owned-outcome", content: "Unrelated local instruction" }),
+      ]), repoPath);
+      const shadowBytes = await fs.readFile(repoPath, "utf8");
+      const args = ["undo", "b-owned-outcome", "--feedback", "--outcome-id", outcomeId];
+      expect(run(...args).success).toBe(true);
+      expect((await loadPlaybook(globalPath)).bullets[0].harmfulCount).toBe(0);
+      expect(run(...args).data.alreadyRetracted).toBe(true);
+      expect(await fs.readFile(repoPath, "utf8")).toBe(shadowBytes);
+    });
+  });
+
+  it("outcome undo without a ledger rejects ambiguous copied feedback", async () => {
+    await withOutcomeOwner(async ({ globalPath, repoPath, logPath, outcomeId, run }) => {
+      await fs.rename(logPath, `${logPath}.archived`);
+      await savePlaybook(await loadPlaybook(globalPath), repoPath);
+      const globalBytes = await fs.readFile(globalPath, "utf8");
+      const shadowBytes = await fs.readFile(repoPath, "utf8");
+      const result = run("undo", "b-owned-outcome", "--feedback", "--outcome-id", outcomeId);
+      expect(result.success).toBe(false);
+      expect(result.error.message).toContain("ambiguous");
+      expect(await fs.readFile(globalPath, "utf8")).toBe(globalBytes);
+      expect(await fs.readFile(repoPath, "utf8")).toBe(shadowBytes);
+    });
+  });
+
+  it.each(["record", "history"])("outcome undo fails closed when the %s read budget is exceeded", async size => {
+    await withOutcomeOwner(async ({ globalPath, logPath, outcomeId, run }) => {
+      const bytes = await fs.readFile(globalPath, "utf8");
+      if (size === "record") await fs.appendFile(logPath, "x".repeat(16 * 1024 * 1024 + 1));
+      else await fs.truncate(logPath, 64 * 1024 * 1024 + 1);
+      const result = run("undo", "b-owned-outcome", "--feedback", "--outcome-id", outcomeId);
+      expect(result.success).toBe(false);
+      expect(result.error.message).toContain("limit");
+      expect(await fs.readFile(globalPath, "utf8")).toBe(bytes);
+    });
+  });
+
+  it("outcome undo leaves absent repository storage absent during preview and correction", async () => {
+    await withOutcomeOwner(async ({ workspace, globalPath, outcomeId, run }) => {
+      const repoDir = path.join(workspace, ".cass");
+      expect(await fs.stat(repoDir).catch(() => undefined)).toBeUndefined();
+      const args = ["undo", "b-owned-outcome", "--feedback", "--outcome-id", outcomeId];
+      expect(run(...args, "--dry-run").success).toBe(true);
+      expect(await fs.stat(repoDir).catch(() => undefined)).toBeUndefined();
+      expect(run(...args).success).toBe(true);
+      expect((await loadPlaybook(globalPath)).bullets[0].harmfulCount).toBe(0);
+      expect(await fs.stat(repoDir).catch(() => undefined)).toBeUndefined();
+    });
+  });
+
+  it.skipIf(process.platform === "win32")("outcome undo rejects a nonregular historical ledger without blocking", async () => {
+    await withOutcomeOwner(async ({ globalPath, repoPath, outcomeId, run }) => {
+      const bytes = await fs.readFile(globalPath, "utf8");
+      await fs.mkdir(path.dirname(repoPath), { recursive: true });
+      const fifo = path.join(path.dirname(repoPath), "outcomes.jsonl");
+      expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+      const result = run("undo", "b-owned-outcome", "--feedback", "--outcome-id", outcomeId);
+      expect(result.success).toBe(false);
+      expect(result.error.message).toContain("regular");
+      expect(await fs.readFile(globalPath, "utf8")).toBe(bytes);
+    });
+  });
+
+  it("outcome undo preserves a request-derived outcome correction through delivery retries", async () => {
+    await withOutcomeOwner(async ({ globalPath, repoPath, outcomeId, run }) => {
+      expect(outcomeId).toMatch(/^request-[0-9a-f]{64}$/);
+      await savePlaybook(await loadPlaybook(globalPath), repoPath);
+      const shadowBytes = await fs.readFile(repoPath, "utf8");
+      expect(run("undo", "b-owned-outcome", "--feedback", "--outcome-id", outcomeId).success).toBe(true);
+      expect(run("outcome", "failure", "b-owned-outcome", "--session", "original-review",
+        "--request-id", "original-outcome-request").success).toBe(true);
+      expect((await loadPlaybook(globalPath)).bullets[0].harmfulCount).toBe(0);
+      expect(await fs.readFile(repoPath, "utf8")).toBe(shadowBytes);
+    }, true);
+  });
+
+  it("outcome undo finds the shared main-worktree ledger after a linked checkout gains a playbook", async () => {
+    await withTempCassHome(async env => {
+      await withTempGitRepo(async repo => {
+        const linked = path.join(env.home, "linked-outcome");
+        expect(Bun.spawnSync(["git", "-C", repo, "worktree", "add", "--detach", "--quiet", linked]).exitCode).toBe(0);
+        const mainPath = path.join(repo, ".cass", "playbook.yaml");
+        const localPath = path.join(linked, ".cass", "playbook.yaml");
+        await savePlaybook(createTestPlaybook([
+          createTestBullet({ id: "b-linked-outcome", content: "Review changes in the correct checkout" }),
+        ]), mainPath);
+        const run = (...args: string[]) => JSON.parse(Bun.spawnSync([process.execPath,
+          path.join(import.meta.dir, "../src/cm.ts"), ...args, "--workspace", linked, "--json"],
+          { cwd: env.home, timeout: 10000 }).stdout.toString());
+        const result = run("outcome", "failure", "b-linked-outcome", "--session", "linked-session");
+        expect(result.success).toBe(true);
+        await savePlaybook(await loadPlaybook(mainPath), localPath);
+        const localBytes = await fs.readFile(localPath, "utf8");
+        expect(run("undo", "b-linked-outcome", "--feedback", "--outcome-id", result.data.outcomeId).success).toBe(true);
+        expect((await loadPlaybook(mainPath)).bullets[0].harmfulCount).toBe(0);
+        expect(await fs.readFile(localPath, "utf8")).toBe(localBytes);
+      });
+    });
+  });
+
+  it("outcome undo accepts a unique imported request ID on a fresh machine", async () => {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "fresh-outcome-import");
+      expect(Bun.spawnSync(["git", "init", workspace]).exitCode).toBe(0);
+      const target = path.join(workspace, ".cass", "playbook.yaml");
+      const outcomeId = `request-${"a".repeat(64)}`;
+      await savePlaybook(createTestPlaybook([createTestBullet({
+        id: "b-imported-outcome", harmfulCount: 1,
+        feedbackEvents: [{ type: "harmful", timestamp: "2026-01-01T00:00:00Z", outcomeId }],
+      })]), target);
+      await fs.rename(env.cassMemoryDir, `${env.cassMemoryDir}.archived`);
+      const result = Bun.spawnSync([process.execPath, path.join(import.meta.dir, "../src/cm.ts"),
+        "undo", "b-imported-outcome", "--feedback", "--outcome-id", outcomeId,
+        "--workspace", workspace, "--json"], { cwd: env.home, timeout: 10000 });
+      expect(JSON.parse(result.stdout.toString()).success).toBe(true);
+      expect((await loadPlaybook(target)).bullets[0].harmfulCount).toBe(0);
+    });
+  });
+
   it("retracts a specific mark or outcome without disturbing later agents' feedback", async () => {
     await withTempCassHome(async env => {
       const workspace = path.join(env.home, "review checkout");

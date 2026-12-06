@@ -1,10 +1,12 @@
 import fs from "node:fs/promises";
+import { constants } from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { formatSessionRecordParts, formatSessionRecords, isCmSubprocessSession, readSessionWorkspace } from "./cass.js";
 import { getSanitizeConfig, loadConfig, loadSourceRedactions, resolvePlaybookStoragePath } from "./config.js";
+import { assertInputLimits, InputLimitError, PLAYBOOK_INPUT_LIMITS } from "./input-limits.js";
 import { withLock } from "./lock.js";
 import { applyFeedbackInversion, createFeedbackAppender, feedbackDefinitionHash, loadPlaybook, loadRuleBlockFilter, resolveRepoPlaybookPath, savePlaybook } from "./playbook.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
@@ -551,17 +553,27 @@ export async function recordOutcome(input: OutcomeInput, config: Config, request
 
 // Scan from the append end, retaining at most one unfinished record plus a
 // block. Split bytes at LF before decoding so UTF-8 may span block boundaries.
-async function* recentLogLines(filePath: string): AsyncGenerator<string> {
+async function* recentLogLines(
+  filePath: string,
+  limits?: { maxRecordBytes: number; budget: { remainingBytes: number } },
+): AsyncGenerator<string> {
   let handle;
   try {
-    handle = await fs.open(filePath, "r");
+    handle = await fs.open(filePath, limits ? constants.O_RDONLY | constants.O_NONBLOCK : "r");
   } catch (error: any) {
     if (error?.code === "ENOENT") return;
     throw error;
   }
   try {
-    let end = (await handle.stat()).size;
+    const stat = await handle.stat();
+    if (limits && !stat.isFile()) throw new InputLimitError(filePath, "expected a regular outcome log file");
+    let end = stat.size;
+    if (limits) {
+      if (end > limits.budget.remainingBytes) throw new InputLimitError(filePath, "outcome history read limit exceeded");
+      limits.budget.remainingBytes -= end;
+    }
     let fragments: Buffer[] = [];
+    let fragmentBytes = 0;
     while (end > 0) {
       const start = Math.max(0, end - 64 * 1024);
       const block = Buffer.allocUnsafe(end - start);
@@ -575,14 +587,19 @@ async function* recentLogLines(filePath: string): AsyncGenerator<string> {
       while (right > 0) {
         const lf = block.lastIndexOf(10, right - 1);
         const prefix = block.subarray(lf + 1, right);
+        if (limits && fragmentBytes + prefix.length > limits.maxRecordBytes) {
+          throw new InputLimitError(filePath, "outcome record byte limit exceeded");
+        }
         if (lf < 0) {
           fragments.push(prefix);
+          fragmentBytes += prefix.length;
           break;
         }
         if (fragments.length) {
           fragments.push(prefix);
           yield Buffer.concat(fragments.reverse()).toString("utf8");
           fragments = [];
+          fragmentBytes = 0;
         } else if (prefix.length) {
           yield prefix.toString("utf8");
         }
@@ -594,6 +611,111 @@ async function* recentLogLines(filePath: string): AsyncGenerator<string> {
   } finally {
     await handle.close();
   }
+}
+
+export interface OutcomeFeedbackTarget {
+  playbookPath: string;
+  definitionHash?: string;
+}
+
+/**
+ * Resolve one correction's frozen owner without display sanitization or the
+ * lenient/limited history reader. Hold ledger locks until its owner is updated:
+ * outcome writers take request lock → ledger lock, release it, then playbook
+ * locks. Corrections follow request → sorted ledgers → selected playbook.
+ */
+export async function withOutcomeFeedbackTarget<T>(
+  config: Config,
+  workspace: string,
+  outcomeId: string,
+  bulletId: string,
+  operation: (target: OutcomeFeedbackTarget | undefined) => Promise<T>,
+): Promise<T> {
+  const owner = outcomeWorkspace(workspace);
+  const root = resolveCheckoutRoot(owner);
+  const globalPath = await resolvePlaybookStoragePath(config.playbookPath);
+  const locations = await outcomeLocations(owner, config);
+  const allowed = new Set(locations.playbooks.map(canonicalStoragePath));
+  const logs = [...new Set(locations.logDirs.map(dir => canonicalStoragePath(path.join(dir, "outcomes.jsonl"))))].sort();
+  // Locking an absent repository ledger would create .cass and change later
+  // outcome routing. Keep those locations absent through this correction.
+  const lockable: string[] = [];
+  const absentDirectories: string[] = [];
+  const verifyLocations = async () => {
+    for (const directory of absentDirectories) {
+      if (await fileExists(directory)) throw new Error("Outcome ledger locations changed during lookup; retry the correction");
+    }
+  };
+  const resolve = async (): Promise<T> => {
+    await verifyLocations();
+    const budget = { remainingBytes: 64 * 1024 * 1024 };
+    let identity: string | undefined;
+    let selected: OutcomeFeedbackTarget | undefined;
+    for (const logPath of logs) {
+      for await (const line of recentLogLines(logPath, { maxRecordBytes: PLAYBOOK_INPUT_LIMITS.maxBytes, budget })) {
+        let value: unknown;
+        try { value = JSON.parse(line); } catch { continue; }
+        if (!value || typeof value !== "object" || !("id" in value) || value.id !== outcomeId) continue;
+        assertInputLimits(value, PLAYBOOK_INPUT_LIMITS, logPath);
+        const parsed = OutcomeRecordSchema.safeParse(value);
+        if (!parsed.success) throw new Error("The matching outcome claim is invalid; restore its original ledger before undoing feedback");
+        const record = parsed.data;
+        if (record.workspace && resolveCheckoutRoot(record.workspace) !== root) {
+          throw new Error("The matching outcome does not belong to the selected workspace");
+        }
+        if (record.globalPlaybookPath && canonicalStoragePath(record.globalPlaybookPath) !== globalPath) {
+          throw new Error("The matching outcome belongs to a different global playbook; select its original owner");
+        }
+        if (canonicalStoragePath(record.path) !== logPath) {
+          throw new Error("The matching outcome claim does not belong to this ledger");
+        }
+        const currentIdentity = outcomeIdentity(record);
+        if (identity !== undefined && identity !== currentIdentity) {
+          throw new Error("Conflicting outcome claims use this outcomeId; restore the original ledger before undoing feedback");
+        }
+        identity = currentIdentity;
+        if (record.rulesUsed !== undefined && !record.rulesUsed.includes(bulletId)) {
+          throw new Error("The matching outcome did not cite this rule; this outcomeId cannot be redirected");
+        }
+        // Legacy outcomes did not freeze targets. Their exact stored event
+        // must still identify one authorized owner before it can be retracted.
+        if (record.ruleTargets === undefined) continue;
+        const ids = new Set<string>();
+        for (const target of record.ruleTargets) {
+          if (ids.has(target.ruleId)) throw new Error("The matching outcome has ambiguous duplicate rule targets");
+          ids.add(target.ruleId);
+          if (target.playbookPath && !allowed.has(canonicalStoragePath(target.playbookPath))) {
+            throw new Error("Outcome feedback target does not belong to its recorded workspace");
+          }
+        }
+        const target = record.ruleTargets.find(candidate => candidate.ruleId === bulletId);
+        if (!record.rulesUsed?.includes(bulletId) || !target?.playbookPath || target.definitionHash === null) {
+          throw new Error("The matching outcome did not record this rule and its owner; this outcomeId cannot be redirected");
+        }
+        selected = {
+          playbookPath: await resolvePlaybookStoragePath(target.playbookPath),
+          ...(target.definitionHash !== undefined ? { definitionHash: target.definitionHash } : {}),
+        };
+      }
+    }
+    await verifyLocations();
+    return operation(selected);
+  };
+  const lock = (index: number): Promise<T> => index === lockable.length
+    ? resolve() : withLock(lockable[index], () => lock(index + 1));
+  const run = async (): Promise<T> => {
+    // The request lock can create the global directory on a fresh import.
+    // Snapshot ledger locations only after that admission step completes.
+    for (const log of logs) {
+      if (await fileExists(path.dirname(log))) lockable.push(log);
+      else absentDirectories.push(path.dirname(log));
+    }
+    return lock(0);
+  };
+  // Other imported outcome IDs are lookup strings, never filesystem paths.
+  return /^request-[0-9a-f]{64}$/.test(outcomeId)
+    ? withLock(path.join(resolveGlobalDir(), outcomeId), run)
+    : run();
 }
 
 export async function loadOutcomes(config: Config, limit = 100, workspace?: string, sessionId?: string, outcomeId?: string): Promise<OutcomeRecord[]> {

@@ -13,6 +13,7 @@ import chalk from "chalk";
 import { loadConfig, resolvePlaybookStoragePath } from "../config.js";
 import { assertFeedbackRequestOwner, feedbackRequestOwners, feedbackRequestPath, loadFeedbackRequest } from "../feedback-requests.js";
 import { withLock } from "../lock.js";
+import { withOutcomeFeedbackTarget, type OutcomeFeedbackTarget } from "../outcome.js";
 import { icon } from "../output.js";
 import {
   type BlockedEntry, deprecateBullet, feedbackDefinitionHash, feedbackRequestKey, findFeedbackInversion, forgottenAntiPatternContent, loadBlockedLog,
@@ -81,6 +82,7 @@ interface BulletLocation {
   path: string;
   location: "global" | "repo";
   definitionHash?: string;
+  originalOwner?: boolean;
 }
 
 /**
@@ -206,9 +208,20 @@ async function findRequestLocation(
       path: await resolvePlaybookStoragePath(receipt.playbookPath),
       location: receipt.playbookPath === globalPath ? "global" : "repo",
       definitionHash: receipt.definitionHash,
+      originalOwner: true,
     };
   }
 
+  return findSubmissionLocation(bulletId, { feedbackRequestId: key }, workspace, config);
+}
+
+async function findSubmissionLocation(
+  bulletId: string,
+  submission: { feedbackRequestId?: string; outcomeId?: string },
+  workspace: string,
+  config: Config,
+): Promise<BulletLocation> {
+  const globalPath = await resolvePlaybookStoragePath(config.playbookPath);
   // Shared playbooks can carry submissions without this machine's receipt.
   // Only one exact event or tombstone among authorized owners can identify it;
   // copied events must not silently transfer ownership to a repository shadow.
@@ -218,16 +231,19 @@ async function findRequestLocation(
     const playbook = await loadPlaybook(owner, { untrusted: owner !== globalPath });
     const rules = playbook.bullets.filter(bullet => bullet.id === bulletId);
     const matches = rules.filter(bullet =>
-      bullet.feedbackEvents.some(event => event.feedbackRequestId === key) ||
-      wasFeedbackSubmissionRetracted(bullet, { feedbackRequestId: key }));
+      bullet.feedbackEvents.some(event => submission.feedbackRequestId !== undefined
+        ? event.feedbackRequestId === submission.feedbackRequestId
+        : !event.feedbackRequestId && event.outcomeId === submission.outcomeId) ||
+      wasFeedbackSubmissionRetracted(bullet, submission));
     if (!matches.length) continue;
     if (selected || rules.length !== 1) {
-      throw new Error(`Feedback request ownership is ambiguous for bullet ${bulletId}; restore its original receipt before retrying`);
+      throw new Error(`Feedback submission ownership is ambiguous for bullet ${bulletId}; restore its original receipt before retrying`);
     }
     selected = {
       path: owner,
       location: owner === globalPath ? "global" : "repo",
       definitionHash: feedbackDefinitionHash(matches[0]),
+      originalOwner: true,
     };
   }
   if (!selected) throw new Error(`No matching feedback submission on bullet ${bulletId} in an authorized playbook`);
@@ -254,10 +270,14 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
     return invalid("outcomeId must be a non-empty string");
   }
   try {
-    const undo = () => undoInWorkspace(bulletId, flags, workspace, startedAtMs);
+    const config = await loadConfig({}, { cwd: workspace });
+    const undo = (target?: OutcomeFeedbackTarget) => undoInWorkspace(bulletId, flags, workspace, startedAtMs, config, target);
     // Match the writer's lock order so a pending mark cannot be redirected or
     // published concurrently with a correction of that same request.
-    if (flags.requestId !== undefined) await withLock(feedbackRequestPath(workspace, flags.requestId), undo);
+    if (flags.requestId !== undefined) await withLock(feedbackRequestPath(workspace, flags.requestId), () => undo());
+    else if (flags.outcomeId !== undefined) {
+      await withOutcomeFeedbackTarget(config, workspace, flags.outcomeId, bulletId, undo);
+    }
     else await undo();
   } catch (err: any) {
     reportError(err instanceof Error ? err : String(err), {
@@ -271,6 +291,8 @@ async function undoInWorkspace(
   flags: UndoFlags,
   workspace: string,
   startedAtMs: number,
+  config: Config,
+  outcomeTarget?: OutcomeFeedbackTarget,
 ): Promise<void> {
   const command = "undo";
   const invalid = (message: string) => {
@@ -279,16 +301,24 @@ async function undoInWorkspace(
   const targeted = flags.requestId !== undefined || flags.outcomeId !== undefined;
   const submission = flags.requestId !== undefined ? { feedbackRequestId: feedbackRequestKey(workspace, flags.requestId) }
     : flags.outcomeId !== undefined ? { outcomeId: flags.outcomeId } : undefined;
-  const config = await loadConfig({}, { cwd: workspace });
   const cli = getCliName();
   const repoPath = await resolveRepoPlaybookPath({ cwd: workspace });
 
   // Find which playbook contains this bullet
   let location: Awaited<ReturnType<typeof findBulletLocation>>;
   try {
-    location = flags.requestId !== undefined
-      ? await findRequestLocation(bulletId, flags.requestId, workspace, config)
-      : await findBulletLocation(bulletId, config, repoPath);
+    if (flags.requestId !== undefined) {
+      location = await findRequestLocation(bulletId, flags.requestId, workspace, config);
+    } else if (flags.outcomeId !== undefined) {
+      location = outcomeTarget ? {
+        path: outcomeTarget.playbookPath,
+        location: outcomeTarget.playbookPath === await resolvePlaybookStoragePath(config.playbookPath) ? "global" : "repo",
+        definitionHash: outcomeTarget.definitionHash,
+        originalOwner: true,
+      } : await findSubmissionLocation(bulletId, { outcomeId: flags.outcomeId }, workspace, config);
+    } else {
+      location = await findBulletLocation(bulletId, config, repoPath);
+    }
   } catch (err: any) {
     const message = err?.message || String(err);
     reportError(err instanceof Error ? err : message, {
@@ -321,8 +351,8 @@ async function undoInWorkspace(
   try {
     await withLock(playbookPath, async () => {
       // Reload inside lock to prevent race conditions
-      if (location.definitionHash && !(await fileExists(playbookPath))) {
-        throw new Error("The original feedback playbook is unavailable; restore it before retracting this requestId");
+      if (location.originalOwner && !(await fileExists(playbookPath))) {
+        throw new Error("The original feedback playbook is unavailable; restore it before retracting this submission");
       }
       const currentPlaybook = await loadPlaybook(playbookPath, { untrusted: loc === "repo" });
       const matches = currentPlaybook.bullets.filter((candidate) => candidate.id === bulletId);
@@ -341,11 +371,11 @@ async function undoInWorkspace(
 
       if (!bullet) {
         // Throw to release lock and propagate error to outer try/catch
-        if (location.definitionHash) throw new Error("The original feedback rule is unavailable; this requestId cannot be redirected");
+        if (location.originalOwner) throw new Error("The original feedback rule is unavailable; this submission cannot be redirected");
         throw new Error(`Bullet ${bulletId} not found in ${playbookPath} during write lock.`);
       }
       if (location.definitionHash && location.definitionHash !== feedbackDefinitionHash(bullet)) {
-        throw new Error("The original feedback rule changed; this requestId cannot retract feedback from a different instruction");
+        throw new Error("The original feedback rule changed; this submission cannot retract feedback from a different instruction");
       }
 
       const events = bullet.feedbackEvents;
