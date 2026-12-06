@@ -36,6 +36,7 @@ import {
   deprecateBullet,
   findBullet,
   getActiveBullets,
+  linkImportedFeedbackInversion,
   loadMergedPlaybookWithSources,
   loadPlaybook,
   mergeImportedBullet,
@@ -957,6 +958,7 @@ export async function playbookCommand(
       const threshold =
         typeof config.dedupSimilarityThreshold === "number" ? config.dedupSimilarityThreshold : 0.85;
       const newlyAdded: PlaybookBullet[] = [];
+      const mergedInversions: Array<{ source: PlaybookBullet; imported: PlaybookBullet }> = [];
 
       for (let i = 0; i < importedBullets.length; i++) {
         const bullet = importedBullets[i];
@@ -985,6 +987,7 @@ export async function playbookCommand(
             updated++;
           } else if (ruleTextKey(sameId.content) === ruleTextKey(bullet.content) && compatibleRule(sameId, bullet)) {
             feedbackMerged += mergeImportedBullet(sameId, bullet, config);
+            if (bullet.replacedBy && !sameId.replacedBy) mergedInversions.push({ source: sameId, imported: bullet });
             merged++;
           } else {
             skipped++;
@@ -1029,6 +1032,15 @@ export async function playbookCommand(
           }
         }
         mergeProgress.update(i + 1, "Merging bullets...");
+      }
+
+      // The warning may occur before or after its source in either file.
+      if (mergedInversions.length) {
+        const warnings = new Map(existingPlaybook.bullets.filter(rule => rule.feedbackInversion).map(rule => [rule.id, rule]));
+        for (const { source, imported } of mergedInversions) {
+          const warning = warnings.get(imported.replacedBy!);
+          if (warning && !duplicateIds.has(warning.id)) linkImportedFeedbackInversion(source, imported, warning, config);
+        }
       }
 
       // Corrections imported from another agent withdraw derived warnings in

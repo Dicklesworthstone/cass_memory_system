@@ -1633,6 +1633,19 @@ export function findFeedbackInversion(
   return candidates.length === 1 && matchesFeedbackInversion(source, candidates[0]) ? candidates[0] : undefined;
 }
 
+/** Reconnect a transferred warning when its source merged into a local copy. */
+export function linkImportedFeedbackInversion(
+  source: PlaybookBullet, imported: PlaybookBullet, warning: PlaybookBullet, config: Config,
+): void {
+  if (source.pinned || source.replacedBy || !imported.deprecated ||
+      imported.replacedBy !== warning.id || imported.deprecationReason !== `Inverted to anti-pattern: ${warning.id}` ||
+      warning.deprecated || warning.state === "retired" || warning.maturity === "deprecated" ||
+      !matchesFeedbackInversion(imported, warning) || !matchesFeedbackInversion(source, warning)) return;
+  const retired = source.deprecated || source.state === "retired" || source.maturity === "deprecated";
+  if ((retired && !isFeedbackRetired(source)) || !hasInversionEvidence(source, config)) return;
+  retireBullet(source, imported.deprecationReason, warning.id);
+}
+
 /**
  * Retracting the source evidence also retracts an unchanged warning with no
  * independent feedback. Mere passage of time never restores old advice.

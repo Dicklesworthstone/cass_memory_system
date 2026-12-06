@@ -792,7 +792,8 @@ describe("playbook import command", () => {
     });
   });
 
-  it.each([false, true])("preserves imported warning identities and their corrections (reverse order: %s)", async reverse => {
+  it.each([[false, false], [true, false], [false, true], [true, true]])(
+    "preserves imported warning identities and their corrections (reverse order: %s, existing source: %s)", async (reverse, existing) => {
     await withTempCassHome(async env => {
       const config = createTestConfig({ playbookPath: env.playbookPath });
       const source = createTestBullet({
@@ -803,13 +804,16 @@ describe("playbook import command", () => {
           type: "harmful" as const, timestamp: new Date().toISOString(), sessionPath: `failure-${index}`,
         })),
       });
+      const local = structuredClone(source);
+      local.harmfulCount = 1;
+      local.feedbackEvents = local.feedbackEvents.slice(0, 1);
       const incoming = createTestPlaybook([source]);
       const inversion = applyFeedbackInversion(incoming, source, config)!;
       const warning = incoming.bullets.find(bullet => bullet.id === inversion.antiPatternId)!;
       const independent = createTestBullet({
         ...warning, id: "b-independent-warning", feedbackInversion: undefined,
       });
-      await savePlaybookToPath(createTestPlaybook([independent]), env.playbookPath);
+      await savePlaybookToPath(createTestPlaybook(existing ? [independent, local] : [independent]), env.playbookPath);
       const importFile = path.join(env.home, "linked-warning.json");
       await writeFile(importFile, JSON.stringify({
         bullets: reverse ? [...incoming.bullets].reverse() : incoming.bullets,
@@ -819,14 +823,15 @@ describe("playbook import command", () => {
         await playbookCommand("import", [importFile], { json: true });
         const result = JSON.parse(capture.logs.join("\n"));
         expect(result.success).toBe(true);
-        expect(result.data.added).toBe(2);
-        expect(result.data.merged).toBe(0);
+        expect(result.data.added).toBe(existing ? 1 : 2);
+        expect(result.data.merged).toBe(existing ? 1 : 0);
       } finally {
         capture.restore();
       }
       const imported = await loadPlaybook(env.playbookPath);
       const importedSource = imported.bullets.find(bullet => bullet.id === source.id)!;
       expect(imported.bullets).toHaveLength(3);
+      expect(importedSource).toMatchObject({ state: "retired", deprecated: true, harmfulCount: 3 });
       expect(findFeedbackInversion(imported, importedSource)?.id).toBe(warning.id);
       expect(imported.bullets.find(bullet => bullet.id === warning.id)?.feedbackInversion)
         .toEqual(warning.feedbackInversion);
