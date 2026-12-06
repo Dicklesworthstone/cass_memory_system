@@ -4339,6 +4339,30 @@ function archivedForgetDecision(id: string, content: string, workspace: string) 
 }
 
 describe("orchestrateReflection session workspace ownership", () => {
+  test("forced replay never lends an old result to rules mentioned in newly appended turns", async () => {
+    await withWorkspaceReflection(async f => {
+      const session = f.session("forced-outcome", f.alpha, "Release verification completed successfully after following b-aaa111.");
+      expect((await f.run(undefined, { session })).autoOutcome?.feedbackApplied).toBe(1);
+      const append = (content: string) => writeFileSync(session,
+        JSON.stringify({ role: "assistant", cwd: f.alpha, content }) + "\n", { flag: "a" });
+
+      append("Considering b-bbb222 for the next release review. Investigation is still under way.");
+      const pending = await f.run(undefined, { session, force: true });
+      expect(pending.errors).toEqual([]);
+      expect(pending.sessionsProcessed).toBe(1);
+      expect(pending.autoOutcome?.outcomesRecorded ?? 0).toBe(0);
+
+      append("I followed b-bbb222 and this review failed with a packaging error.");
+      const failed = await f.run(undefined, { session, force: true });
+      expect(failed.errors).toEqual([]);
+      expect(failed.autoOutcome?.outcomesRecorded).toBe(1);
+      expect(readPlaybook(f.alphaPath).bullets).toMatchObject([
+        { id: "b-aaa111", helpfulCount: 1, harmfulCount: 0 },
+        { id: "b-bbb222", helpfulCount: 0, harmfulCount: 1 },
+      ]);
+    });
+  });
+
   test("an unfinished session can learn explicit feedback without implicitly rewarding other mentioned rules", async () => {
     await withWorkspaceReflection(async f => {
       const session = f.session("pending-outcome", f.alpha,

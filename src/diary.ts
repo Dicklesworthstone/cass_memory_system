@@ -506,6 +506,7 @@ function buildFastDiary(
     agent: metadata.agent,
     workspace: metadata.workspace,
     status: outcome,
+    statusSource: "heuristic",
     accomplishments: task ? [task.slice(0, 200)] : [],
     decisions: [],
     challenges: [],
@@ -524,6 +525,7 @@ const LenientDiaryExtractionSchema = DiaryEntrySchema.omit({
   sessionPath: true,
   timestamp: true,
   agent: true,
+  statusSource: true,
   relatedSessions: true,
   searchAnchors: true,
 });
@@ -632,6 +634,7 @@ export async function generateDiaryFromContent(
     // OpenAI-compatible providers (#53), but downstream consumers expect number|undefined.
     duration: extracted.duration ?? undefined,
     status: extracted.status,
+    statusSource: "model",
     accomplishments: extracted.accomplishments || [],
     decisions: extracted.decisions || [],
     challenges: extracted.challenges || [],

@@ -165,7 +165,10 @@ export async function collectValidationEvidence(
     const diaries = await findDiariesBySessions(references, config.diaryDir);
     evidence = evidence.map(hit => {
       const diary = diaries.get(reference(hit));
-      return diary && diary.status !== "unknown" ? { ...hit, diaryStatus: diary.status } : hit;
+      // Legacy fast diaries called even an unfinished request successful and
+      // did not identify their writer. That default cannot supply an outcome.
+      if (!diary || diary.status === "unknown" || (diary.status === "success" && !diary.statusSource)) return hit;
+      return { ...hit, diaryStatus: diary.status };
     });
     gate = assessEvidence(evidence);
   }

@@ -1749,6 +1749,7 @@ interface DiaryEntry {
 
   // Session status
   status: "success" | "failure" | "mixed" | "unknown";
+  statusSource?: "heuristic" | "model"; // Present on newly generated diaries
 
   // Core content
   accomplishments: string[];     // What was completed

@@ -1204,7 +1204,7 @@ const REJECTION_SIGNAL_PATTERNS = [
  */
 export function classifySessionOutcome(
   content: string,
-  diary: DiaryEntry,
+  diary: Pick<DiaryEntry, "sessionPath" | "status" | "accomplishments" | "keyLearnings" | "duration">,
   ruleIds: string[],
 ): OutcomeInput | null {
   if (ruleIds.length === 0 || diary.status === "unknown") return null;

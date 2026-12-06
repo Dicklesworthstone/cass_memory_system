@@ -207,6 +207,7 @@ describe("diary project policy and provenance", () => {
           }));
           const result = await diaryJson(session, { raw: true });
           expect(result.success).toBe(true);
+          expect(result.data.diary.statusSource).toBe("model");
           const saved = JSON.parse(await readFile(result.data.savedTo, "utf8"));
           if (!consent || maxSessions === 0) {
             expect(saved.relatedSessions).toEqual([]);
@@ -230,6 +231,7 @@ describe("diary project policy and provenance", () => {
       await withProjectDiaries(async ({ env, caller, source, session }) => {
         const result = await diaryJson(session, { raw });
         expect(result.success).toBe(true);
+        expect(result.data.diary.statusSource).toBe("heuristic");
         expect(result.data.diary.workspace).toBe(source);
         expect(result.data.diary.agent).toBe("codex");
         expect(result.data.savedTo).toBe(path.join(env.diaryDir, `${result.data.diary.id}.json`));

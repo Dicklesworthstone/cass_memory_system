@@ -30,12 +30,13 @@ describe("validate.ts evidence gate", () => {
   it("uses recorded outcomes to evaluate neutral excerpts, while requiring citations of the actual procedure", async () => {
     await withTempDir("validation-diary-outcomes", async dir => {
       const snippet = "Copied the manifest before switching the snapshot directory.";
-      const hits = ["failure", "unknown", "mixed", "success", "no-diary"].map((name, index) => ({
+      const hits = ["failure", "unknown", "mixed", "success", "legacy-default", "no-diary"].map((name, index) => ({
         source_path: path.join(dir, name + ".jsonl"), line_number: index + 1, agent: "codex",
         snippet: snippet + " Run " + index,
       }));
-      for (const [index, status] of (["failure", "unknown", "mixed", "success"] as const).entries()) {
+      for (const [index, status] of (["failure", "unknown", "mixed", "success", "success"] as const).entries()) {
         const diary = createTestDiary({ sessionPath: hits[index]!.source_path, status,
+          ...(index === 3 ? { statusSource: "model" as const } : {}),
           accomplishments: ["Diary text is private and must never be supplied as a citation."] });
         await writeFile(path.join(dir, diary.id + ".json"), JSON.stringify(diary));
       }
@@ -49,7 +50,7 @@ describe("validate.ts evidence gate", () => {
       const delta = { type: "add" as const, sourceSession: path.join(dir, "proposal.jsonl"), reason: "test",
         bullet: { category: "storage", content: "Copy the manifest before switching the snapshot directory." } };
       const result = await validateDelta(delta, config, createCassRunnerForSearch(JSON.stringify(hits)), io);
-      expect(result.gate).toMatchObject({ sessionCount: 5, successCount: 2, failureCount: 2, suggestedState: "draft" });
+      expect(result.gate).toMatchObject({ sessionCount: 6, successCount: 2, failureCount: 2, suggestedState: "draft" });
       expect(prompt).toContain("Session diary outcome: failure");
       expect(prompt).toContain(snippet);
       expect(prompt).not.toContain("Diary text is private");
@@ -71,7 +72,8 @@ describe("validate.ts evidence gate", () => {
       const content = "Copy the manifest before switching the snapshot directory.";
       const unmatched = await collectValidationEvidence(content, config, runner);
       expect(unmatched.gate).toMatchObject({ sessionCount: 2, failureCount: 0, successCount: 0 });
-      const remote = createTestDiary({ sessionPath: formatRemoteSessionReference("archiver", source), status: "success" });
+      const remote = createTestDiary({ sessionPath: formatRemoteSessionReference("archiver", source),
+        status: "success", statusSource: "heuristic" });
       await writeFile(path.join(dir, "remote.json"), JSON.stringify(remote));
       const matched = await collectValidationEvidence(content, config, runner);
       expect(matched.gate).toMatchObject({ sessionCount: 2, failureCount: 0, successCount: 1 });

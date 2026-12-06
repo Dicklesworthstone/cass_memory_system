@@ -368,6 +368,7 @@ export const DiaryEntrySchema = z.object({
   workspace: z.string().optional(),
   duration: z.number().nullish(), // number | null | undefined — some OpenAI-compatible providers emit `duration: null`
   status: SessionStatusEnum,
+  statusSource: z.enum(["heuristic", "model"]).optional(),
   accomplishments: z.array(z.string()).default([]),
   decisions: z.array(z.string()).default([]),
   challenges: z.array(z.string()).default([]),

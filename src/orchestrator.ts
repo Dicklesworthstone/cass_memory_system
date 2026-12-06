@@ -15,7 +15,7 @@ import {
 import { HOOK_ACTIVE_ENV } from "./commands/hook.js";
 import { getSanitizeConfig, loadConfig } from "./config.js";
 import { curatePlaybook, establishValidatedSuccessor, validateMergeSources, wouldAppendFeedback } from "./curate.js";
-import { generateDiaryFromContent } from "./diary.js";
+import { generateDiaryFromContent, inferOutcome } from "./diary.js";
 import { InputLimitError } from "./input-limits.js";
 import type { LLMIO } from "./llm.js";
 import { withLock } from "./lock.js";
@@ -1415,7 +1415,12 @@ async function reflectBatch(
               && (context.ruleOwners.has(id) || !!sessionEvidence?.get(id)?.length),
           );
           if (ruleIds.length > 0) {
-            const outcomeInput = classifySessionOutcome(gradableContent, diary, ruleIds);
+            // A forced replay reflects the full transcript. Its diary's task,
+            // duration and verdict can all describe already-graded work.
+            const gradingDiary = gradingStartRecord > startRecord
+              ? { sessionPath, status: inferOutcome(gradableContent), accomplishments: [], keyLearnings: [] }
+              : diary;
+            const outcomeInput = classifySessionOutcome(gradableContent, gradingDiary, ruleIds);
             if (outcomeInput && context.workspace) {
               sessionOutcomes.push({
                 context,
