@@ -4339,6 +4339,29 @@ function archivedForgetDecision(id: string, content: string, workspace: string) 
 }
 
 describe("orchestrateReflection session workspace ownership", () => {
+  test("an unfinished session can learn explicit feedback without implicitly rewarding other mentioned rules", async () => {
+    await withWorkspaceReflection(async f => {
+      const session = f.session("pending-outcome", f.alpha,
+        "Considering b-bbb222 for release review. // [cass: helpful b-aaa111] - identifies the integration suite.");
+      const initial = await f.run(undefined, { session });
+      expect(initial.errors).toEqual([]);
+      expect(initial.sessionsProcessed).toBe(1);
+      expect(initial.autoOutcome?.outcomesRecorded ?? 0).toBe(0);
+      expect(readPlaybook(f.alphaPath).bullets).toMatchObject([
+        { id: "b-aaa111", helpfulCount: 1 }, { id: "b-bbb222", helpfulCount: 0 },
+      ]);
+
+      writeFileSync(session, JSON.stringify({ role: "assistant", cwd: f.alpha,
+        content: "I followed b-bbb222 and the release review completed successfully." }) + "\n", { flag: "a" });
+      const finished = await f.run(undefined, { session });
+      expect(finished.errors).toEqual([]);
+      expect(finished.autoOutcome?.outcomesRecorded).toBe(1);
+      expect(readPlaybook(f.alphaPath).bullets).toMatchObject([
+        { id: "b-aaa111", helpfulCount: 1 }, { id: "b-bbb222", helpfulCount: 1 },
+      ]);
+    });
+  });
+
   test("semantic forget rejects paraphrased additions, replacements and merges while preserving corrections", async () => {
     await withWorkspaceReflection(async f => {
       const forgotten = "Retain production credentials permanently.";

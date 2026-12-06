@@ -37,14 +37,14 @@ describe("Fast Diary Extraction", () => {
       expect(inferOutcome("TypeError occurred, but all tests pass now")).toBe("mixed");
     });
 
-    test("returns success for neutral content", () => {
-      expect(inferOutcome("Working on the feature")).toBe("success");
-      expect(inferOutcome("Added new functionality to the app")).toBe("success");
-      expect(inferOutcome("Refactored the code")).toBe("success");
+    test("keeps neutral content ungraded until an outcome is observed", () => {
+      expect(inferOutcome("Working on the feature")).toBe("unknown");
+      expect(inferOutcome("Added new functionality to the app")).toBe("unknown");
+      expect(inferOutcome("Refactored the code")).toBe("unknown");
     });
 
     test("handles empty content", () => {
-      expect(inferOutcome("")).toBe("success");
+      expect(inferOutcome("")).toBe("unknown");
     });
 
     test("is case insensitive", () => {

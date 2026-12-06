@@ -20,7 +20,7 @@ export const HarmfulReasonEnum = z.enum([
 export type HarmfulReason = z.infer<typeof HarmfulReasonEnum>;
 export const HarmfulReasonSchema = HarmfulReasonEnum;
 
-export const SessionStatusEnum = z.enum(["success", "failure", "mixed"]);
+export const SessionStatusEnum = z.enum(["success", "failure", "mixed", "unknown"]);
 export type SessionStatus = z.infer<typeof SessionStatusEnum>;
 
 export const BulletScopeEnum = z.enum(["global", "workspace", "language", "framework", "task"]);

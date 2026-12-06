@@ -869,10 +869,11 @@ Include specific:
 - Tools used
 
 If the session lacks information for a field, provide an empty array.
+Set status to "unknown" if the session does not show an outcome (for example, an unfinished request).
 
 Respond with JSON matching this schema:
 {
-  "status": "success" | "failure" | "mixed",
+  "status": "success" | "failure" | "mixed" | "unknown",
   "accomplishments": string[],  // Specific completed tasks with file/function names
   "decisions": string[],        // Design choices with rationale
   "challenges": string[],       // Problems encountered, errors, blockers

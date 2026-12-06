@@ -321,7 +321,7 @@ async function enrichWithRelatedSessions(diary: DiaryEntry, config: Config): Pro
  * Looks for error patterns, success indicators, etc.
  * @public - Exported for testing
  */
-export function inferOutcome(content: string): "success" | "failure" | "mixed" {
+export function inferOutcome(content: string): SessionStatus {
   const errorPatterns = [
     /\berror[s]?\b/i,
     /\bfailed\b/i,
@@ -356,7 +356,7 @@ export function inferOutcome(content: string): "success" | "failure" | "mixed" {
   if (hasErrors) return "failure";
   if (hasSuccess) return "success";
 
-  return "success"; // Default to success if no clear indicators
+  return "unknown";
 }
 
 /**

@@ -877,6 +877,11 @@ function makeDiary(overrides: Partial<DiaryEntry> = {}): DiaryEntry {
 }
 
 describe("classifySessionOutcome", () => {
+  it("does not grade a mentioned rule when an unfinished session has no observed outcome", () => {
+    expect(classifySessionOutcome("Considering b-abc123 for the next step.",
+      makeDiary({ status: "unknown" }), ["b-abc123"])).toBeNull();
+  });
+
   it("returns null when no rule IDs provided", () => {
     const result = classifySessionOutcome("some content", makeDiary(), []);
     expect(result).toBeNull();

@@ -1200,14 +1200,14 @@ const REJECTION_SIGNAL_PATTERNS = [
  * - Error pattern frequency
  * - Retry and tool-rejection signals
  *
- * Returns null if no rule IDs are provided (nothing to record against).
+ * Abstains when no rule IDs or session outcome were observed.
  */
 export function classifySessionOutcome(
   content: string,
   diary: DiaryEntry,
   ruleIds: string[],
 ): OutcomeInput | null {
-  if (ruleIds.length === 0) return null;
+  if (ruleIds.length === 0 || diary.status === "unknown") return null;
 
   // Focus sentiment on the last portion of content (more recent = more relevant)
   const tailLength = Math.max(2000, Math.floor(content.length * 0.2));
@@ -1229,22 +1229,12 @@ export function classifySessionOutcome(
   // Retry signals
   const hadRetries = RETRY_SIGNAL_PATTERNS.some((p) => p.test(content));
 
-  // Map diary status to outcome
-  const outcome: OutcomeStatus =
-    diary.status === "success"
-      ? "success"
-      : diary.status === "failure"
-        ? "failure"
-        : diary.status === "mixed"
-          ? "mixed"
-          : "partial";
-
   // Use first accomplishment or key learning as task context
   const task = diary.accomplishments?.[0] || diary.keyLearnings?.[0];
 
   return {
     sessionId: diary.sessionPath,
-    outcome,
+    outcome: diary.status,
     rulesUsed: ruleIds,
     sentiment,
     errorCount,

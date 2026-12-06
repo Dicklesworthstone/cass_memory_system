@@ -1744,7 +1744,7 @@ interface DiaryEntry {
   workspace?: string;            // Project directory
 
   // Session status
-  status: "success" | "failure" | "mixed";
+  status: "success" | "failure" | "mixed" | "unknown";
 
   // Core content
   accomplishments: string[];     // What was completed
