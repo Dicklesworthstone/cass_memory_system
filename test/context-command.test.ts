@@ -1888,6 +1888,25 @@ describe("context read-time privacy", () => {
     return workspace;
   }
 
+  test("keeps normalized private instructions out of conflict warnings in both retrieval paths", async () => {
+    await withTempCassHome(async env => {
+      const config = privacyConfig(env);
+      const source = sourcePolicy(env, "private-source", ["PRIVATE  REGION"]);
+      const rules = ["Always", "Never"].map((word, index) => createTestBullet({
+        id: `b-conflict-${index}`, workspace: source, content: `${word} use PRIVATE  REGION.`,
+      }));
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook(rules)));
+      for (const result of [
+        (await generateContextResult("use region", { workspace: source, history: 0 })).result,
+        await contextWithoutCass("use region", config, { workspace: source }),
+      ]) {
+        expect(result.conflicts?.[0]?.ids.sort()).toEqual(["b-conflict-0", "b-conflict-1"]);
+        expect(result.deprecatedWarnings.some(warning => warning.includes("contradict"))).toBe(true);
+        expect(JSON.stringify(result)).not.toMatch(/private\s+region/i);
+      }
+    });
+  });
+
   test("searches local and SSH history with only public task terms", async () => {
     await withTempCassHome(async env => {
       const config = privacyConfig(env);

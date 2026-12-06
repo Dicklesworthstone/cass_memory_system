@@ -5,7 +5,7 @@ import chalk from "chalk";
 import { safeCassSearchWithDegraded } from "../cass.js";
 import { findBulletConflicts } from "../curate.js";
 import { getSanitizeConfig, loadConfig } from "../config.js";
-import { createRuleRedactor, resolveRuleSanitization, RulePrivacyError } from "../rule-privacy.js";
+import { createRuleRedactor, redactConflictForDisplay, resolveRuleSanitization, RulePrivacyError } from "../rule-privacy.js";
 import { withLock } from "../lock.js";
 import {
   agentIconPrefix,
@@ -347,8 +347,12 @@ export function selectContextBullets(
 export function conflictsAmong(
   bullets: ScoredBullet[],
   sources?: MergedPlaybookWithSources,
+  redact: (text: string) => string = text => text,
 ): NonNullable<ContextResult["conflicts"]> {
-  return findBulletConflicts(bullets, sources).map((p) => ({ ids: [p.a.id, p.b.id], reason: p.reason }));
+  return findBulletConflicts(bullets, sources).map(pair => ({
+    ids: [pair.a.id, pair.b.id],
+    reason: redactConflictForDisplay(pair, redact).reason,
+  }));
 }
 
 function conflictWarning(c: { ids: string[]; reason: string }): string {
@@ -828,7 +832,7 @@ export async function generateContextResult(
 
   const historyWarnings = checkDeprecatedPatterns(cassHits, playbook.deprecatedPatterns);
   warnings.push(...historyWarnings);
-  const conflicts = conflictsAmong(topBullets, sources);
+  const conflicts = conflictsAmong(topBullets, sources, redact);
   warnings.push(...conflicts.map(conflictWarning));
 
   for (const pattern of playbook.deprecatedPatterns) {
@@ -1002,7 +1006,11 @@ export async function contextWithoutCass(
 
     const { rules, antiPatterns } = groupRulesAndPitfalls(topBullets);
 
-    const conflicts = conflictsAmong(topBullets, sources);
+    const redact = await createRuleRedactor(topBullets, config, {
+      workspace: effectiveWorkspace,
+      repoRoot: sources.repoRoot,
+    });
+    const conflicts = conflictsAmong(topBullets, sources, redact);
     warnings.push(...conflicts.map(conflictWarning));
     for (const pattern of playbook.deprecatedPatterns) {
       // Use safeDeprecatedPatternMatcher for ReDoS-safe regex matching
@@ -1016,10 +1024,6 @@ export async function contextWithoutCass(
       }
     }
 
-    const redact = await createRuleRedactor(topBullets, config, {
-      workspace: effectiveWorkspace,
-      repoRoot: sources.repoRoot,
-    });
     return redactContextResult({
       task,
       relevantBullets: rules.map(bullet => toContextBullet(bullet, redact)),
