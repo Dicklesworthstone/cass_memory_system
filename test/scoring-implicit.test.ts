@@ -5,6 +5,7 @@ import {
   getDecayedCounts,
   getEffectiveScore,
   isStale,
+  updateFeedbackMaturity,
 } from "../src/scoring.js";
 import {
   createTestBullet,
@@ -90,6 +91,46 @@ describe("Implicit Feedback Scoring", () => {
     const bullet = createTestBullet({ feedbackEvents: events, maturity: "established" });
     const maturity = calculateMaturityState(bullet, createTestConfig({ pruneHarmfulThreshold: 1 }));
     expect(maturity).toBe("deprecated");
+  });
+
+  for (const scenario of [
+    { name: "remaining negative score", harmful: 2, helpful: 0, retired: true },
+    { name: "remaining harmful ratio", harmful: 1, helpful: 2, retired: true },
+    { name: "corrected evidence below both thresholds", harmful: 1, helpful: 0, retired: false },
+  ]) {
+    test(`score retirement correction respects ${scenario.name}`, () => {
+      const bullet = createTestBullet({
+        deprecated: true, state: "retired", maturity: "deprecated",
+        deprecationReason: "Auto-deprecated due to negative score",
+        feedbackEvents: [
+          ...Array.from({ length: scenario.harmful }, () => createTestFeedbackEvent("harmful", 0)),
+          ...Array.from({ length: scenario.helpful }, () => createTestFeedbackEvent("helpful", 0)),
+        ],
+      });
+      // Ordinary updates or decay never resurrect a retired rule.
+      updateFeedbackMaturity(bullet, config);
+      expect(bullet.deprecated).toBe(true);
+      updateFeedbackMaturity(bullet, config, true);
+      expect(bullet).toMatchObject({
+        deprecated: scenario.retired,
+        state: scenario.retired ? "retired" : "active",
+        maturity: scenario.retired ? "deprecated" : "candidate",
+      });
+      if (!scenario.retired) expect(bullet.deprecationReason).toBeUndefined();
+    });
+  }
+
+  test("score corrections preserve manual retirement and replacement ownership", () => {
+    for (const retirement of [
+      { deprecationReason: "Retired by the project owner" },
+      { deprecationReason: "Auto-deprecated due to negative score", replacedBy: "b-successor" },
+    ]) {
+      const bullet = createTestBullet({
+        deprecated: true, state: "retired", maturity: "deprecated", ...retirement,
+      });
+      updateFeedbackMaturity(bullet, config, true);
+      expect(bullet).toMatchObject({ deprecated: true, state: "retired", maturity: "deprecated", ...retirement });
+    }
   });
 
   test("isStale returns true when feedback absent and old", () => {

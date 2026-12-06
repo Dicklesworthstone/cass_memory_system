@@ -1,8 +1,8 @@
 import path from "node:path";
 import { clauseConflict, directivesDisagree, splitDirectiveClauses, type ConflictEvidence, type DirectiveClause, type ParsedDirective } from "./directives.js";
 export { directivesDisagree, splitDirectiveClauses, type ConflictEvidence } from "./directives.js";
-import { addBullet, appendValidationHistory, applyFeedbackInversion, createFeedbackAppender, deprecateBullet, findBullet, getActiveBullets, isAntiPattern, isFeedbackRetired, type MergedPlaybookWithSources, ruleWorkspace, snapshotRuleDefinition, SCORE_FEEDBACK_DEPRECATION_REASON } from "./playbook.js";
-import { checkForDemotion, checkForPromotion, getDecayedCounts } from "./scoring.js";
+import { addBullet, appendValidationHistory, applyFeedbackInversion, createFeedbackAppender, deprecateBullet, findBullet, getActiveBullets, isAntiPattern, isFeedbackRetired, type MergedPlaybookWithSources, ruleWorkspace, snapshotRuleDefinition } from "./playbook.js";
+import { checkForDemotion, checkForPromotion, getDecayedCounts, SCORE_FEEDBACK_DEPRECATION_REASON } from "./scoring.js";
 import { cosineSimilarity, type SemanticDedupIndex } from "./semantic.js";
 import type {
   Config,

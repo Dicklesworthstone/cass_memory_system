@@ -153,6 +153,7 @@ export function getFeedbackMultiplier(bullet: PlaybookBullet, config: Config): n
 // ---------------------------------------------------------------------------
 
 export const FEEDBACK_DEPRECATION_REASON = "Automatically deprecated due to harmful feedback ratio";
+export const SCORE_FEEDBACK_DEPRECATION_REASON = "Auto-deprecated due to negative score";
 
 export function calculateMaturityState(bullet: PlaybookBullet, config: Config): BulletMaturity {
   if (bullet.maturity === "deprecated" || bullet.deprecated) return "deprecated";
@@ -194,11 +195,19 @@ export function updateFeedbackMaturity(bullet: PlaybookBullet, config: Config, r
   // Older outcome writers changed only maturity when the feedback threshold was crossed.
   const legacyRetirement = bullet.maturity === "deprecated" && !bullet.deprecated &&
     bullet.state !== "retired" && !bullet.deprecationReason;
+  const scoreRetirement = bullet.deprecationReason === SCORE_FEEDBACK_DEPRECATION_REASON;
   const reconsider = reconsiderRetirement && !bullet.replacedBy &&
-    (legacyRetirement || bullet.deprecationReason === FEEDBACK_DEPRECATION_REASON);
-  const maturity = calculateMaturityState(
+    (legacyRetirement || bullet.deprecationReason === FEEDBACK_DEPRECATION_REASON || scoreRetirement);
+  let maturity = calculateMaturityState(
     reconsider ? { ...bullet, deprecated: false, maturity: "candidate" } : bullet, config,
   );
+  // Retraction can clear the harmful ratio while the remaining score still
+  // warrants the original retirement. Evaluate it at the recovered maturity;
+  // a deprecated rule's score is always zero and cannot establish recovery.
+  if (reconsider && scoreRetirement && maturity !== "deprecated" &&
+    checkForDemotion({ ...bullet, deprecated: false, maturity }, config) === "auto-deprecate") {
+    maturity = "deprecated";
+  }
   bullet.maturity = maturity;
   if (maturity === "deprecated" && !bullet.deprecated) {
     bullet.deprecated = true;

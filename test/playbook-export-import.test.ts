@@ -6,6 +6,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import yaml from "yaml";
 import { playbookCommand } from "../src/commands/playbook.js";
+import { curatePlaybook } from "../src/curate.js";
 import { PLAYBOOK_INPUT_LIMITS } from "../src/input-limits.js";
 import { projectPlaybookForExport } from "../src/rule-privacy.js";
 import { applyFeedbackInversion, findFeedbackInversion, loadPlaybook, retractFeedbackEvent } from "../src/playbook.js";
@@ -748,6 +749,47 @@ describe("playbook import command", () => {
         expect(saved.maturity).toBe("candidate");
         expect(saved.deprecated).toBe(false);
         expect(saved.retractedFeedbackKeys.sort()).toEqual([key("1"), key("2")]);
+      }
+    });
+  });
+
+  it.each([false, true])("restores score-retired rules through shared corrections and stale copies (replace: %s)", async replace => {
+    await withTempCassHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      const rule = createTestBullet({ id: "b-corrected-score", state: "active" });
+      const original = createTestPlaybook([rule]);
+      curatePlaybook(original, [
+        { type: "harmful", bulletId: rule.id, sourceSession: "/sessions/first.jsonl", reason: "other" },
+        { type: "harmful", bulletId: rule.id, sourceSession: "/sessions/second.jsonl", reason: "other" },
+      ], config);
+      expect(rule).toMatchObject({ deprecated: true, deprecationReason: "Auto-deprecated due to negative score" });
+      await savePlaybookToPath(original, env.playbookPath);
+      const staleFile = path.join(env.home, "stale-score.json");
+      await writeFile(staleFile, JSON.stringify(original));
+      const corrected = structuredClone(rule);
+      retractFeedbackEvent(corrected, corrected.feedbackEvents.pop()!);
+      corrected.harmfulCount = 1;
+      corrected.deprecated = false;
+      corrected.state = "active";
+      corrected.maturity = "candidate";
+      corrected.deprecatedAt = undefined;
+      corrected.deprecationReason = undefined;
+      const correctionFile = path.join(env.home, "score-correction.json");
+      await writeFile(correctionFile, JSON.stringify({ bullets: [corrected] }));
+
+      for (const input of [correctionFile, staleFile, staleFile]) {
+        const capture = captureConsole();
+        try {
+          await playbookCommand("import", [input], { json: true, replace });
+          expect(JSON.parse(capture.logs.join("\n")).success).toBe(true);
+        } finally { capture.restore(); }
+        const saved = await loadPlaybook(env.playbookPath);
+        expect(saved.bullets).toHaveLength(1);
+        expect(saved.bullets[0]).toMatchObject({
+          id: rule.id, content: rule.content, harmfulCount: 1, state: "active", maturity: "candidate", deprecated: false,
+        });
+        expect(saved.bullets[0].feedbackEvents).toEqual(corrected.feedbackEvents);
+        expect(saved.bullets[0].retractedFeedbackKeys).toEqual(corrected.retractedFeedbackKeys);
       }
     });
   });

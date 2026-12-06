@@ -21,7 +21,7 @@ import { withLock } from "./lock.js";
 import type { RuleSourceProvenance } from "./rule-privacy.js";
 import { isAntiPattern, normalizeWorkspacePath, resolveProjectRoot, sameRuleScope } from "./workspace.js";
 import { formatMaturityIcon, iconPrefix } from "./output.js";
-import { calculateMaturityState, FEEDBACK_DEPRECATION_REASON, getDecayedCounts, getEffectiveScore, isStale, updateFeedbackMaturity } from "./scoring.js";
+import { calculateMaturityState, FEEDBACK_DEPRECATION_REASON, getDecayedCounts, getEffectiveScore, isStale, SCORE_FEEDBACK_DEPRECATION_REASON, updateFeedbackMaturity } from "./scoring.js";
 import {
   BulletMaturity,
   type Config,
@@ -1532,7 +1532,6 @@ function retireBullet(bullet: PlaybookBullet, reason: string, replacedBy?: strin
 
 // --- Feedback-derived warnings ---
 
-export const SCORE_FEEDBACK_DEPRECATION_REASON = "Auto-deprecated due to negative score";
 const WITHDRAWN_FEEDBACK_INVERSION_REASON = "Harmful evidence for this warning was retracted";
 
 /** Only a known automatic retirement can acquire a warning from new harm. */

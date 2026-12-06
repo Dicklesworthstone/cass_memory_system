@@ -1434,6 +1434,13 @@ the ID with a different submission is rejected. A new ID records a new
 observation; omitting the ID keeps each call independent. Later retraction or
 archival does not make an acknowledged submission apply again.
 
+Retracting feedback recalculates automatic retirement from the remaining evidence.
+A rule retired for a negative score can become active again when its score and
+harmful-feedback ratio recover, including when an imported correction removes
+the observation. Manual retirements and replaced rules keep their explicit
+lifecycle decisions. Corrections retain their retraction markers, so importing
+an older copy cannot restore the withdrawn feedback.
+
 ### System Commands (Setup & Diagnostics)
 
 ```bash

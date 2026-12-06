@@ -15,6 +15,7 @@ import { join } from "node:path";
 import yaml from "yaml";
 import { recordFeedback } from "../src/commands/mark.js";
 import { undoCommand } from "../src/commands/undo.js";
+import { curatePlaybook } from "../src/curate.js";
 import { applyOutcomeFeedback, recordOutcome } from "../src/outcome.js";
 import { applyFeedbackInversion, mergeImportedBullet, reconcileFeedbackInversions } from "../src/playbook.js";
 import type { Playbook, PlaybookBullet } from "../src/types.js";
@@ -553,6 +554,46 @@ describe("undoCommand integration", () => {
           deprecated: true, state: "retired", maturity: "deprecated", harmfulCount: 0,
           deprecationReason: manual.deprecationReason,
         });
+      } finally {
+        process.chdir(original);
+        capture.restore();
+      }
+    });
+  });
+
+  test("undo recovers a curator score retirement only after its remaining score clears", async () => {
+    await withTempCassHome(async env => {
+      const config = createTestConfig({ playbookPath: env.playbookPath });
+      const rule = factoryCreateBullet({ id: "b-score-retired", state: "active" });
+      const playbook = factoryCreatePlaybook([rule]);
+      curatePlaybook(playbook, [
+        { type: "harmful", bulletId: rule.id, sourceSession: "/sessions/first.jsonl", reason: "other" },
+        { type: "harmful", bulletId: rule.id, sourceSession: "/sessions/second.jsonl", reason: "other" },
+        { type: "helpful", bulletId: rule.id, sourceSession: "/sessions/third.jsonl" },
+      ], config);
+      expect(rule).toMatchObject({
+        deprecated: true, state: "retired", deprecationReason: "Auto-deprecated due to negative score",
+        harmfulCount: 2, helpfulCount: 1,
+      });
+      expect(rule.replacedBy).toBeUndefined();
+      await writePlaybook(env.playbookPath, playbook);
+      writeFileSync(env.configPath, JSON.stringify(config));
+      const original = process.cwd();
+      const capture = captureConsole();
+      try {
+        process.chdir(env.home);
+        const readRule = (): PlaybookBullet => yaml.parse(readFileSync(env.playbookPath, "utf8")).bullets[0];
+        await undoCommand(rule.id, { feedback: true, json: true });
+        expect(JSON.parse(capture.logs.at(-1)!)).toMatchObject({ success: true });
+        expect(readRule()).toMatchObject({ deprecated: true, state: "retired", harmfulCount: 2, helpfulCount: 0 });
+        await undoCommand(rule.id, { feedback: true, json: true });
+        expect(JSON.parse(capture.logs.at(-1)!)).toMatchObject({ success: true });
+        expect(readRule()).toMatchObject({
+          deprecated: false, state: "active", maturity: "candidate", harmfulCount: 1, helpfulCount: 0,
+        });
+        expect(readRule().deprecationReason).toBeUndefined();
+        expect(readRule().feedbackEvents).toEqual([rule.feedbackEvents[0]]);
+        expect(readRule().retractedFeedbackKeys).toHaveLength(2);
       } finally {
         process.chdir(original);
         capture.restore();
