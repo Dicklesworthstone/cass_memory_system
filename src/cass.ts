@@ -1296,7 +1296,7 @@ export interface CassRecordSnapshot {
   malformedLines: number;
   /** Remote metadata is literal source-host provenance, never a local filesystem address. */
   metadata?: SessionMetadata;
-  /** Alternate local export-envelope markers retained for whole-transcript privacy checks. */
+  /** Alternate export-envelope markers retained for whole-transcript privacy checks. */
   additionalEnvelopeWorkspaces?: string[];
 }
 
@@ -1353,9 +1353,11 @@ export async function cassExportRecordSnapshot(
       const metadataRecords = envelope ? [envelope, ...records.slice(0, 500)] : records;
       const workspace = extractSessionWorkspace(metadataRecords);
       const agent = extractSessionAgent(metadataRecords);
+      const additionalEnvelopeWorkspaces = [...new Set(recordWorkspaces([envelope]))]
+        .filter(marker => marker !== workspace);
       return { records, malformedLines: 0, metadata: {
         ...(workspace ? { workspace } : {}), ...(agent ? { agent } : {}),
-      } };
+      }, ...(additionalEnvelopeWorkspaces.length ? { additionalEnvelopeWorkspaces } : {}) };
     } catch {
       return { records: null, malformedLines: 0 };
     }
@@ -1824,12 +1826,17 @@ export function resolveAuditWorkspace(sessionPath: string, indexedWorkspaces: It
   return { workspace, indexed, recorded };
 }
 
-/** Every record that can contribute audit evidence can also identify its source. */
-export function auditExportWorkspaces(snapshot: CassRecordSnapshot): string[] {
+/** Every record that can contribute learning evidence can also identify its source. */
+export function sessionExportWorkspaces(snapshot: CassRecordSnapshot): string[] {
   const markers = new Set(snapshot.additionalEnvelopeWorkspaces);
   if (snapshot.metadata?.workspace) markers.add(snapshot.metadata.workspace);
   for (const marker of recordWorkspaces(snapshot.records ?? [])) markers.add(marker);
-  return [...new Set([...markers].map(normalizeWorkspacePath))];
+  return [...markers];
+}
+
+/** Audit local directories use canonical filesystem identities, not literal source-host paths. */
+export function auditExportWorkspaces(snapshot: CassRecordSnapshot): string[] {
+  return [...new Set(sessionExportWorkspaces(snapshot).map(normalizeWorkspacePath))];
 }
 
 /** A single project playbook may grade a transcript only if its markers agree. */

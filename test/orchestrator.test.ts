@@ -129,6 +129,45 @@ async function withRemoteReflection<T>(fn: (fixture: {
 }
 
 describe("remote reflection destination and recovery", () => {
+  test.each(["late record", "alternate envelope"] as const)("rejects a conflicting remote source in a %s before provider calls and destination changes", async marker => {
+    await withRemoteReflection(async f => {
+      writeFileSync(f.repoPath, yaml.stringify(createTestPlaybook([
+        createBullet({ id: "b-remote111", content: "Verify deployment readiness before releasing the service.", scope: "workspace" }),
+      ])));
+      const request = { role: "user", cwd: f.sourceWorkspace, content: "Review the deployment readiness checks for this source project." };
+      const feedback = { role: "assistant", cwd: `${f.sourceWorkspace}/src`,
+        content: "// [cass: helpful b-remote111] - the deployment readiness check located the release issue." };
+      if (marker === "late record") {
+        f.writeSnapshot([request, ...Array.from({ length: 501 }, () => ({ type: "metadata" })),
+          { ...feedback, cwd: `${f.sourceWorkspace}-other` }]);
+      } else f.writeSnapshot([request, feedback], { meta: { cwd: `${f.sourceWorkspace}-other` } });
+      const before = [f.env.playbookPath, f.repoPath].map(file => readFileSync(file, "utf8"));
+      let calls = 0;
+      await withLlmShim({ reflector: () => { calls++; return { deltas: [] }; } }, async io => {
+        const failed = await orchestrateReflection(f.config, { session: f.reference, destinationWorkspace: f.destination, io });
+        expect(failed.sessionsProcessed).toBe(0);
+        expect(failed.errors).toHaveLength(1);
+        expect(failed.errors[0]).toContain("conflicting source project metadata");
+        expect(calls).toBe(0);
+        expect(readdirSync(f.env.diaryDir)).toEqual([]);
+        expect([f.env.playbookPath, f.repoPath].map(file => readFileSync(file, "utf8"))).toEqual(before);
+        const ledger = new ProcessedLog(getRemoteProcessedLogPath());
+        await ledger.load();
+        expect(ledger.get(f.reference)).toMatchObject({ status: "failed", failures: 1 });
+        expect(ledger.get(f.reference)?.recordCount).toBeUndefined();
+
+        f.writeSnapshot([request, feedback]);
+        const recovered = await orchestrateReflection(f.config, { session: f.reference, destinationWorkspace: f.destination, io });
+        expect(recovered.errors).toEqual([]);
+        expect(recovered.sessionsProcessed).toBe(1);
+        expect(readPlaybook(f.repoPath).bullets[0].helpfulCount).toBe(1);
+        await ledger.load();
+        expect(ledger.get(f.reference)?.recordCount).toBe(2);
+        expect(ledger.get(f.reference)?.status).toBeUndefined();
+      });
+    });
+  });
+
   test("learns into the selected repository with source provenance and both privacy policies", async () => {
     await withRemoteReflection(async ({ config, reference, destination, sourceWorkspace, repoPath, env, writeSnapshot }) => {
       const source = "Repair the deployment workflow using CALLER_PRIVATE and DESTINATION_PRIVATE while preserving the reusable verification procedure.";
@@ -4339,6 +4378,223 @@ function archivedForgetDecision(id: string, content: string, workspace: string) 
 }
 
 describe("orchestrateReflection session workspace ownership", () => {
+  test.each(["later record", "after 500 records", "alternate marker", "JSON envelope", "nested repository"] as const)(
+    "rejects conflicting source projects in a %s before learning and retries repaired provenance",
+    async source => {
+      await withWorkspaceReflection(async f => {
+        const other = source === "nested repository" ? path.join(f.alpha, "vendor", "separate-project") : f.beta;
+        if (source === "nested repository") {
+          mkdirSync(other, { recursive: true });
+          expect(Bun.spawnSync(["git", "init", "--quiet", other]).exitCode).toBe(0);
+        }
+        const request = { role: "user", cwd: f.alpha, content: "Investigate the first project's migration workflow before moving to a separate project." };
+        const feedback = { role: "assistant", cwd: other, content: "// [cass: helpful b-aaa111] - the beta integration checks found the regression." };
+        const session = path.join(f.env.home, `conflicting-source.${source === "JSON envelope" ? "json" : "jsonl"}`);
+        const records = source === "after 500 records"
+          ? [request, ...Array.from({ length: 501 }, () => ({ type: "metadata" })), feedback]
+          : source === "alternate marker" ? [request, { ...feedback, cwd: f.alpha, workspace: f.beta }]
+          : [request, feedback];
+        if (source === "JSON envelope") {
+          writeFileSync(session, JSON.stringify({ cwd: f.alpha, workspace: f.beta,
+            messages: [request, { ...feedback, cwd: f.alpha }] }));
+        } else writeFileSync(session, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+        const before = [f.env.playbookPath, f.alphaPath, f.betaPath].map(file => readFileSync(file, "utf8"));
+        let calls = 0;
+        const reflect = () => { calls++; return { deltas: [] }; };
+        const failed = await f.run(reflect, { session });
+        expect(failed.sessionsProcessed).toBe(0);
+        expect(failed.errors).toHaveLength(1);
+        expect(failed.errors[0]).toContain("conflicting source project metadata");
+        expect(calls).toBe(0);
+        expect(readdirSync(f.env.diaryDir)).toEqual([]);
+        expect([f.env.playbookPath, f.alphaPath, f.betaPath].map(file => readFileSync(file, "utf8"))).toEqual(before);
+        const ledger = new ProcessedLog(getProcessedLogPath());
+        await ledger.load();
+        expect(ledger.get(session)).toMatchObject({ status: "failed", failures: 1 });
+        expect(ledger.get(session)?.recordCount).toBeUndefined();
+
+        const repaired = [{ ...request, cwd: f.beta }, { ...feedback, cwd: f.beta }];
+        if (source === "JSON envelope") writeFileSync(session, JSON.stringify({ workspace: f.beta, messages: repaired }));
+        else writeJsonlSession(session, repaired);
+        f.discover([{ path: session, workspace: f.beta }]);
+        const recovered = await f.run(reflect);
+        expect(recovered.errors).toEqual([]);
+        expect(recovered.sessionsProcessed).toBe(1);
+        expect(readFileSync(f.alphaPath, "utf8")).toBe(before[1]);
+        expect(readPlaybook(f.betaPath).bullets[0].helpfulCount).toBe(1);
+        await ledger.load();
+        expect(ledger.get(session)).toMatchObject({ recordCount: 2, sourceWorkspace: f.beta });
+        expect(ledger.get(session)?.status).toBeUndefined();
+      });
+    },
+  );
+
+  test.each([false, true])("a conflicting appended project preserves committed progress and feedback (force: %s)", async force => {
+    await withWorkspaceReflection(async f => {
+      const session = f.session("project-transition", f.alpha, "// [cass: helpful b-aaa111] - alpha integration checks were useful.");
+      expect((await f.run(undefined, { session })).errors).toEqual([]);
+      const ledger = new ProcessedLog(getProcessedLogPath());
+      await ledger.load();
+      const prior = ledger.get(session)!;
+      const original = readFileSync(session, "utf8");
+      const before = [f.env.playbookPath, f.alphaPath, f.betaPath].map(file => readFileSync(file, "utf8"));
+      const diaries = readdirSync(f.env.diaryDir);
+      const next = { role: "assistant", cwd: f.beta,
+        content: "// [cass: helpful b-bbb222] - beta release review identified the packaging failure." };
+      writeFileSync(session, JSON.stringify(next) + "\n", { flag: "a" });
+      let calls = 0;
+      const failed = await f.run(() => { calls++; return { deltas: [] }; }, { session, force });
+      expect(failed.sessionsProcessed).toBe(0);
+      expect(failed.errors).toHaveLength(1);
+      expect(failed.errors[0]).toContain("conflicting source project metadata");
+      expect(calls).toBe(0);
+      expect(readdirSync(f.env.diaryDir)).toEqual(diaries);
+      expect([f.env.playbookPath, f.alphaPath, f.betaPath].map(file => readFileSync(file, "utf8"))).toEqual(before);
+      await ledger.load();
+      expect(ledger.get(session)).toMatchObject({ status: "failed", recordCount: prior.recordCount,
+        totalRecordCount: prior.totalRecordCount, lastRecordHash: prior.lastRecordHash });
+
+      writeFileSync(session, original + JSON.stringify({ ...next, cwd: f.alpha }) + "\n");
+      const recovered = await f.run(undefined, { session });
+      expect(recovered.errors).toEqual([]);
+      expect(recovered.sessionsProcessed).toBe(1);
+      expect(readPlaybook(f.alphaPath).bullets.map((rule: PlaybookBullet) => rule.helpfulCount)).toEqual([1, 1]);
+      expect(readFileSync(f.betaPath, "utf8")).toBe(before[2]);
+      await ledger.load();
+      expect(ledger.get(session)).toMatchObject({ recordCount: 3, totalRecordCount: 3 });
+      expect(ledger.get(session)?.status).toBeUndefined();
+    });
+  });
+
+  test("finds trusted source ownership after both the metadata byte prefix and first 500 records", async () => {
+    await withWorkspaceReflection(async f => {
+      const session = path.join(f.env.home, "late-project.jsonl");
+      const records = [
+        { role: "user", content: "Inspect the archived migration investigation. ".repeat(2000) },
+        ...Array.from({ length: 501 }, () => ({ type: "metadata" })),
+        { role: "assistant", cwd: f.beta, content: "// [cass: helpful b-aaa111] - the beta integration checks explained the regression." },
+      ];
+      writeFileSync(session, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+      const before = readFileSync(f.alphaPath, "utf8");
+      const result = await f.run(undefined, { session });
+      expect(result.errors).toEqual([]);
+      expect(result.sessionsProcessed).toBe(1);
+      expect(readFileSync(f.alphaPath, "utf8")).toBe(before);
+      expect(readPlaybook(f.betaPath).bullets[0].helpfulCount).toBe(1);
+      const ledger = new ProcessedLog(getProcessedLogPath());
+      await ledger.load();
+      expect(ledger.get(session)).toMatchObject({ recordCount: 503, sourceWorkspace: f.beta });
+    });
+  });
+
+  test.each(["subdirectory", "sibling subdirectories", "linked worktree"] as const)(
+    "retains a single project owner across compatible %s markers",
+    async scenario => {
+      await withWorkspaceReflection(async f => {
+        let first = f.beta;
+        let later = path.join(f.beta, "src");
+        if (scenario === "sibling subdirectories") first = path.join(f.beta, "test");
+        if (scenario === "linked worktree") {
+          expect(Bun.spawnSync(["git", "-C", f.beta, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--quiet", "--allow-empty", "-m", "fixture"]).exitCode).toBe(0);
+          later = path.join(f.env.home, "beta-provenance-linked");
+          expect(Bun.spawnSync(["git", "-C", f.beta, "worktree", "add", "--quiet", "-b", "provenance-linked", later]).exitCode).toBe(0);
+        } else {
+          mkdirSync(first, { recursive: true });
+          mkdirSync(later, { recursive: true });
+        }
+        if (scenario === "sibling subdirectories") {
+          writeFileSync(f.env.playbookPath, yaml.stringify(createTestPlaybook([
+            createBullet({ id: "b-narrow111", content: "Use the private test-directory fixture runner.", scope: "workspace", workspace: first }),
+          ])));
+        }
+        const session = f.session("compatible-project", first, "Inspect the release checklist for this project's next change.");
+        writeFileSync(session, JSON.stringify({ role: "assistant", cwd: later,
+          content: "// [cass: helpful b-aaa111] - the same project's integration checks identified the issue.\n// [cass: helpful b-narrow111] - a rule from the earlier subdirectory is out of scope here." }) + "\n", { flag: "a" });
+        const result = await f.run(prompt => {
+          expect(prompt).not.toContain("Use the private test-directory fixture runner.");
+          return { deltas: [] };
+        }, { session });
+        expect(result.errors).toEqual([]);
+        expect(result.sessionsProcessed).toBe(1);
+        expect(readPlaybook(f.betaPath).bullets[0].helpfulCount).toBe(1);
+        expect(readPlaybook(f.alphaPath).bullets[0].helpfulCount).toBe(0);
+        if (scenario === "sibling subdirectories") expect(readPlaybook(f.env.playbookPath).bullets[0].helpfulCount).toBe(0);
+      });
+    },
+  );
+
+  test("rejects mixed linked worktrees with different rule owners before learning and recovers an unambiguous source", async () => {
+    await withWorkspaceReflection(async f => {
+      expect(Bun.spawnSync(["git", "-C", f.beta, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+        "commit", "--quiet", "--allow-empty", "-m", "fixture"]).exitCode).toBe(0);
+      const linked = path.join(f.env.home, "beta-owned-linked");
+      expect(Bun.spawnSync(["git", "-C", f.beta, "worktree", "add", "--quiet", "-b", "owned-linked", linked]).exitCode).toBe(0);
+      const linkedPath = path.join(linked, ".cass", "playbook.yaml");
+      mkdirSync(path.dirname(linkedPath), { recursive: true });
+      writeFileSync(linkedPath, yaml.stringify(createTestPlaybook([
+        createBullet({ id: "b-aaa111", content: "LINKED_ONLY: use the branch-specific schema verifier.", scope: "workspace" }),
+      ])));
+      const session = f.session("different-worktree-owner", f.beta, "Continue this investigation in the linked branch checkout.");
+      const feedback = { role: "assistant", cwd: linked,
+        content: "// [cass: helpful b-aaa111] - the linked branch schema verifier found the migration issue." };
+      writeFileSync(session, JSON.stringify(feedback) + "\n", { flag: "a" });
+      const files = [f.env.playbookPath, f.betaPath, linkedPath];
+      const before = files.map(file => readFileSync(file, "utf8"));
+      let calls = 0;
+      const failed = await f.run(() => { calls++; return { deltas: [] }; }, { session });
+      expect(failed.sessionsProcessed).toBe(0);
+      expect(failed.errors).toHaveLength(1);
+      expect(failed.errors[0]).toContain("different playbook owners");
+      expect(calls).toBe(0);
+      expect(readdirSync(f.env.diaryDir)).toEqual([]);
+      expect(files.map(file => readFileSync(file, "utf8"))).toEqual(before);
+      const ledger = new ProcessedLog(getProcessedLogPath());
+      await ledger.load();
+      expect(ledger.get(session)).toMatchObject({ status: "failed", failures: 1 });
+      expect(ledger.get(session)?.recordCount).toBeUndefined();
+
+      writeJsonlSession(session, [{ role: "user", cwd: linked,
+        content: "Investigate the migration issue in this linked branch checkout." }, feedback]);
+      const recovered = await f.run(undefined, { session });
+      expect(recovered.errors).toEqual([]);
+      expect(recovered.sessionsProcessed).toBe(1);
+      expect(readFileSync(f.betaPath, "utf8")).toBe(before[1]);
+      expect(readPlaybook(linkedPath).bullets[0].helpfulCount).toBe(1);
+    });
+  });
+
+  test("unions linked-worktree privacy while learning through a shared playbook owner", async () => {
+    await withWorkspaceReflection(async f => {
+      expect(Bun.spawnSync(["git", "-C", f.beta, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+        "commit", "--quiet", "--allow-empty", "-m", "fixture"]).exitCode).toBe(0);
+      const linked = path.join(f.env.home, "beta-private-linked");
+      expect(Bun.spawnSync(["git", "-C", f.beta, "worktree", "add", "--quiet", "-b", "private-linked", linked]).exitCode).toBe(0);
+      mkdirSync(path.join(linked, ".cass"), { recursive: true });
+      writeFileSync(path.join(linked, ".cass", "config.json"), JSON.stringify({
+        sanitization: { extraPatterns: ["LATER_WORKTREE_PRIVATE"] },
+      }));
+      const session = f.session("shared-worktree-privacy", f.beta, "Continue the release investigation in the linked checkout.");
+      writeFileSync(session, JSON.stringify({ role: "assistant", cwd: linked,
+        content: "// [cass: helpful b-aaa111] - LATER_WORKTREE_PRIVATE exposed the release readiness defect." }) + "\n", { flag: "a" });
+      const prompts: string[] = [];
+      const result = await f.run(prompt => { prompts.push(prompt); return { deltas: [] }; }, { session });
+      expect(result.errors).toEqual([]);
+      expect(result.sessionsProcessed).toBe(1);
+      expect(prompts.join("\n")).not.toContain("LATER_WORKTREE_PRIVATE");
+      expect(prompts.join("\n")).toContain("[REDACTED]");
+      const diaries = readdirSync(f.env.diaryDir).filter(file => file.endsWith(".json"))
+        .map(file => readFileSync(path.join(f.env.diaryDir, file), "utf8")).join("\n");
+      expect(diaries).not.toContain("LATER_WORKTREE_PRIVATE");
+      const rule = readPlaybook(f.betaPath).bullets[0];
+      expect(rule.helpfulCount).toBe(1);
+      expect(rule.feedbackEvents).toHaveLength(1);
+      expect(JSON.stringify(rule.feedbackEvents)).not.toContain("LATER_WORKTREE_PRIVATE");
+      expect(rule.feedbackEvents[0].context).toContain("[REDACTED]");
+      expect(rule.feedbackEvents[0].transcriptEvidenceKeys).toHaveLength(1);
+    });
+  });
+
   test("forced replay never lends an old result to rules mentioned in newly appended turns", async () => {
     await withWorkspaceReflection(async f => {
       const session = f.session("forced-outcome", f.alpha, "Release verification completed successfully after following b-aaa111.");

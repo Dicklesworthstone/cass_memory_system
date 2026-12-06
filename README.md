@@ -1115,6 +1115,15 @@ only global or named language, framework, or task rules can still be learned
 without workspace metadata. Short sessions containing explicit helpful/harmful
 feedback for a known rule also participate in normal learning and replay protection.
 
+Before learning, reflection checks source ownership across the complete structured
+export, including late records and alternate envelope metadata. A transcript
+spanning incompatible projects or different playbook owners remains retryable;
+it cannot credit one project's rule for another project's feedback or advance
+its saved cursor. Ordinary subdirectories and linked worktrees sharing the same
+owner remain compatible. When a session visits sibling directories, only rules
+applicable to their shared project can receive feedback. Repairing conflicting
+source metadata allows a normal retry without discarding prior committed progress.
+
 For Claude Code and Gemini CLI, you can enable prompt-time retrieval and session-end reflection independently. Prompt retrieval supplies guidance while the agent works. Reflection learns from finished sessions using your configured LLM provider and budget.
 
 ```bash

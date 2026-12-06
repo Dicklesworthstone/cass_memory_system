@@ -4,13 +4,13 @@ import {
   cassExport,
   cassExportRecordSnapshot,
   type DiscoveredSession,
-  extractSessionWorkspace,
   findUnprocessedSessions,
   findUnprocessedRemoteSessions,
   formatSessionRecordParts,
   isCmSubprocessSession,
   readSessionMetadata,
   resolveRemoteLearningDestination,
+  sessionExportWorkspaces,
 } from "./cass.js";
 import { HOOK_ACTIVE_ENV } from "./commands/hook.js";
 import { getSanitizeConfig, loadConfig } from "./config.js";
@@ -88,10 +88,30 @@ import {
   warn,
 } from "./utils.js";
 import { validateDelta } from "./validate.js";
-import { normalizeWorkspacePath, resolveProjectRoot, workspaceMatches } from "./workspace.js";
+import { canonicalWorkspacePath, normalizeWorkspacePath, resolveCheckoutRoot, resolveProjectRoot, workspaceMatches } from "./workspace.js";
 
 /** Hook-mode wait for the reflection lock: up to 30 minutes, polled every second. */
 export const HOOK_REFLECTION_LOCK_WAIT = { retries: 1800, delay: 1000 };
+
+function sameLocalSourceProject(left: string, right: string): boolean {
+  const first = resolveProjectRoot(left);
+  const second = resolveProjectRoot(right);
+  return first === second || workspaceMatches(first, second) || workspaceMatches(second, first);
+}
+
+/** One snapshot may visit subdirectories, but cannot borrow another project's rules. */
+function localSessionWorkspace(workspaces: readonly string[]): { workspace?: string; conflict: boolean } {
+  let workspace = workspaces[0];
+  for (const marker of workspaces.slice(1)) {
+    if (!workspace || !sameLocalSourceProject(workspace, marker)) return { workspace, conflict: true };
+    if (canonicalWorkspacePath(workspace) === canonicalWorkspacePath(marker)) continue;
+    // Select an owner that covers every contributing directory. Choosing the
+    // first subdirectory would expose narrower rules to unrelated later turns.
+    if (workspaceMatches(marker, workspace)) workspace = marker;
+    else if (!workspaceMatches(workspace, marker)) workspace = resolveProjectRoot(workspace);
+  }
+  return { workspace, conflict: false };
+}
 
 type ReflectionSession = DiscoveredSession & { destinationWorkspace?: string };
 interface ReflectionSelection {
@@ -953,16 +973,23 @@ async function reflectBatch(
         }
         let content = "";
         let sliceNote = "";
-        const { records, malformedLines, metadata: snapshotMetadata } = await cassExportRecordSnapshot(
+        const snapshot = await cassExportRecordSnapshot(
           sessionPath, config.cassPath, undefined, config.cassExportTimeoutSeconds, config,
         );
+        const { records, malformedLines, metadata: snapshotMetadata } = snapshot;
         const fileMetadata = remote ? {} : readSessionMetadata(sessionPath);
         const fileWorkspace = fileMetadata.workspace;
-        const exportedWorkspace = snapshotMetadata?.workspace ?? (records ? extractSessionWorkspace(records) : undefined);
-        const sessionWorkspace = fileWorkspace ?? exportedWorkspace ?? discovered?.workspace;
+        const exportedWorkspaces = sessionExportWorkspaces(snapshot);
+        const exportedWorkspace = snapshotMetadata?.workspace ?? exportedWorkspaces[0];
+        const localWorkspaces = remote ? [] : [...new Set([
+          ...(fileWorkspace ? [fileWorkspace] : []), ...exportedWorkspaces,
+        ].map(normalizeWorkspacePath))];
+        const localSource = remote ? undefined : localSessionWorkspace(localWorkspaces);
+        const sessionWorkspace = localSource?.workspace ?? exportedWorkspace ?? discovered?.workspace;
         // Discovery can be stale. Check again before refreshing an old
         // watermark, sending a diary to a provider, or attributing feedback.
-        const outside = !remote && options.workspace && [fileWorkspace, exportedWorkspace, discovered?.workspace]
+        const outside = !remote && options.workspace && [fileWorkspace, exportedWorkspace, discovered?.workspace,
+          ...(localSource && !localSource.conflict ? [localSource.workspace] : [])]
           .find(workspace => workspace && !workspaceMatches(configWorkspace, workspace));
         if (outside || (!remote && options.workspace && !sessionWorkspace && !options.session)) {
           const reason = outside
@@ -972,9 +999,11 @@ async function reflectBatch(
           options.onProgress?.({ phase: "session_skip", index: i + 1, totalSessions: unprocessed.length, sessionPath, reason });
           continue;
         }
-        if (fileWorkspace && exportedWorkspace && !workspaceMatches(fileWorkspace, exportedWorkspace)
-            && !workspaceMatches(exportedWorkspace, fileWorkspace)) {
+        if (fileWorkspace && exportedWorkspace && !sameLocalSourceProject(fileWorkspace, exportedWorkspace)) {
           throw new Error(`Original transcript workspace ${fileWorkspace} disagrees with exported workspace ${exportedWorkspace}`);
+        }
+        if (localSource?.conflict) {
+          throw new Error("Transcript contains conflicting source project metadata; repair the source ownership before retrying reflection");
         }
         if (malformedLines > 0) {
           throw new Error(`Incomplete JSONL transcript: ${malformedLines} malformed record(s); retry after the transcript is repaired`);
@@ -985,6 +1014,39 @@ async function reflectBatch(
           // progress with a legacy marker that hides later continuations.
           // Genuinely text-only archives can still use their ordinary export.
           throw new Error(`Failed to export session records: ${sessionPath}; structured evidence is required before advancing reflection progress`);
+        }
+        const sourceCheckouts = [...new Set(localWorkspaces.map(resolveCheckoutRoot))];
+        if (sourceCheckouts.length > 1) {
+          // Linked checkouts share project identity, but an override can own a
+          // different instruction under the same ID. The global owner is
+          // already frozen for this batch; compare effective repository owners.
+          const repoOwners = await Promise.all(sourceCheckouts.map(async cwd => {
+            const owner = await resolveRepoPlaybookPath({ cwd });
+            return owner && await fileExists(owner) ? canonicalStoragePath(owner) : null;
+          }));
+          if (new Set(repoOwners).size > 1) {
+            throw new Error("Transcript contains conflicting source project metadata; its recorded checkouts select different playbook owners");
+          }
+        }
+        let sourcePolicies: ReturnType<typeof getSanitizeConfig>[];
+        try {
+          sourcePolicies = await Promise.all(localWorkspaces.map(async workspace =>
+            getSanitizeConfig(await configForOutcomeWorkspace(workspace))));
+        } catch {
+          throw new Error("Cannot resolve privacy policy for every source workspace; repair its configuration before retrying reflection");
+        }
+        if (remote && exportedWorkspace) {
+          // Remote paths belong to the source host. Do not infer their git
+          // roots, aliases or nested repositories from the local filesystem.
+          const source = path.posix.normalize(exportedWorkspace).replace(/\/$/, "") || "/";
+          for (const marker of exportedWorkspaces) {
+            const directory = path.posix.normalize(marker).replace(/\/$/, "") || "/";
+            if (!path.posix.isAbsolute(marker) || marker.split("/").includes("..") || marker.includes("\0") || !(directory === source ||
+                (source !== "/" && directory.startsWith(`${source}/`)) ||
+                (directory !== "/" && source.startsWith(`${directory}/`)))) {
+              throw new Error("Transcript contains conflicting source project metadata; repair the source ownership before retrying reflection");
+            }
+          }
         }
 
         // The source path is literal SSH provenance. Only the explicitly
@@ -997,6 +1059,9 @@ async function reflectBatch(
           const mapped = resolveRemoteLearningDestination(sessionPath, exportedWorkspace!, config);
           if (!mapped || mapped !== sessionDestination) {
             throw new Error("Verified remote source no longer maps to the selected local destination");
+          }
+          if (exportedWorkspaces.some(marker => resolveRemoteLearningDestination(sessionPath, marker, config) !== mapped)) {
+            throw new Error("Transcript contains conflicting source project metadata; its recorded directories do not share the selected learning destination");
           }
           const indexedWorkspace = discovered?.workspace ? parseRemoteSessionReference(discovered.workspace) : undefined;
           const normalizedSource = path.posix.normalize(exportedWorkspace!).replace(/\/$/, "") || "/";
@@ -1039,7 +1104,14 @@ async function reflectBatch(
           requestedWorkspace ?? (options.session ? runWorkspace : undefined),
           requestedWorkspace !== undefined,
         );
-        const sessionConfig = context.config;
+        const policies = [getSanitizeConfig(context.config), ...sourcePolicies];
+        // Do not mutate the cached context: another session in this batch may
+        // have different source checkouts and privacy requirements.
+        const sessionConfig = { ...context.config, sanitization: {
+          ...context.config.sanitization,
+          enabled: policies.some(policy => policy.enabled),
+          extraPatterns: [...new Set(policies.flatMap(policy => policy.extraPatterns))],
+        } };
         const projectRoot = context.projectRoot;
         const sourceWorkspace = remote
           ? formatRemoteSessionReference(remote.host, exportedWorkspace!) : context.workspace;
