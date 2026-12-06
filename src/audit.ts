@@ -2,12 +2,12 @@ import { z } from "zod";
 import { type CassRunner, cassExport, resolveAuditWorkspace } from "./cass.js";
 import { loadConfig, loadSourceRedactions } from "./config.js";
 import { fillPrompt, getValidationScopeIssue, type LLMIO, llmWithFallback, PROMPTS } from "./llm.js";
-import { getActiveBullets, isAntiPattern, type MergedPlaybookWithSources, ruleWorkspace } from "./playbook.js";
+import { getActiveBullets, isAntiPattern, loadMergedPlaybookWithSources, type MergedPlaybookWithSources, ruleWorkspace } from "./playbook.js";
 import { resolveRuleSanitization } from "./rule-privacy.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
 import type { AuditViolation, Config, Playbook, PlaybookBullet } from "./types.js";
 import { truncateForContext } from "./utils.js";
-import { normalizeWorkspacePath, workspaceMatches } from "./workspace.js";
+import { normalizeWorkspacePath, resolveCheckoutRoot, workspaceMatches } from "./workspace.js";
 
 // Bound both prompt size and the number of verdicts a provider has to return.
 function* auditRuleBatches(bullets: PlaybookBullet[], render: (bullet: PlaybookBullet) => string) {
@@ -54,7 +54,7 @@ export async function scanSessionsForViolations(
 
 export async function auditSessions(
   sessions: Array<{ path: string; workspace?: string; indexedWorkspaces?: Set<string> }>,
-  playbook: Playbook,
+  playbook: Playbook | null,
   config: Config,
   io?: LLMIO,
   cassRunner?: CassRunner,
@@ -67,9 +67,6 @@ export async function auditSessions(
   const rulesChecked = new Set<string>();
   let sessionsScanned = 0;
   let sessionsSkipped = 0;
-  // Use getActiveBullets for consistent filtering (includes maturity !== "deprecated")
-  const activeBullets = getActiveBullets(playbook);
-
   const CONCURRENCY = 3;
   // OpenAI strict-mode schema requirements (issue #44):
   //   - every property must appear in the `required` array
@@ -93,7 +90,7 @@ export async function auditSessions(
     .strict();
 
   const callerWorkspace = normalizeWorkspacePath(process.cwd());
-  const policies = new Map<string, Promise<Config>>();
+  const contexts = new Map<string | undefined, ReturnType<typeof loadContext>>();
   const sourcePatterns = new Map<string, Promise<string[]>>();
   // Sessions in one workspace use the same applicable rules from this snapshot.
   const rulePolicies = new Map<string | undefined, ReturnType<typeof resolveRuleSanitization>>();
@@ -105,14 +102,22 @@ export async function auditSessions(
     }
     return pending;
   }
-  function sourcePolicy(workspace?: string): Promise<Config> {
-    if (!workspace || workspace === callerWorkspace) return Promise.resolve(config);
-    let policy = policies.get(workspace);
-    if (!policy) {
-      policy = loadConfig({}, { cwd: workspace });
-      policies.set(workspace, policy);
+  async function loadContext(workspace?: string) {
+    // Archived sessions can name a subdirectory that has since been removed.
+    const cwd = workspace && resolveCheckoutRoot(workspace);
+    const source = !workspace || workspace === (workspaceFilter ?? callerWorkspace)
+      ? config : await loadConfig({}, { cwd });
+    if (playbook) return { source, active: getActiveBullets(playbook), owners: sources };
+    const merged = await loadMergedPlaybookWithSources(source, { cwd, globalOnly: !workspace });
+    return { source, active: getActiveBullets(merged.playbook), owners: merged };
+  }
+  function contextFor(workspace?: string) {
+    let context = contexts.get(workspace);
+    if (!context) {
+      context = loadContext(workspace);
+      contexts.set(workspace, context);
     }
-    return policy;
+    return context;
   }
 
   // Simple concurrency batching
@@ -131,8 +136,9 @@ export async function auditSessions(
           const provenance = resolveAuditWorkspace(sessionPath, reported, workspaceFilter);
           if (!provenance) return { skipped: true } as const;
           const { workspace, indexed } = provenance;
-          const applicable = activeBullets.filter(bullet => {
-            const scope = ruleWorkspace(bullet, sources);
+          const { source, active, owners } = await contextFor(workspace);
+          const applicable = active.filter(bullet => {
+            const scope = ruleWorkspace(bullet, owners);
             if (getValidationScopeIssue({ ...bullet, workspace: scope })) {
               throw new Error("Audit rule applicability is incomplete");
             }
@@ -148,14 +154,13 @@ export async function auditSessions(
           const directories = new Set([callerWorkspace, ...indexed]);
           if (workspace) directories.add(workspace);
           const extra = await Promise.all([...directories].map(strictPatterns));
-          const source = await sourcePolicy(workspace);
           let rulePolicy = rulePolicies.get(workspace);
           if (!rulePolicy) {
             // A rule may have been learned in other projects. Resolve its
             // current policy using the diary store that supplied the playbook.
             rulePolicy = resolveRuleSanitization(applicable, {
-              diaryDir: config.diaryDir, sanitization: source.sanitization,
-            }, { repoRoot: sources?.repoRoot });
+              diaryDir: source.diaryDir, sanitization: source.sanitization,
+            }, { repoRoot: owners?.repoRoot });
             rulePolicies.set(workspace, rulePolicy);
           }
           const patterns = [...new Set([...config.sanitization.extraPatterns,
@@ -173,7 +178,7 @@ export async function auditSessions(
           // Validate every applicable definition before sending any transcript to a provider.
           const batches = Array.from(auditRuleBatches(applicable, bullet => {
             const scopeValue = bullet.scope === "workspace"
-              ? ruleWorkspace(bullet, sources)
+              ? ruleWorkspace(bullet, owners)
               : bullet.scope === "global" ? undefined : bullet.scopeKey!.trim();
             if (sanitize(bullet.id, redaction) !== bullet.id ||
                 (scopeValue && sanitize(scopeValue, redaction) !== scopeValue)) {
@@ -225,7 +230,9 @@ export async function auditSessions(
               }
             }
             if (remaining.size) throw new Error("Missing audit verdicts");
-            checked.push(...requested);
+            for (const id of requested) {
+              checked.push(JSON.stringify([owners?.repoBulletIds.has(id) ? owners.repoRoot : null, id]));
+            }
             findings.push(...batchFindings);
           }
           return { checked, findings };

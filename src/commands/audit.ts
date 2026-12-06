@@ -4,7 +4,6 @@ import { type CassRunner, cassTimeline, extractSessionWorkspace } from "../cass.
 import { loadConfig } from "../config.js";
 import { getAvailableProviders, type LLMIO } from "../llm.js";
 import { iconPrefix } from "../output.js";
-import { loadMergedPlaybookWithSources } from "../playbook.js";
 import { scanForTraumas } from "../trauma.js";
 import { type AuditResult, ErrorCode } from "../types.js";
 import { getCliName, printJsonResult, reportError, validateNonEmptyString, validatePositiveInt } from "../utils.js";
@@ -97,8 +96,6 @@ export async function auditCommand(
       return;
     }
 
-    const sources = await loadMergedPlaybookWithSources(config, { cwd: workspace });
-
     // Get recent sessions
     const timeline = await cassTimeline(days, config.cassPath, cassRunner, {
       timeoutSeconds: config.cassTimelineTimeoutSeconds,
@@ -149,11 +146,11 @@ export async function auditCommand(
     // Scan
     const { violations, failures, sessionsScanned, sessionsSkipped, rulesChecked } = await auditSessions(
       [...sessions.values()],
-      sources.playbook,
+      null,
       config,
       deps.io,
       cassRunner,
-      sources,
+      undefined,
       workspace,
     );
 

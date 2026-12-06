@@ -465,6 +465,41 @@ describe("audit command - Unit Tests", () => {
     });
   });
 
+  test("loads each discovered project's playbook and block decisions and uses only global rules for unknown sessions", async () => {
+    await withTempCassHome(async env => {
+      const dirs = ["launcher", "api", "ui"].map(name => path.join(env.home, name));
+      const [launcher, api, ui] = dirs;
+      const common = createTestBullet({ id: "shared", content: "Complete the shared review." });
+      writeFileSync(env.configPath, JSON.stringify({ apiKey: "audit-fixture-key" }));
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([common])));
+      for (const dir of dirs) {
+        mkdirSync(path.join(dir, ".cass"), { recursive: true });
+        execFileSync("git", ["init", "-q", dir]);
+        const rule = createTestBullet({ id: "repo-rule", content: `Review the ${path.basename(dir)} changes.`, scope: "global" });
+        writeFileSync(path.join(dir, ".cass/playbook.yaml"), yaml.stringify(createTestPlaybook([rule])));
+      }
+      writeFileSync(path.join(ui!, ".cass/blocked.log"), JSON.stringify({
+        id: common.id, content: common.content, reason: "obsolete here", forgottenAt: new Date().toISOString(),
+      }) + "\n");
+      const sessions = [{ path: "/history/api", workspace: api }, { path: "/history/ui", workspace: ui }, { path: "/history/unknown" }];
+      const runner = createCassRunnerStub({ timeline: JSON.stringify({ groups: [{ sessions }] }), exportText: "Review was skipped." });
+      const prompts: string[] = [];
+      const io: LLMIO = { generateObject: async <T>(opts: any) => {
+        prompts.push(opts.prompt);
+        const ids = [...String(opts.prompt).matchAll(/^- \[([^\]]+)\] /gm)].map(match => match[1]);
+        return { object: { results: ids.map(ruleId => ({ ruleId, status: "violated", evidence: "Review was skipped." })), summary: null } as T };
+      } };
+      const { output } = await withCwd(launcher!, () => captureConsoleLog(() => auditCommand({ json: true }, { cassRunner: runner, io })));
+      const result = JSON.parse(output).data;
+      expect(result.stats).toMatchObject({ sessionsScanned: 3, rulesChecked: 3, violationsFound: 4 });
+      expect(result.violations.map((v: { sessionPath: string; bulletContent: string }) => [v.sessionPath, v.bulletContent])).toEqual([
+        ["/history/api", common.content], ["/history/api", "Review the api changes."],
+        ["/history/ui", "Review the ui changes."], ["/history/unknown", common.content],
+      ]);
+      expect(prompts.join("\n")).not.toContain("Review the launcher changes.");
+    });
+  });
+
   test("distinguishes failed discovery, partial scan and total evaluation failure", async () => {
     await withTempCassHome(async (env) => withCwd(env.home, async () => {
       writeFileSync(env.configPath, JSON.stringify({ apiKey: "audit-fixture-key" }));

@@ -1803,8 +1803,9 @@ export function readSessionWorkspace(sessionPath: string): string | undefined {
 
 /** Select audit sessions using recorded provenance, with an unambiguous index fallback. */
 export function resolveAuditWorkspace(sessionPath: string, indexedWorkspaces: Iterable<string>, filter?: string) {
-  if (filter && parseRemoteSessionReference(sessionPath)) return null;
   const indexed = new Set<string>();
+  // A directory on another host cannot select the same-named local playbook.
+  if (parseRemoteSessionReference(sessionPath)) return filter ? null : { workspace: undefined, indexed };
   for (const value of indexedWorkspaces) {
     const absolute = extractSessionWorkspace([{ workspace: value }]);
     if (absolute) indexed.add(normalizeWorkspacePath(absolute));
