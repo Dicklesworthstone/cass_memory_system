@@ -9,6 +9,8 @@ import {
   validateMergeSources,
 } from "../src/curate.js";
 import type { PlaybookBullet } from "../src/types.js";
+import { redactConflictForDisplay } from "../src/rule-privacy.js";
+import { compileExtraPatterns, sanitize } from "../src/sanitize.js";
 import { withTempDir } from "./helpers/temp.js";
 
 const bullet = (content: string): PlaybookBullet => ({
@@ -33,6 +35,67 @@ const bullet = (content: string): PlaybookBullet => ({
   tags: [],
   sourceSessions: [],
   sourceAgents: [],
+});
+
+describe("source-aware conflict display", () => {
+  it.each(["normalized action", "anchored policy"] as const)("does not expose protected text through %s evidence", mode => {
+    const anchored = mode === "anchored policy";
+    const rules = [
+      { ...bullet(anchored
+        ? "When PRIVATE_REGION is ready, always run tests."
+        : "Always use PRIVATE  REGION."), id: "b-left111" },
+      { ...bullet(anchored
+        ? "When PRIVATE_REGION is ready, never run tests."
+        : "Never use PRIVATE  REGION."), id: "b-right222" },
+    ];
+    const originals = JSON.stringify(rules);
+    const conflicts = findBulletConflicts(rules);
+    expect(conflicts).toHaveLength(1);
+    const conflict = conflicts[0]!;
+    const originalConflict = JSON.stringify(conflict);
+    const extraPatterns = compileExtraPatterns([
+      anchored ? "^When PRIVATE_REGION is ready, (?:always|never) run tests\\.$" : "PRIVATE  REGION",
+    ]);
+    const redact = (text: string) => sanitize(text, { enabled: true, extraPatterns });
+    // Full-source policies no longer match normalized or extracted evidence.
+    expect(redact(conflict.a.content)).not.toBe(conflict.a.content);
+    if (anchored) {
+      expect(redact(conflict.evidence.aClause)).toBe(conflict.evidence.aClause);
+      expect(conflict.evidence.condition).not.toBeNull();
+    } else {
+      expect(conflict.evidence.action).toContain("private region");
+      expect(redact(conflict.evidence.action)).toBe(conflict.evidence.action);
+    }
+
+    const displayed = redactConflictForDisplay(conflict, redact);
+    expect(displayed.a.id).toBe("b-left111");
+    expect(displayed.b.id).toBe("b-right222");
+    expect(displayed.a.content).toContain("[REDACTED]");
+    expect(displayed.b.content).toContain("[REDACTED]");
+    expect(displayed.reason).toContain("conflict");
+    expect(displayed.evidence).toEqual({
+      kind: "opposite-directives",
+      aClause: "[REDACTED]",
+      bClause: "[REDACTED]",
+      action: "[REDACTED]",
+      condition: anchored ? "[REDACTED]" : null,
+    });
+    expect(JSON.stringify(displayed)).not.toMatch(/private[ _]+region/i);
+    expect(JSON.stringify(rules)).toBe(originals);
+    expect(JSON.stringify(conflict)).toBe(originalConflict);
+  });
+
+  it("preserves complete conflict evidence when source text needs no redaction", () => {
+    const [conflict] = findBulletConflicts([
+      { ...bullet("Always run tests."), id: "b-left111" },
+      { ...bullet("Never run tests."), id: "b-right222" },
+    ]);
+    expect(conflict).toBeDefined();
+    const displayed = redactConflictForDisplay(conflict!, text => text);
+    expect(displayed).toEqual(conflict!);
+    expect(displayed).not.toBe(conflict!);
+    expect(displayed.evidence).not.toBe(conflict!.evidence);
+  });
 });
 
 describe("detectConflicts", () => {

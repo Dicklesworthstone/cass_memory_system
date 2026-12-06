@@ -36,7 +36,6 @@ import {
   deprecateBullet,
   findBullet,
   getActiveBullets,
-  loadMergedPlaybook,
   loadMergedPlaybookWithSources,
   loadPlaybook,
   mergeImportedBullet,
@@ -52,7 +51,7 @@ import {
   sessionPathMatcher,
 } from "../playbook.js";
 import { createProgress, type ProgressReporter } from "../progress.js";
-import { projectPlaybookForExport, RuleExportPrivacyError } from "../rule-privacy.js";
+import { createRuleRedactor, projectPlaybookForExport, redactConflictForDisplay, redactPlaybookForDisplay, RuleExportPrivacyError } from "../rule-privacy.js";
 import {
   formatValidationResult,
   hasIssues,
@@ -1135,7 +1134,8 @@ export async function playbookCommand(
       return;
     }
 
-    const playbook = await loadMergedPlaybook(config);
+    const sources = await loadMergedPlaybookWithSources(config);
+    const playbook = sources.playbook;
     const bullet = findBullet(playbook, id);
 
     if (!bullet) {
@@ -1157,6 +1157,8 @@ export async function playbookCommand(
     const effectiveScore = getEffectiveScore(bullet, config);
     const decayedCounts = getDecayedCounts(bullet, config);
     const decay = getConfidenceDecayPolicy(bullet, config);
+    const redact = await createRuleRedactor([bullet], config, { repoRoot: sources.repoRoot });
+    const displayed = redactPlaybookForDisplay({ ...playbook, bullets: [bullet] }, redact).bullets[0];
 
     if (flags.json) {
       const ageMs = Date.now() - new Date(bullet.createdAt).getTime();
@@ -1164,12 +1166,11 @@ export async function playbookCommand(
 
       // Detailed archive excerpts are available through why's source-aware
       // sanitization, not incidental full-rule serialization.
-      const details = omitPrivateValidationHistory(bullet);
       printJsonResult(
         command,
         {
           bullet: {
-            ...details,
+            ...displayed,
             effectiveScore,
             decayedHelpful: decayedCounts.decayedHelpful,
             decayedHarmful: decayedCounts.decayedHarmful,
@@ -1180,7 +1181,7 @@ export async function playbookCommand(
         { startedAtMs },
       );
     } else {
-      console.log(formatBulletDetails(bullet, effectiveScore, decayedCounts, decay));
+      console.log(formatBulletDetails(displayed, effectiveScore, decayedCounts, decay));
     }
     return;
   }
@@ -1207,18 +1208,20 @@ export async function playbookCommand(
       ...(formatCheck.value !== undefined ? { format: formatCheck.value } : {}),
     };
 
-    const playbook = await loadMergedPlaybook(config);
+    const sources = await loadMergedPlaybookWithSources(config);
+    const playbook = sources.playbook;
     let bullets = getActiveBullets(playbook);
 
     if (flags.category) {
       bullets = bullets.filter((b: any) => b.category === flags.category);
     }
+    const redact = await createRuleRedactor(bullets, config, { repoRoot: sources.repoRoot });
+    bullets = redactPlaybookForDisplay({ ...playbook, bullets }, redact).bullets;
 
     const wantsJson = isJsonOutput(normalizedFlags);
     const wantsToon = isToonOutput(normalizedFlags);
     if (wantsJson || wantsToon) {
-      const summaries = bullets.map(omitPrivateValidationHistory);
-      printStructuredResult(command, { bullets: summaries }, normalizedFlags, { startedAtMs });
+      printStructuredResult(command, { bullets }, normalizedFlags, { startedAtMs });
     } else {
       const style = getOutputStyle();
       const cli = getCliName();
@@ -2013,13 +2016,18 @@ async function handleConflicts(
     return;
   }
   if (flags.category) bullets = bullets.filter((b) => b.category === flags.category);
+  const pairs = findBulletConflicts(bullets, sources);
+  const displayedIds = new Set(pairs.flatMap(pair => [pair.a.id, pair.b.id]));
+  const redact = await createRuleRedactor(bullets.filter(bullet => displayedIds.has(bullet.id)), config, {
+    repoRoot: sources.repoRoot,
+  });
   const byId = new Map(bullets.map((b) => [b.id, b]));
   const describe = (id: string) => {
     const b = byId.get(id)!;
     return {
       id,
-      content: b.content,
-      category: b.category,
+      content: redact(b.content),
+      category: redact(b.category),
       maturity: b.maturity,
       pinned: Boolean(b.pinned),
       helpfulCount: b.helpfulCount ?? 0,
@@ -2028,7 +2036,7 @@ async function handleConflicts(
     };
   };
 
-  const conflicts = findBulletConflicts(bullets, sources).map((p) => {
+  const conflicts = pairs.map(pair => redactConflictForDisplay(pair, redact)).map((p) => {
     const a = describe(p.a.id);
     const b = describe(p.b.id);
     // Suggest keeping the better-supported rule; pinned always wins. No suggestion on a tie.

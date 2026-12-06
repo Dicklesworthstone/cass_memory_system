@@ -2593,6 +2593,15 @@ safe extensions and reject protected fields before emitting or replacing output;
 canonical feedback hashes stay exact, and explicit source patterns still apply
 to them.
 
+Everyday inspections also recheck current caller and recorded source policies.
+`cm playbook get`, `list`, and `conflicts`, `cm top`, `cm stale`, `cm stats`,
+MCP `cm_conflicts`, and both stats resource URIs protect displayed rule text
+without changing rule IDs, scores, feedback counts, or stored memory. Conflict
+detection uses the complete instructions; when either instruction needs
+redaction, its derived clause and action evidence is withheld as well. A source
+policy change takes effect on the next read, and an unreadable or invalid
+required policy stops the read before memory is displayed.
+
 Learning also rechecks current source policies before diary generation,
 reflection, and validation send text to a provider. Complete text is sanitized
 before prompt truncation. A rule whose instruction or applicability would be

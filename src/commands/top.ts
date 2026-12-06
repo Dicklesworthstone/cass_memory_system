@@ -14,7 +14,8 @@ import {
   getOutputStyle,
   wrapText,
 } from "../output.js";
-import { getActiveBullets, loadMergedPlaybook } from "../playbook.js";
+import { getActiveBullets, loadMergedPlaybookWithSources } from "../playbook.js";
+import { createRuleRedactor } from "../rule-privacy.js";
 import { getEffectiveScore } from "../scoring.js";
 import { ErrorCode } from "../types.js";
 import {
@@ -102,7 +103,8 @@ export async function topCommand(count: number = 10, flags: TopFlags = {}): Prom
   };
 
   const config = await loadConfig();
-  const playbook = await loadMergedPlaybook(config);
+  const sources = await loadMergedPlaybookWithSources(config);
+  const playbook = sources.playbook;
 
   let bullets = getActiveBullets(playbook);
 
@@ -126,14 +128,15 @@ export async function topCommand(count: number = 10, flags: TopFlags = {}): Prom
 
   // Take top N
   const topN = scored.slice(0, validatedCount);
+  const redact = await createRuleRedactor(topN.map(entry => entry.bullet), config, { repoRoot: sources.repoRoot });
 
   // Format output
   const ranked: RankedBullet[] = topN.map((s, i) => ({
     rank: i + 1,
     id: s.bullet.id,
     score: Number(s.score.toFixed(2)),
-    content: s.bullet.content,
-    category: s.bullet.category || "uncategorized",
+    content: redact(s.bullet.content),
+    category: redact(s.bullet.category || "uncategorized"),
     scope: s.bullet.scope || "global",
     maturity: s.bullet.maturity || "candidate",
     feedback: {
@@ -150,7 +153,7 @@ export async function topCommand(count: number = 10, flags: TopFlags = {}): Prom
         count: ranked.length,
         filters: {
           scope: normalizedFlags.scope || "all",
-          category: normalizedFlags.category || null,
+          category: normalizedFlags.category ? redact(normalizedFlags.category) : null,
         },
         bullets: ranked,
       },
@@ -160,7 +163,10 @@ export async function topCommand(count: number = 10, flags: TopFlags = {}): Prom
   }
 
   // Human-readable output
-  printTopBullets(ranked, normalizedFlags);
+  printTopBullets(ranked, {
+    ...normalizedFlags,
+    ...(normalizedFlags.category ? { category: redact(normalizedFlags.category) } : {}),
+  });
 }
 
 function printTopBullets(bullets: RankedBullet[], flags: TopFlags): void {

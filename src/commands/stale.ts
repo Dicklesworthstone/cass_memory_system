@@ -8,7 +8,8 @@
 import chalk from "chalk";
 import { loadConfig } from "../config.js";
 import { formatRule, formatTipPrefix, getOutputStyle, wrapText } from "../output.js";
-import { getActiveBullets, loadMergedPlaybook } from "../playbook.js";
+import { getActiveBullets, loadMergedPlaybookWithSources } from "../playbook.js";
+import { createRuleRedactor } from "../rule-privacy.js";
 import { getEffectiveScore } from "../scoring.js";
 import { ErrorCode, type PlaybookBullet } from "../types.js";
 import {
@@ -149,7 +150,8 @@ export async function staleCommand(flags: StaleFlags = {}): Promise<void> {
 
   const threshold = daysCheck.value ?? 90;
   const config = await loadConfig();
-  const playbook = await loadMergedPlaybook(config);
+  const sources = await loadMergedPlaybookWithSources(config);
+  const playbook = sources.playbook;
 
   let bullets = getActiveBullets(playbook);
 
@@ -191,6 +193,14 @@ export async function staleCommand(flags: StaleFlags = {}): Promise<void> {
 
   // Sort by days descending (most stale first)
   staleBullets.sort((a, b) => b.daysSinceLastFeedback - a.daysSinceLastFeedback);
+  const displayedIds = new Set(staleBullets.map(bullet => bullet.id));
+  const redact = await createRuleRedactor(bullets.filter(bullet => displayedIds.has(bullet.id)), config, {
+    repoRoot: sources.repoRoot,
+  });
+  for (const bullet of staleBullets) {
+    bullet.content = redact(bullet.content);
+    bullet.category = redact(bullet.category);
+  }
 
   if (flags.json) {
     printJsonResult(

@@ -1,4 +1,5 @@
 import path from "node:path";
+import type { BulletConflictPair } from "./curate.js";
 import { readSessionWorkspace } from "./cass.js";
 import { getDefaultConfig, getSanitizeConfig, loadSourceRedactions } from "./config.js";
 import { findDiariesBySessions, loadDiary } from "./diary.js";
@@ -211,6 +212,35 @@ export async function createRuleRedactor(
   if (!sanitization.enabled) return text => text;
   const policy = { ...sanitization, extraPatterns: compileExtraPatterns(sanitization.extraPatterns) };
   return text => sanitize(text, policy);
+}
+
+/** Detect conflicts on complete instructions, then protect every derived excerpt. */
+export function redactConflictForDisplay(
+  conflict: BulletConflictPair,
+  redact: (text: string) => string,
+): BulletConflictPair {
+  const aContent = redact(conflict.a.content);
+  const bContent = redact(conflict.b.content);
+  // Conflict analysis normalizes text and extracts clauses. A pattern that
+  // protected a complete instruction need not match its transformed pieces
+  // (whitespace, quoting, anchored patterns, or a boundary-spanning secret).
+  // Keep the original finding, but never reconstruct private prose from it.
+  const protectedSource = aContent !== conflict.a.content || bContent !== conflict.b.content;
+  const evidenceText = (text: string) => protectedSource ? "[REDACTED]" : redact(text);
+  return {
+    a: { id: conflict.a.id, content: aContent },
+    b: { id: conflict.b.id, content: bContent },
+    reason: protectedSource
+      ? "Direct instruction conflict; protected source evidence omitted; review applicability"
+      : redact(conflict.reason),
+    evidence: {
+      kind: conflict.evidence.kind,
+      aClause: evidenceText(conflict.evidence.aClause),
+      bClause: evidenceText(conflict.evidence.bClause),
+      action: evidenceText(conflict.evidence.action),
+      condition: conflict.evidence.condition === null ? null : evidenceText(conflict.evidence.condition),
+    },
+  };
 }
 
 /**

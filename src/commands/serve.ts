@@ -12,10 +12,9 @@ import { findBulletConflicts } from "../curate.js";
 import {
   getActiveBullets,
   isAntiPattern,
-  loadMergedPlaybook,
   loadMergedPlaybookWithSources,
 } from "../playbook.js";
-import { createRuleRedactor, redactPlaybookForDisplay, resolveRuleSanitization } from "../rule-privacy.js";
+import { createRuleRedactor, redactConflictForDisplay, redactPlaybookForDisplay, resolveRuleSanitization } from "../rule-privacy.js";
 import { analyzeScoreDistribution, getEffectiveScore, isStale } from "../scoring.js";
 import { compileExtraPatterns, sanitize, type SanitizationConfig } from "../sanitize.js";
 import { type Config, type ContextResult, type CurationResult, ErrorCode, type PlaybookBullet } from "../types.js";
@@ -739,7 +738,7 @@ function countBy<T>(items: T[], keyFn: (item: T) => string): Record<string, numb
   }, {});
 }
 
-function computePlaybookStats(playbook: any, config: any) {
+function computePlaybookStats(playbook: any, config: any, redact: (text: string) => string = text => text) {
   const bullets: PlaybookBullet[] = playbook?.bullets || [];
   const active = getActiveBullets(playbook);
 
@@ -761,7 +760,7 @@ function computePlaybookStats(playbook: any, config: any) {
     .slice(0, 5)
     .map(({ bullet, score }) => ({
       id: bullet.id,
-      content: bullet.content,
+      content: redact(bullet.content),
       score,
       helpfulCount: bullet.helpfulCount || 0,
     }));
@@ -917,7 +916,12 @@ async function handleToolCall(name: string, args: any): Promise<any> {
         (b) => (!category.value || b.category === category.value) &&
           (!workspace.value || bulletAppliesToWorkspace(b, effectiveWorkspace, sources)),
       );
-      const conflicts = findBulletConflicts(bullets, sources);
+      const pairs = findBulletConflicts(bullets, sources);
+      const displayedIds = new Set(pairs.flatMap(pair => [pair.a.id, pair.b.id]));
+      const redact = await createRuleRedactor(bullets.filter(bullet => displayedIds.has(bullet.id)), config, {
+        workspace: effectiveWorkspace, repoRoot: sources.repoRoot,
+      });
+      const conflicts = pairs.map(pair => redactConflictForDisplay(pair, redact));
       return { bulletsChecked: bullets.length, count: conflicts.length, conflicts };
     }
     case "cm_feedback": {
@@ -1472,8 +1476,11 @@ async function handleResourceRead(uri: string): Promise<{ uri: string; mimeType:
     }
     case "cm://stats":
     case "memory://stats": {
-      const playbook = await loadMergedPlaybook(config);
-      const stats = computePlaybookStats(playbook, config);
+      const sources = await loadMergedPlaybookWithSources(config);
+      const redact = await createRuleRedactor(getActiveBullets(sources.playbook), config, {
+        repoRoot: sources.repoRoot,
+      });
+      const stats = computePlaybookStats(sources.playbook, config, redact);
       return { uri, mimeType: "application/json", data: stats };
     }
     case "cm://serve":

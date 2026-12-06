@@ -1,7 +1,8 @@
 import chalk from "chalk";
 import { loadConfig } from "../config.js";
 import { iconPrefix } from "../output.js";
-import { getActiveBullets, loadMergedPlaybook } from "../playbook.js";
+import { getActiveBullets, loadMergedPlaybookWithSources } from "../playbook.js";
+import { createRuleRedactor } from "../rule-privacy.js";
 import { analyzeScoreDistribution, getEffectiveScore, isStale } from "../scoring.js";
 import { findSemanticDuplicates, resolveSemanticEnabled } from "../semantic.js";
 import { ErrorCode } from "../types.js";
@@ -41,7 +42,8 @@ export async function statsCommand(options: {
     ...(formatCheck.value !== undefined ? { format: formatCheck.value } : {}),
   };
   const config = await loadConfig();
-  const playbook = await loadMergedPlaybook(config);
+  const sources = await loadMergedPlaybookWithSources(config);
+  const playbook = sources.playbook;
   const bullets = playbook.bullets;
   const activeBullets = getActiveBullets(playbook);
 
@@ -73,6 +75,11 @@ export async function statsCommand(options: {
     .sort((a, b) => (b.helpfulCount || 0) - (a.helpfulCount || 0))
     .slice(0, 5)
     .map((b) => ({ id: b.id, content: b.content, helpfulCount: b.helpfulCount || 0 }));
+  const displayedIds = new Set([...topPerformers, ...mostHelpful].map(bullet => bullet.id));
+  const redact = await createRuleRedactor(activeBullets.filter(bullet => displayedIds.has(bullet.id)), config, {
+    repoRoot: sources.repoRoot,
+  });
+  for (const bullet of [...topPerformers, ...mostHelpful]) bullet.content = redact(bullet.content);
 
   const atRisk = scores.filter((s) => s.score < 0).map((s) => s.bullet);
 
