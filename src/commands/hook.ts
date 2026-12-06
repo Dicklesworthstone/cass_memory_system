@@ -19,7 +19,9 @@ import {
   containsCmSubprocessPayload,
   isCmSubprocessTranscriptPath,
 } from "../subprocess-tag.js";
-import { ErrorCode } from "../types.js";
+import { ErrorCode, type ProcessedEntry } from "../types.js";
+import { getProcessedLogPath, ProcessedLog, PROCESSED_LOG_RECOVERY_MAX_BYTES } from "../tracking.js";
+import { normalizeWorkspacePath } from "../workspace.js";
 import { resolveUserClaudeDir } from "./guard.js";
 import {
   atomicWrite,
@@ -347,6 +349,134 @@ async function readHookPayload(maxBytes?: number): Promise<Record<string, unknow
   }
 }
 
+interface HookReflectionPass {
+  exitCode: number;
+  stdout: string | null;
+}
+
+export interface SessionDrainResult {
+  exitCode: number;
+  drainStatus: "complete" | "pending" | "failed";
+  passes: number;
+  stopReason?: string;
+  pendingRecords?: number;
+}
+
+async function readCommittedSession(transcript: string, cwd = process.cwd()): Promise<ProcessedEntry | undefined> {
+  // Hooks invoke explicit local reflection without a --workspace ledger filter.
+  const ledger = new ProcessedLog(path.resolve(cwd, getProcessedLogPath()));
+  await ledger.load({ budget: { remainingBytes: PROCESSED_LOG_RECOVERY_MAX_BYTES }, strictRecovery: true });
+  const current = ledger.get(transcript);
+  if (current) return current;
+  const aliases = [...ledger.getSessionPaths()].filter(address => normalizeWorkspacePath(address) === transcript);
+  if (aliases.length > 1) throw new Error("Multiple historical transcript aliases need reconciliation before automatic reflection");
+  return aliases.length ? ledger.get(aliases[0]!) : undefined;
+}
+
+/** Resume normal bounded commits, never replaying already acknowledged records. */
+export async function drainSessionReflection(
+  transcriptPath: string,
+  runPass: () => Promise<HookReflectionPass>,
+  readCommitted?: () => Promise<ProcessedEntry | undefined>,
+): Promise<SessionDrainResult> {
+  const transcript = normalizeWorkspacePath(transcriptPath);
+  const readCursor = readCommitted ?? (() => readCommittedSession(transcript));
+  let passes = 0;
+  let observedTotal: number | undefined;
+  let recoveryRetry = true;
+  const stop = (stopReason: string, drainStatus: "pending" | "failed" = "pending", exitCode = 1): SessionDrainResult =>
+    ({ exitCode, drainStatus, passes, stopReason });
+  try {
+    let previousRecords = (await readCursor())?.recordCount ?? 0;
+    for (;;) {
+      passes++;
+      const pass = await runPass();
+      if (pass.exitCode !== 0) return stop(`Reflection child exited with status ${pass.exitCode}; saved progress remains retryable`, "failed", pass.exitCode);
+      if (pass.stdout === null) return stop("Reflection result exceeded the hook output limit", "failed");
+      let result: any;
+      try { result = JSON.parse(pass.stdout); }
+      catch { return stop("Reflection did not return a valid JSON result", "failed"); }
+      const data = result?.data;
+      if (result?.success !== true || result?.command !== "reflect" ||
+          !Array.isArray(data?.errors) || data.errors.length > 0 ||
+          !Number.isSafeInteger(data?.sessionsProcessed) || data.sessionsProcessed < 0 ||
+          (data.pendingSessions !== undefined && !Array.isArray(data.pendingSessions))) {
+        return stop("Reflection did not report a successful result; inspect the preceding log", "failed");
+      }
+      const pending = (data.pendingSessions ?? []).filter((entry: any) =>
+        typeof entry?.sessionPath === "string" && normalizeWorkspacePath(entry.sessionPath) === transcript);
+      if (pending.length > 1) return stop("Reflection returned conflicting transcript boundaries", "failed");
+      const committed = await readCursor();
+      if (committed?.status === "failed") return stop("Reflection left a failed durable session entry", "failed");
+      const count = committed?.recordCount;
+      const total = committed?.totalRecordCount;
+      const recovered = Array.isArray(data.recoveredCommits) && data.recoveredCommits.length > 0;
+      if (recovered && data.sessionsProcessed === 0 && (count === undefined || count <= previousRecords)) {
+        // The orchestrator returns immediately after recovering a transaction.
+        // Even an old complete cursor cannot prove a newly appended tail was
+        // examined when that recovered transaction belonged to another source.
+        if (recoveryRetry) { recoveryRetry = false; continue; }
+        return stop("Commit recovery did not advance the requested transcript");
+      }
+      if (!pending.length) {
+        // A successful exit alone is not completion: a budget block or a
+        // recovered unrelated transaction may precede this source's first commit.
+        if (committed && (total === undefined || (count !== undefined && count >= total))) {
+          return { exitCode: 0, drainStatus: "complete", passes };
+        }
+        return stop("No complete durable transcript boundary was confirmed");
+      }
+      const boundary = pending[0];
+      if (!Number.isSafeInteger(boundary.processedRecords) || boundary.processedRecords < 0 ||
+          !Number.isSafeInteger(boundary.totalRecords) || boundary.totalRecords <= boundary.processedRecords ||
+          boundary.pendingRecords !== boundary.totalRecords - boundary.processedRecords ||
+          count === undefined || total === undefined || count < boundary.processedRecords || total < boundary.totalRecords) {
+        return stop("Reflection result does not match the durable transcript boundary", "failed");
+      }
+      // Freeze the first observed end. Concurrent append must not turn a
+      // finished-session hook into an unbounded live transcript follower.
+      observedTotal ??= boundary.totalRecords;
+      if (count >= observedTotal!) {
+        return count >= total
+          ? { exitCode: 0, drainStatus: "complete", passes }
+          : { ...stop("Transcript grew during reflection; later records remain pending"), pendingRecords: total - count };
+      }
+      if (count <= previousRecords) {
+        return { ...stop("Reflection made no committed record progress"), pendingRecords: total - count };
+      }
+      previousRecords = count;
+    }
+  } catch (error) {
+    return stop(error instanceof Error ? error.message : String(error), "failed");
+  }
+}
+
+const MAX_HOOK_RESULT_BYTES = 4 * 1024 * 1024;
+
+async function runHookReflectionPass(argv: string[], cwd: string, logFd: number): Promise<HookReflectionPass> {
+  return new Promise((resolve) => {
+    const child = spawn(argv[0], argv.slice(1), {
+      cwd, env: { ...process.env, [HOOK_ACTIVE_ENV]: "1" }, stdio: ["ignore", "pipe", logFd],
+    });
+    const chunks: Buffer[] = [];
+    let capturedBytes = 0;
+    let outputFailed = false;
+    child.stdout!.on("data", (chunk: Buffer) => {
+      try { fsSync.writeFileSync(logFd, chunk); } catch { outputFailed = true; }
+      capturedBytes += chunk.length;
+      if (capturedBytes <= MAX_HOOK_RESULT_BYTES) chunks.push(chunk);
+      else { outputFailed = true; chunks.length = 0; }
+    });
+    child.on("error", (error) => {
+      void appendHookLog(`session-end reflect spawn failed: ${error.message}`);
+      resolve({ exitCode: 1, stdout: null });
+    });
+    child.on("close", (code) => resolve({
+      exitCode: code ?? 1, stdout: outputFailed ? null : Buffer.concat(chunks).toString("utf8"),
+    }));
+  });
+}
+
 /** Provider response only. Never echo, log, persist or send the user's prompt to a backend. */
 export async function promptContext(payload: Record<string, unknown>) {
   const event = payload.hook_event_name;
@@ -403,29 +533,33 @@ async function sessionEnd(flags: HookFlags, startedAtMs: number): Promise<void> 
     return;
   }
 
-  const argv = [...selfInvocation(), "reflect", "--session", decision.transcriptPath!, "--json"];
+  const transcript = normalizeWorkspacePath(decision.transcriptPath!);
   const cwd = decision.cwd && fsSync.existsSync(decision.cwd) ? decision.cwd : process.cwd();
-  const env = { ...process.env, [HOOK_ACTIVE_ENV]: "1" };
-  await appendHookLog(`session-end reflect: ${decision.transcriptPath} (cwd ${cwd})`);
+  await appendHookLog(`session-end ${flags.wait ? "reflect" : "start worker"}: ${decision.transcriptPath} (cwd ${cwd})`);
 
   const logPath = hookLogPath();
   await ensureDir(path.dirname(logPath));
   const logFd = fsSync.openSync(logPath, "a");
   try {
-    const child = spawn(argv[0], argv.slice(1), {
-      cwd,
-      env,
-      detached: !flags.wait,
-      stdio: ["ignore", logFd, logFd],
-    });
     if (flags.wait) {
-      const code = await new Promise<number>((resolve) => {
-        child.on("close", (c) => resolve(c ?? 1));
-        child.on("error", () => resolve(1));
-      });
-      if (flags.json) printJsonResult("hook", { ...decision, exitCode: code }, { startedAtMs });
+      const argv = [...selfInvocation(), "reflect", "--session", transcript, "--json"];
+      const result = await drainSessionReflection(transcript, () => runHookReflectionPass(argv, cwd, logFd),
+        () => readCommittedSession(transcript, cwd));
+      await appendHookLog(`session-end ${result.drainStatus}: ${transcript} after ${result.passes} pass(es)${result.stopReason ? ` (${result.stopReason})` : ""}`);
+      if (flags.json) printJsonResult("hook", { ...decision, ...result }, { startedAtMs });
       return;
     }
+    // The detached worker stays alive across bounded reflect invocations.
+    // --wait makes it the foreground branch above, so it cannot detach again.
+    // Only its actual reflect children inherit HOOK_ACTIVE_ENV: setting it on
+    // this worker would make the existing SessionEnd recursion guard skip it.
+    const argv = [...selfInvocation(), "hook", "session-end", "--transcript", transcript, "--wait", "--json"];
+    const child = spawn(argv[0], argv.slice(1), {
+      cwd,
+      env: { ...process.env },
+      detached: true,
+      stdio: ["ignore", logFd, logFd],
+    });
     child.on("error", (err) => void appendHookLog(`session-end spawn failed: ${err.message}`));
     child.unref();
     if (flags.json) printJsonResult("hook", { ...decision, pid: child.pid }, { startedAtMs });

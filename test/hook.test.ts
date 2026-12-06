@@ -2,13 +2,14 @@
  * Tests for `cm hook` -- SessionEnd auto-reflection.
  */
 import { describe, expect, it } from "bun:test";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import yaml from "yaml";
 import {
   decideSessionEnd,
+  drainSessionReflection,
   HOOK_ACTIVE_ENV,
   hookCommand,
   promptContext,
@@ -20,8 +21,10 @@ import {
   upsertSessionEndHook,
 } from "../src/commands/hook.js";
 import { resolveCliSubprocessCwd, slugifyProjectDir } from "../src/subprocess-tag.js";
-import { withTempCassHome } from "./helpers/temp.js";
+import { withTempCassHome, type TestEnv } from "./helpers/temp.js";
 import { createTestBullet, createTestConfig, createTestPlaybook } from "./helpers/factories.js";
+import { ProcessedLog } from "../src/tracking.js";
+import type { ProcessedEntry } from "../src/types.js";
 
 const CMD = `cm ${SESSION_END_HOOK_ARGS}`;
 
@@ -728,4 +731,248 @@ describe("cm hook --agent gemini", () => {
     expect(d.action).toBe("skip");
     expect(d.reason).toContain("subprocess");
   });
+});
+
+describe("finished-session hook continuation", () => {
+  async function setupTranscript(env: TestEnv, count = 5) {
+    await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+      createTestBullet({ id: "b-hook001", content: "Verify each completed source window before acknowledging it.",
+        helpfulCount: 0, feedbackEvents: [] }),
+    ])));
+    await writeFile(env.configPath, JSON.stringify(createTestConfig({
+      playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+      cassPath: path.join(env.home, "missing-cass"), validationEnabled: false,
+      semanticSearchEnabled: false, reflectSessionMaxChars: 10_000,
+    })));
+    const transcript = path.join(env.home, "finished session.jsonl");
+    const records = Array.from({ length: count }, (_, index) => ({
+      role: index === count - 1 ? "assistant" : "user",
+      content: `Record ${index}: Review the evidence carefully. ${"Explain this verification step. ".repeat(140)}` +
+        (index === count - 1 ? "\n// [cass: helpful b-hook001] - the final source window was verified" : ""),
+    }));
+    await writeFile(transcript, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+    return transcript;
+  }
+
+  async function runSessionEnd(
+    env: TestEnv, args: string[], payload?: object, overrides: Record<string, string | undefined> = {},
+  ) {
+    const child = Bun.spawn([
+      process.execPath, path.join(import.meta.dir, "../src/cm.ts"), "hook", "session-end", ...args, "--json",
+    ], {
+      cwd: env.home,
+      env: {
+        ...process.env, HOME: env.home, USERPROFILE: env.home, CASS_MEMORY_HOME: env.cassMemoryDir,
+        CASS_MEMORY_LLM: "none", CM_REFLECTOR_STUBS: '[{"deltas":[]}]',
+        CM_HOOK_ACTIVE: undefined, CASS_MEMORY_LLM_SUBPROCESS: undefined,
+        NO_COLOR: "1", FORCE_COLOR: "0", ...overrides,
+      },
+      stdin: payload ? new Blob([JSON.stringify(payload)]) : "ignore", stdout: "pipe", stderr: "pipe",
+    });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+    ]);
+    return { result: JSON.parse(stdout), stderr, code };
+  }
+
+  async function readEntry(env: TestEnv, transcript: string) {
+    const ledger = new ProcessedLog(path.join(env.cassMemoryDir, "reflections/global.processed.log"));
+    await ledger.load();
+    return ledger.get(transcript);
+  }
+
+  it("commits every bounded window of a finished transcript without manual reflection", async () => {
+    await withTempCassHome(async (env) => {
+      const transcript = await setupTranscript(env);
+      const { result, stderr, code } = await runSessionEnd(env, ["--transcript", transcript, "--wait"]);
+      expect(stderr).toBe("");
+      expect(code).toBe(0);
+      expect(result.data).toMatchObject({ exitCode: 0, drainStatus: "complete", passes: 3 });
+      expect(await readEntry(env, transcript)).toMatchObject({ recordCount: 5, totalRecordCount: 5 });
+      const learned = yaml.parse(await readFile(env.playbookPath, "utf8"));
+      expect(learned.bullets[0].helpfulCount).toBe(1);
+
+      const repeated = await runSessionEnd(env, ["--transcript", transcript, "--wait"]);
+      expect(repeated.result.data).toMatchObject({ exitCode: 0, drainStatus: "complete", passes: 1 });
+      const afterReplay = yaml.parse(await readFile(env.playbookPath, "utf8"));
+      expect(afterReplay.bullets[0].feedbackEvents).toEqual(learned.bullets[0].feedbackEvents);
+    });
+  });
+
+  it("detaches once and drains a spaced symlink using the payload workspace configuration", async () => {
+    await withTempCassHome(async env => {
+      const transcript = await setupTranscript(env, 3);
+      const alias = path.join(env.home, "linked finished session.jsonl");
+      await symlink(transcript, alias);
+      const workspace = path.join(env.home, "hook project");
+      execFileSync("git", ["init", "-q", workspace]);
+      await mkdir(path.join(workspace, ".cass"), { recursive: true });
+      await writeFile(path.join(workspace, ".cass/config.json"), JSON.stringify({ reflectSessionMaxChars: 10_000 }));
+      const globalConfig = JSON.parse(await readFile(env.configPath, "utf8"));
+      await writeFile(env.configPath, JSON.stringify({ ...globalConfig, reflectSessionMaxChars: 100_000 }));
+      const { result, code } = await runSessionEnd(env, [], { transcript_path: alias, cwd: workspace });
+      expect(code).toBe(0);
+      expect(result.data.pid).toBeGreaterThan(0);
+      const logPath = path.join(env.cassMemoryDir, "hooks.log");
+      const deadline = Date.now() + 4000;
+      let log = "";
+      while (Date.now() < deadline) {
+        log = await readFile(logPath, "utf8");
+        if (log.includes("session-end complete:")) break;
+        await Bun.sleep(25);
+      }
+      expect(log).toContain(`session-end complete: ${transcript} after 2 pass(es)`);
+      expect(log.match(/session-end start worker:/g)).toHaveLength(1);
+      expect(log).not.toContain("session-end skip: nested session");
+      expect(await readEntry(env, transcript)).toMatchObject({ recordCount: 3, totalRecordCount: 3, sourceWorkspace: workspace });
+      expect(await readEntry(env, alias)).toBeUndefined();
+    });
+  });
+
+  for (const previouslyComplete of [false, true]) {
+    it(`reports an exhausted budget without retrying or disrupting agent shutdown${previouslyComplete ? " after a completed transcript grows" : ""}`, async () => {
+      await withTempCassHome(async env => {
+        const transcript = await setupTranscript(env, 3);
+        if (previouslyComplete) {
+          const completed = await runSessionEnd(env, ["--transcript", transcript, "--wait"]);
+          expect(completed.result.data.drainStatus).toBe("complete");
+          await appendFile(transcript, JSON.stringify({ role: "user", content: "New source evidence arrived after the previous completed reflection. Review these subsequent changes carefully." }) + "\n");
+        }
+        let providerCalls = 0;
+        const provider = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => {
+          providerCalls++;
+          return new Response("Unexpected provider call", { status: 500 });
+        } });
+        try {
+          const config = JSON.parse(await readFile(env.configPath, "utf8"));
+          await writeFile(env.configPath, JSON.stringify({ ...config, baseUrl: provider.url.toString(), apiKey: "fixture-credential-never-transmitted" }));
+          const costDir = path.join(env.cassMemoryDir, "cost");
+          await mkdir(costDir, { recursive: true });
+          const timestamp = new Date().toISOString();
+          await writeFile(path.join(costDir, "total.json"), JSON.stringify({
+            timeZone: "UTC", allTime: 50, lastUpdated: timestamp,
+            currentDay: { day: timestamp.slice(0, 10), cost: 50 },
+            currentMonth: { month: timestamp.slice(0, 7), cost: 50 },
+          }));
+          const { result, code } = await runSessionEnd(env, ["--transcript", transcript, "--wait"], undefined, {
+            CASS_MEMORY_LLM: undefined, CM_REFLECTOR_STUBS: undefined,
+          });
+          expect(code).toBe(0);
+          expect(result.data).toMatchObject({ drainStatus: "failed", passes: 1 });
+          expect(result.data.exitCode).not.toBe(0);
+          expect(providerCalls).toBe(0);
+          expect(await readEntry(env, transcript)).toMatchObject({ status: "failed" });
+          if (previouslyComplete) expect((await readEntry(env, transcript))?.recordCount).toBe(3);
+          const log = await readFile(path.join(env.cassMemoryDir, "hooks.log"), "utf8");
+          expect(log).toContain("Daily budget exceeded");
+          expect(log).toContain("session-end failed:");
+        } finally { provider.stop(true); }
+      });
+    });
+  }
+});
+
+describe("finished-session drain stop conditions", () => {
+  const transcript = "/sessions/finished session.jsonl";
+  const entry = (recordCount: number, totalRecordCount: number): ProcessedEntry => ({
+    sessionPath: transcript, processedAt: "2026-01-01T00:00:00Z", deltasGenerated: 0, recordCount, totalRecordCount,
+  });
+  const pending = (processedRecords: number, totalRecords: number, sessionPath = transcript) => ({
+    sessionPath, processedRecords, totalRecords, pendingRecords: totalRecords - processedRecords,
+  });
+  const output = (data: object = {}) => JSON.stringify({
+    success: true, command: "reflect", data: { sessionsProcessed: 1, errors: [], ...data },
+  });
+
+  it("stops at an unchanged committed boundary instead of repeatedly spending on the same window", async () => {
+    let calls = 0;
+    const result = await drainSessionReflection(transcript, async () => {
+      if (++calls > 1) throw new Error("Unexpected retry of an unchanged source");
+      return { exitCode: 0, stdout: output({ pendingSessions: [pending(2, 5)] }) };
+    }, async () => entry(2, 5));
+    expect(result).toMatchObject({ exitCode: 1, drainStatus: "pending", passes: 1, pendingRecords: 3 });
+    expect(result.stopReason).toContain("no committed record progress");
+    expect(calls).toBe(1);
+  });
+
+  it("ignores other pending transcripts and accepts concurrent durable advancement of its own source", async () => {
+    for (const includeOwnBoundary of [false, true]) {
+      let reads = 0;
+      const result = await drainSessionReflection(transcript, async () => ({
+        exitCode: 0,
+        stdout: output({ pendingSessions: [pending(1, 99, "/sessions/unrelated.jsonl"),
+          ...(includeOwnBoundary ? [pending(3, 5)] : [])] }),
+      }), async () => ++reads === 1 ? entry(2, 5) : entry(5, 5));
+      expect(result).toEqual({ exitCode: 0, drainStatus: "complete", passes: 1 });
+    }
+  });
+
+  it("does not acknowledge an uncommitted or absent cursor based on successful child output", async () => {
+    const uncommitted = await drainSessionReflection(transcript, async () => ({
+      exitCode: 0, stdout: output({ pendingSessions: [pending(3, 5)] }),
+    }), async () => entry(2, 5));
+    expect(uncommitted.drainStatus).toBe("failed");
+    expect(uncommitted.stopReason).toContain("does not match the durable");
+    const absent = await drainSessionReflection(transcript, async () => ({
+      exitCode: 0, stdout: output({ sessionsProcessed: 0 }),
+    }), async () => undefined);
+    expect(absent).toMatchObject({ exitCode: 1, drainStatus: "pending", passes: 1 });
+  });
+
+  it("bounds work to the first observed end when another process keeps appending", async () => {
+    let cursor: ProcessedEntry | undefined;
+    let calls = 0;
+    const result = await drainSessionReflection(transcript, async () => {
+      calls++;
+      if (calls > 3) throw new Error("Unexpected live transcript following");
+      cursor = entry(calls * 2, calls === 1 ? 5 : calls * 2 + 2);
+      return { exitCode: 0, stdout: output({ pendingSessions: [pending(cursor.recordCount!, cursor.totalRecordCount!)] }) };
+    }, async () => cursor);
+    expect(result).toMatchObject({ drainStatus: "pending", passes: 3, pendingRecords: 2 });
+    expect(result.stopReason).toContain("grew during reflection");
+    expect(calls).toBe(3);
+  });
+
+  it("allows one recovery-only pass before processing the requested source", async () => {
+    for (const previous of [undefined, entry(3, 3)]) {
+      let calls = 0;
+      let cursor: ProcessedEntry | undefined = previous;
+      const result = await drainSessionReflection(transcript, async () => {
+        calls++;
+        if (calls === 1) return { exitCode: 0, stdout: output({ sessionsProcessed: 0, recoveredCommits: [{ id: "interrupted", sessionsProcessed: 1 }] }) };
+        cursor = entry(5, 5);
+        return { exitCode: 0, stdout: output() };
+      }, async () => cursor);
+      expect(result).toEqual({ exitCode: 0, drainStatus: "complete", passes: 2 });
+    }
+  });
+
+  it("does not loop through repeated unrelated commit recovery", async () => {
+    let calls = 0;
+    const result = await drainSessionReflection(transcript, async () => {
+      if (++calls > 2) throw new Error("Unexpected repeated recovery");
+      return { exitCode: 0, stdout: output({ sessionsProcessed: 0, recoveredCommits: [{ id: `unrelated-${calls}`, sessionsProcessed: 1 }] }) };
+    }, async () => undefined);
+    expect(result).toMatchObject({ exitCode: 1, drainStatus: "pending", passes: 2 });
+    expect(calls).toBe(2);
+  });
+
+  for (const [name, pass] of [
+    ["nonzero child status", { exitCode: 7, stdout: output() }],
+    ["invalid JSON", { exitCode: 0, stdout: "not JSON" }],
+    ["oversized output", { exitCode: 0, stdout: null }],
+    ["reported failure", { exitCode: 0, stdout: JSON.stringify({ success: false, command: "reflect", data: { sessionsProcessed: 0, errors: ["Budget blocked"] } }) }],
+  ] as const) {
+    it(`stops immediately after ${name}`, async () => {
+      let calls = 0;
+      const result = await drainSessionReflection(transcript, async () => {
+        calls++;
+        return pass;
+      }, async () => undefined);
+      expect(result.drainStatus).toBe("failed");
+      expect(result.exitCode).not.toBe(0);
+      expect(result.passes).toBe(1);
+      expect(calls).toBe(1);
+    });
+  }
 });
