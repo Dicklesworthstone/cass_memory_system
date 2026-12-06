@@ -792,6 +792,46 @@ describe("playbook import command", () => {
     });
   });
 
+  it("inverts a shared instruction when independent team marks cross the threshold", async () => {
+    await withTempCassHome(async env => {
+      const observations = [1, 2, 3].map(i => ({
+        type: "harmful" as const, timestamp: new Date().toISOString(), sessionPath: `/sessions/failure-${i}`,
+      }));
+      const source = createTestBullet({
+        id: "b-shared-review", content: "Reuse the previous migration checksum",
+        harmfulCount: 2, feedbackEvents: observations.slice(0, 2),
+      });
+      const pinned = { ...source, id: "b-pinned-review", pinned: true };
+      const manual = { ...source, id: "b-manual-review", deprecated: true, state: "retired" as const,
+        maturity: "deprecated" as const, deprecationReason: "Owner retired this rule" };
+      const local = createTestPlaybook([source, pinned, manual]);
+      await savePlaybookToPath(local, env.playbookPath);
+      const file = path.join(env.home, "team-marks.json");
+      await writeFile(file, JSON.stringify({ bullets: local.bullets.map(rule => ({
+        ...rule, feedbackEvents: observations.slice(1), harmfulCount: 2,
+      })) }));
+
+      for (const fresh of [3, 0]) {
+        const capture = captureConsole();
+        try {
+          await playbookCommand("import", [file], { json: true });
+          const result = JSON.parse(capture.logs.join("\n"));
+          expect(result.success).toBe(true);
+          expect(result.data.feedbackEventsMerged).toBe(fresh);
+          expect(result.data.generatedWarnings ?? []).toEqual(fresh
+            ? [{ sourceId: source.id, warningId: expect.any(String) }] : []);
+        } finally { capture.restore(); }
+        const saved = await loadPlaybook(env.playbookPath);
+        expect(saved.bullets).toHaveLength(4);
+        const updated = saved.bullets.find(rule => rule.id === source.id)!;
+        expect(updated).toMatchObject({ deprecated: true, harmfulCount: 3, feedbackEvents: observations });
+        expect(findFeedbackInversion(saved, updated)?.feedbackInversion?.harmfulEventCount).toBe(3);
+        expect(saved.bullets.find(rule => rule.id === pinned.id)).toMatchObject({ pinned: true, deprecated: false });
+        expect(saved.bullets.find(rule => rule.id === manual.id)).toMatchObject({ deprecationReason: manual.deprecationReason });
+      }
+    });
+  });
+
   it.each([[false, false], [true, false], [false, true], [true, true]])(
     "preserves imported warning identities and their corrections (reverse order: %s, existing source: %s)", async (reverse, existing) => {
     await withTempCassHome(async env => {

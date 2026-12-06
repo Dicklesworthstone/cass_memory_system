@@ -1912,6 +1912,12 @@ and preserves its source's scope, provenance, and decay policy. Both changes
 are saved together in the owning playbook. A receipt records the exact source,
 warning definition, and harmful evidence so corrections can be applied safely.
 
+When teammates import independent harmful marks on the same rule ID, their
+combined evidence can generate a warning. The import result identifies the
+source and warning IDs in `generatedWarnings`. Importing a full playbook
+that already contains the verified warning preserves its ID and its link
+to the original instruction.
+
 `cm undo <rule-id> --feedback` removes the latest observation. If the remaining
 evidence no longer supports an unchanged warning with no independent feedback,
 that warning is retired and the original's maturity is reconsidered. Scrubbing

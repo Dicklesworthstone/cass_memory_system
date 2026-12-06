@@ -32,8 +32,10 @@ import {
 } from "../output.js";
 import {
   addBullet,
+  applyFeedbackInversion,
   archiveRetiredPlaybook,
   deprecateBullet,
+  feedbackDefinitionHash,
   findBullet,
   getActiveBullets,
   linkImportedFeedbackInversion,
@@ -917,15 +919,20 @@ export async function playbookCommand(
       // Inspect both sides before merging so file order and partial imports
       // cannot change which identities survive.
       const identityBoundIds = new Set<string>();
+      const transferredInversions = new Set<string>();
       for (const bullets of [existingPlaybook.bullets, importedBullets]) {
         for (const bullet of bullets) {
           if (bullet.replacedBy) {
             identityBoundIds.add(bullet.id);
             identityBoundIds.add(bullet.replacedBy);
+            if (bullet.deprecationReason === `Inverted to anti-pattern: ${bullet.replacedBy}`) {
+              transferredInversions.add(feedbackDefinitionHash(bullet));
+            }
           }
           if (bullet.feedbackInversion) {
             identityBoundIds.add(bullet.id);
             identityBoundIds.add(bullet.feedbackInversion.sourceId);
+            if (isActive(bullet)) transferredInversions.add(bullet.feedbackInversion.sourceDefinitionHash);
           }
           for (const record of bullet.validationHistory ?? []) {
             for (const replaced of record.replacedRules ?? []) {
@@ -959,6 +966,7 @@ export async function playbookCommand(
         typeof config.dedupSimilarityThreshold === "number" ? config.dedupSimilarityThreshold : 0.85;
       const newlyAdded: PlaybookBullet[] = [];
       const mergedInversions: Array<{ source: PlaybookBullet; imported: PlaybookBullet }> = [];
+      const newHarmfulEvidence = new Set<PlaybookBullet>();
 
       for (let i = 0; i < importedBullets.length; i++) {
         const bullet = importedBullets[i];
@@ -986,7 +994,13 @@ export async function playbookCommand(
             newlyAdded.push(bullet);
             updated++;
           } else if (ruleTextKey(sameId.content) === ruleTextKey(bullet.content) && compatibleRule(sameId, bullet)) {
-            feedbackMerged += mergeImportedBullet(sameId, bullet, config);
+            const fresh = mergeImportedBullet(sameId, bullet, config);
+            feedbackMerged += fresh;
+            // A newly independent harmful observation against this rule's ID
+            // can cross the inversion threshold, just like a local mark.
+            if (fresh && sameId.feedbackEvents.slice(-fresh).some(event => event.type === "harmful")) {
+              newHarmfulEvidence.add(sameId);
+            }
             if (bullet.replacedBy && !sameId.replacedBy) mergedInversions.push({ source: sameId, imported: bullet });
             merged++;
           } else {
@@ -1046,6 +1060,15 @@ export async function playbookCommand(
       // Corrections imported from another agent withdraw derived warnings in
       // the same saved image, before those warnings can re-enter retrieval.
       reconcileFeedbackInversions(existingPlaybook, config);
+      const generatedWarnings: Array<{ sourceId: string; warningId: string }> = [];
+      for (const rule of newHarmfulEvidence) {
+        // A partial transfer might bring the source before its reserved
+        // replacement. Only mint a warning when no transferred link owns it.
+        if (!transferredInversions.has(feedbackDefinitionHash(rule))) {
+          const inversion = applyFeedbackInversion(existingPlaybook, rule, config, { newHarmfulEvidence: true });
+          if (inversion) generatedWarnings.push({ sourceId: rule.id, warningId: inversion.antiPatternId });
+        }
+      }
 
       // Contradictions between what was just imported and what was already there.
       const addedIds = new Set(newlyAdded.map((b) => b.id));
@@ -1094,6 +1117,7 @@ export async function playbookCommand(
             added,
             merged,
             feedbackEventsMerged: feedbackMerged,
+            ...(generatedWarnings.length ? { generatedWarnings } : {}),
             deprecatedPatternsAdded,
             mergedInto,
             skipped,
@@ -1109,6 +1133,9 @@ export async function playbookCommand(
         console.log(chalk.dim(`  Target: ${targetPath}`));
         console.log(`  - ${chalk.green(added)} bullets added`);
         if (deprecatedPatternsAdded > 0) console.log(`  - ${deprecatedPatternsAdded} deprecation warnings added`);
+        for (const { sourceId, warningId } of generatedWarnings) {
+          console.log(`  - Created warning ${warningId} from shared harmful feedback on ${sourceId}`);
+        }
         if (merged > 0) {
           console.log(
             `  - ${chalk.cyan(merged)} bullets merged into existing rules (${feedbackMerged} feedback events combined)`,
