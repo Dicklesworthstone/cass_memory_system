@@ -66,9 +66,12 @@ async function withCwd<T>(cwd: string, fn: () => Promise<T>): Promise<T> {
 
 async function captureConsoleLog<T>(
   fn: () => Promise<T> | T,
-): Promise<{ result: T; output: string }> {
+): Promise<{ result: T; output: string; stderr: string }> {
   const original = console.log;
+  const originalError = console.error;
   const lines: string[] = [];
+  const diagnostics: string[] = [];
+  console.error = (...args: unknown[]) => { diagnostics.push(args.map(String).join(" ")); };
 
   // eslint-disable-next-line no-console
   console.log = (...args: unknown[]) => {
@@ -77,10 +80,11 @@ async function captureConsoleLog<T>(
 
   try {
     const result = await fn();
-    return { result, output: lines.join("\n") };
+    return { result, output: lines.join("\n"), stderr: diagnostics.join("\n") };
   } finally {
     // eslint-disable-next-line no-console
     console.log = original;
+    console.error = originalError;
   }
 }
 
@@ -176,7 +180,7 @@ describe("audit command - Unit Tests", () => {
       expect(calls).toBe(1);
       for (const scopeKey of [undefined, "  ", "x".repeat(1001)]) {
         expect(await run({ ...rule, scopeKey })).toMatchObject({
-          sessionsScanned: 0, rulesChecked: 0, failures: [{ sessionPath: "/sessions/selector", stage: "policy" }],
+          sessionsScanned: 0, rulesChecked: 0, failures: [{ sessionPath: "[session 1]", stage: "policy" }],
         });
       }
       expect(await run({ ...rule, scopeKey: "PRIVATE_FRAMEWORK" },
@@ -415,7 +419,7 @@ describe("audit command - Unit Tests", () => {
       const portable = createTestBullet({ id: "b-portable", scope: "workspace", workspace: undefined, content: "Complete required review before deployment." });
       writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([scoped])));
       writeFileSync(path.join(caller, ".cass/playbook.yaml"), yaml.stringify(createTestPlaybook([portable])));
-      const archived = path.join(env.home, "archived.jsonl");
+      const archived = path.join(env.home, "SOURCE_ONLY-archived.jsonl");
       writeFileSync(archived, JSON.stringify({ cwd: source }));
       const sessions = [{ path: archived, workspace: stale }, { path: archived, workspace: other },
         { path: "/timeline-only", workspace: caller }, { path: "/unknown" }];
@@ -446,7 +450,7 @@ describe("audit command - Unit Tests", () => {
       const result = JSON.parse(output).data;
       expect(result.stats).toMatchObject({ sessionsDiscovered: 3, sessionsScanned: 2, sessionsSkipped: 1, rulesChecked: 2 });
       expect(result.violations.map((v: { bulletId: string; sessionPath: string }) => [v.bulletId, v.sessionPath]))
-        .toEqual([[scoped.id, archived], [portable.id, "/timeline-only"]]);
+        .toEqual([[scoped.id, archived.replace("SOURCE_ONLY", "[REDACTED]")], [portable.id, "/timeline-only"]]);
       expect(prompts).toHaveLength(2);
       expect(prompts.some(p => p.includes(scoped.id) && p.includes(portable.id))).toBe(false);
       expect(prompts.join(" ")).not.toMatch(/CALLER_ONLY|SOURCE_ONLY|INDEX_ONLY|SECOND_ONLY/);
@@ -462,7 +466,8 @@ describe("audit command - Unit Tests", () => {
           const failed = await withCwd(caller, () => captureConsoleLog(() => auditCommand({ json: true }, { io, cassRunner: runner })));
           const envelope = JSON.parse(failed.output);
           expect(envelope.success).toBe(false);
-          expect(envelope.error.details.failures).toEqual([{ stage: "policy", sessionPath: archived }]);
+          expect(envelope.error.details.failures).toEqual([{ stage: "policy", sessionPath: "[session 1]" }]);
+          expect(failed.output + failed.stderr).not.toMatch(/SOURCE_ONLY|INDEX_ONLY|SECOND_ONLY/);
           expect(archivedExports).toBe(1);
         } finally {
           process.exitCode = exitCode;
@@ -553,25 +558,26 @@ describe("audit command - Unit Tests", () => {
 
   test("distinguishes failed discovery, partial scan and total evaluation failure", async () => {
     await withTempCassHome(async (env) => withCwd(env.home, async () => {
-      writeFileSync(env.configPath, JSON.stringify({ apiKey: "audit-fixture-key" }));
+      writeFileSync(env.configPath, JSON.stringify({ apiKey: "audit-fixture-key", sanitization: { extraPatterns: ["PRIVATE_ARCHIVE"] } }));
       const bullet = createTestBullet({ id: "b-audit-coverage", content: "Review changes before deployment." });
       writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([bullet])));
-      const paths = ["/sessions/readable", "/sessions/unavailable", "/sessions/readable"];
+      const paths = ["/PRIVATE_ARCHIVE/readable", "/PRIVATE_ARCHIVE/unavailable", "/PRIVATE_ARCHIVE/readable"];
       const runner = createCassRunnerStub({ timeline: "", exportText: "" });
       let discoveryFailed = true;
       let gradingFailed = false;
       let modelCalls = 0;
       runner.execFile = async (_, args) => {
         if (args[0] === "timeline") {
-          if (discoveryFailed) throw new Error("timeline unavailable");
+          if (discoveryFailed) throw new Error("timeline unavailable: RAW_BACKEND_DETAIL");
           return { stdout: JSON.stringify({ groups: [{ sessions: paths.map(path => ({ path })) }] }), stderr: "" };
         }
-        return { stdout: args.at(-1) === paths[0] ? "review skipped" : " ", stderr: "" };
+        if (args.at(-1) === paths[1]) throw new Error(`RAW_BACKEND_DETAIL from ${paths[1]}`);
+        return { stdout: "review skipped", stderr: "" };
       };
       const io: LLMIO = {
         generateObject: async <T>() => {
           modelCalls++;
-          if (gradingFailed) throw new Error("invalid credential SECRET_PROVIDER_DETAIL");
+          if (gradingFailed) throw Object.assign(new Error("Invalid output: SECRET_PROVIDER_DETAIL"), { text: "RAW_BACKEND_DETAIL" });
           return { object: { results: [{ ruleId: bullet.id, status: "violated", evidence: "review skipped" }], summary: null } as T };
         },
       };
@@ -579,7 +585,8 @@ describe("audit command - Unit Tests", () => {
       try {
         async function run() {
           process.exitCode = 0;
-          const { output } = await captureConsoleLog(() => auditCommand({ json: true }, { io, cassRunner: runner }));
+          const { output, stderr } = await captureConsoleLog(() => auditCommand({ json: true }, { io, cassRunner: runner }));
+          expect(output + stderr).not.toMatch(/PRIVATE_ARCHIVE|RAW_BACKEND_DETAIL|SECRET_PROVIDER_DETAIL/);
           const payload = JSON.parse(output);
           expect(payload.success).toBe(false);
           expect(payload.error.code).toBe("AUDIT_FAILED");
@@ -593,12 +600,15 @@ describe("audit command - Unit Tests", () => {
         expect(modelCalls).toBe(1);
         expect(partial.stats).toMatchObject({ sessionsDiscovered: 2, sessionsScanned: 1, sessionsFailed: 1, violationsFound: 1 });
         expect(partial.violations[0].bulletId).toBe(bullet.id);
-        expect(partial.failures).toEqual([{ sessionPath: paths[1], stage: "export" }]);
+        expect(partial.violations[0].sessionPath).toBe("/[REDACTED]/readable");
+        expect(partial.failures).toEqual([{ sessionPath: "/[REDACTED]/unavailable", stage: "export" }]);
         gradingFailed = true;
         const failed = (await run()).details;
         expect(failed.stats).toMatchObject({ sessionsScanned: 0, sessionsFailed: 2, rulesChecked: 0 });
-        expect(failed.failures[0]).toEqual({ sessionPath: paths[0], stage: "evaluation" });
-        expect(JSON.stringify(failed)).not.toContain("SECRET_PROVIDER_DETAIL");
+        expect(failed.failures[0]).toEqual({ sessionPath: "/[REDACTED]/readable", stage: "evaluation" });
+        const human = await captureConsoleLog(() => auditCommand({}, { io, cassRunner: runner }));
+        expect(human.stderr).toContain("export failed: /[REDACTED]/unavailable");
+        expect(human.output + human.stderr).not.toMatch(/PRIVATE_ARCHIVE|RAW_BACKEND_DETAIL|SECRET_PROVIDER_DETAIL/);
       } finally {
         process.exitCode = previousExitCode;
       }
@@ -775,7 +785,7 @@ describe("audit command - Unit Tests", () => {
       mkdirSync(path.join(local, ".cass"), { recursive: true });
       execFileSync("git", ["init", "-q", local]);
       writeFileSync(path.join(local, ".cass/config.json"), JSON.stringify({ provider: "ollama", model: "local-reviewer" }));
-      writeFileSync(env.configPath, JSON.stringify({ provider: "openai" }));
+      writeFileSync(env.configPath, JSON.stringify({ provider: "openai", sanitization: { extraPatterns: ["archived"] } }));
       const rule = createTestBullet({ id: "review", scope: "global", content: "Review before deployment." });
       writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([rule])));
       const runner = createCassRunnerStub({
@@ -795,8 +805,8 @@ describe("audit command - Unit Tests", () => {
           const { output } = await captureConsoleLog(() => auditCommand({ json: true }, { cassRunner: runner, io }));
           const error = JSON.parse(output).error;
           expect(error.code).toBe("AUDIT_FAILED");
-          expect(error.details).toMatchObject({ failures: [{ sessionPath: "/archived-other", stage: "provider" }],
-            violations: [{ sessionPath: "/archived-local", evidence: "Skipped review." }],
+          expect(error.details).toMatchObject({ failures: [{ sessionPath: "/[REDACTED]-other", stage: "provider" }],
+            violations: [{ sessionPath: "/[REDACTED]-local", evidence: "Skipped review." }],
             stats: { sessionsScanned: 1, sessionsFailed: 1 } });
           expect(calls).toBe(1);
         });

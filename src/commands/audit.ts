@@ -6,7 +6,7 @@ import { configuredProviderAvailable, type LLMIO, resolveEffectiveLLMConfig } fr
 import { iconPrefix } from "../output.js";
 import { scanForTraumas } from "../trauma.js";
 import { type AuditResult, ErrorCode } from "../types.js";
-import { getCliName, printJsonResult, reportError, validateNonEmptyString, validatePositiveInt } from "../utils.js";
+import { getCliName, printJsonResult, reportError, validateNonEmptyString, validatePositiveInt, withoutRawDiagnostics } from "../utils.js";
 import { normalizeWorkspacePath } from "../workspace.js";
 
 export async function auditCommand(
@@ -38,7 +38,7 @@ export async function auditCommand(
       return;
     }
     const workspace = workspaceCheck.value ? normalizeWorkspacePath(workspaceCheck.value) : undefined;
-    const config = await loadConfig({}, { cwd: workspace });
+    const config = await withoutRawDiagnostics(() => loadConfig({}, { cwd: workspace }));
 
     // === TRAUMA SCAN MODE ===
     if (flags.trauma) {
@@ -50,7 +50,7 @@ export async function auditCommand(
         );
       }
 
-      const candidates = await scanForTraumas(config, days, deps.cassRunner, workspace);
+      const candidates = await withoutRawDiagnostics(() => scanForTraumas(config, days, deps.cassRunner, workspace));
 
       if (flags.json) {
         printJsonResult(command, { candidates }, { startedAtMs });
@@ -85,16 +85,19 @@ export async function auditCommand(
     const missingProvider = "Audit requires LLM access. Configure a local CLI tool, Ollama, Bedrock credentials, or an API provider for the audited project.";
 
     // Get recent sessions
-    const timeline = await cassTimeline(days, config.cassPath, cassRunner, {
+    const timeline = await withoutRawDiagnostics(() => cassTimeline(days, config.cassPath, cassRunner, {
       timeoutSeconds: config.cassTimelineTimeoutSeconds,
-    });
+    }));
 
     if (timeline.error !== undefined) {
       if (!configuredProviderAvailable(resolveEffectiveLLMConfig(config))) {
         reportError(missingProvider, { code: ErrorCode.MISSING_API_KEY, json: flags.json, command, startedAtMs });
         return;
       }
-      throw new Error(timeline.timedOut ? "Session discovery timed out." : "Could not read the session timeline.");
+      reportError(timeline.timedOut ? "Session discovery timed out." : "Could not read the session timeline.", {
+        code: ErrorCode.AUDIT_FAILED, json: flags.json, command, startedAtMs,
+      });
+      return;
     }
     const sessions = new Map<string, { path: string; indexedWorkspaces: Set<string> }>();
     for (const group of timeline.groups) {
@@ -198,9 +201,8 @@ export async function auditCommand(
         console.log("");
       });
     }
-  } catch (err: any) {
-    const message = err?.message || String(err);
-    reportError(err instanceof Error ? err : message, {
+  } catch {
+    reportError("Audit could not complete session discovery or verify source policy.", {
       code: ErrorCode.AUDIT_FAILED,
       json: flags.json,
       command,

@@ -6,7 +6,7 @@ import { getActiveBullets, isAntiPattern, loadMergedPlaybookWithSources, type Me
 import { resolveRuleSanitization } from "./rule-privacy.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
 import type { AuditViolation, Config, Playbook, PlaybookBullet } from "./types.js";
-import { parseRemoteSessionReference, truncateForContext } from "./utils.js";
+import { parseRemoteSessionReference, truncateForContext, withoutRawDiagnostics } from "./utils.js";
 import { normalizeWorkspacePath, resolveCheckoutRoot, workspaceMatches } from "./workspace.js";
 
 // Bound both prompt size and the number of verdicts a provider has to return.
@@ -135,8 +135,9 @@ export async function auditSessions(
     const chunk = sessions.slice(i, i + CONCURRENCY);
 
     const results = await Promise.all(
-      chunk.map(async (session) => {
+      chunk.map((session, index) => withoutRawDiagnostics(async () => {
         const sessionPath = session.path;
+        let displayPath = `[session ${i + index + 1}]`;
         const findings: AuditViolation[] = [];
         const checked: string[] = [];
         let stage: Stage = "policy";
@@ -172,19 +173,20 @@ export async function auditSessions(
           }
           const { source, owners, applicable, rulePolicy } = context;
           if (!applicable.length) return { skipped: true } as const;
-          if (!configuredProviderAvailable(resolveEffectiveLLMConfig(source))) {
-            return { sessionPath, stage: "provider", checked, findings } as const;
-          }
           const patterns = [...new Set([...config.sanitization.extraPatterns,
             ...rulePolicy.extraPatterns, ...extra].map(p => p.trim()).filter(Boolean))];
           const compiled = compileExtraPatterns(patterns);
           if (compiled.length !== patterns.length) throw new Error("Invalid audit redaction pattern");
           const policy = { ...source, sanitization: { ...source.sanitization, extraPatterns: patterns } };
           const redaction = { ...policy.sanitization, extraPatterns: compiled };
+          displayPath = sanitize(sessionPath, redaction);
+          if (!configuredProviderAvailable(resolveEffectiveLLMConfig(source))) {
+            return { sessionPath: displayPath, stage: "provider", checked, findings } as const;
+          }
           stage = "export";
           const structured = snapshot.records && formatSessionRecords(snapshot.records, policy, { includeToolEvidence: true });
           const content = structured || await cassExport(sessionPath, "text", config.cassPath, policy, cassRunner);
-          if (!content?.trim()) return { sessionPath, stage, checked, findings };
+          if (!content?.trim()) return { sessionPath: displayPath, stage, checked, findings };
           stage = "evaluation";
 
           const originalEvidence = normalizeAuditEvidence(content);
@@ -235,7 +237,7 @@ export async function auditSessions(
                 batchFindings.push({
                   bulletId: bullet.id,
                   bulletContent: sanitize(bullet.content, redaction),
-                  sessionPath,
+                  sessionPath: displayPath,
                   evidence: sanitize(evidence!, redaction),
                   severity: bullet.maturity === "proven" ? "high" : "medium",
                   timestamp: new Date().toISOString(),
@@ -252,9 +254,9 @@ export async function auditSessions(
         } catch {
           // Provider errors may contain request text. Report the failed
           // stage and source without copying transcript content to output.
-          return { sessionPath, stage, checked, findings };
+          return { sessionPath: displayPath, stage, checked, findings };
         }
-      }),
+      })),
     );
     for (const result of results) {
       if (result.skipped) {

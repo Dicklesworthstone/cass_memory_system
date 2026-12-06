@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { exec } from "node:child_process";
 import crypto from "node:crypto";
 import { realpathSync, writeSync } from "node:fs";
@@ -2752,7 +2753,16 @@ export function generateSuggestedQueries(
 
 // --- Logging ---
 
+// Archive tools, configuration parsers and model SDKs can include complete
+// paths or transcript fragments in diagnostics. Audit reports its own staged
+// errors. Isolate suppression to that async operation, even for concurrent callers.
+const privateDiagnostics = new AsyncLocalStorage<boolean>();
+export function withoutRawDiagnostics<T>(operation: () => T): T {
+  return privateDiagnostics.run(true, operation);
+}
+
 export function log(msg: string, verbose = false): void {
+  if (privateDiagnostics.getStore()) return;
   if (
     verbose ||
     process.env.CASS_MEMORY_VERBOSE === "true" ||
@@ -2763,10 +2773,12 @@ export function log(msg: string, verbose = false): void {
 }
 
 export function error(msg: string): void {
+  if (privateDiagnostics.getStore()) return;
   console.error(chalk.red(`[${getCliName()}] ERROR:`), msg);
 }
 
 export function warn(msg: string): void {
+  if (privateDiagnostics.getStore()) return;
   console.error(chalk.yellow(`[${getCliName()}] WARNING:`), msg);
 }
 
