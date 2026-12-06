@@ -1290,8 +1290,8 @@ describe("scanForTraumas - executed commands (#83)", () => {
 
   it("applies indexed, recorded and exported source policies before cutting either kind of evidence", async () => {
     await withTempCassHome(async env => {
-      const sources = ["indexed", "stale", "recorded", "envelope", "message"].map(name => join(env.home, name));
-      const tokens = ["PRIVATE_INDEX", "PRIVATE_STALE", "PRIVATE_FILE", "PRIVATE_EXPORT", "PRIVATE_RECORD"];
+      const sources = ["indexed", "stale", "recorded", "envelope", "message", "late"].map(name => join(env.home, name));
+      const tokens = ["PRIVATE_INDEX", "PRIVATE_STALE", "PRIVATE_FILE", "PRIVATE_EXPORT", "PRIVATE_RECORD", "PRIVATE_LATE"];
       for (const [i, source] of sources.entries()) {
         await mkdir(join(source, ".git"), { recursive: true });
         await mkdir(join(source, ".cass"));
@@ -1304,7 +1304,7 @@ describe("scanForTraumas - executed commands (#83)", () => {
       const command = "DROP DATABASE private_db " + tokens.join(" ") + " ";
       const records = { cwd: sources[3], messages: [{
         cwd: sources[4], input: { command: command.padEnd(492, " ") + "PRIVATE_BOUNDARY_END" },
-      }] };
+      }, ...Array(510).fill({ type: "metadata" }), { meta: { cwd: sources[5] } }] };
       const runner = formatAwareRunner([], "");
       runner.execFile = async (_, args) => {
         if (args[0] === "search") return { stdout: JSON.stringify(sources.slice(0, 2).map(workspace => ({

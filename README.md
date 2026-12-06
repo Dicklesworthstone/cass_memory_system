@@ -1417,8 +1417,14 @@ Each session uses its own project's playbook and block decisions. The recorded
 directory and structured export take precedence over the index. Tool calls and
 results in the export can supply quotable evidence even when a text export
 omits their arguments. Conflicting recorded projects leave the audit incomplete.
-Unscoped audits use global rules for sessions without a known project. A
-workspace filter skips sessions whose provenance cannot be established.
+Unscoped audits use global rules for sessions without a known project.
+A workspace-filtered audit opens a local archive only when its local session
+metadata or unambiguous index entry first places it inside the requested
+workspace. It then checks the export envelope and every record for matching
+provenance. Remote archives are excluded from workspace-filtered audits.
+Rules cannot grade a transcript spanning incompatible project directories.
+If a session fails before its privacy policy is verified, the report identifies
+it by its position in discovery order.
 
 For automated feedback, supply `--request-id` (or `requestId` to MCP
 `cm_feedback`) and reuse it with the same workspace, rule, polarity, session and

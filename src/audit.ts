@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { type CassRunner, cassExport, cassExportRecordSnapshot, extractSessionWorkspace, formatSessionRecords, resolveAuditWorkspace } from "./cass.js";
+import { type CassRunner, cassExport, cassExportRecordSnapshot, formatSessionRecords, resolveAuditExportWorkspace, resolveAuditWorkspace } from "./cass.js";
 import { loadConfig, loadSourceRedactions } from "./config.js";
 import { configuredProviderAvailable, fillPrompt, getValidationScopeIssue, type LLMIO, llmWithFallback, PROMPTS, resolveEffectiveLLMConfig } from "./llm.js";
 import { getActiveBullets, isAntiPattern, loadMergedPlaybookWithSources, type MergedPlaybookWithSources, ruleWorkspace } from "./playbook.js";
@@ -158,17 +158,10 @@ export async function auditSessions(
           if (snapshot.malformedLines) throw new Error("Incomplete audit transcript");
           stage = "policy";
           if (!parseRemoteSessionReference(sessionPath)) {
-            const exported = [snapshot.metadata?.workspace, extractSessionWorkspace(snapshot.records ?? [])]
-              .filter((dir): dir is string => !!dir).map(normalizeWorkspacePath);
-            if (workspaceFilter && exported.some(dir => !workspaceMatches(workspaceFilter, dir))) return { skipped: true } as const;
-            let recorded = provenance.recorded;
-            for (const dir of exported) {
-              if (recorded && !workspaceMatches(recorded, dir) && !workspaceMatches(dir, recorded)) {
-                throw new Error("Conflicting recorded audit workspaces");
-              }
-              extra.push(...await strictPatterns(dir));
-              if (!recorded || workspaceMatches(recorded, dir)) recorded = dir;
-            }
+            const exported = resolveAuditExportWorkspace(snapshot, provenance.recorded, workspaceFilter);
+            if (!exported) return { skipped: true } as const;
+            const { recorded, directories } = exported;
+            for (const dir of directories) extra.push(...await strictPatterns(dir));
             if (recorded && recorded !== provenance.workspace) context = await contextFor(recorded);
           }
           const { source, owners, applicable, rulePolicy } = context;

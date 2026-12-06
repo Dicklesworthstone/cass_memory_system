@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { type CassRunner, cassExport, cassExportRecordSnapshot, cassSearch, extractSessionWorkspace, resolveAuditWorkspace } from "./cass.js";
+import { type CassRunner, auditExportWorkspaces, cassExport, cassExportRecordSnapshot, cassSearch, resolveAuditWorkspace } from "./cass.js";
 import { getSanitizeConfig, loadSourceRedactions } from "./config.js";
 import { assertTextSize, CONFIG_INPUT_LIMITS, InputLimitError, readBoundedFile } from "./input-limits.js";
 import { withLock } from "./lock.js";
@@ -234,12 +234,12 @@ export async function scanForTraumas(
     if (!source) continue;
     const directories = new Set([process.cwd(), ...source.indexed]);
     if (source.workspace) directories.add(source.workspace);
-    const { records, metadata } = await cassExportRecordSnapshot(sessionPath, config.cassPath, cassRunner, config.cassExportTimeoutSeconds);
-    const exportedSources = [metadata?.workspace, extractSessionWorkspace(records ?? [])];
-    if (workspace && exportedSources.some(dir => dir && !workspaceMatches(workspace, dir))) continue;
-    for (const dir of exportedSources) {
-      if (dir) directories.add(dir);
-    }
+    const snapshot = await cassExportRecordSnapshot(sessionPath, config.cassPath, cassRunner, config.cassExportTimeoutSeconds);
+    const { records } = snapshot;
+    if (snapshot.malformedLines) throw new Error("Incomplete trauma audit transcript");
+    const exported = auditExportWorkspaces(snapshot);
+    if (workspace && exported.some(dir => !workspaceMatches(workspace, dir))) continue;
+    for (const dir of exported) directories.add(dir);
     const extra = await Promise.all([...directories].map(dir => {
       let pending = policyPatterns.get(dir);
       if (!pending) {

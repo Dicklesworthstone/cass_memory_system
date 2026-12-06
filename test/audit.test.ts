@@ -547,13 +547,16 @@ describe("audit command - Unit Tests", () => {
       writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
       const session = { path: "/archive/release", workspace: indexed };
       let recordWorkspace = actual;
+      let envelopeCwd: string | undefined;
+      let lateRecords: unknown[] = [];
       const formats: string[] = [];
       const runner = createCassRunnerStub({ timeline: "", exportText: "" });
       runner.execFile = async (_, args) => {
         formats.push(args[2]!);
-        return { stdout: JSON.stringify({ workspace: actual, messages: [
+        return { stdout: JSON.stringify({ cwd: envelopeCwd, workspace: actual, messages: [
           { cwd: recordWorkspace, role: "assistant", content: [{ type: "tool_use", name: "Bash",
             input: { command: "deploy --skip-review INDEX_ONLY EXPORT_ONLY" } }] },
+          ...lateRecords,
         ] }), stderr: "" };
       };
       const prompts: string[] = [];
@@ -570,10 +573,22 @@ describe("audit command - Unit Tests", () => {
       recordWorkspace = indexed;
       expect(await run()).toMatchObject({ failures: [{ stage: "policy" }], rulesChecked: 0 });
       recordWorkspace = actual;
+      // Index-only admission keeps an out-of-scope archive unopened.
+      expect(await run(actual)).toMatchObject({ sessionsSkipped: 1, rulesChecked: 0 });
+      expect(formats).toHaveLength(3);
+      recordWorkspace = path.join(actual, "component-a");
+      lateRecords = [...Array(510).fill({ type: "metadata" }),
+        { payload: { cwd: path.join(actual, "component-b") }, role: "assistant", content: "PRIVATE_TAIL" }];
+      expect(await run()).toMatchObject({ failures: [{ stage: "policy", sessionPath: "[session 1]" }], rulesChecked: 0 });
+      lateRecords = [];
+      recordWorkspace = actual;
+      envelopeCwd = indexed;
+      expect(await run()).toMatchObject({ failures: [{ stage: "policy" }], rulesChecked: 0 });
+      envelopeCwd = undefined;
       writeFileSync(path.join(actual, ".cass/config.json"), "{");
       expect(await run()).toMatchObject({ failures: [{ stage: "policy" }], rulesChecked: 0 });
       expect(prompts).toHaveLength(1);
-      expect(formats).toEqual(["json", "json", "json", "json"]);
+      expect(formats).toEqual(Array(6).fill("json"));
     });
   });
 

@@ -1296,6 +1296,15 @@ export interface CassRecordSnapshot {
   malformedLines: number;
   /** Remote metadata is literal source-host provenance, never a local filesystem address. */
   metadata?: SessionMetadata;
+  /** Alternate local export-envelope markers retained for whole-transcript privacy checks. */
+  additionalEnvelopeWorkspaces?: string[];
+}
+
+function localRecordSnapshot(snapshot: NonNullable<ReturnType<typeof parseCompleteRecordExport>>): CassRecordSnapshot {
+  const [workspace, ...alternates] = new Set(recordWorkspaces([snapshot.envelope]));
+  return { records: snapshot.records, malformedLines: 0,
+    ...(workspace ? { metadata: { workspace } } : {}),
+    ...(alternates.length ? { additionalEnvelopeWorkspaces: alternates } : {}) };
 }
 
 /** Record offsets are trustworthy only when every nonblank JSONL line parsed. */
@@ -1358,11 +1367,7 @@ export async function cassExportRecordSnapshot(
       { ...transcriptExecOptions(timeoutSeconds), maxBuffer: SESSION_RECORDS_MAX_BYTES },
     );
     const snapshot = parseCompleteRecordExport(stdout);
-    if (snapshot) {
-      const workspace = snapshot.envelope ? extractSessionWorkspace([snapshot.envelope]) : undefined;
-      return { records: snapshot.records, malformedLines: 0,
-        ...(workspace ? { metadata: { workspace } } : {}) };
-    }
+    if (snapshot) return localRecordSnapshot(snapshot);
   } catch {
     // Fall through to reading the file directly.
   }
@@ -1387,11 +1392,7 @@ export async function cassExportRecordSnapshot(
     }
     if (ext === ".json") {
       const snapshot = parseCompleteRecordExport(fileContent);
-      if (snapshot) {
-        const workspace = snapshot.envelope ? extractSessionWorkspace([snapshot.envelope]) : undefined;
-        return { records: snapshot.records, malformedLines: 0,
-          ...(workspace ? { metadata: { workspace } } : {}) };
-      }
+      if (snapshot) return localRecordSnapshot(snapshot);
     }
   } catch {
     // Unreadable or unparseable: no records.
@@ -1821,6 +1822,27 @@ export function resolveAuditWorkspace(sessionPath: string, indexedWorkspaces: It
   const workspace = recorded ? normalizeWorkspacePath(recorded) : indexed.values().next().value;
   if (filter && (!workspace || !workspaceMatches(filter, workspace))) return null;
   return { workspace, indexed, recorded };
+}
+
+/** Every record that can contribute audit evidence can also identify its source. */
+export function auditExportWorkspaces(snapshot: CassRecordSnapshot): string[] {
+  const markers = new Set(snapshot.additionalEnvelopeWorkspaces);
+  if (snapshot.metadata?.workspace) markers.add(snapshot.metadata.workspace);
+  for (const marker of recordWorkspaces(snapshot.records ?? [])) markers.add(marker);
+  return [...new Set([...markers].map(normalizeWorkspacePath))];
+}
+
+/** A single project playbook may grade a transcript only if its markers agree. */
+export function resolveAuditExportWorkspace(snapshot: CassRecordSnapshot, recorded?: string, filter?: string) {
+  const directories = auditExportWorkspaces(snapshot);
+  if (filter && directories.some(dir => !workspaceMatches(filter, dir))) return null;
+  for (const dir of directories) {
+    if (recorded && !workspaceMatches(recorded, dir) && !workspaceMatches(dir, recorded)) {
+      throw new Error("Conflicting recorded audit workspaces");
+    }
+    if (!recorded || workspaceMatches(recorded, dir)) recorded = dir;
+  }
+  return { recorded, directories };
 }
 
 /** Recognize structural metadata only; transcript prose cannot establish agent identity. */
@@ -2376,14 +2398,17 @@ export function formatSessionRecordParts(
  * Returns undefined when no record names an absolute directory (#81).
  */
 export function extractSessionWorkspace(records: unknown[]): string | undefined {
-  const limit = Math.min(records.length, 500);
-  for (let i = 0; i < limit; i++) {
-    const r = records[i] as Record<string, any> | null;
+  return recordWorkspaces(records.slice(0, 500)).next().value;
+}
+
+function* recordWorkspaces(records: readonly unknown[]): Generator<string, undefined> {
+  for (const record of records) {
+    const r = record as Record<string, any> | null;
     if (!r || typeof r !== "object") continue;
     const candidates = [r.cwd, r.workspace, r.payload?.cwd, r.meta?.cwd];
     for (const c of candidates) {
       if (typeof c === "string" && c.trim() && (path.isAbsolute(c.trim()) || c.trim().startsWith("~"))) {
-        return c.trim();
+        yield c.trim();
       }
     }
   }
