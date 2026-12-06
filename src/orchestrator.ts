@@ -1018,6 +1018,21 @@ async function reflectBatch(
             throw new Error("Verified remote destination is outside the requested workspace");
           }
         }
+        // Only an explicit single-session selection can supply missing source
+        // ownership. A typo or file path must not invent a project whose rules
+        // can never be retrieved; automatic workspace filters are not owners.
+        if (!remote && !sessionWorkspace && options.session && options.workspace !== undefined) {
+          let existingDirectory = false;
+          try {
+            existingDirectory = !parseRemoteSessionReference(options.workspace.trim()) &&
+              fs.statSync(configWorkspace).isDirectory();
+          } catch {
+            // A missing, malformed or unreadable fallback has no trusted owner.
+          }
+          if (!existingDirectory) {
+            throw new Error("An explicit workspace fallback must be an existing local directory; retry --session with --workspace <project>");
+          }
+        }
         const requestedWorkspace = remote ? sessionDestination
           : sessionWorkspace ?? (options.session ? options.workspace : undefined);
         const context = await contextForSession(
@@ -1177,12 +1192,15 @@ async function reflectBatch(
           continue;
         }
 
-        // Empty windows need no diary, and an entire short session retains
-        // the existing noise filter (#85). A nonempty record window may be
-        // a brief correction or feedback annotation; reflect it before
-        // acknowledging its boundary, including a short first window.
+        // Empty windows need no diary. Short conversational feedback for a
+        // known rule is meaningful even when it is the entire session: do
+        // not acknowledge it before its helpful/harmful event is committed.
+        // Tool output and unknown IDs do not exempt a session from the noise
+        // filter. Nonempty continuation windows can also contain corrections.
         const hasRecordWindow = records && (startRecord > 0 || endRecord < records.length);
-        if (content.length === 0 || (content.length < 50 && !hasRecordWindow)) {
+        const hasExplicitFeedback = content.length < 50 && parseInlineFeedback(gradingSource)
+          .some(feedback => context.outcomeOwners.has(feedback.bulletId));
+        if (content.length === 0 || (content.length < 50 && !hasRecordWindow && !hasExplicitFeedback)) {
           options.onProgress?.({
             phase: "session_skip",
             index: i + 1,
@@ -1243,11 +1261,14 @@ async function reflectBatch(
           // The model supplies the scope, not the project identity. Bind the
           // actual session project before looking for corroborating evidence.
           if (delta.type === "add" && delta.bullet.scope === "workspace") {
-            if (projectRoot) delta.bullet.workspace = projectRoot;
-            else {
-              delta.bullet.scope = "global";
-              delete delta.bullet.workspace;
+            if (!projectRoot) {
+              // Making project-specific advice global changes its meaning.
+              // Retain the complete session as retryable, including otherwise
+              // valid proposals and feedback, instead of acknowledging partial
+              // learning with an instruction whose applicability was lost.
+              throw new Error("Cannot learn a workspace-scoped rule without a known source project; retry this session with --session <transcript> --workspace <project>");
             }
+            delta.bullet.workspace = projectRoot;
           }
           let validationDelta: PlaybookDelta = delta;
           let replacedRules: RuleValidationRecord["replacedRules"];

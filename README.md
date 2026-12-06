@@ -1106,6 +1106,14 @@ workspace's policy. The source project's additional redaction patterns apply
 before diary or reflector requests. Automatically discovered sessions without
 workspace provenance use global rules only. For an explicitly named session,
 `--workspace` supplies a fallback; otherwise its launch directory is the fallback.
+If a session proposes project-specific rules but its project cannot be established,
+reflection leaves the session unprocessed and reports it as retryable. It does not
+turn those rules into global advice or commit the session's other proposals and
+feedback separately. Retry with `cm reflect --session <transcript> --workspace <project>`;
+an explicit fallback must name an existing local directory. Sessions that propose
+only global or named language, framework, or task rules can still be learned
+without workspace metadata. Short sessions containing explicit helpful/harmful
+feedback for a known rule also participate in normal learning and replay protection.
 
 For Claude Code and Gemini CLI, opt into automatic reflection for your user. Finished sessions across your projects are reflected in the background using your configured LLM provider and budget:
 

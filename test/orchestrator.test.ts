@@ -2877,6 +2877,65 @@ describe("orchestrateReflection durable whole-record windows", () => {
     });
   });
 
+  test.each(["helpful", "harmful"] as const)("preserves explicit %s feedback from a complete short session exactly once", async verdict => {
+    await withRecordBacklog(async f => {
+      const annotation = `// [cass: ${verdict} b-window222]`;
+      expect(`[assistant] ${annotation}`.length).toBeLessThan(50);
+      writeJsonlSession(f.sessionPath, [{ role: "assistant", content: annotation }]);
+      let calls = 0;
+      await withLlmShim({ reflector: () => { calls++; return { deltas: [] }; } }, async io => {
+        const result = await orchestrateReflection(f.config, { session: f.sessionPath, io });
+        expect(result.errors).toEqual([]);
+        expect(result.sessionsProcessed).toBe(1);
+        expect(result.autoOutcome?.inlineFeedbackDeltas).toBe(1);
+        expect(await f.entry()).toMatchObject({ recordCount: 1, totalRecordCount: 1 });
+        const savedRule = () => readPlaybook(f.env.playbookPath).bullets
+          .find((bullet: PlaybookBullet) => bullet.id === "b-window222");
+        expect(savedRule().helpfulCount).toBe(verdict === "helpful" ? 1 : 0);
+        expect(savedRule().harmfulCount).toBe(verdict === "harmful" ? 1 : 0);
+        const feedback = savedRule().feedbackEvents;
+        expect(feedback).toHaveLength(1);
+        expect(feedback[0]).toMatchObject({ type: verdict, sessionPath: f.sessionPath });
+        expect(feedback[0].transcriptEvidenceKeys).toHaveLength(1);
+
+        const unchanged = readFileSync(f.env.playbookPath, "utf8");
+        const replay = await orchestrateReflection(f.config, { session: f.sessionPath, io });
+        expect(replay.errors).toEqual([]);
+        expect(replay.sessionsProcessed).toBe(0);
+        expect(calls).toBe(1);
+        expect(readFileSync(f.env.playbookPath, "utf8")).toBe(unchanged);
+        const forced = await orchestrateReflection(f.config, { session: f.sessionPath, force: true, io });
+        expect(forced.errors).toEqual([]);
+        expect(savedRule().feedbackEvents).toEqual(feedback);
+      });
+    });
+  });
+
+  test.each(["tool output", "unknown rule", "redacted annotation"] as const)("does not treat short %s as explicit feedback", async source => {
+    await withRecordBacklog(async f => {
+      const ruleId = source === "unknown rule" ? "b-missing1" : "b-window222";
+      const role = source === "tool output" ? "tool" : "assistant";
+      const annotation = `// [cass: helpful ${ruleId}]`;
+      expect(`[${role}] ${annotation}`.length).toBeLessThan(50);
+      writeJsonlSession(f.sessionPath, [{ role, content: annotation }]);
+      if (source === "redacted annotation") {
+        f.config.sanitization = { ...f.config.sanitization, extraPatterns: ["b-window222"] };
+      }
+      let calls = 0;
+      await withLlmShim({ reflector: () => { calls++; return { deltas: [] }; } }, async io => {
+        const result = await orchestrateReflection(f.config, { session: f.sessionPath, io });
+        expect(result.errors).toEqual([]);
+        expect(result.sessionsProcessed).toBe(0);
+        expect(result.deltasGenerated).toBe(0);
+        expect(calls).toBe(0);
+        expect(f.counts()).toEqual([0, 0]);
+        expect(await f.entry()).toMatchObject({ recordCount: 1, totalRecordCount: 1 });
+        expect(readPlaybook(f.env.playbookPath).bullets.every((bullet: PlaybookBullet) =>
+          bullet.feedbackEvents.length === 0)).toBe(true);
+      });
+    });
+  });
+
   test("keeps oversized records complete and makes progress through metadata-only records", async () => {
     await withRecordBacklog(async f => {
       const oversized = "OVERSIZED_START " + "Review every source detail. ".repeat(1200) + " OVERSIZED_END";
@@ -3927,19 +3986,22 @@ describe("orchestrateReflection project-scoped rules (#81)", () => {
     });
   });
 
-  test("a workspace-scoped add with no known project stays visible as a global rule", async () => {
+  test.each([false, true])("an unresolved project rule keeps its session retryable without widening scope (validation: %s)", async validationEnabled => {
     await withIsolatedHome(async (env) => {
-      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])), "utf-8");
+      const existing = createBullet({ id: "b-aaa111", content: "Check the release signatures before publication." });
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([existing])), "utf-8");
+      const before = readFileSync(env.playbookPath, "utf-8");
       const sessionPath = path.join(env.home, "sessions", "nocwd.jsonl");
       writeJsonlSession(sessionPath, [
         { role: "user", content: "A session without any recorded working directory at all." },
-        { role: "assistant", content: "Understood, proceeding." },
+        { role: "assistant", content: "// [cass: helpful b-aaa111] - release signatures exposed the damaged archive." },
       ]);
       const config = createTestConfig({
         playbookPath: env.playbookPath,
         diaryDir: env.diaryDir,
         cassPath: "/__missing__/cass",
-        validationEnabled: false,
+        validationEnabled,
+        maxReflectorIterations: 1,
       });
       await withEnv({ CASS_MEMORY_LLM: "none" }, async () => {
         await withLlmShim(
@@ -3948,19 +4010,102 @@ describe("orchestrateReflection project-scoped rules (#81)", () => {
               deltas: [
                 {
                   type: "add",
-                  bullet: { content: "Use the project task runner.", category: "x", scope: "workspace" },
+                  bullet: { content: "Review the upstream documentation before changing integrations.", category: "workflow", scope: "global" },
+                } as any,
+                {
+                  type: "add",
+                  // A model-supplied path cannot substitute for source provenance.
+                  bullet: { content: "Use the project task runner.", category: "workflow", scope: "workspace", workspace: env.home },
                 } as any,
               ],
             },
           },
           async (io) => {
-            await orchestrateReflection(config, { session: sessionPath, io });
+            const events: string[] = [];
+            const result = await orchestrateReflection(config, { session: sessionPath, io,
+              onProgress: event => events.push(event.phase) });
+            expect(result.sessionsProcessed).toBe(0);
+            expect(result.deltasGenerated).toBe(0);
+            expect(result.errors).toHaveLength(1);
+            expect(result.errors[0]).toContain("workspace-scoped rule without a known source project");
+            expect(result.errors[0]).toContain("--workspace");
+            expect(events).toContain("session_error");
+            expect(events).not.toContain("session_done");
+            expect(result.failedSessions).toEqual([{
+              sessionPath, error: expect.stringContaining("workspace-scoped rule without a known source project"),
+              proposedDeltas: [
+                expect.objectContaining({ type: "add", bullet: expect.objectContaining({ scope: "global" }) }),
+                expect.objectContaining({ type: "add", bullet: expect.objectContaining({ scope: "workspace" }) }),
+              ],
+            }]);
           },
         );
       });
-      const saved = readPlaybook(env.playbookPath);
-      const rule = saved.bullets.find((b: any) => b.content.includes("task runner"));
-      expect(rule.scope).toBe("global");
+      expect(readFileSync(env.playbookPath, "utf-8")).toBe(before);
+      const ledger = new ProcessedLog(getProcessedLogPath());
+      await ledger.load();
+      expect(ledger.get(sessionPath)).toMatchObject({ status: "failed", failures: 1 });
+      expect(ledger.get(sessionPath)?.recordCount).toBeUndefined();
+    });
+  });
+
+  test("an unresolved project rule can be retried with an explicit existing workspace", async () => {
+    await withIsolatedHome(async env => {
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])), "utf-8");
+      const sessionPath = path.join(env.home, "sessions", "unbound-project.jsonl");
+      writeJsonlSession(sessionPath, [{ role: "user", content: "Record both our local migration workflow and the general documentation lesson." }]);
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        cassPath: "/__missing__/cass", validationEnabled: false, maxReflectorIterations: 1, projectRuleRouting: "repo" });
+      writeFileSync(env.configPath, JSON.stringify(config));
+      const repo = makeGitRepo(path.join(env.home, "recovered-project"));
+      mkdirSync(path.join(repo, ".cass"), { recursive: true });
+      const scoped = "Run database migrations with the project task runner.";
+      const global = "Review upstream documentation before changing integrations.";
+      await withEnv({ CASS_MEMORY_LLM: "none" }, async () => {
+        await withLlmShim({ reflector: { deltas: [
+          { type: "add", bullet: { content: scoped, category: "workflow", scope: "workspace" } },
+          { type: "add", bullet: { content: global, category: "workflow", scope: "global" } },
+        ] } }, async io => {
+          const unresolved = await orchestrateReflection(config, { session: sessionPath, io });
+          expect(unresolved.sessionsProcessed).toBe(0);
+          expect(unresolved.failedSessions).toHaveLength(1);
+          expect(readPlaybook(env.playbookPath).bullets).toEqual([]);
+
+          const retried = await orchestrateReflection(config, { session: sessionPath, workspace: repo, io });
+          expect(retried.errors).toEqual([]);
+          expect(retried.sessionsProcessed).toBe(1);
+          expect(readPlaybook(env.playbookPath).bullets).toMatchObject([{ content: global, scope: "global" }]);
+          const repoPath = path.join(repo, ".cass", "playbook.yaml");
+          expect(readPlaybook(repoPath).bullets).toMatchObject([{ content: scoped, scope: "workspace" }]);
+          expect(readPlaybook(repoPath).bullets[0].workspace).toBeUndefined();
+          const ledger = new ProcessedLog(getProcessedLogPath(repo));
+          await ledger.load();
+          expect(ledger.get(sessionPath)).toMatchObject({ recordCount: 1, sourceWorkspace: repo });
+          expect(ledger.get(sessionPath)?.status).not.toBe("failed");
+        });
+      });
+    });
+  });
+
+  test.each(["missing", "file"])("an explicit workspace fallback must be a directory (%s)", async kind => {
+    await withIsolatedHome(async env => {
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])), "utf-8");
+      const sessionPath = path.join(env.home, "sessions", "unknown-project.jsonl");
+      writeJsonlSession(sessionPath, [{ role: "user", content: "Learn the migration workflow from a transcript without recorded source workspace." }]);
+      const workspace = path.join(env.home, kind);
+      if (kind === "file") writeFileSync(workspace, "This is not a project directory.");
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        cassPath: "/__missing__/cass", validationEnabled: false, maxReflectorIterations: 1 });
+      await withEnv({ CASS_MEMORY_LLM: "none" }, async () => {
+        await withLlmShim({ errors: { any: new Error("No model request may use an invalid workspace fallback") } }, async io => {
+          const result = await orchestrateReflection(config, { session: sessionPath, workspace, io });
+          expect(result.sessionsProcessed).toBe(0);
+          expect(result.errors).toHaveLength(1);
+          expect(result.errors[0]).toContain("workspace fallback must be an existing local directory");
+          expect(readdirSync(env.diaryDir)).toEqual([]);
+          expect(readPlaybook(env.playbookPath).bullets).toEqual([]);
+        });
+      });
     });
   });
 });
@@ -4964,12 +5109,45 @@ describe("orchestrateReflection session workspace ownership", () => {
         prompts.push(prompt);
         return { deltas: [{ type: "add", bullet: { content: "Verify assumptions before changing behavior.", category: "debugging", scope: "workspace" } }] };
       });
-      expect(result.errors).toEqual([]);
+      expect(result.sessionsProcessed).toBe(0);
+      expect(result.errors).toHaveLength(1);
+      expect(result.errors[0]).toContain("workspace-scoped rule without a known source project");
       expect(prompts.join("\n")).not.toContain("ALPHA_ONLY");
       expect(readFileSync(f.alphaPath, "utf-8")).toBe(before);
       expect(result.repoResult).toBeUndefined();
-      expect(readPlaybook(f.env.playbookPath).bullets[0].scope).toBe("global");
-      expect(result.globalResult?.decisionLog?.some(entry => entry.action === "rejected" && entry.bulletId === "b-aaa111")).toBe(true);
+      expect(readPlaybook(f.env.playbookPath).bullets).toEqual([]);
+      const ledger = new ProcessedLog(getProcessedLogPath());
+      await ledger.load();
+      expect(ledger.get(session)).toMatchObject({ status: "failed", failures: 1 });
+      expect(ledger.get(session)?.recordCount).toBeUndefined();
+    });
+  });
+
+  test("automatic sessions without workspace provenance can still learn global and named rules", async () => {
+    await withWorkspaceReflection(async f => {
+      const before = readFileSync(f.alphaPath, "utf-8");
+      const session = f.session("unknown-global", undefined, "Record portable lessons from this session's integration work.");
+      f.discover([{ path: session }]);
+      const prompts: string[] = [];
+      const result = await f.run(prompt => {
+        prompts.push(prompt);
+        return { deltas: [
+          { type: "add", bullet: { content: "Review upstream documentation before changing integrations.", category: "workflow", scope: "global" } },
+          { type: "add", bullet: { content: "Use cargo check before exercising expensive test scenarios.", category: "testing", scope: "language", scopeKey: "Rust" } },
+        ] };
+      });
+      expect(result.errors).toEqual([]);
+      expect(result.sessionsProcessed).toBe(1);
+      expect(prompts.join("\n")).not.toContain("ALPHA_ONLY");
+      expect(readFileSync(f.alphaPath, "utf-8")).toBe(before);
+      expect(result.repoResult).toBeUndefined();
+      expect(readPlaybook(f.env.playbookPath).bullets).toMatchObject([
+        { scope: "global" }, { scope: "language", scopeKey: "Rust" },
+      ]);
+      const ledger = new ProcessedLog(getProcessedLogPath());
+      await ledger.load();
+      expect(ledger.get(session)?.recordCount).toBe(2);
+      expect(ledger.get(session)?.status).not.toBe("failed");
     });
   });
 
