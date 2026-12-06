@@ -185,7 +185,7 @@ export async function auditSessions(
           }
           stage = "export";
           const structured = snapshot.records && formatSessionRecords(snapshot.records, policy, { includeToolEvidence: true });
-          const content = structured || await cassExport(sessionPath, "text", config.cassPath, policy, cassRunner);
+          const content = structured || await cassExport(sessionPath, "text", config.cassPath, policy, cassRunner, "learning");
           if (!content?.trim()) return { sessionPath: displayPath, stage, checked, findings };
           stage = "evaluation";
 

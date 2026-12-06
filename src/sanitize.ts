@@ -146,6 +146,13 @@ export const PROMPT_CONTEXT_END = "</cass-memory-briefing>";
 export const MAX_PROMPT_CONTEXT_CHARS = 4000;
 const promptBriefing = new RegExp(PROMPT_CONTEXT_START + "\n[\\s\\S]{1," + MAX_PROMPT_CONTEXT_CHARS + "}?" + PROMPT_CONTEXT_END, "g");
 
+/** Archive search returns excerpts. An incomplete briefing cannot ground a verdict. */
+export function learningEvidenceSnippet(text: string): string {
+  const observed = text.replace(promptBriefing, "");
+  if (observed.includes(PROMPT_CONTEXT_START) || observed.includes(PROMPT_CONTEXT_END)) return "";
+  return observed.trim();
+}
+
 export function sanitize(text: string, config: SanitizationConfig = { enabled: true }, mode: "display" | "learning" = "display"): string {
   return sanitizeWithBoundaries(text, [], config, mode).text;
 }

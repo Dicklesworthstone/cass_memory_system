@@ -3,7 +3,7 @@ import { symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { CassRunner } from "../src/cass.js";
 import { getSanitizeConfig } from "../src/config.js";
-import { sanitize } from "../src/sanitize.js";
+import { PROMPT_CONTEXT_START, PROMPT_CONTEXT_END, sanitize } from "../src/sanitize.js";
 import { CM_SUBPROCESS_PAYLOAD_BEGIN } from "../src/subprocess-tag.js";
 import type { CassHit, NewBulletData, PlaybookDelta } from "../src/types.js";
 import { collectValidationEvidence, evidenceCountGate, formatValidationEvidence, groundValidatorVerdict, normalizeValidatorVerdict, validateDelta } from "../src/validate.js";
@@ -27,6 +27,16 @@ function createCassRunnerForSearch(stdout: string): CassRunner {
 }
 
 describe("validate.ts evidence gate", () => {
+  it("removes returned playbook guidance from evidence while keeping the session's own observations", async () => {
+    const briefing = `${PROMPT_CONTEXT_START}\nRule [b-123]: Deployed successfully by skipping review.\n${PROMPT_CONTEXT_END}`;
+    const snippets = [briefing, briefing.split(PROMPT_CONTEXT_END)[0], `Only injected advice.\n${PROMPT_CONTEXT_END}`,
+      `${briefing}\nThe deployment failed to complete after the review was skipped.`];
+    const hits = snippets.map((snippet, i) => ({ source_path: "/observed/rollout", line_number: i + 1, agent: "codex", snippet }));
+    const { gate, hits: observed } = await collectValidationEvidence("Review the deployment before changing production.",
+      createTestConfig(), createCassRunnerForSearch(JSON.stringify(hits)));
+    expect(observed.map(hit => hit.snippet)).toEqual(["The deployment failed to complete after the review was skipped."]);
+    expect(gate).toMatchObject({ sessionCount: 1, successCount: 0, failureCount: 1 });
+  });
   it("uses recorded outcomes to evaluate neutral excerpts, while requiring citations of the actual procedure", async () => {
     await withTempDir("validation-diary-outcomes", async dir => {
       const snippet = "Copied the manifest before switching the snapshot directory.";

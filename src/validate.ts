@@ -2,7 +2,7 @@ import { type CassRunner, cassSessionKey, cassSessionReference, safeCassSearchWi
 import { getSanitizeConfig } from "./config.js";
 import { findDiariesBySessions } from "./diary.js";
 import { getValidatorInputIssue, type LLMIO, runValidator, VALIDATOR_EVIDENCE_CHARS, type ValidatorResult } from "./llm.js";
-import { sanitize } from "./sanitize.js";
+import { learningEvidenceSnippet, sanitize } from "./sanitize.js";
 import { containsCmSubprocessPayload, isCmSubprocessTranscriptPath } from "./subprocess-tag.js";
 import {
   type CassHit,
@@ -146,10 +146,11 @@ export async function collectValidationEvidence(
         bySession.delete(key);
         continue;
       }
-      if (excluded.has(key) || !hit.snippet.trim() || hit.snippet.length > VALIDATOR_EVIDENCE_CHARS ||
+      const snippet = learningEvidenceSnippet(hit.snippet);
+      if (excluded.has(key) || !snippet || snippet.length > VALIDATOR_EVIDENCE_CHARS ||
           (workspace && (hit.origin?.kind === "remote" || !hit.workspace || !workspaceMatches(workspace, hit.workspace)))) continue;
       const snippets = bySession.get(key) ?? new Map<string, CassHit>();
-      if (!snippets.has(hit.snippet)) snippets.set(hit.snippet, hit);
+      if (!snippets.has(snippet)) snippets.set(snippet, { ...hit, snippet });
       bySession.set(key, snippets);
     }
     evidence = selectValidationEvidence(bySession);
