@@ -22,8 +22,7 @@ import {
 } from "../input-limits.js";
 import {
   getAvailableProviders,
-  isCliAvailable,
-  isLLMAvailable,
+  configuredProviderAvailable,
   resolveCliCommand,
   resolveOllamaBaseUrl,
   validateApiKey,
@@ -737,15 +736,11 @@ async function computeDoctorChecks(
   const availableProviders = getAvailableProviders(config);
   // Ollama and Bedrock are available when explicitly configured even without
   // standard env vars — Ollama defaults to localhost, Bedrock uses IAM roles.
-  const usesImplicitAuth = config.provider === "ollama" || config.provider === "bedrock";
-  const configuredProviderAvailable = config.provider === "cli"
-    ? isCliAvailable(config.cliCommand)
-    : isLLMAvailable(config.provider) || !!config.apiKey?.trim() || usesImplicitAuth;
 
   let llmMessage: string;
   let llmStatus: CheckStatus = "warn";
 
-  if (configuredProviderAvailable) {
+  if (configuredProviderAvailable(config)) {
     llmStatus = "pass";
     if (config.provider === "ollama") {
       const baseUrl = resolveOllamaBaseUrl(config.ollamaBaseUrl);

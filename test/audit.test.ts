@@ -769,6 +769,43 @@ describe("audit command - Unit Tests", () => {
     expect(process.exitCode).toBe(2);
   });
 
+  test("uses the audited project's local Ollama provider with no API keys in the launch directory", async () => {
+    await withTempCassHome(async env => withCwd(env.home, async () => {
+      const local = path.join(env.home, "offline-project");
+      mkdirSync(path.join(local, ".cass"), { recursive: true });
+      execFileSync("git", ["init", "-q", local]);
+      writeFileSync(path.join(local, ".cass/config.json"), JSON.stringify({ provider: "ollama", model: "local-reviewer" }));
+      writeFileSync(env.configPath, JSON.stringify({ provider: "openai" }));
+      const rule = createTestBullet({ id: "review", scope: "global", content: "Review before deployment." });
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([rule])));
+      const runner = createCassRunnerStub({
+        timeline: JSON.stringify({ groups: [{ sessions: [{ path: "/archived-local", workspace: local }, { path: "/archived-other" }] }] }),
+        exportText: "Skipped review.",
+      });
+      let calls = 0;
+      const io: LLMIO = { generateObject: async <T>() => {
+        calls++;
+        return { object: { results: [{ ruleId: rule.id, status: "violated", evidence: "Skipped review." }], summary: null } as T };
+      } };
+      const previous = process.exitCode;
+      try {
+        await withEnvAsync({ ANTHROPIC_API_KEY: undefined, OPENAI_API_KEY: undefined, GOOGLE_GENERATIVE_AI_API_KEY: undefined,
+          OLLAMA_BASE_URL: undefined, OLLAMA_HOST: undefined, AWS_PROFILE: undefined, AWS_WEB_IDENTITY_TOKEN_FILE: undefined,
+          AWS_ACCESS_KEY_ID: undefined, CASS_CLI_COMMAND: "cass-test-nonexistent-cli-binary" }, async () => {
+          const { output } = await captureConsoleLog(() => auditCommand({ json: true }, { cassRunner: runner, io }));
+          const error = JSON.parse(output).error;
+          expect(error.code).toBe("AUDIT_FAILED");
+          expect(error.details).toMatchObject({ failures: [{ sessionPath: "/archived-other", stage: "provider" }],
+            violations: [{ sessionPath: "/archived-local", evidence: "Skipped review." }],
+            stats: { sessionsScanned: 1, sessionsFailed: 1 } });
+          expect(calls).toBe(1);
+        });
+      } finally {
+        process.exitCode = previous;
+      }
+    }));
+  });
+
   test("reports missing API key error when no LLM provider available (JSON mode)", async () => {
     await withEnvAsync(
       {

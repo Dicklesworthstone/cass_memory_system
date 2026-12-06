@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { type CassRunner, cassExport, cassExportRecordSnapshot, extractSessionWorkspace, formatSessionRecords, resolveAuditWorkspace } from "./cass.js";
 import { loadConfig, loadSourceRedactions } from "./config.js";
-import { fillPrompt, getValidationScopeIssue, type LLMIO, llmWithFallback, PROMPTS } from "./llm.js";
+import { configuredProviderAvailable, fillPrompt, getValidationScopeIssue, type LLMIO, llmWithFallback, PROMPTS, resolveEffectiveLLMConfig } from "./llm.js";
 import { getActiveBullets, isAntiPattern, loadMergedPlaybookWithSources, type MergedPlaybookWithSources, ruleWorkspace } from "./playbook.js";
 import { resolveRuleSanitization } from "./rule-privacy.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
@@ -62,7 +62,7 @@ export async function auditSessions(
   workspaceFilter?: string,
 ) {
   const violations: AuditViolation[] = [];
-  type Stage = "policy" | "export" | "evaluation";
+  type Stage = "policy" | "export" | "provider" | "evaluation";
   const failures: Array<{ sessionPath: string; stage: Stage }> = [];
   const rulesChecked = new Set<string>();
   let sessionsScanned = 0;
@@ -172,6 +172,9 @@ export async function auditSessions(
           }
           const { source, owners, applicable, rulePolicy } = context;
           if (!applicable.length) return { skipped: true } as const;
+          if (!configuredProviderAvailable(resolveEffectiveLLMConfig(source))) {
+            return { sessionPath, stage: "provider", checked, findings } as const;
+          }
           const patterns = [...new Set([...config.sanitization.extraPatterns,
             ...rulePolicy.extraPatterns, ...extra].map(p => p.trim()).filter(Boolean))];
           const compiled = compileExtraPatterns(patterns);

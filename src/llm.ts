@@ -844,6 +844,13 @@ export function getAvailableProviders(config?: Pick<Config, "cliCommand">): LLMP
     provider === "cli" ? isCliAvailable(config?.cliCommand) : isLLMAvailable(provider));
 }
 
+/** Operator-selected Ollama and Bedrock use localhost or the AWS credential chain. */
+export function configuredProviderAvailable(config: Config): boolean {
+  if (config.provider === "cli") return isCliAvailable(config.cliCommand);
+  return config.provider === "ollama" || config.provider === "bedrock" ||
+    !!config.apiKey?.trim() || isLLMAvailable(config.provider);
+}
+
 // --- Prompt Templates ---
 
 export const PROMPTS = {
@@ -1476,14 +1483,10 @@ export function resolveEffectiveLLMConfig(config: Config): Config {
   // Ollama (localhost default) and Bedrock (AWS credential chain / IAM roles)
   // use implicit auth we can't reliably detect via env vars — respect the
   // user's explicit choice, mirroring llmWithFallback()/doctor.
-  const hasApiKeyOverride = typeof config.apiKey === "string" && config.apiKey.trim() !== "";
-  const usesImplicitAuth = provider === "ollama" || provider === "bedrock";
-  const providerAvailable =
-    provider === "cli" ? isCliAvailable(config.cliCommand) : isLLMAvailable(provider);
   // Explicit CLI and custom endpoints are routing boundaries, including when
   // their executable/credentials are missing. Never silently send them to a
   // cloud provider merely because unrelated keys are present in the shell.
-  if (hasApiKeyOverride || usesImplicitAuth || providerAvailable || provider === "cli" || config.baseUrl?.trim()) return config;
+  if (configuredProviderAvailable(config) || provider === "cli" || config.baseUrl?.trim()) return config;
 
   const available = getAvailableProviders(config);
   for (const fallback of FALLBACK_ORDER) {

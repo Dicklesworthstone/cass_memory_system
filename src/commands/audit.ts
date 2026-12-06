@@ -2,7 +2,7 @@ import chalk from "chalk";
 import { auditSessions } from "../audit.js";
 import { type CassRunner, cassTimeline, extractSessionWorkspace } from "../cass.js";
 import { loadConfig } from "../config.js";
-import { getAvailableProviders, type LLMIO } from "../llm.js";
+import { configuredProviderAvailable, type LLMIO, resolveEffectiveLLMConfig } from "../llm.js";
 import { iconPrefix } from "../output.js";
 import { scanForTraumas } from "../trauma.js";
 import { type AuditResult, ErrorCode } from "../types.js";
@@ -82,19 +82,7 @@ export async function auditCommand(
     }
 
     const cassRunner = deps.cassRunner;
-    const hasApiKeyOverride = typeof config.apiKey === "string" && config.apiKey.trim() !== "";
-    const availableProviders = getAvailableProviders();
-    if (!hasApiKeyOverride && availableProviders.length === 0) {
-      const message =
-        "Audit requires LLM access. Set one of: ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, OLLAMA_BASE_URL, AWS credentials (Bedrock), or install a CLI tool (claude/codex/gemini) and set provider to 'cli'.";
-      reportError(message, {
-        code: ErrorCode.MISSING_API_KEY,
-        json: flags.json,
-        command,
-        startedAtMs,
-      });
-      return;
-    }
+    const missingProvider = "Audit requires LLM access. Configure a local CLI tool, Ollama, Bedrock credentials, or an API provider for the audited project.";
 
     // Get recent sessions
     const timeline = await cassTimeline(days, config.cassPath, cassRunner, {
@@ -102,6 +90,10 @@ export async function auditCommand(
     });
 
     if (timeline.error !== undefined) {
+      if (!configuredProviderAvailable(resolveEffectiveLLMConfig(config))) {
+        reportError(missingProvider, { code: ErrorCode.MISSING_API_KEY, json: flags.json, command, startedAtMs });
+        return;
+      }
       throw new Error(timeline.timedOut ? "Session discovery timed out." : "Could not read the session timeline.");
     }
     const sessions = new Map<string, { path: string; indexedWorkspaces: Set<string> }>();
@@ -176,12 +168,13 @@ export async function auditCommand(
     };
 
     if (failures.length) {
-      const message = `Audit incomplete: ${failures.length} of ${sessions.size} sessions failed.`;
+      const unavailable = !sessionsScanned && failures.every(failure => failure.stage === "provider");
+      const message = unavailable ? missingProvider : `Audit incomplete: ${failures.length} of ${sessions.size} sessions failed.`;
       if (!flags.json) {
         for (const failure of failures) console.error(`  ${failure.stage} failed: ${failure.sessionPath}`);
       }
       reportError(message, {
-        code: ErrorCode.AUDIT_FAILED, json: flags.json, command, startedAtMs,
+        code: unavailable ? ErrorCode.MISSING_API_KEY : ErrorCode.AUDIT_FAILED, json: flags.json, command, startedAtMs,
         details: { ...result, failures },
       });
       if (flags.json) return;
