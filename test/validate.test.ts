@@ -9,7 +9,7 @@ import type { CassHit, NewBulletData, PlaybookDelta } from "../src/types.js";
 import { collectValidationEvidence, evidenceCountGate, formatValidationEvidence, groundValidatorVerdict, normalizeValidatorVerdict, validateDelta } from "../src/validate.js";
 import { type LLMIO, VALIDATOR_EVIDENCE_CHARS } from "../src/llm.js";
 import { formatRemoteSessionReference } from "../src/utils.js";
-import { createTestConfig } from "./helpers/factories.js";
+import { createTestConfig, createTestDiary } from "./helpers/factories.js";
 import { withTempDir } from "./helpers/temp.js";
 
 function createCassRunnerForSearch(stdout: string): CassRunner {
@@ -27,6 +27,58 @@ function createCassRunnerForSearch(stdout: string): CassRunner {
 }
 
 describe("validate.ts evidence gate", () => {
+  it("uses recorded outcomes to evaluate neutral excerpts, while requiring citations of the actual procedure", async () => {
+    await withTempDir("validation-diary-outcomes", async dir => {
+      const snippet = "Copied the manifest before switching the snapshot directory.";
+      const hits = ["failure", "unknown", "mixed", "success", "no-diary"].map((name, index) => ({
+        source_path: path.join(dir, name + ".jsonl"), line_number: index + 1, agent: "codex",
+        snippet: snippet + " Run " + index,
+      }));
+      for (const [index, status] of (["failure", "unknown", "mixed", "success"] as const).entries()) {
+        const diary = createTestDiary({ sessionPath: hits[index]!.source_path, status,
+          accomplishments: ["Diary text is private and must never be supplied as a citation."] });
+        await writeFile(path.join(dir, diary.id + ".json"), JSON.stringify(diary));
+      }
+      const config = createTestConfig({ diaryDir: dir, validationEnabled: true });
+      let prompt = "";
+      const io: LLMIO = { generateObject: async <T>(request: { prompt: string }) => {
+        prompt = request.prompt;
+        return { object: { verdict: "REJECT", confidence: 1, reason: "Only the diary status was cited.",
+          evidence: { supporting: [], contradicting: ["[1] Session diary outcome: failure"] }, suggestedRefinement: null } as T };
+      } };
+      const delta = { type: "add" as const, sourceSession: path.join(dir, "proposal.jsonl"), reason: "test",
+        bullet: { category: "storage", content: "Copy the manifest before switching the snapshot directory." } };
+      const result = await validateDelta(delta, config, createCassRunnerForSearch(JSON.stringify(hits)), io);
+      expect(result.gate).toMatchObject({ sessionCount: 5, successCount: 2, failureCount: 2, suggestedState: "draft" });
+      expect(prompt).toContain("Session diary outcome: failure");
+      expect(prompt).toContain(snippet);
+      expect(prompt).not.toContain("Diary text is private");
+      expect(result.result).toMatchObject({ verdict: "ACCEPT_WITH_CAUTION", supportingEvidence: [], contradictingEvidence: [] });
+      expect(result.valid).toBe(true);
+    });
+  });
+
+  it("never borrows a namesake local diary to validate an SSH archive hit", async () => {
+    await withTempDir("validation-diary-hosts", async dir => {
+      const source = path.join(dir, "shared.jsonl");
+      const hit = { source_path: source, agent: "codex", line_number: 1, snippet: "Copy the manifest before activation." };
+      const local = createTestDiary({ sessionPath: source, status: "failure" });
+      await writeFile(path.join(dir, "local.json"), JSON.stringify(local));
+      const config = createTestConfig({ diaryDir: dir, remoteCass: { enabled: true,
+        hosts: [{ host: "archiver", label: "Team" }, { host: "secondary", label: "Team" }] } });
+      const runner = createCassRunnerForSearch("[]");
+      runner.execFile = async file => ({ stdout: JSON.stringify(file === "ssh" ? [hit] : []), stderr: "" });
+      const content = "Copy the manifest before switching the snapshot directory.";
+      const unmatched = await collectValidationEvidence(content, config, runner);
+      expect(unmatched.gate).toMatchObject({ sessionCount: 2, failureCount: 0, successCount: 0 });
+      const remote = createTestDiary({ sessionPath: formatRemoteSessionReference("archiver", source), status: "success" });
+      await writeFile(path.join(dir, "remote.json"), JSON.stringify(remote));
+      const matched = await collectValidationEvidence(content, config, runner);
+      expect(matched.gate).toMatchObject({ sessionCount: 2, failureCount: 0, successCount: 1 });
+      expect(matched.hits.filter(h => h.diaryStatus).map(h => h.origin?.sshTarget)).toEqual(["archiver"]);
+    });
+  });
+
   it("withholds complete protected instructions, selectors and predecessors before archive discovery", async () => {
     const config = createTestConfig({ validationEnabled: true,
       sanitization: { enabled: true, extraPatterns: ["internal::[A-Z]+"], auditLog: false, auditLevel: "off" },

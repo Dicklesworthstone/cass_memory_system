@@ -1,5 +1,6 @@
-import { type CassRunner, cassSessionKey, safeCassSearchWithDegraded } from "./cass.js";
+import { type CassRunner, cassSessionKey, cassSessionReference, safeCassSearchWithDegraded } from "./cass.js";
 import { getSanitizeConfig } from "./config.js";
+import { findDiariesBySessions } from "./diary.js";
 import { getValidatorInputIssue, type LLMIO, runValidator, VALIDATOR_EVIDENCE_CHARS, type ValidatorResult } from "./llm.js";
 import { sanitize } from "./sanitize.js";
 import { containsCmSubprocessPayload, isCmSubprocessTranscriptPath } from "./subprocess-tag.js";
@@ -10,6 +11,7 @@ import {
   type EvidenceGateResult,
   type PlaybookDelta,
   type RuleValidationRecord,
+  type SessionStatus,
   type ValidationResult,
 } from "./types.js";
 import { extractKeywords, now, parseRemoteSessionReference } from "./utils.js";
@@ -72,13 +74,15 @@ function matchesPatterns(text: string, patterns: RegExp[]): boolean {
   return patterns.some((pattern) => pattern.test(text));
 }
 
+type ValidationHit = CassHit & { diaryStatus?: SessionStatus };
+
 export async function collectValidationEvidence(
   content: string,
   config: Config,
   runner?: CassRunner,
   proposal?: Extract<PlaybookDelta, { type: "add" }>,
   replacedRules?: RuleValidationRecord["replacedRules"],
-): Promise<{ gate: EvidenceGateResult; hits: CassHit[] }> {
+): Promise<{ gate: EvidenceGateResult; hits: ValidationHit[] }> {
   const scope = proposal?.bullet.scope ?? "global";
   const scopeKey = proposal?.bullet.scopeKey?.trim();
   const workspace = scope === "workspace" ? proposal?.bullet.workspace?.trim() : undefined;
@@ -119,7 +123,7 @@ export async function collectValidationEvidence(
       : normalizeWorkspacePath(proposal.sourceSession));
   }
   const seenPages = new Set<string>();
-  let evidence: CassHit[] = [];
+  let evidence: ValidationHit[] = [];
   const historyIssues: string[] = [];
   for (let page = 0; page < 8; page++) {
     const pageResult = await safeCassSearchWithDegraded(query, {
@@ -151,7 +155,20 @@ export async function collectValidationEvidence(
     evidence = selectValidationEvidence(bySession);
     if (historyIssues.length > 0 || hits.length < pageSize || new Set(evidence.map(cassSessionKey)).size >= MAX_EVIDENCE_HITS) break;
   }
-  const gate = assessEvidence(evidence);
+  let gate = assessEvidence(evidence);
+  if (evidence.length && !historyIssues.length && !hasValidationOutcomeSignal(gate)) {
+    // A matching message often describes the procedure while the result is
+    // recorded elsewhere in that session. Look up its diary in one batch. A
+    // remote path belongs to its SSH target, even when a local file shares it.
+    const reference = (hit: CassHit) => hit.origin?.kind === "remote" ? cassSessionReference(hit) : cassSessionKey(hit);
+    const references = [...new Set(evidence.map(reference))];
+    const diaries = await findDiariesBySessions(references, config.diaryDir);
+    evidence = evidence.map(hit => {
+      const diary = diaries.get(reference(hit));
+      return diary && diary.status !== "unknown" ? { ...hit, diaryStatus: diary.status } : hit;
+    });
+    gate = assessEvidence(evidence);
+  }
   if (historyIssues.length > 0) {
     gate.historyIssues = historyIssues;
     gate.reason = `History search incomplete (${historyIssues.join(", ")}). Retaining the proposed rule as a draft.`;
@@ -163,7 +180,7 @@ export async function evidenceCountGate(content: string, config: Config, runner?
   return (await collectValidationEvidence(content, config, runner)).gate;
 }
 
-function assessEvidence(hits: CassHit[], emptyReason = "No historical evidence found. Proposing as draft."): EvidenceGateResult {
+function assessEvidence(hits: ValidationHit[], emptyReason = "No historical evidence found. Proposing as draft."): EvidenceGateResult {
   const sessions = new Set<string>();
   const successSessions = new Set<string>();
   const failureSessions = new Set<string>();
@@ -174,8 +191,8 @@ function assessEvidence(hits: CassHit[], emptyReason = "No historical evidence f
 
     const snippet = hit.snippet;
     // Use word-boundary aware patterns to reduce false positives
-    if (matchesPatterns(snippet, SUCCESS_PATTERNS)) successSessions.add(sessionPath);
-    if (matchesPatterns(snippet, FAILURE_PATTERNS)) failureSessions.add(sessionPath);
+    if (matchesPatterns(snippet, SUCCESS_PATTERNS) || hit.diaryStatus === "success" || hit.diaryStatus === "mixed") successSessions.add(sessionPath);
+    if (matchesPatterns(snippet, FAILURE_PATTERNS) || hit.diaryStatus === "failure" || hit.diaryStatus === "mixed") failureSessions.add(sessionPath);
   }
 
   const sessionCount = sessions.size;
@@ -223,22 +240,25 @@ const EVIDENCE_INSTRUCTIONS = `These are search matches, not proof that the prop
 Judge whether the actual instruction is supported or contradicted, including its
 negation, conditions, and exceptions. A failed session can support a prohibition;
 a successful session can support the opposite of the proposed rule.
+A session diary's status only reports its overall outcome. It is not citable proof
+that a particular instruction was followed or caused the outcome.
 For each supporting or contradicting evidence entry, cite its evidence number
 followed by the complete Snippet, for example "[1] exact snippet text".
 Copy the Snippet exactly; do not invent citations or paraphrase them.
 
 `;
 
-function evidenceEntry(h: CassHit, number: number): string {
+function evidenceEntry(h: ValidationHit, number: number): string {
   return `
 Evidence [${number}]
 Session: ${h.source_path}${h.origin?.kind === "remote" ? ` [${h.origin.host}]` : ""}
 Snippet: "${h.snippet}"
+Session diary outcome: ${h.diaryStatus ?? "unknown"}
 Relevance: ${h.score}
 `;
 }
 
-export function formatValidationEvidence(hits: CassHit[]): string {
+export function formatValidationEvidence(hits: ValidationHit[]): string {
   return EVIDENCE_INSTRUCTIONS + hits.map((hit, i) => evidenceEntry(hit, i + 1)).join(EVIDENCE_SEPARATOR);
 }
 

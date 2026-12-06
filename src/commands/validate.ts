@@ -3,6 +3,7 @@ import type { CassRunner } from "../cass.js";
 import { getSanitizeConfig, loadConfig } from "../config.js";
 import { type LLMIO, type ValidatorResult, runValidator } from "../llm.js";
 import { sanitize } from "../sanitize.js";
+import type { SessionStatus } from "../types.js";
 import { printJsonResult } from "../utils.js";
 import { collectValidationEvidence, formatValidationEvidence, groundValidatorVerdict, hasValidationOutcomeSignal } from "../validate.js";
 
@@ -24,7 +25,7 @@ interface ValidationOutput {
   refinedRule?: string | null;
   citations: ValidatorResult["evidence"];
   historyIssues?: string[];
-  evidence: Array<{ session: string; snippet: string; outcome?: string; host?: string }>;
+  evidence: Array<{ session: string; snippet: string; outcome?: string; diaryStatus?: SessionStatus; host?: string }>;
 }
 
 export async function validateCommand(
@@ -49,6 +50,7 @@ export async function validateCommand(
     session: h.source_path,
     snippet: h.snippet,
     outcome: classifyOutcome(h.snippet),
+    ...(h.diaryStatus ? { diaryStatus: h.diaryStatus } : {}),
     ...(h.origin?.kind === "remote" ? { host: h.origin.host } : {}),
   }));
 
@@ -151,7 +153,8 @@ function printResult(
     console.log(chalk.bold("\nEvidence (cass):"));
     result.evidence.slice(0, 5).forEach((e) => {
       const host = e.host ? ` [${e.host}]` : "";
-      console.log(`- ${e.session}${host}: ${e.snippet.slice(0, 140)}... (${e.outcome})`);
+      const diary = e.diaryStatus ? `, diary: ${e.diaryStatus}` : "";
+      console.log(`- ${e.session}${host}: ${e.snippet.slice(0, 140)}... (${e.outcome}${diary})`);
     });
   }
 }
