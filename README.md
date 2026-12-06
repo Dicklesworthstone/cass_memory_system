@@ -1445,6 +1445,19 @@ the ID with a different submission is rejected. A new ID records a new
 observation; omitting the ID keeps each call independent. Later retraction or
 archival does not make an acknowledged submission apply again.
 
+To correct one acknowledged mark, identify its request in the original workspace:
+
+```bash
+cm undo b-8f3a2c --feedback --request-id review-42-rule-1 --workspace ~/code/api
+```
+
+The correction follows the recorded playbook owner and exact instruction, even
+if a new repository rule now shadows that ID. A missing or changed original
+cannot redirect the correction to its copy. Imported feedback without a local
+request receipt remains correctable when one authorized playbook contains the
+matching observation; multiple copies require the original receipt to resolve
+ownership. `--dry-run` previews the same owner, and retries preserve the correction.
+
 Retracting feedback recalculates automatic retirement from the remaining evidence.
 A rule retired for a negative score can become active again when its score and
 harmful-feedback ratio recover, including when an imported correction removes

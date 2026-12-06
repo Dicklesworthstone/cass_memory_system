@@ -2,28 +2,24 @@ import chalk from "chalk";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { z } from "zod";
 import { getSanitizeConfig, loadConfig, resolvePlaybookStoragePath } from "../config.js";
-import { CONFIG_INPUT_LIMITS, parseJsonInput, readBoundedFile } from "../input-limits.js";
+import { assertFeedbackRequestOwner, feedbackRequestPath, FeedbackRequestSchema, loadFeedbackRequest, type FeedbackRequest, type FeedbackResult } from "../feedback-requests.js";
 import { withLock } from "../lock.js";
 import { icon } from "../output.js";
-import { applyFeedbackInversion, createFeedbackAppender, feedbackRequestKey, loadPlaybook, resolveRepoPlaybookPath, savePlaybook } from "../playbook.js";
+import { applyFeedbackInversion, createFeedbackAppender, feedbackDefinitionHash, feedbackRequestKey, loadPlaybook, resolveRepoPlaybookPath, savePlaybook } from "../playbook.js";
 import { sanitize } from "../sanitize.js";
 import { getEffectiveScore, updateFeedbackMaturity } from "../scoring.js";
-import { BulletMaturityEnum, ErrorCode, type FeedbackEvent, type HarmfulReason, HarmfulReasonEnum, type PlaybookBullet } from "../types.js";
+import { ErrorCode, type FeedbackEvent, type HarmfulReason, HarmfulReasonEnum } from "../types.js";
 import {
   atomicWrite,
-  canonicalStoragePath,
   ensureDurableDirectory,
   fileExists,
   now,
   printJsonResult,
   reportError,
-  resolveGlobalDir,
-  resolveRepoDir,
   validateNonEmptyString,
 } from "../utils.js";
-import { normalizeWorkspacePath, resolveProjectRoot } from "../workspace.js";
+import { normalizeWorkspacePath } from "../workspace.js";
 
 type MarkFlags = {
   helpful?: boolean;
@@ -35,38 +31,8 @@ type MarkFlags = {
   json?: boolean;
 };
 
-const FeedbackResultSchema = z.object({
-  type: z.enum(["helpful", "harmful"]),
-  score: z.number().finite(),
-  state: BulletMaturityEnum,
-});
-type FeedbackResult = z.infer<typeof FeedbackResultSchema>;
-
-const FeedbackRequestSchema = z.object({
-  version: z.literal(1),
-  key: z.string().regex(/^fr1:[0-9a-f]{64}$/),
-  digest: z.string().regex(/^[0-9a-f]{64}$/),
-  workspace: z.string().min(1),
-  globalPlaybookPath: z.string().min(1),
-  playbookPath: z.string().min(1),
-  bulletId: z.string().min(1),
-  definitionHash: z.string().regex(/^[0-9a-f]{64}$/),
-  timestamp: z.string().datetime(),
-  result: FeedbackResultSchema,
-  complete: z.boolean(),
-}).strict();
-type FeedbackRequest = z.infer<typeof FeedbackRequestSchema>;
-
 function feedbackHash(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
-}
-
-/** A pending observation belongs to this instruction, even if its ID is reused. */
-function feedbackDefinition(bullet: PlaybookBullet): string {
-  return feedbackHash([
-    bullet.id, bullet.createdAt, bullet.content, bullet.category, bullet.scope,
-    bullet.scopeKey ?? null, bullet.workspace ?? null, bullet.kind, bullet.type, bullet.isNegative,
-  ]);
 }
 
 /**
@@ -118,7 +84,7 @@ export async function recordFeedback(
     key: feedbackRequestKey(workspace, flags.requestId),
     // Hash the request rather than storing its ID or potentially sensitive note.
     digest: feedbackHash([bulletId, type, flags.session ?? null, reason ?? null, rawReason]),
-    path: path.join(resolveGlobalDir(), "feedback", "requests", `${feedbackHash([workspace, flags.requestId])}.json`),
+    path: feedbackRequestPath(workspace, flags.requestId),
   };
 
   const tryRecordInPlaybook = async (
@@ -143,7 +109,7 @@ export async function recordFeedback(
         if (prior) throw new Error("The original feedback rule is unavailable; this requestId cannot be redirected");
         return undefined;
       }
-      const definitionHash = feedbackDefinition(targetBullet);
+      const definitionHash = feedbackDefinitionHash(targetBullet);
       if (prior && prior.definitionHash !== definitionHash) {
         throw new Error("The original feedback rule changed; this requestId cannot grade a different instruction");
       }
@@ -203,13 +169,7 @@ export async function recordFeedback(
 
   const record = async (): Promise<FeedbackResult> => {
     if (request) {
-      let prior: FeedbackRequest | undefined;
-      try {
-        const text = await readBoundedFile(request.path, CONFIG_INPUT_LIMITS.maxBytes, { privateFile: true });
-        prior = FeedbackRequestSchema.parse(parseJsonInput(text, CONFIG_INPUT_LIMITS, request.path));
-      } catch (error: any) {
-        if (error?.code !== "ENOENT") throw error;
-      }
+      const prior = await loadFeedbackRequest(request.path);
       if (prior) {
         if (prior.key !== request.key || prior.digest !== request.digest || prior.workspace !== workspace ||
             prior.bulletId !== bulletId || prior.result.type !== type) {
@@ -224,14 +184,7 @@ export async function recordFeedback(
           await atomicWrite(request.path, JSON.stringify(prior));
           return prior.result;
         }
-        const repoDir = await resolveRepoDir(workspace);
-        const owners = new Set([globalPath, ...(repoDir ? [
-          path.join(repoDir, "playbook.yaml"),
-          path.join(resolveProjectRoot(path.dirname(repoDir)), ".cass", "playbook.yaml"),
-        ].map(canonicalStoragePath) : [])]);
-        if (!owners.has(prior.playbookPath) || prior.playbookPath !== canonicalStoragePath(prior.playbookPath)) {
-          throw new Error("Feedback request target does not belong to its recorded workspace and global playbook");
-        }
+        await assertFeedbackRequestOwner(prior, workspace, globalPath);
         const replayed = await tryRecordInPlaybook(await resolvePlaybookStoragePath(prior.playbookPath), prior);
         if (replayed) return replayed;
       }

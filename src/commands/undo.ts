@@ -10,11 +10,12 @@
 import path from "node:path";
 import fs from "node:fs/promises";
 import chalk from "chalk";
-import { loadConfig } from "../config.js";
+import { loadConfig, resolvePlaybookStoragePath } from "../config.js";
+import { assertFeedbackRequestOwner, feedbackRequestOwners, feedbackRequestPath, loadFeedbackRequest } from "../feedback-requests.js";
 import { withLock } from "../lock.js";
 import { icon } from "../output.js";
 import {
-  type BlockedEntry, deprecateBullet, feedbackRequestKey, findFeedbackInversion, forgottenAntiPatternContent, loadBlockedLog,
+  type BlockedEntry, deprecateBullet, feedbackDefinitionHash, feedbackRequestKey, findFeedbackInversion, forgottenAntiPatternContent, loadBlockedLog,
   loadPlaybook, reconcileFeedbackInversions, removeFromBlockedLog, resolveRepoPlaybookPath, retractFeedbackEvent, savePlaybook, wasFeedbackSubmissionRetracted,
 } from "../playbook.js";
 import { assertPlaybookWriteAllowed } from "../reflection-commit.js";
@@ -25,6 +26,7 @@ import {
   confirmDangerousAction,
   ensureDurableDirectory,
   expandPath,
+  fileExists,
   getCliName,
   now,
   printJsonResult,
@@ -73,6 +75,12 @@ interface UndoResult {
     withdrawnInverseId?: string;
   };
   message: string;
+}
+
+interface BulletLocation {
+  path: string;
+  location: "global" | "repo";
+  definitionHash?: string;
 }
 
 /**
@@ -162,7 +170,7 @@ async function findBulletLocation(
   bulletId: string,
   config: Config,
   repoPath: string | null,
-): Promise<{ path: string; location: "global" | "repo" } | null> {
+): Promise<BulletLocation | null> {
   if (repoPath) {
     const repoPlaybook = await loadPlaybook(repoPath, { untrusted: true });
     if (repoPlaybook.bullets.some((bullet) => bullet.id === bulletId)) {
@@ -177,6 +185,53 @@ async function findBulletLocation(
   }
 
   return null;
+}
+
+/** Resolve an exact request before applying today's repository ID shadowing. */
+async function findRequestLocation(
+  bulletId: string,
+  requestId: string,
+  workspace: string,
+  config: Config,
+): Promise<BulletLocation> {
+  const globalPath = await resolvePlaybookStoragePath(config.playbookPath);
+  const key = feedbackRequestKey(workspace, requestId);
+  const receipt = await loadFeedbackRequest(feedbackRequestPath(workspace, requestId));
+  if (receipt) {
+    if (receipt.key !== key || receipt.workspace !== workspace || receipt.bulletId !== bulletId) {
+      throw new Error("requestId already belongs to a different feedback request");
+    }
+    await assertFeedbackRequestOwner(receipt, workspace, globalPath);
+    return {
+      path: await resolvePlaybookStoragePath(receipt.playbookPath),
+      location: receipt.playbookPath === globalPath ? "global" : "repo",
+      definitionHash: receipt.definitionHash,
+    };
+  }
+
+  // Shared playbooks can carry submissions without this machine's receipt.
+  // Only one exact event or tombstone among authorized owners can identify it;
+  // copied events must not silently transfer ownership to a repository shadow.
+  let selected: BulletLocation | undefined;
+  for (const owner of await feedbackRequestOwners(workspace, globalPath)) {
+    if (!(await fileExists(owner))) continue;
+    const playbook = await loadPlaybook(owner, { untrusted: owner !== globalPath });
+    const rules = playbook.bullets.filter(bullet => bullet.id === bulletId);
+    const matches = rules.filter(bullet =>
+      bullet.feedbackEvents.some(event => event.feedbackRequestId === key) ||
+      wasFeedbackSubmissionRetracted(bullet, { feedbackRequestId: key }));
+    if (!matches.length) continue;
+    if (selected || rules.length !== 1) {
+      throw new Error(`Feedback request ownership is ambiguous for bullet ${bulletId}; restore its original receipt before retrying`);
+    }
+    selected = {
+      path: owner,
+      location: owner === globalPath ? "global" : "repo",
+      definitionHash: feedbackDefinitionHash(matches[0]),
+    };
+  }
+  if (!selected) throw new Error(`No matching feedback submission on bullet ${bulletId} in an authorized playbook`);
+  return selected;
 }
 
 export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Promise<void> {
@@ -198,6 +253,30 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
   if (flags.outcomeId !== undefined && (typeof flags.outcomeId !== "string" || !flags.outcomeId.trim())) {
     return invalid("outcomeId must be a non-empty string");
   }
+  try {
+    const undo = () => undoInWorkspace(bulletId, flags, workspace, startedAtMs);
+    // Match the writer's lock order so a pending mark cannot be redirected or
+    // published concurrently with a correction of that same request.
+    if (flags.requestId !== undefined) await withLock(feedbackRequestPath(workspace, flags.requestId), undo);
+    else await undo();
+  } catch (err: any) {
+    reportError(err instanceof Error ? err : String(err), {
+      code: ErrorCode.INTERNAL_ERROR, details: { bulletId }, json: flags.json, command, startedAtMs,
+    });
+  }
+}
+
+async function undoInWorkspace(
+  bulletId: string,
+  flags: UndoFlags,
+  workspace: string,
+  startedAtMs: number,
+): Promise<void> {
+  const command = "undo";
+  const invalid = (message: string) => {
+    reportError(message, { code: ErrorCode.INVALID_INPUT, json: flags.json, command, startedAtMs });
+  };
+  const targeted = flags.requestId !== undefined || flags.outcomeId !== undefined;
   const submission = flags.requestId !== undefined ? { feedbackRequestId: feedbackRequestKey(workspace, flags.requestId) }
     : flags.outcomeId !== undefined ? { outcomeId: flags.outcomeId } : undefined;
   const config = await loadConfig({}, { cwd: workspace });
@@ -207,12 +286,14 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
   // Find which playbook contains this bullet
   let location: Awaited<ReturnType<typeof findBulletLocation>>;
   try {
-    location = await findBulletLocation(bulletId, config, repoPath);
+    location = flags.requestId !== undefined
+      ? await findRequestLocation(bulletId, flags.requestId, workspace, config)
+      : await findBulletLocation(bulletId, config, repoPath);
   } catch (err: any) {
     const message = err?.message || String(err);
     reportError(err instanceof Error ? err : message, {
-      code: ErrorCode.PLAYBOOK_CORRUPT,
-      hint: repoPath
+      code: flags.requestId !== undefined ? ErrorCode.VALIDATION_FAILED : ErrorCode.PLAYBOOK_CORRUPT,
+      hint: flags.requestId !== undefined ? "Check the original feedback receipt and its recorded playbook owner." : repoPath
         ? `Check the repository playbook at ${repoPath} and the global playbook at ${config.playbookPath}.`
         : "Fix your playbook file and re-run.",
       details: { bulletId },
@@ -240,6 +321,9 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
   try {
     await withLock(playbookPath, async () => {
       // Reload inside lock to prevent race conditions
+      if (location.definitionHash && !(await fileExists(playbookPath))) {
+        throw new Error("The original feedback playbook is unavailable; restore it before retracting this requestId");
+      }
       const currentPlaybook = await loadPlaybook(playbookPath, { untrusted: loc === "repo" });
       const matches = currentPlaybook.bullets.filter((candidate) => candidate.id === bulletId);
       if (matches.length > 1) {
@@ -257,7 +341,11 @@ export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Prom
 
       if (!bullet) {
         // Throw to release lock and propagate error to outer try/catch
+        if (location.definitionHash) throw new Error("The original feedback rule is unavailable; this requestId cannot be redirected");
         throw new Error(`Bullet ${bulletId} not found in ${playbookPath} during write lock.`);
+      }
+      if (location.definitionHash && location.definitionHash !== feedbackDefinitionHash(bullet)) {
+        throw new Error("The original feedback rule changed; this requestId cannot retract feedback from a different instruction");
       }
 
       const events = bullet.feedbackEvents;

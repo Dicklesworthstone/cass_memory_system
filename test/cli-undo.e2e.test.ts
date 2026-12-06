@@ -15,6 +15,7 @@ import { findBullet, loadPlaybook, savePlaybook } from "../src/playbook.js";
 import type { FeedbackEvent } from "../src/types.js";
 import { createE2ELogger } from "./helpers/e2e-logger.js";
 import { createTestBullet, createTestPlaybook } from "./helpers/factories.js";
+import { withTempGitRepo } from "./helpers/git.js";
 import { withTempCassHome } from "./helpers/temp.js";
 
 // Helper to capture console output
@@ -42,6 +43,151 @@ function captureConsole() {
 }
 
 describe("E2E: CLI undo command", () => {
+  async function withRequestOwner(fn: (fixture: {
+    home: string; workspace: string; globalPath: string; repoPath: string;
+    receiptPath: string; requestId: string; run: (...args: string[]) => any;
+  }) => Promise<void>): Promise<void> {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "request-owner");
+      expect(Bun.spawnSync(["git", "init", workspace]).exitCode).toBe(0);
+      const rule = createTestBullet({ id: "b-owned-review", content: "Preserve the original instruction" });
+      await savePlaybook(createTestPlaybook([rule]), env.playbookPath);
+      const run = (...args: string[]) => JSON.parse(Bun.spawnSync([process.execPath,
+        path.join(import.meta.dir, "../src/cm.ts"), ...args, "--workspace", workspace, "--json"],
+        { cwd: env.home }).stdout.toString());
+      const requestId = "review-before-shadow";
+      expect(run("mark", rule.id, "--harmful", "--request-id", requestId).success).toBe(true);
+      const directory = path.join(env.cassMemoryDir, "feedback", "requests");
+      const receipts = (await fs.readdir(directory)).filter(name => name.endsWith(".json"));
+      expect(receipts).toHaveLength(1);
+      await fn({ home: env.home, workspace, globalPath: env.playbookPath,
+        repoPath: path.join(workspace, ".cass", "playbook.yaml"),
+        receiptPath: path.join(directory, receipts[0]), requestId, run });
+    });
+  }
+
+  it.each([false, true])("request undo follows its original owner after a repository shadow appears (copy: %s)", async copy => {
+    await withRequestOwner(async ({ globalPath, repoPath, requestId, run }) => {
+      expect(run("mark", "b-owned-review", "--helpful", "--request-id", "later-review").success).toBe(true);
+      const original = await loadPlaybook(globalPath);
+      const shadow = copy ? original : createTestPlaybook([
+        createTestBullet({ id: "b-owned-review", content: "A separate repository instruction" }),
+      ]);
+      await savePlaybook(shadow, repoPath);
+      const shadowBytes = await fs.readFile(repoPath, "utf8");
+      const originalBytes = await fs.readFile(globalPath, "utf8");
+      const args = ["undo", "b-owned-review", "--feedback", "--request-id", requestId];
+      const preview = run(...args, "--dry-run");
+      expect(preview.success).toBe(true);
+      expect(preview.data.plan.path).toBe(globalPath);
+      expect(await fs.readFile(globalPath, "utf8")).toBe(originalBytes);
+      expect(await fs.readFile(repoPath, "utf8")).toBe(shadowBytes);
+      expect(run(...args).success).toBe(true);
+      const corrected = (await loadPlaybook(globalPath)).bullets[0];
+      expect(corrected).toMatchObject({ harmfulCount: 0, helpfulCount: 1 });
+      expect(corrected.feedbackEvents).toEqual([original.bullets[0].feedbackEvents[1]]);
+      expect(corrected.retractedFeedbackKeys).toHaveLength(1);
+      const correctedBytes = await fs.readFile(globalPath, "utf8");
+      expect(run(...args).data.alreadyRetracted).toBe(true);
+      expect(run("mark", "b-owned-review", "--harmful", "--request-id", requestId).success).toBe(true);
+      expect(await fs.readFile(globalPath, "utf8")).toBe(correctedBytes);
+      expect(await fs.readFile(repoPath, "utf8")).toBe(shadowBytes);
+    });
+  });
+
+  it.each(["missing", "changed"])("request undo does not redirect when its original owner is %s", async state => {
+    await withRequestOwner(async ({ globalPath, repoPath, requestId, run }) => {
+      const original = await loadPlaybook(globalPath);
+      await savePlaybook(original, repoPath);
+      if (state === "missing") await fs.rename(globalPath, `${globalPath}.archived`);
+      else {
+        original.bullets[0].content = "A different instruction reused the original ID";
+        await savePlaybook(original, globalPath);
+      }
+      const shadowBytes = await fs.readFile(repoPath, "utf8");
+      const originalBytes = state === "changed" ? await fs.readFile(globalPath, "utf8") : undefined;
+      for (const extra of [["--dry-run"], []]) {
+        const result = run("undo", "b-owned-review", "--feedback", "--request-id", requestId, ...extra);
+        expect(result.success).toBe(false);
+        expect(result.error.message).toContain("original feedback");
+      }
+      expect(await fs.readFile(repoPath, "utf8")).toBe(shadowBytes);
+      if (originalBytes !== undefined) expect(await fs.readFile(globalPath, "utf8")).toBe(originalBytes);
+      else expect(await Bun.file(globalPath).exists()).toBe(false);
+    });
+  });
+
+  it.each(["corrupt", "outside owner", "different global", "different workspace"])("request undo rejects a %s receipt without changing feedback", async change => {
+    await withRequestOwner(async ({ home, globalPath, receiptPath, requestId, run }) => {
+      const originalBytes = await fs.readFile(globalPath, "utf8");
+      const outside = path.join(home, "unrelated-playbook.yaml");
+      await fs.writeFile(outside, originalBytes);
+      const receipt = JSON.parse(await fs.readFile(receiptPath, "utf8"));
+      if (change === "outside owner") receipt.playbookPath = outside;
+      if (change === "different global") receipt.globalPlaybookPath = outside;
+      if (change === "different workspace") receipt.workspace = home;
+      await fs.writeFile(receiptPath, change === "corrupt" ? "{ incomplete receipt" : JSON.stringify(receipt));
+      expect(run("undo", "b-owned-review", "--feedback", "--request-id", requestId).success).toBe(false);
+      expect(await fs.readFile(globalPath, "utf8")).toBe(originalBytes);
+      expect(await fs.readFile(outside, "utf8")).toBe(originalBytes);
+    });
+  });
+
+  it("request undo without a local receipt locates one exact owner and its later retraction", async () => {
+    await withRequestOwner(async ({ globalPath, repoPath, receiptPath, requestId, run }) => {
+      await fs.rename(receiptPath, `${receiptPath}.archived`);
+      await savePlaybook(createTestPlaybook([
+        createTestBullet({ id: "b-owned-review", content: "Unrelated repository rule" }),
+      ]), repoPath);
+      const shadowBytes = await fs.readFile(repoPath, "utf8");
+      const args = ["undo", "b-owned-review", "--feedback", "--request-id", requestId];
+      expect(run(...args, "--dry-run").data.plan.path).toBe(globalPath);
+      expect(run(...args).success).toBe(true);
+      expect((await loadPlaybook(globalPath)).bullets[0].harmfulCount).toBe(0);
+      const correctedBytes = await fs.readFile(globalPath, "utf8");
+      expect(run(...args).data.alreadyRetracted).toBe(true);
+      expect(await fs.readFile(globalPath, "utf8")).toBe(correctedBytes);
+      expect(await fs.readFile(repoPath, "utf8")).toBe(shadowBytes);
+    });
+  });
+
+  it("request undo without a local receipt rejects ambiguous copied feedback", async () => {
+    await withRequestOwner(async ({ globalPath, repoPath, receiptPath, requestId, run }) => {
+      await fs.rename(receiptPath, `${receiptPath}.archived`);
+      await savePlaybook(await loadPlaybook(globalPath), repoPath);
+      const globalBytes = await fs.readFile(globalPath, "utf8");
+      const shadowBytes = await fs.readFile(repoPath, "utf8");
+      const result = run("undo", "b-owned-review", "--feedback", "--request-id", requestId);
+      expect(result.success).toBe(false);
+      expect(result.error.message).toContain("ambiguous");
+      expect(await fs.readFile(globalPath, "utf8")).toBe(globalBytes);
+      expect(await fs.readFile(repoPath, "utf8")).toBe(shadowBytes);
+    });
+  });
+
+  it("request undo retains the shared main-worktree owner after a linked checkout gains a playbook", async () => {
+    await withTempCassHome(async env => {
+      await withTempGitRepo(async repo => {
+        const linked = path.join(env.home, "linked-review");
+        expect(Bun.spawnSync(["git", "-C", repo, "worktree", "add", "--detach", "--quiet", linked]).exitCode).toBe(0);
+        const mainPath = path.join(repo, ".cass", "playbook.yaml");
+        const localPath = path.join(linked, ".cass", "playbook.yaml");
+        await savePlaybook(createTestPlaybook([
+          createTestBullet({ id: "b-worktree-review", content: "Validate changes before merging" }),
+        ]), mainPath);
+        const run = (...args: string[]) => JSON.parse(Bun.spawnSync([process.execPath,
+          path.join(import.meta.dir, "../src/cm.ts"), ...args, "--workspace", linked, "--json"],
+          { cwd: env.home }).stdout.toString());
+        expect(run("mark", "b-worktree-review", "--harmful", "--request-id", "linked-review").success).toBe(true);
+        await savePlaybook(await loadPlaybook(mainPath), localPath);
+        const localBytes = await fs.readFile(localPath, "utf8");
+        expect(run("undo", "b-worktree-review", "--feedback", "--request-id", "linked-review").success).toBe(true);
+        expect((await loadPlaybook(mainPath)).bullets[0].harmfulCount).toBe(0);
+        expect(await fs.readFile(localPath, "utf8")).toBe(localBytes);
+      });
+    });
+  });
+
   it("retracts a specific mark or outcome without disturbing later agents' feedback", async () => {
     await withTempCassHome(async env => {
       const workspace = path.join(env.home, "review checkout");
