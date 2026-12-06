@@ -1142,6 +1142,13 @@ cm hook session-end --transcript ~/.codex/sessions/2026/10/06/rollout.jsonl
 
 Ordinary reflection selects up to `reflectSessionMaxChars` rendered characters per session (200,000 by default), stopping at a complete record boundary. A single larger record stays intact and is covered through multiple bounded reflector requests. The saved cursor advances only with the committed rules and feedback. `cm reflect --json` reports `pendingSessions` with processed, total, and remaining record counts; rerun `cm reflect` to continue even if the transcript has not grown or its timeline entry has aged out. Secret patterns see the full transcript before any window is selected, and feedback is restricted to the selected records. If an unfinished transcript is rewritten, cm preserves its cursor and reports the problem instead of discarding unseen evidence. Restore the original source or use `cm reflect --session <path> --force` to deliberately examine its current contents. `--force` revisits the full transcript while preventing already processed turns from receiving duplicate feedback.
 
+An exporter that exits successfully must still supply complete, untruncated
+structured records. For local sessions, cm can recover from invalid exports by
+reading the complete original JSON or JSONL file within its existing size limit.
+If neither source is complete, reflection leaves the session retryable and
+preserves its prior cursor and feedback. Restoring the complete source lets
+ordinary reflection resume without `--force`.
+
 Reflection includes textual tool inputs and results from Codex, Claude Code, and
 Gemini CLI transcripts: executed commands, patches, error output, and test results
 remain available to the diary and reflector, including continuations containing

@@ -14,6 +14,14 @@ async function writeTempSession(ext: string, content: string): Promise<string> {
   return file;
 }
 
+function recordExportRunner(stdout: string): CassRunner {
+  return {
+    execFile: async () => ({ stdout, stderr: "" }),
+    spawnSync: () => { throw new Error("Unexpected synchronous cass call"); },
+    spawn: () => { throw new Error("Unexpected streaming cass call"); },
+  };
+}
+
 describe("full-context session record parts", () => {
   it("preserves record indexes while redacting secrets spanning a processing boundary", () => {
     const records = [
@@ -118,6 +126,67 @@ describe("cassExport fallback integration", () => {
     await cassExportRecords("session", "cass", runner, config.cassExportTimeoutSeconds);
     expect(options).toHaveLength(3);
     for (const option of options) expect(option).toMatchObject({ timeout: 7000, killSignal: "SIGKILL" });
+  });
+
+  it.each(["truncation flag", "metadata truncation flag", "unclosed array", "damaged JSONL", "diagnostic noise", "invalid record"] as const)(
+    "recovers the complete local source instead of acknowledging an export with %s",
+    async scenario => {
+      const records = [
+        { role: "user", content: "Inspect the incident and retain every source record." },
+        { role: "assistant", content: "MISSING_TAIL: the final investigation identified the repair." },
+      ];
+      const file = await writeTempSession(".jsonl", records.map(record => JSON.stringify(record)).join("\n"));
+      const first = JSON.stringify(records[0]);
+      const outputs = {
+        "truncation flag": JSON.stringify({ messages: [records[0]], truncated: true }),
+        "metadata truncation flag": JSON.stringify({ messages: [records[0]], _meta: { truncated: true } }),
+        "unclosed array": `[\n${first}\n`,
+        "damaged JSONL": `${first}\n{"role":"assistant","content":"unfinished`,
+        "diagnostic noise": `Exporter stopped after its first record.\n[${first}]`,
+        "invalid record": JSON.stringify([records[0], null]),
+      };
+      const runner = recordExportRunner(outputs[scenario]);
+      expect(await cassExportRecordSnapshot(file, "cass", runner)).toEqual({ records, malformedLines: 0 });
+      // When the original is unavailable, a partial export is not a usable
+      // substitute and cannot establish a durable processing boundary.
+      const missing = path.join(path.dirname(file), "unavailable.jsonl");
+      expect(await cassExportRecordSnapshot(missing, "cass", runner)).toEqual({ records: null, malformedLines: 0 });
+    },
+  );
+
+  it.each(["truncation flag", "metadata truncation flag", "invalid record"] as const)(
+    "rejects an incomplete JSON source with %s after the exporter fails",
+    async scenario => {
+      const record = { role: "user", content: "This archive is missing its final evidence." };
+      const sources = {
+        "truncation flag": { messages: [record], truncated: true },
+        "metadata truncation flag": { messages: [record], _meta: { truncated: true } },
+        "invalid record": { messages: [record, null] },
+      };
+      const file = await writeTempSession(".json", JSON.stringify(sources[scenario]));
+      expect(await cassExportRecordSnapshot(file, "/nonexistent/cass")).toEqual({ records: null, malformedLines: 0 });
+    },
+  );
+
+  it("accepts complete local array, envelope, single-record and empty exports without a source file", async () => {
+    const record = { role: "user", content: "Keep a complete archived export usable." };
+    const file = path.join(os.tmpdir(), `missing-export-source-${crypto.randomUUID()}.jsonl`);
+    for (const payload of [[record], { messages: [record] }, record]) {
+      const runner = recordExportRunner(`\n ${JSON.stringify(payload)}\n`);
+      expect(await cassExportRecordSnapshot(file, "cass", runner)).toEqual({ records: [record], malformedLines: 0 });
+    }
+    const emptyRunner = recordExportRunner("[]");
+    expect(await cassExportRecordSnapshot(file, "cass", emptyRunner)).toEqual({ records: [], malformedLines: 0 });
+    const runner = recordExportRunner(JSON.stringify({ messages: [], workspace: "/source/project" }));
+    expect(await cassExportRecordSnapshot(file, "cass", runner)).toEqual({ records: [], malformedLines: 0,
+      metadata: { workspace: "/source/project" } });
+  });
+
+  it("preserves source workspace after a large messages array in the complete JSON fallback", async () => {
+    const records = [{ role: "user", content: "Verify the archived source. ".repeat(3000) }];
+    const file = await writeTempSession(".json", JSON.stringify({ messages: records, workspace: "/source/project" }));
+    expect(await cassExportRecordSnapshot(file, "/nonexistent/cass")).toEqual({ records, malformedLines: 0,
+      metadata: { workspace: "/source/project" } });
   });
 
   it.skipIf(process.platform === "win32")("rejects a FIFO without waiting for a writer", async () => {

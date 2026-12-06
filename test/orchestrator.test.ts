@@ -2709,6 +2709,110 @@ describe("orchestrateReflection durable whole-record windows", () => {
     });
   }
 
+  test.each(["truncation flag", "damaged JSONL"] as const)("drains the missing local tail after an export with %s without waiting for source growth", async scenario => {
+    await withRecordBacklog(async f => {
+      const partial = f.records.slice(0, 2);
+      const exported = scenario === "truncation flag"
+        ? JSON.stringify({ messages: partial, _meta: { truncated: true } })
+        : partial.map(record => JSON.stringify(record)).join("\n") + '\n{"role":"assistant","content":"unfinished';
+      f.config.cassPath = await makeCassStub(f.env.home, {
+        export: exported,
+        timeline: JSON.stringify({ groups: [{ date: "2026-01-01", sessions: [
+          { path: f.sessionPath, agent: "codex", messageCount: f.records.length },
+        ] }] }),
+      });
+      const originalSource = readFileSync(f.sessionPath, "utf8");
+      const prompts: string[] = [];
+      await withLlmShim({ reflector: prompt => { prompts.push(prompt); return { deltas: [] }; } }, async io => {
+        const first = await orchestrateReflection(f.config, { maxSessions: 1, io });
+        expect(first.errors).toEqual([]);
+        expect(first.sessionsProcessed).toBe(1);
+        expect(await f.entry()).toMatchObject({ recordCount: 2, totalRecordCount: 4, messageCount: 4 });
+        expect(first.pendingSessions).toEqual([{
+          sessionPath: f.sessionPath, processedRecords: 2, totalRecords: 4, pendingRecords: 2,
+        }]);
+        expect(f.counts()).toEqual([1, 0]);
+        expect(prompts.join("\n")).toContain("FIRST_WINDOW");
+        expect(prompts.join("\n")).not.toContain("SECOND_WINDOW");
+
+        prompts.length = 0;
+        const next = await orchestrateReflection(f.config, { maxSessions: 1, io });
+        expect(next.errors).toEqual([]);
+        expect(next.sessionsProcessed).toBe(1);
+        expect(next.pendingSessions).toBeUndefined();
+        expect(await f.entry()).toMatchObject({ recordCount: 4, totalRecordCount: 4, messageCount: 4 });
+        expect(f.counts()).toEqual([1, 1]);
+        expect(prompts.join("\n")).toContain("SECOND_WINDOW");
+        expect(prompts.join("\n")).not.toContain("FIRST_WINDOW");
+        expect(readFileSync(f.sessionPath, "utf8")).toBe(originalSource);
+
+        prompts.length = 0;
+        const replay = await orchestrateReflection(f.config, { maxSessions: 1, io });
+        expect(replay.errors).toEqual([]);
+        expect(replay.sessionsProcessed).toBe(0);
+        expect(prompts).toEqual([]);
+        expect(f.counts()).toEqual([1, 1]);
+      });
+    });
+  });
+
+  test.each(["first read", "continuation"] as const)("keeps a partial local export retryable during %s until complete source recovery", async phase => {
+    await withRecordBacklog(async f => {
+      const prompts: string[] = [];
+      await withLlmShim({ reflector: prompt => { prompts.push(prompt); return { deltas: [] }; } }, async io => {
+        if (phase === "continuation") {
+          expect((await orchestrateReflection(f.config, { session: f.sessionPath, io })).errors).toEqual([]);
+          expect(await f.entry()).toMatchObject({ recordCount: 2, totalRecordCount: 4 });
+        }
+        const prior = await f.entry();
+        const beforePlaybook = readFileSync(f.env.playbookPath, "utf8");
+        const beforeDiaries = readdirSync(f.env.diaryDir);
+        const beforeCounts = f.counts();
+        const unavailable = `${f.sessionPath}.temporarily-unavailable`;
+        renameSync(f.sessionPath, unavailable);
+        f.config.reflectSessionMaxChars = 100_000;
+        f.config.cassPath = await makeCassStub(f.env.home, {
+          export: JSON.stringify({ messages: f.records.slice(0, 3), truncated: true }),
+          timeline: JSON.stringify({ groups: [{ date: "2026-01-01", sessions: [
+            { path: f.sessionPath, agent: "codex", messageCount: f.records.length },
+          ] }] }),
+        });
+        prompts.length = 0;
+        const failed = await orchestrateReflection(f.config, { session: f.sessionPath, io });
+        expect(failed.errors).toHaveLength(1);
+        expect(failed.errors[0]).toContain("Failed to export session records");
+        expect(failed.sessionsProcessed).toBe(0);
+        expect(failed.deltasGenerated).toBe(0);
+        expect(prompts).toEqual([]);
+        expect(readFileSync(f.env.playbookPath, "utf8")).toBe(beforePlaybook);
+        expect(readdirSync(f.env.diaryDir)).toEqual(beforeDiaries);
+        const saved = await f.entry();
+        expect(saved?.status).toBe("failed");
+        expect(saved?.recordCount).toBe(prior?.recordCount);
+        expect(saved?.lastRecordHash).toBe(prior?.lastRecordHash);
+        expect(f.counts()).toEqual(beforeCounts);
+
+        // The exporter is still incomplete. Restoring the complete original
+        // must recover through automatic discovery without a forced replay.
+        renameSync(unavailable, f.sessionPath);
+        const recovered = await orchestrateReflection(f.config, { maxSessions: 1, io });
+        expect(recovered.errors).toEqual([]);
+        expect(recovered.sessionsProcessed).toBe(1);
+        expect(recovered.pendingSessions).toBeUndefined();
+        expect(await f.entry()).toMatchObject({ recordCount: 4, totalRecordCount: 4 });
+        expect((await f.entry())?.status).toBeUndefined();
+        expect(f.counts()).toEqual([1, 1]);
+        expect(prompts.join("\n")).toContain("SECOND_WINDOW");
+        if (phase === "continuation") expect(prompts.join("\n")).not.toContain("FIRST_WINDOW");
+        else expect(prompts.join("\n")).toContain("FIRST_WINDOW");
+        prompts.length = 0;
+        expect((await orchestrateReflection(f.config, { maxSessions: 1, io })).sessionsProcessed).toBe(0);
+        expect(prompts).toEqual([]);
+        expect(f.counts()).toEqual([1, 1]);
+      });
+    });
+  });
+
   test.each([false, true])("drains unchanged source without grading later records early (later failure: %s)", async failLater => {
     await withRecordBacklog(async f => {
       const prompts: string[] = [];

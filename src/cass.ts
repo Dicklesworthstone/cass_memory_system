@@ -1242,8 +1242,31 @@ export async function handleSessionExportFailure(
   return null;
 }
 
-/** Largest session file read directly when `cass export --format json` fails. */
-const RECORDS_FALLBACK_MAX_BYTES = 50 * 1024 * 1024;
+/** Largest complete structured session accepted from an exporter or local file. */
+const SESSION_RECORDS_MAX_BYTES = 50 * 1024 * 1024;
+
+function parseCompleteRecordExport(stdout: string): {
+  records: unknown[];
+  envelope?: Record<string, unknown>;
+} | null {
+  if (Buffer.byteLength(stdout, "utf8") > SESSION_RECORDS_MAX_BYTES) return null;
+  // Unlike search hits, a snapshot establishes durable record offsets. Never
+  // salvage individual JSON values from diagnostic noise or a broken container.
+  const parsed: unknown = JSON.parse(stdout);
+  const envelope = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+    ? parsed as Record<string, unknown>
+    : undefined;
+  const exportMetadata = envelope?._meta;
+  if (envelope?.truncated === true ||
+      (exportMetadata && typeof exportMetadata === "object" &&
+       (exportMetadata as Record<string, unknown>).truncated === true)) return null;
+  const records = Array.isArray(parsed) ? parsed
+    : Array.isArray(envelope?.messages) ? envelope.messages
+    : envelope && (typeof envelope.role === "string" || typeof envelope.type === "string") ? [envelope]
+    : null;
+  if (!records || records.some(record => !record || typeof record !== "object" || Array.isArray(record))) return null;
+  return { records, ...(envelope ? { envelope } : {}) };
+}
 
 /**
  * Export a session's structured records (`cass export --format json`), which
@@ -1291,29 +1314,11 @@ export async function cassExportRecordSnapshot(
     try {
       const { stdout } = await runner.execFile(
         "ssh", remoteSessionArgs(remote, ["export", "--format", "json"], config),
-        { ...transcriptExecOptions(timeoutSeconds), maxBuffer: 50 * 1024 * 1024 },
+        { ...transcriptExecOptions(timeoutSeconds), maxBuffer: SESSION_RECORDS_MAX_BYTES },
       );
-      if (Buffer.byteLength(stdout, "utf8") > 50 * 1024 * 1024) return { records: null, malformedLines: 0 };
-      // JSON export is a complete snapshot, not a best-effort collection of
-      // parseable lines. Reject diagnostic noise and truncated containers so
-      // a later watermark cannot acknowledge records the exporter omitted.
-      const parsed: unknown = JSON.parse(stdout);
-      const envelope = parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? parsed as Record<string, unknown>
-        : undefined;
-      const exportMetadata = envelope?._meta;
-      if (envelope?.truncated === true ||
-          (exportMetadata && typeof exportMetadata === "object" &&
-           (exportMetadata as Record<string, unknown>).truncated === true)) {
-        return { records: null, malformedLines: 0 };
-      }
-      const records = Array.isArray(parsed) ? parsed
-        : Array.isArray(envelope?.messages) ? envelope.messages
-        : envelope && (typeof envelope.role === "string" || typeof envelope.type === "string") ? [envelope]
-        : null;
-      if (!records || records.some(record => !record || typeof record !== "object" || Array.isArray(record))) {
-        return { records: null, malformedLines: 0 };
-      }
+      const snapshot = parseCompleteRecordExport(stdout);
+      if (!snapshot) return { records: null, malformedLines: 0 };
+      const { records, envelope } = snapshot;
       // An envelope can provide metadata omitted from its message list, but
       // it cannot silently substitute a different transcript or workspace.
       if (envelope && Array.isArray(envelope.messages)) {
@@ -1347,14 +1352,12 @@ export async function cassExportRecordSnapshot(
     const { stdout } = await runner.execFile(
       expandPath(cassPath),
       ["export", "--format", "json", "--", sessionPath],
-      { ...transcriptExecOptions(timeoutSeconds), maxBuffer: 50 * 1024 * 1024 },
+      { ...transcriptExecOptions(timeoutSeconds), maxBuffer: SESSION_RECORDS_MAX_BYTES },
     );
-    const parsed = parseCassJsonOutput(stdout);
-    if (Array.isArray(parsed)) return { records: parsed, malformedLines: 0 };
-    if (parsed && typeof parsed === "object") {
-      const messages = (parsed as { messages?: unknown }).messages;
-      const workspace = extractSessionWorkspace([parsed]);
-      return { records: Array.isArray(messages) ? messages : [parsed], malformedLines: 0,
+    const snapshot = parseCompleteRecordExport(stdout);
+    if (snapshot) {
+      const workspace = snapshot.envelope ? extractSessionWorkspace([snapshot.envelope]) : undefined;
+      return { records: snapshot.records, malformedLines: 0,
         ...(workspace ? { metadata: { workspace } } : {}) };
     }
   } catch {
@@ -1363,7 +1366,7 @@ export async function cassExportRecordSnapshot(
 
   try {
     const resolvedPath = expandPath(sessionPath);
-    const fileContent = await readBoundedFile(resolvedPath, RECORDS_FALLBACK_MAX_BYTES);
+    const fileContent = await readBoundedFile(resolvedPath, SESSION_RECORDS_MAX_BYTES);
     const ext = path.extname(resolvedPath).toLowerCase();
     if (ext === ".jsonl") {
       const records: unknown[] = [];
@@ -1380,10 +1383,12 @@ export async function cassExportRecordSnapshot(
       return { records: malformedLines > 0 && records.length === 0 ? null : records, malformedLines };
     }
     if (ext === ".json") {
-      const parsed = JSON.parse(fileContent);
-      if (Array.isArray(parsed)) return { records: parsed, malformedLines: 0 };
-      const messages = parsed?.messages;
-      return { records: Array.isArray(messages) ? messages : [parsed], malformedLines: 0 };
+      const snapshot = parseCompleteRecordExport(fileContent);
+      if (snapshot) {
+        const workspace = snapshot.envelope ? extractSessionWorkspace([snapshot.envelope]) : undefined;
+        return { records: snapshot.records, malformedLines: 0,
+          ...(workspace ? { metadata: { workspace } } : {}) };
+      }
     }
   } catch {
     // Unreadable or unparseable: no records.
