@@ -1125,7 +1125,7 @@ async function reflectBatch(
         }
         // Older exporters and Markdown sessions may only have a text view.
         if (!rendered && !incremental && !remote) {
-          const exported = await cassExport(sessionPath, "text", config.cassPath, sessionConfig);
+          const exported = await cassExport(sessionPath, "text", config.cassPath, sessionConfig, undefined, "learning");
           if (exported === null) throw new Error(`Failed to export session: ${sessionPath}`);
           content = exported;
         }

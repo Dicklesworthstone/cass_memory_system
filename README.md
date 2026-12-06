@@ -1115,16 +1115,21 @@ only global or named language, framework, or task rules can still be learned
 without workspace metadata. Short sessions containing explicit helpful/harmful
 feedback for a known rule also participate in normal learning and replay protection.
 
-For Claude Code and Gemini CLI, opt into automatic reflection for your user. Finished sessions across your projects are reflected in the background using your configured LLM provider and budget:
+For Claude Code and Gemini CLI, you can enable prompt-time retrieval and session-end reflection independently. Prompt retrieval supplies guidance while the agent works. Reflection learns from finished sessions using your configured LLM provider and budget.
 
 ```bash
 cm hook install                  # Claude Code, your user across projects
 cm hook install --agent gemini   # Gemini CLI, your user across projects
+cm hook install --context        # Claude Code, retrieve rules on each prompt
+cm hook install --context --agent gemini  # Gemini CLI prompt retrieval
 cm hook install --global         # Explicit user scope (the default)
 cm hook status                   # Show user and shared project installations
 cm hook uninstall               # Remove your Claude Code user hook
 cm hook uninstall --agent gemini # Remove your Gemini user hook
+cm hook uninstall --context      # Remove your Claude Code prompt hook
 ```
+
+The prompt hook runs a local keyword search against the submitting workspace's playbook and global rules. It supplies up to five matching rules and pitfalls, with applicability labels and warnings, in at most 4,000 characters. It skips archive and model calls and writes no context log. An empty result or an unavailable playbook lets the turn proceed. Claude Code invokes it on `UserPromptSubmit` and Gemini CLI on `BeforeAgent`. Use `--context --project` for a shared installation.
 
 User settings are `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) and `~/.gemini/settings.json`. Reflection sends session content to the configured provider, subject to the usual privacy and budget settings. Installing the default hook does not change shared repository settings.
 

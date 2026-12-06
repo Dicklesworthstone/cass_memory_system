@@ -727,6 +727,8 @@ export async function generateContextResult(
   options: {
     /** Preserve complete CLI input for privacy matching while ranking the normalized task. */
     originalTask?: string;
+    /** Prompt hooks must finish locally without probing or invoking an embedding backend. */
+    promptHook?: boolean;
     onProgress?: (event: ContextProgressEvent) => void;
     onTraumaWarning?: (warning: NonNullable<ContextResult["traumaWarning"]>) => void;
   } = {},
@@ -758,8 +760,11 @@ export async function generateContextResult(
   );
 
   const selectionOptions = contextSelectionOptions(config, flags);
+  if (options.promptHook) selectionOptions.maxBullets = Math.max(0, Math.min(selectionOptions.maxBullets, 5));
   const scoringMeta: ScoreBulletsMeta = { semanticMode: "keyword" };
-  const scoredBullets = selectionOptions.maxBullets === 0 ? [] : await scoreBulletsEnhanced(activeBullets, privacyTask, keywords, config, {
+  const scoredBullets = selectionOptions.maxBullets === 0 ? [] : options.promptHook
+    ? scoreBulletsKeyword(activeBullets, keywords, config)
+    : await scoreBulletsEnhanced(activeBullets, privacyTask, keywords, config, {
     json: flags.json,
     workspace: effectiveWorkspace,
     repoRoot: sources.repoRoot,

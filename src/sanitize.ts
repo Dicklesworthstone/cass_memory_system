@@ -141,8 +141,13 @@ export function compileExtraPatterns(patterns: Array<string | RegExp> = []): Reg
   return compiled;
 }
 
-export function sanitize(text: string, config: SanitizationConfig = { enabled: true }): string {
-  return sanitizeWithBoundaries(text, [], config).text;
+export const PROMPT_CONTEXT_START = "<cass-memory-briefing>\nRelevant cass-memory playbook guidance:";
+export const PROMPT_CONTEXT_END = "</cass-memory-briefing>";
+export const MAX_PROMPT_CONTEXT_CHARS = 4000;
+const promptBriefing = new RegExp(PROMPT_CONTEXT_START + "\n[\\s\\S]{1," + MAX_PROMPT_CONTEXT_CHARS + "}?" + PROMPT_CONTEXT_END, "g");
+
+export function sanitize(text: string, config: SanitizationConfig = { enabled: true }, mode: "display" | "learning" = "display"): string {
+  return sanitizeWithBoundaries(text, [], config, mode).text;
 }
 
 /**
@@ -154,7 +159,7 @@ export function sanitizeWithBoundaries(
   text: string,
   boundaries: readonly number[],
   config: SanitizationConfig = { enabled: true },
-  mode: "display" | "search" = "display",
+  mode: "display" | "search" | "learning" = "display",
 ): { text: string; boundaries: number[] } {
   let previousBoundary = 0;
   for (const boundary of boundaries) {
@@ -163,7 +168,7 @@ export function sanitizeWithBoundaries(
     }
     previousBoundary = boundary;
   }
-  if (!config.enabled) return { text, boundaries: [...boundaries] };
+  if (!config.enabled && mode !== "learning") return { text, boundaries: [...boundaries] };
 
   type Redaction = { start: number; end: number; replacement: string };
   const redactions: Redaction[] = [];
@@ -200,13 +205,17 @@ export function sanitizeWithBoundaries(
     if (config.auditLog && count > 0) stats.push({ label, count });
   };
 
+  // Retrieved advice can be recorded inside a real user turn. It is neither
+  // a new lesson nor evidence the agent used a rule. Match only complete,
+  // bounded frames; mentioning a tag must never hide later session activity.
+  if (mode === "learning") collectPattern(promptBriefing, "", "prompt hook context");
   // Apply built-in patterns
-  for (const [index, { pattern, replacement }] of SECRET_PATTERNS.entries()) {
+  for (const [index, { pattern, replacement }] of (config.enabled ? SECRET_PATTERNS : []).entries()) {
     collectPattern(pattern, replacement, `built-in pattern ${index + 1}`, true);
   }
 
   // Apply extra patterns
-  if (config.extraPatterns) {
+  if (config.enabled && config.extraPatterns) {
     const compiled = compileExtraPatterns(config.extraPatterns);
     for (const [index, pattern] of compiled.entries()) {
       collectPattern(pattern, "[REDACTED]", `custom pattern ${index + 1}`);

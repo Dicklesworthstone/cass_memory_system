@@ -4,10 +4,14 @@
 import { describe, expect, it } from "bun:test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { existsSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import yaml from "yaml";
 import {
   decideSessionEnd,
   HOOK_ACTIVE_ENV,
   hookCommand,
+  promptContext,
   removeSessionEndHook,
   resolveSettingsPath,
   SESSION_END_HOOK_ARGS,
@@ -17,8 +21,111 @@ import {
 } from "../src/commands/hook.js";
 import { resolveCliSubprocessCwd, slugifyProjectDir } from "../src/subprocess-tag.js";
 import { withTempCassHome } from "./helpers/temp.js";
+import { createTestBullet, createTestConfig, createTestPlaybook } from "./helpers/factories.js";
 
 const CMD = `cm ${SESSION_END_HOOK_ARGS}`;
+
+describe("prompt-time playbook retrieval", () => {
+  for (const [agent, event, timeout] of [
+    ["claude", "UserPromptSubmit", 5],
+    ["gemini", "BeforeAgent", 5000],
+  ] as const) {
+    it(`manages ${event} independently, preserving shared matcher groups and reflection`, async () => {
+      await withTempCassHome(async env => {
+        await inDir(env.home, async () => {
+          const settings = (await resolveSettingsPath("project", agent))!;
+          const sibling = { type: "command", command: "check-prompt" };
+          await mkdir(path.dirname(settings), { recursive: true });
+          await writeFile(settings, JSON.stringify({ hooks: {
+            [event]: [{ hooks: [sibling] }], SessionEnd: [{ hooks: [{ type: "command", command: CMD }] }],
+          } }));
+          const flags = { project: true, context: true, agent };
+          expect((await runHookJson("install", flags)).data.hookCommand).toBe("cm hook prompt-context");
+          let saved = JSON.parse(await readFile(settings, "utf8"));
+          const owned = saved.hooks[event][1].hooks[0];
+          expect(owned.timeout).toBe(timeout);
+          saved.hooks[event] = [{ matcher: "custom", hooks: [sibling, owned] }];
+          await writeFile(settings, JSON.stringify(saved));
+          expect((await runHookJson("install", { ...flags, command: "custom-adapter" })).data.replaced).toBe(true);
+          const status = (await runHookJson("status")).data.scopes.find((s: any) => s.scope === "project" && s.agent === agent);
+          expect(status).toMatchObject({ installed: true, promptContext: true });
+          expect((await runHookJson("uninstall", flags)).data.removed).toBe(true);
+          saved = JSON.parse(await readFile(settings, "utf8"));
+          expect(saved.hooks[event]).toEqual([{ matcher: "custom", hooks: [sibling] }]);
+          expect(saved.hooks.SessionEnd[0].hooks[0].command).toBe(CMD);
+        });
+      });
+    });
+  }
+
+  it("uses the payload workspace, redacts learned rules and labels pitfalls without persisting prompts", async () => {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "service");
+      const other = path.join(env.home, "other-project");
+      execFileSync("git", ["init", "-q", workspace]);
+      await mkdir(path.join(workspace, ".cass"), { recursive: true });
+      execFileSync("git", ["init", "-q", other]);
+      await mkdir(path.join(other, ".cass"), { recursive: true });
+      await writeFile(path.join(other, ".cass/config.json"), JSON.stringify({ sanitization: { extraPatterns: ["HIDDEN_REGION"] } }));
+      const backendProbe = path.join(env.home, "backend-probed");
+      const cassPath = path.join(env.home, "cass");
+      await writeFile(cassPath, `#!/bin/sh\ntouch "${backendProbe}"\nexit 1\n`, { mode: 0o755 });
+      await writeFile(env.configPath, JSON.stringify(createTestConfig({
+        playbookPath: env.playbookPath, semanticSearchEnabled: true, cassPath, minRelativeRelevance: 0,
+      })));
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createTestBullet({ id: "b-named", workspace: other, scope: "language", scopeKey: "rust",
+          content: "Run migration checks for HIDDEN_REGION." }),
+        createTestBullet({ id: "b-foreign", scope: "workspace", workspace: other, content: "Unrelated project's migration." }),
+      ])));
+      await writeFile(path.join(workspace, ".cass/playbook.yaml"), yaml.stringify(createTestPlaybook([
+        createTestBullet({ id: "b-portable", scope: "workspace", isNegative: true, content: "Skipping migration backups." }),
+      ])));
+      const payload = { cwd: workspace, prompt: "PRIVATE_PROMPT: review migration", session_id: "abc" };
+      const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "../src/cm.ts"), "hook", "prompt-context"], {
+        cwd: other, stdin: new Blob([JSON.stringify({ ...payload, hook_event_name: "UserPromptSubmit" })]),
+        env: { ...process.env, CASS_CONTEXT_LOG: "1" }, stdout: "pipe", stderr: "pipe",
+      });
+      const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+      expect(code).toBe(0);
+      expect(JSON.parse(out).hookSpecificOutput.hookEventName).toBe("UserPromptSubmit");
+      const briefing = JSON.parse(out).hookSpecificOutput.additionalContext;
+      expect(briefing).toContain("Rule (language: rust) [b-named]");
+      expect(briefing).toContain("[REDACTED]");
+      expect(briefing).toContain("Pitfall [b-portable]");
+      expect(out + err).not.toMatch(/PRIVATE_PROMPT|b-foreign|HIDDEN_REGION/);
+      const gemini = await promptContext({ ...payload, hook_event_name: "BeforeAgent" });
+      expect(gemini).toEqual({ hookSpecificOutput: { additionalContext: briefing } });
+      expect(existsSync(backendProbe)).toBe(false);
+      expect(existsSync(path.join(workspace, ".cass/context-log.jsonl"))).toBe(false);
+      expect(existsSync(path.join(env.cassMemoryDir, "context-log.jsonl"))).toBe(false);
+      expect(existsSync(path.join(env.cassMemoryDir, "hooks.log"))).toBe(false);
+    });
+  });
+
+  it("leaves irrelevant prompts, oversized instructions, and nested cm invocations alone", async () => {
+    await withTempCassHome(async env => {
+      const input = { hook_event_name: "BeforeAgent", cwd: env.home, prompt: "migration" };
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createTestBullet({ id: "b-long", content: "migration ".repeat(450) }),
+      ])));
+      expect(await promptContext(input)).toEqual({});
+      expect(await promptContext({ ...input, prompt: "volcanology" })).toEqual({});
+      expect(await promptContext({ ...input, hook_event_name: "SessionEnd" })).toEqual({});
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createTestBullet({ id: "b-known", content: "Check migration state." }),
+      ])));
+      const previous = process.env[HOOK_ACTIVE_ENV];
+      process.env[HOOK_ACTIVE_ENV] = "1";
+      try {
+        expect(await promptContext(input)).toEqual({});
+      } finally {
+        if (previous === undefined) delete process.env[HOOK_ACTIVE_ENV];
+        else process.env[HOOK_ACTIVE_ENV] = previous;
+      }
+    });
+  });
+});
 
 function captureConsole() {
   const logs: string[] = [];

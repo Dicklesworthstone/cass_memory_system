@@ -655,22 +655,24 @@ export function createProgram(argv: string[] = process.argv): Command {
   // --- Hook (auto-reflection) ---
   const hook = program
     .command("hook")
-    .description("Auto-reflection: reflect each finished agent session in the background");
+    .description("Retrieve rules on prompt submission and reflect on finished sessions");
   hook
     .command("install")
     .description(
-      "Reflect finished sessions using your configured LLM provider (user settings by default)",
+      "Install session-end reflection, or prompt-time retrieval with --context",
     )
     .option("--agent <name>", "claude (default) or gemini")
     .option("--global", "Install for your user across projects (the default)")
+    .option("--context", "Install local playbook retrieval when the agent receives a prompt")
     .option("--project", "Install into shared project settings; committing the file enables the hook for teammates")
-    .option("--command <cmd>", "Command the hook runs (default: resolved `cm hook session-end`)")
+    .option("--command <cmd>", "Override the command the selected hook runs")
     .option("-j, --json", "Output JSON")
     .addHelpText("after", () =>
       formatCommandExamples([
         "hook install",
         "hook install --global --json",
         "hook install --agent gemini",
+        "hook install --context",
         "hook install --project   # shared project settings; requires cm on each teammate's PATH",
         "hook status",
       ]),
@@ -678,17 +680,22 @@ export function createProgram(argv: string[] = process.argv): Command {
     .action(async (opts: any) => await hookCommand("install", opts));
   hook
     .command("uninstall")
-    .description("Remove cm's SessionEnd hook (other hooks are left alone)")
+    .description("Remove the selected cm hook")
     .option("--agent <name>", "claude (default) or gemini")
     .option("--global", "Remove from your user settings (the default)")
+    .option("--context", "Remove prompt-time retrieval")
     .option("--project", "Remove from shared project settings, including installations made by older cm versions")
     .option("-j, --json", "Output JSON")
     .action(async (opts: any) => await hookCommand("uninstall", opts));
   hook
     .command("status")
-    .description("Show auto-reflection in user and shared project settings")
+    .description("Show reflection and prompt-time retrieval in user and shared project settings")
     .option("-j, --json", "Output JSON")
     .action(async (opts: any) => await hookCommand("status", opts));
+  hook
+    .command("prompt-context")
+    .description("Read a Claude Code or Gemini CLI prompt hook from stdin and return relevant playbook guidance")
+    .action(async () => await hookCommand("prompt-context"));
   hook
     .command("session-end")
     .description(

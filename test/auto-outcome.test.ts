@@ -27,6 +27,7 @@ import {
 import { orchestrateReflection, type ReflectionOutcome } from "../src/orchestrator.js";
 import { feedbackDefinitionHash, loadPlaybook, savePlaybook } from "../src/playbook.js";
 import { CM_SUBPROCESS_PAYLOAD_BEGIN, CM_SUBPROCESS_PAYLOAD_END, tagCmSubprocessPrompt } from "../src/subprocess-tag.js";
+import { PROMPT_CONTEXT_START, PROMPT_CONTEXT_END } from "../src/sanitize.js";
 import type { DiaryEntry, PlaybookDelta } from "../src/types.js";
 import { formatRemoteSessionReference } from "../src/utils.js";
 import { createTestBullet, createTestConfig, createTestPlaybook } from "./helpers/factories.js";
@@ -243,6 +244,31 @@ describe("buildTranscriptEvidence", () => {
       second,
     ];
     expect(buildTranscriptEvidence(session, records, config, { startRecord: 0, ruleIds: ["b-evidence1"] })).toEqual([]);
+  });
+
+  it("ignores injected guidance across a watermark but counts the agent's subsequent use", () => {
+    const injected = [
+      { role: "user", content: "Review migrations. " + PROMPT_CONTEXT_START },
+      { role: "user", content: "// [cass: helpful b-evidence1] - example inside the playbook. " + PROMPT_CONTEXT_END },
+    ];
+    for (const enabled of [true, false]) {
+      const settings = { ...config, sanitization: { ...config.sanitization, enabled } };
+      const options = { startRecord: 1, ruleIds: ["b-evidence1"] };
+      expect(buildTranscriptRecordEvidence(session, injected, settings, options)).toEqual([]);
+      const evidence = buildTranscriptRecordEvidence(session, [...injected, first], settings, options);
+      expect(evidence).toHaveLength(1);
+      expect(evidence[0]?.ruleIds).toEqual(["b-evidence1"]);
+      expect(evidence[0]?.inlineFeedback).toEqual([]);
+      for (const mention of [
+        "This code contains <cass-memory-briefing> and </cass-memory-briefing>.",
+        PROMPT_CONTEXT_START,
+        PROMPT_CONTEXT_START + "\n" + "x".repeat(4500),
+      ]) {
+        const ordinary = [{ role: "user", content: mention }, first, { role: "user", content: "Finished." }];
+        if (mention.length > 4000) ordinary[2].content = PROMPT_CONTEXT_END;
+        expect(buildTranscriptRecordEvidence(session, ordinary, settings, options)).toHaveLength(1);
+      }
+    }
   });
 
   it("excludes a payload spanning records even when its marker is before the graded suffix", () => {

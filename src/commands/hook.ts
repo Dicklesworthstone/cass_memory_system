@@ -9,10 +9,14 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import chalk from "chalk";
 import { loadConfig } from "../config.js";
+import { withLock } from "../lock.js";
+import { generateContextResult } from "./context.js";
+import { MAX_PROMPT_CONTEXT_CHARS, PROMPT_CONTEXT_START, PROMPT_CONTEXT_END } from "../sanitize.js";
 import { icon } from "../output.js";
 import {
   CM_SUBPROCESS_ENV_VALUE,
   CM_SUBPROCESS_ENV_VAR,
+  containsCmSubprocessPayload,
   isCmSubprocessTranscriptPath,
 } from "../subprocess-tag.js";
 import { ErrorCode } from "../types.js";
@@ -35,6 +39,13 @@ export const SESSION_END_HOOK_ARGS = "hook session-end";
 /** Stable attribution in each provider's documented hook metadata. */
 export const SESSION_END_HOOK_NAME = "cass-memory-reflect";
 export const SESSION_END_HOOK_STATUS = "cass-memory: reflecting finished session";
+const PROMPT_HOOK_NAME = "cass-memory-context";
+const PROMPT_HOOK_STATUS = "cass-memory: retrieving relevant playbook rules";
+type HookEvent = "SessionEnd" | "UserPromptSubmit" | "BeforeAgent";
+
+function promptEvent(agent: HookAgent): HookEvent {
+  return agent === "claude" ? "UserPromptSubmit" : "BeforeAgent";
+}
 /** Set in the background reflect's environment; a nested SessionEnd seeing it does nothing. */
 export const HOOK_ACTIVE_ENV = "CM_HOOK_ACTIVE";
 
@@ -64,6 +75,8 @@ export interface HookFlags {
   global?: boolean;
   /** Explicitly select shared project settings, which can be committed for teammates. */
   project?: boolean;
+  /** Manage prompt-time rule retrieval independently from session-end reflection. */
+  context?: boolean;
   /** Which agent's settings to edit: claude (default) or gemini. */
   agent?: string;
   /** Override the command the hook runs (default: resolved cm invocation). */
@@ -96,10 +109,10 @@ export function selfInvocation(): string[] {
  * Command line written into settings.json. Prefers a bare `cm` when it is on
  * PATH (survives upgrades and reinstalls), else the absolute invocation.
  */
-export function defaultHookCommand(): string {
+export function defaultHookCommand(args = SESSION_END_HOOK_ARGS): string {
   const onPath = typeof Bun !== "undefined" ? Bun.which("cm") : null;
   const argv = onPath ? ["cm"] : selfInvocation();
-  return `${argv.map(shellQuote).join(" ")} ${SESSION_END_HOOK_ARGS}`;
+  return `${argv.map(shellQuote).join(" ")} ${args}`;
 }
 
 export async function resolveSettingsPath(
@@ -175,18 +188,19 @@ function isLegacyCmHookCommand(command: string): boolean {
     words[2] === "hook" && words[3] === "session-end";
 }
 
-function isCmHookCommand(hook: unknown): hook is Record<string, unknown> & { command: string } {
+function isCmHookCommand(hook: unknown, event: HookEvent): hook is Record<string, unknown> & { command: string } {
   if (!hook || typeof hook !== "object") return false;
   const entry = hook as Record<string, unknown>;
   if (entry.type !== "command" || typeof entry.command !== "string") return false;
+  if (event !== "SessionEnd") return entry.name === PROMPT_HOOK_NAME || entry.statusMessage === PROMPT_HOOK_STATUS;
   return entry.name === SESSION_END_HOOK_NAME || entry.statusMessage === SESSION_END_HOOK_STATUS ||
     isLegacyCmHookCommand(entry.command);
 }
 
-function isCmHookEntry(entry: unknown): entry is Record<string, unknown> & { hooks: unknown[] } {
+function isCmHookEntry(entry: unknown, event: HookEvent): entry is Record<string, unknown> & { hooks: unknown[] } {
   if (!entry || typeof entry !== "object") return false;
   const hooks = (entry as Record<string, unknown>).hooks;
-  return Array.isArray(hooks) && hooks.some(isCmHookCommand);
+  return Array.isArray(hooks) && hooks.some(hook => isCmHookCommand(hook, event));
 }
 
 async function readSettings(settingsPath: string): Promise<Record<string, any>> {
@@ -209,45 +223,56 @@ export function upsertSessionEndHook(
   command: string,
   agent: HookAgent = "claude",
 ): boolean {
-  if (!settings.hooks || typeof settings.hooks !== "object" || Array.isArray(settings.hooks)) {
-    settings.hooks = {};
+  return upsertHook(settings, command, agent, "SessionEnd");
+}
+
+function upsertHook(settings: Record<string, any>, command: string, agent: HookAgent, event: HookEvent): boolean {
+  if (settings.hooks === undefined) settings.hooks = {};
+  if (!settings.hooks || typeof settings.hooks !== "object" || Array.isArray(settings.hooks) ||
+      (settings.hooks[event] !== undefined && !Array.isArray(settings.hooks[event]))) {
+    throw new Error(`Invalid hooks.${event} settings`);
   }
-  const existing: unknown[] = Array.isArray(settings.hooks.SessionEnd)
-    ? settings.hooks.SessionEnd
+  const existing: unknown[] = Array.isArray(settings.hooks[event])
+    ? settings.hooks[event]
     : [];
-  const had = existing.some(isCmHookEntry);
+  const had = existing.some(entry => isCmHookEntry(entry, event));
   // Use documented provider fields; attribution must survive a custom --command.
   const replacement = agent === "gemini"
-    ? { name: SESSION_END_HOOK_NAME, type: "command", command }
-    : { statusMessage: SESSION_END_HOOK_STATUS, type: "command", command };
-  settings.hooks.SessionEnd = had
-    ? existing.map((entry) => isCmHookEntry(entry)
+    ? { name: event === "SessionEnd" ? SESSION_END_HOOK_NAME : PROMPT_HOOK_NAME, type: "command", command }
+    : { statusMessage: event === "SessionEnd" ? SESSION_END_HOOK_STATUS : PROMPT_HOOK_STATUS, type: "command", command };
+  const defaults = event === "SessionEnd" ? {} : { timeout: agent === "claude" ? 5 : 5000 };
+  settings.hooks[event] = had
+    ? existing.map((entry) => isCmHookEntry(entry, event)
       ? {
           ...entry,
-          hooks: entry.hooks.map((hook) => isCmHookCommand(hook)
-            ? { ...hook, ...replacement }
+          hooks: entry.hooks.map((hook) => isCmHookCommand(hook, event)
+            ? { ...defaults, ...hook, ...replacement }
             : hook),
         }
       : entry)
-    : [...existing, { hooks: [replacement] }];
+    : [...existing, { hooks: [{ ...defaults, ...replacement }] }];
   return had;
 }
 
 /** Remove cm's SessionEnd entry. Returns whether one was removed. */
 export function removeSessionEndHook(settings: Record<string, any>): boolean {
-  const existing: unknown[] = Array.isArray(settings?.hooks?.SessionEnd)
-    ? settings.hooks.SessionEnd
+  return removeHook(settings, "SessionEnd");
+}
+
+function removeHook(settings: Record<string, any>, event: HookEvent): boolean {
+  const existing: unknown[] = Array.isArray(settings?.hooks?.[event])
+    ? settings.hooks[event]
     : [];
   let removed = false;
   const kept = existing.flatMap((entry) => {
-    if (!isCmHookEntry(entry)) return [entry];
+    if (!isCmHookEntry(entry, event)) return [entry];
     removed = true;
-    const hooks = entry.hooks.filter((hook) => !isCmHookCommand(hook));
+    const hooks = entry.hooks.filter((hook) => !isCmHookCommand(hook, event));
     return hooks.length > 0 ? [{ ...entry, hooks }] : [];
   });
   if (!removed) return false;
-  if (kept.length > 0) settings.hooks.SessionEnd = kept;
-  else delete settings.hooks.SessionEnd;
+  if (kept.length > 0) settings.hooks[event] = kept;
+  else delete settings.hooks[event];
   if (settings.hooks && Object.keys(settings.hooks).length === 0) delete settings.hooks;
   return true;
 }
@@ -310,16 +335,52 @@ export async function decideSessionEnd(
   return { action: "reflect", reason: "session ended", transcriptPath, cwd };
 }
 
-async function readHookPayload(): Promise<Record<string, unknown>> {
+async function readHookPayload(maxBytes?: number): Promise<Record<string, unknown>> {
   if (process.stdin.isTTY) return {};
   try {
-    const raw = (await readStdinText()).trim();
+    const raw = (await readStdinText({ maxBytes })).trim();
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === "object" ? parsed : {};
   } catch {
     return {};
   }
+}
+
+/** Provider response only. Never echo, log, persist or send the user's prompt to a backend. */
+export async function promptContext(payload: Record<string, unknown>) {
+  const event = payload.hook_event_name;
+  if ((event !== "UserPromptSubmit" && event !== "BeforeAgent") ||
+      process.env[HOOK_ACTIVE_ENV] || process.env[CM_SUBPROCESS_ENV_VAR] === CM_SUBPROCESS_ENV_VALUE ||
+      typeof payload.prompt !== "string" || !payload.prompt.trim() ||
+      containsCmSubprocessPayload(payload.prompt) ||
+      typeof payload.cwd !== "string" || !path.isAbsolute(payload.cwd)) return {};
+  const { result } = await generateContextResult(payload.prompt.trim(), {
+    history: 0, logContext: false, workspace: payload.cwd,
+  }, { originalTask: payload.prompt, promptHook: true });
+  const lines: string[] = [];
+  if (result.traumaWarning) {
+    lines.push(`Warning: ${result.traumaWarning.reason} (pattern: ${result.traumaWarning.pattern})`);
+  }
+  lines.push(...result.deprecatedWarnings.map(warning => `Warning: ${warning}`));
+  for (const bullet of [...result.relevantBullets, ...result.antiPatterns]) {
+    if (bullet.relevanceScore <= 0) continue;
+    const named = bullet.scope !== "global" && bullet.scope !== "workspace";
+    if (named && !bullet.scopeKey) continue;
+    const scope = named ? ` (${bullet.scope}: ${bullet.scopeKey})` : "";
+    lines.push(`${bullet.isNegative ? "Pitfall" : "Rule"}${scope} [${bullet.id}]: ${bullet.content}`);
+  }
+  let context = PROMPT_CONTEXT_START;
+  for (const line of lines) {
+    // Keep complete instructions and their applicability together.
+    if (!line.includes(PROMPT_CONTEXT_START) && !line.includes(PROMPT_CONTEXT_END) &&
+        context.length + line.length + PROMPT_CONTEXT_END.length + 2 <= MAX_PROMPT_CONTEXT_CHARS) context += `\n${line}`;
+  }
+  if (context === PROMPT_CONTEXT_START) return {};
+  return { hookSpecificOutput: {
+    ...(event === "UserPromptSubmit" ? { hookEventName: event } : {}),
+    additionalContext: context + "\n" + PROMPT_CONTEXT_END,
+  } };
 }
 
 /**
@@ -388,20 +449,28 @@ async function install(flags: HookFlags, startedAtMs: number): Promise<void> {
   if (!agent) return reportBadAgent(flags, startedAtMs);
   const scope: HookScope = flags.project ? "project" : "user";
   const settingsPath = (await resolveSettingsPath(scope, agent))!;
+  const event = flags.context ? promptEvent(agent) : "SessionEnd";
+  const args = flags.context ? "hook prompt-context" : SESSION_END_HOOK_ARGS;
   // Shared settings must not contain the installing user's absolute executable path.
   const hookCommand = flags.command?.trim() || (scope === "project"
-    ? `cm ${SESSION_END_HOOK_ARGS}`
-    : defaultHookCommand());
+    ? `cm ${args}`
+    : defaultHookCommand(args));
   const cli = getCliName();
 
-  let settings: Record<string, any>;
+  let replaced: boolean;
+  await ensureDir(path.dirname(settingsPath));
   try {
-    settings = await readSettings(settingsPath);
+    replaced = await withLock(settingsPath, async () => {
+      const settings = await readSettings(settingsPath);
+      const existed = upsertHook(settings, hookCommand, agent, event);
+      await atomicWrite(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
+      return existed;
+    });
   } catch (err: any) {
-    reportError(`Could not parse ${settingsPath}; refusing to overwrite it`, {
+    reportError(`Could not update ${settingsPath}`, {
       code: ErrorCode.CONFIG_INVALID,
       details: { path: settingsPath, error: err?.message ?? String(err) },
-      hint: `Fix the JSON, or add this under hooks.SessionEnd by hand: {"hooks":[{"type":"command","command":"${hookCommand}"}]}`,
+      hint: `Fix the JSON, or add this under hooks.${event} by hand: ${JSON.stringify({ hooks: [{ type: "command", command: hookCommand }] })}`,
       json: flags.json,
       command: "hook",
       startedAtMs,
@@ -409,15 +478,12 @@ async function install(flags: HookFlags, startedAtMs: number): Promise<void> {
     return;
   }
 
-  const replaced = upsertSessionEndHook(settings, hookCommand, agent);
-  await ensureDir(path.dirname(settingsPath));
-  await atomicWrite(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
-
   const result = {
     installed: true,
     replaced,
     agent,
     scope,
+    event,
     shared: scope === "project",
     settingsPath,
     hookCommand,
@@ -429,19 +495,23 @@ async function install(flags: HookFlags, startedAtMs: number): Promise<void> {
   }
   console.log(
     chalk.green(
-      `${icon("success")} ${replaced ? "Updated" : "Installed"} SessionEnd auto-reflect hook in ${settingsPath}`,
+      `${icon("success")} ${replaced ? "Updated" : "Installed"} ${flags.context ? event : "SessionEnd auto-reflect"} hook in ${settingsPath}`,
     ),
   );
   console.log(chalk.gray(`  Runs: ${hookCommand}`));
   const label = HOOK_AGENTS[agent].label;
   const agentFlag = agent === "claude" ? "" : ` --agent ${agent}`;
-  console.log(chalk.gray(`  Each finished ${label} session ${scope === "user" ? "for your user across projects" : "in this project"} is reflected in the background.`));
-  console.log(chalk.gray("  Reflection sends session content to your configured LLM provider and uses your LLM budget."));
+  if (flags.context) {
+    console.log(chalk.gray("  Submitted prompts retrieve applicable playbook guidance locally."));
+  } else {
+    console.log(chalk.gray(`  Each finished ${label} session ${scope === "user" ? "for your user across projects" : "in this project"} is reflected in the background.`));
+    console.log(chalk.gray("  Reflection sends session content to your configured LLM provider and uses your LLM budget."));
+  }
   if (scope === "project") {
     console.log(chalk.yellow("  Shared project settings: committing this file enables the hook for teammates who use it."));
   }
   console.log(
-    chalk.gray(`  Log: ${result.logPath}   Remove: ${cli} hook uninstall${agentFlag}${scope === "project" ? " --project" : ""}`),
+    chalk.gray(`  ${flags.context ? "" : `Log: ${result.logPath}   `}Remove: ${cli} hook uninstall${flags.context ? " --context" : ""}${agentFlag}${scope === "project" ? " --project" : ""}`),
   );
   console.log(chalk.yellow(`  Restart ${label} for the hook to take effect.`));
 }
@@ -451,13 +521,18 @@ async function uninstall(flags: HookFlags, startedAtMs: number): Promise<void> {
   if (!agent) return reportBadAgent(flags, startedAtMs);
   const scope: HookScope = flags.project ? "project" : "user";
   const settingsPath = (await resolveSettingsPath(scope, agent))!;
+  const event = flags.context ? promptEvent(agent) : "SessionEnd";
   let removed = false;
   if (await fileExists(settingsPath)) {
-    let settings: Record<string, any>;
     try {
-      settings = await readSettings(settingsPath);
+      removed = await withLock(settingsPath, async () => {
+        const settings = await readSettings(settingsPath);
+        if (!removeHook(settings, event)) return false;
+        await atomicWrite(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
+        return true;
+      });
     } catch (err: any) {
-      reportError(`Could not parse ${settingsPath}`, {
+      reportError(`Could not update ${settingsPath}`, {
         code: ErrorCode.CONFIG_INVALID,
         details: { path: settingsPath, error: err?.message ?? String(err) },
         json: flags.json,
@@ -466,17 +541,15 @@ async function uninstall(flags: HookFlags, startedAtMs: number): Promise<void> {
       });
       return;
     }
-    removed = removeSessionEndHook(settings);
-    if (removed) await atomicWrite(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
   }
   if (flags.json) {
-    printJsonResult("hook", { removed, agent, scope, settingsPath }, { startedAtMs });
+    printJsonResult("hook", { removed, agent, scope, event, settingsPath }, { startedAtMs });
     return;
   }
   console.log(
     removed
-      ? chalk.green(`${icon("success")} Removed the auto-reflect hook from ${settingsPath}`)
-      : chalk.gray(`No cm auto-reflect hook in ${settingsPath}`),
+      ? chalk.green(`${icon("success")} Removed the ${flags.context ? event : "auto-reflect"} hook from ${settingsPath}`)
+      : chalk.gray(`No cm ${flags.context ? event : "auto-reflect"} hook in ${settingsPath}`),
   );
 }
 
@@ -486,6 +559,7 @@ export interface AutoReflectScopeStatus {
   settingsPath: string;
   shared: boolean;
   installed: boolean;
+  promptContext: boolean;
   hookCommand?: string;
   error?: string;
 }
@@ -505,15 +579,19 @@ export async function getAutoReflectStatus(): Promise<{
         settingsPath,
         shared: scope === "project",
         installed: false,
+        promptContext: false,
       };
       try {
         const settings = await readSettings(settingsPath);
         const found = (Array.isArray(settings?.hooks?.SessionEnd) ? settings.hooks.SessionEnd : []).find(
-          isCmHookEntry,
+          (group: unknown) => isCmHookEntry(group, "SessionEnd"),
         );
         entry.installed = Boolean(found);
-        const command = found?.hooks?.find(isCmHookCommand)?.command;
+        const command = found?.hooks?.find((hook: unknown) => isCmHookCommand(hook, "SessionEnd"))?.command;
         if (command) entry.hookCommand = command;
+        const event = promptEvent(agent);
+        entry.promptContext = Array.isArray(settings?.hooks?.[event]) &&
+          settings.hooks[event].some((group: unknown) => isCmHookEntry(group, event));
       } catch (err: any) {
         entry.error = err?.message ?? String(err);
       }
@@ -532,7 +610,7 @@ async function status(flags: HookFlags, startedAtMs: number): Promise<void> {
   for (const e of result.scopes) {
     const mark = e.installed ? chalk.green("installed") : chalk.gray("not installed");
     console.log(
-      `${e.agent.padEnd(7)} ${e.scope.padEnd(8)} ${mark}  ${chalk.gray(e.settingsPath)}${e.error ? chalk.red(` (${e.error})`) : ""}`,
+      `${e.agent.padEnd(7)} ${e.scope.padEnd(8)} ${mark} (reflection)  prompt context: ${e.promptContext ? "installed" : "not installed"}  ${chalk.gray(e.settingsPath)}${e.error ? chalk.red(` (${e.error})`) : ""}`,
     );
     if (e.installed && e.shared) {
       const agentFlag = e.agent === "claude" ? "" : ` --agent ${e.agent}`;
@@ -549,11 +627,15 @@ async function status(flags: HookFlags, startedAtMs: number): Promise<void> {
 }
 
 export async function hookCommand(
-  action: "install" | "uninstall" | "status" | "session-end",
+  action: "install" | "uninstall" | "status" | "session-end" | "prompt-context",
   flags: HookFlags = {},
 ): Promise<void> {
   const startedAtMs = Date.now();
   try {
+    if (action === "prompt-context") {
+      console.log(JSON.stringify(await promptContext(await readHookPayload(128 * 1024))));
+      return;
+    }
     if ((action === "install" || action === "uninstall") && flags.global && flags.project) {
       reportError("--global and --project cannot be used together", {
         code: ErrorCode.INVALID_INPUT,
@@ -569,6 +651,12 @@ export async function hookCommand(
     if (action === "status") return await status(flags, startedAtMs);
     return await sessionEnd(flags, startedAtMs);
   } catch (err: any) {
+    if (action === "prompt-context") {
+      // Both providers accept an empty JSON response. A failed memory read
+      // must neither block the turn nor echo an error containing source text.
+      console.log("{}");
+      return;
+    }
     if (action === "session-end") {
       // A hook must never fail the agent's shutdown.
       await appendHookLog(`session-end error: ${err?.message ?? String(err)}`);

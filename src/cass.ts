@@ -1115,6 +1115,7 @@ export async function cassExport(
   cassPath = "cass",
   config?: Config,
   runner: CassRunner = DEFAULT_CASS_RUNNER,
+  mode: "display" | "learning" = "display",
 ): Promise<string | null> {
   const resolvedCassPath = expandPath(cassPath);
   // Parse before the fallback boundary: malformed references must never be
@@ -1148,6 +1149,7 @@ export async function cassExport(
         sessionPath,
         new Error("cass export returned mostly UNKNOWN content"),
         config,
+        mode,
       );
       if (fallback !== null && fallback.trim().length > 0) {
         return fallback;
@@ -1159,13 +1161,13 @@ export async function cassExport(
       ...sanitizeConfig,
       extraPatterns: compileExtraPatterns(sanitizeConfig.extraPatterns),
     };
-    return sanitize(stdout, compiledConfig);
+    return sanitize(stdout, compiledConfig, mode);
   } catch (err: any) {
     if (remote) {
       error(`Remote export failed: ${err.message}`);
       return null;
     }
-    const fallback = await handleSessionExportFailure(sessionPath, err, config);
+    const fallback = await handleSessionExportFailure(sessionPath, err, config, mode);
     if (fallback !== null) return fallback;
 
     if (err.code === CASS_EXIT_CODES.NOT_FOUND) return null;
@@ -1182,6 +1184,7 @@ export async function handleSessionExportFailure(
   sessionPath: string,
   exportError: Error,
   config?: Config,
+  mode: "display" | "learning" = "display",
 ): Promise<string | null> {
   if (parseRemoteSessionReference(sessionPath)) return null;
   log(
@@ -1213,7 +1216,7 @@ export async function handleSessionExportFailure(
           }
         });
       const joined = joinMessages(parsed, { includeToolEvidence: true });
-      return joined ? sanitize(joined, compiledConfig) : null;
+      return joined ? sanitize(joined, compiledConfig, mode) : null;
     }
 
     if (ext === ".json") {
@@ -1225,7 +1228,7 @@ export async function handleSessionExportFailure(
             ? parsed.messages
             : null;
         const joined = messages ? joinMessages(messages, { includeToolEvidence: true }) : null;
-        return joined ? sanitize(joined, compiledConfig) : null;
+        return joined ? sanitize(joined, compiledConfig, mode) : null;
       } catch (parseErr: any) {
         log(`Fallback JSON parse failed for ${sessionPath}: ${parseErr.message}`, true);
         return null;
@@ -1233,7 +1236,7 @@ export async function handleSessionExportFailure(
     }
 
     if (ext === ".md") {
-      return sanitize(fileContent, compiledConfig);
+      return sanitize(fileContent, compiledConfig, mode);
     }
   } catch (readErr: any) {
     log(`Fallback read failed for ${sessionPath}: ${readErr.message}`, true);
@@ -2328,7 +2331,7 @@ export function formatSessionRecords(records: unknown[], config: Config, options
   return sanitize(joined, {
     ...sanitizeConfig,
     extraPatterns: compileExtraPatterns(sanitizeConfig.extraPatterns),
-  });
+  }, "learning");
 }
 
 /**
@@ -2358,7 +2361,7 @@ export function formatSessionRecordParts(
   const sanitized = sanitizeWithBoundaries(parts.join(""), boundaries, {
     ...sanitization,
     extraPatterns: compileExtraPatterns(sanitization.extraPatterns),
-  });
+  }, "learning");
   let start = 0;
   return sanitized.boundaries.map(end => {
     const part = sanitized.text.slice(start, end);

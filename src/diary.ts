@@ -454,7 +454,7 @@ async function exportDiarySource(
       },
     };
   }
-  const sanitizedContent = await cassExport(sessionPath, "markdown", config.cassPath, config);
+  const sanitizedContent = await cassExport(sessionPath, "markdown", config.cassPath, config, undefined, "learning");
   if (!sanitizedContent) throw new Error(`Failed to export session: ${sessionPath}`);
   return { sessionPath, sanitizedContent, metadata: hint };
 }
