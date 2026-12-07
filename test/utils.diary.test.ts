@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import { writeFile } from "node:fs/promises";
+import { readFile, readdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { findDiaryBySession } from "../src/diary.js";
+import { findDiaryBySession, generateDiaryFromContent } from "../src/diary.js";
 import {
   buildDiaryInput,
   canonicalAgentName,
@@ -9,7 +9,7 @@ import {
   generateDiaryId,
   scanTruncatedMiddle,
 } from "../src/utils.js";
-import { createTestDiary } from "./helpers/factories.js";
+import { createTestConfig, createTestDiary } from "./helpers/factories.js";
 import { withTempDir } from "./helpers/temp.js";
 
 describe("utils.generateDiaryId", () => {
@@ -29,6 +29,58 @@ describe("utils.generateDiaryId", () => {
   it("maintains format 'diary-<hash>'", () => {
     const id = generateDiaryId("/path/to/session.jsonl");
     expect(id).toMatch(/^diary-[a-f0-9]{16}$/);
+  });
+
+  it("keeps exact source identity deterministic without folding path or code case", () => {
+    const source = 'Compare request.header with "X-Cache-Key" before applying the cache rule.';
+    const id = generateDiaryId("/sessions/Project.jsonl", source);
+    expect(generateDiaryId("/sessions/Project.jsonl", source)).toBe(id);
+    expect(generateDiaryId("/sessions/project.jsonl", source)).not.toBe(id);
+    expect(generateDiaryId("/sessions/Project.jsonl", source.replace("X-Cache-Key", "x-cache-key"))).not.toBe(id);
+  });
+
+  it("preserves meaningful whitespace in the session address and transcript", () => {
+    const source = 'Compare the separator with "a  b" exactly.';
+    const id = generateDiaryId("/sessions/project  one.jsonl", source);
+    expect(generateDiaryId("/sessions/project one.jsonl", source)).not.toBe(id);
+    expect(generateDiaryId("/sessions/project  one.jsonl", source.replace('"a  b"', '"a b"'))).not.toBe(id);
+  });
+
+  it("separates the address from source text instead of treating a hyphen as an unambiguous delimiter", () => {
+    expect(generateDiaryId("/sessions/a-b", "c")).not.toBe(generateDiaryId("/sessions/a", "b-c"));
+  });
+
+  it("persists distinct source diaries without replacing another session's working memory", async () => {
+    await withTempDir("diary-source-identity", async dir => {
+      const config = createTestConfig({ diaryDir: dir });
+      const historical = createTestDiary({ id: "diary-0123456789abcdef", sessionPath: "/archived/session.jsonl" });
+      const historicalPath = path.join(dir, `${historical.id}.json`);
+      const historicalBytes = JSON.stringify(historical);
+      await writeFile(historicalPath, historicalBytes);
+      const previous = process.env.CASS_MEMORY_LLM;
+      process.env.CASS_MEMORY_LLM = "none";
+      try {
+        const sources = [
+          { path: "/sessions/Project.jsonl", content: 'Compare the "X-Cache-Key" header with the protocol specification.' },
+          { path: "/sessions/project.jsonl", content: 'Compare the "X-Cache-Key" header with the protocol specification.' },
+          { path: "/sessions/parser.jsonl", content: 'The separator must equal "a  b"; verify the complete byte sequence.' },
+          { path: "/sessions/parser.jsonl", content: 'The separator must equal "a b"; verify the complete byte sequence.' },
+        ];
+        const diaries = [];
+        for (const source of sources) diaries.push(await generateDiaryFromContent(source.path, source.content, config));
+        expect(new Set(diaries.map(diary => diary.id)).size).toBe(sources.length);
+        for (const diary of diaries) {
+          expect(JSON.parse(await readFile(path.join(dir, `${diary.id}.json`), "utf8"))).toEqual(diary);
+        }
+        const replay = await generateDiaryFromContent(sources[0]!.path, sources[0]!.content, config);
+        expect(replay.id).toBe(diaries[0]!.id);
+        expect((await readdir(dir)).filter(file => file.endsWith(".json"))).toHaveLength(sources.length + 1);
+        expect(await readFile(historicalPath, "utf8")).toBe(historicalBytes);
+      } finally {
+        if (previous === undefined) delete process.env.CASS_MEMORY_LLM;
+        else process.env.CASS_MEMORY_LLM = previous;
+      }
+    });
   });
 });
 

@@ -1581,10 +1581,13 @@ export function generateBulletId(): string {
 }
 
 export function generateDiaryId(sessionPath: string, content?: string): string {
-  const input = content
-    ? `${sessionPath}-${content}`
-    : `${sessionPath}-${Date.now()}-${process.hrtime.bigint()}-${Math.random()}`;
-  const hash = hashContent(input);
+  // Diary filenames identify exact source observations, not similar prose.
+  // Preserve case and literal whitespace, and separate the path from content
+  // structurally so neither can consume the other's delimiter.
+  const input = content === undefined
+    ? [sessionPath, Date.now(), process.hrtime.bigint().toString(), Math.random()]
+    : [sessionPath, content];
+  const hash = crypto.createHash("sha256").update(JSON.stringify(input)).digest("hex").slice(0, 16);
   return `diary-${hash}`;
 }
 
