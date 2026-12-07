@@ -172,7 +172,9 @@ export async function auditCommand(
 
     if (failures.length) {
       const unavailable = !sessionsScanned && failures.every(failure => failure.stage === "provider");
-      const message = unavailable ? missingProvider : `Audit incomplete: ${failures.length} of ${sessions.size} sessions failed.`;
+      const limited = failures.some(failure => failure.stage === "limit");
+      const message = unavailable ? missingProvider : `Audit incomplete: ${failures.length} of ${sessions.size} sessions failed.` +
+        (limited ? " The per-session evaluation limit was reached; findings from completed transcript windows are retained." : "");
       if (!flags.json) {
         for (const failure of failures) console.error(`  ${failure.stage} failed: ${failure.sessionPath}`);
       }

@@ -433,6 +433,71 @@ describe("E2E: CLI audit command", () => {
       });
     });
 
+    it("reports middle-window violations and preserves them when a later window cannot be audited", async () => {
+      await withTempCassHome(async (env) => {
+        const bullet = createTestBullet({
+          id: "b-window-audit", content: "Complete review before deployment.", maturity: "proven",
+        });
+        const config = createTestConfig({
+          playbookPath: env.playbookPath, cassPath: "cass", apiKey: "test-api-key",
+        });
+        await writeFile(env.configPath, JSON.stringify(config));
+        await savePlaybook(createTestPlaybook([bullet]), env.playbookPath);
+        const violation = "The release was published before the required review.";
+        const finalRecord = "The final archived operation completed.";
+        const transcript = "Build setup completed.\n".repeat(1600) + violation + "\n" +
+          "Deployment cleanup completed.\n".repeat(1600) + finalRecord;
+        const cassRunner = createMockCassRunner({ exportContent: transcript });
+        let failTail = false;
+        const prompts: string[] = [];
+        const io: LLMIO = {
+          generateObject: async <T>(options: any) => {
+            const prompt = String(options.prompt);
+            prompts.push(prompt);
+            const supplied = prompt.match(/<session_content>\n([\s\S]*)\n<\/session_content>/)![1]!;
+            if (failTail && supplied.includes(finalRecord)) {
+              return { object: { results: [], summary: null } as T };
+            }
+            const violated = supplied.includes(violation);
+            return { object: { results: [{ ruleId: bullet.id,
+              status: violated ? "violated" : "not_applicable", evidence: violated ? violation : "" }], summary: null } as T };
+          },
+        };
+        for (failTail of [false, true]) {
+          prompts.length = 0;
+          const exitCode = process.exitCode;
+          process.exitCode = 0;
+          const capture = captureConsole();
+          try {
+            await auditCommand({ days: 7, json: true }, { cassRunner, io });
+            const parsed = JSON.parse(capture.all());
+            const result = failTail ? parsed.error.details : parsed.data;
+            expect(parsed.success).toBe(!failTail);
+            expect(prompts.length).toBeGreaterThan(2);
+            expect(prompts[0]).not.toContain(violation);
+            expect(prompts.some(prompt => prompt.includes(violation))).toBe(true);
+            expect(prompts.at(-1)).toContain(finalRecord);
+            expect(result.stats).toMatchObject({
+              sessionsDiscovered: 1, sessionsScanned: failTail ? 0 : 1,
+              sessionsFailed: failTail ? 1 : 0, rulesChecked: failTail ? 0 : 1, violationsFound: 1,
+            });
+            expect(result.violations).toHaveLength(1);
+            expect(result.violations[0]).toMatchObject({ bulletId: bullet.id, evidence: violation, severity: "high" });
+            if (failTail) {
+              expect(parsed.error.code).toBe("AUDIT_FAILED");
+              expect(result.failures).toEqual([{ sessionPath: "/sessions/test.jsonl", stage: "evaluation" }]);
+              expect(Number(process.exitCode)).toBeGreaterThan(0);
+            } else {
+              expect(Number(process.exitCode)).toBe(0);
+            }
+          } finally {
+            capture.restore();
+            process.exitCode = exitCode;
+          }
+        }
+      });
+    });
+
     it("outputs JSON format for audit results", async () => {
       const log = createE2ELogger("audit --json");
       await log.run(async () => {

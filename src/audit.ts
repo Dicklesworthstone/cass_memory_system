@@ -6,7 +6,7 @@ import { getActiveBullets, isAntiPattern, loadMergedPlaybookWithSources, type Me
 import { resolveRuleSanitization } from "./rule-privacy.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
 import type { AuditViolation, Config, Playbook, PlaybookBullet } from "./types.js";
-import { parseRemoteSessionReference, truncateForContext, withoutRawDiagnostics } from "./utils.js";
+import { parseRemoteSessionReference, withoutRawDiagnostics } from "./utils.js";
 import { normalizeWorkspacePath, resolveCheckoutRoot, workspaceMatches } from "./workspace.js";
 
 // Bound both prompt size and the number of verdicts a provider has to return.
@@ -20,12 +20,40 @@ function* auditRuleBatches(bullets: PlaybookBullet[], render: (bullet: PlaybookB
       batch = [];
       chars = 0;
     }
-    // Keep a long rule intact, leaving at least 5k characters for the session.
+    // Keep a long rule intact, reserving the remaining prompt for the session.
     if (line.length > 25_000) throw new Error("Audit rule exceeds prompt limit");
     batch.push({ bullet, line });
     chars += line.length + 1;
   }
   if (batch.length) yield batch;
+}
+
+const MAX_AUDIT_PROMPT_CHARS = 30_000;
+const MAX_AUDIT_EVALUATIONS_PER_SESSION = 128;
+
+/** Cover the complete sanitized transcript, retaining context across boundaries. */
+function* auditTranscriptWindows(text: string, maxChars: number) {
+  if (!Number.isSafeInteger(maxChars) || maxChars < 4) throw new Error("Audit transcript budget is too small");
+  let start = 0;
+  let index = 1;
+  while (start < text.length) {
+    let end = Math.min(start + maxChars, text.length);
+    if (end < text.length) {
+      // Prefer a record/line boundary without letting one long line prevent progress.
+      const newline = text.lastIndexOf("\n", end - 1);
+      if (newline >= start + Math.floor(maxChars / 2)) end = newline + 1;
+      if (text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff &&
+          text.charCodeAt(end) >= 0xdc00 && text.charCodeAt(end) <= 0xdfff) end--;
+    }
+    yield { index, start, end, content: text.slice(start, end) };
+    if (end === text.length) break;
+    // Small overlap preserves boundary-spanning evidence. Findings from the
+    // overlap are deduplicated; all positions still advance and remain covered.
+    start = end - Math.min(1024, Math.floor(maxChars / 4));
+    if (text.charCodeAt(start) >= 0xdc00 && text.charCodeAt(start) <= 0xdfff &&
+        text.charCodeAt(start - 1) >= 0xd800 && text.charCodeAt(start - 1) <= 0xdbff) start--;
+    index++;
+  }
 }
 
 /** Match quotes against source text, allowing formatting-only whitespace differences. */
@@ -62,7 +90,7 @@ export async function auditSessions(
   workspaceFilter?: string,
 ) {
   const violations: AuditViolation[] = [];
-  type Stage = "policy" | "export" | "provider" | "evaluation";
+  type Stage = "policy" | "export" | "provider" | "evaluation" | "limit";
   const failures: Array<{ sessionPath: string; stage: Stage }> = [];
   const rulesChecked = new Set<string>();
   let sessionsScanned = 0;
@@ -203,45 +231,69 @@ export async function auditSessions(
             }).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").replaceAll("&", "\\u0026");
             return "- [" + bullet.id + "] " + definition;
           }));
+          const seenFindings = new Set<string>();
+          let evaluations = 0;
           for (const batch of batches) {
             const rulesList = batch.map(item => item.line).join("\n");
-            const sessionContent = truncateForContext(content, { maxChars: 30_000 - rulesList.length });
-            const suppliedEvidence = normalizeAuditEvidence(sessionContent);
-            const prompt = fillPrompt(PROMPTS.audit, {
-              sessionContent,
-              rulesToCheck: rulesList,
-            });
-            const result = await llmWithFallback(AuditOutputSchema, prompt, policy, io);
-            const remaining = new Map(batch.map(({ bullet }) => [bullet.id, bullet] as const));
-            const requested = new Set(remaining.keys());
-            const batchFindings: AuditViolation[] = [];
-            for (const res of result.results) {
-              // Stray IDs are never evidence for a rule outside this batch.
-              if (!requested.has(res.ruleId)) continue;
-              const bullet = remaining.get(res.ruleId);
-              if (!bullet || !res.status) throw new Error("Ambiguous audit verdict");
-              remaining.delete(res.ruleId);
-              const evidence = res.status === "not_applicable" ? undefined
-                : groundAuditEvidence(res.evidence, originalEvidence, suppliedEvidence);
-              if (res.status !== "not_applicable" && evidence === undefined) {
-                throw new Error("Audit verdict is not grounded in the supplied transcript");
+            const promptOverhead = fillPrompt(PROMPTS.audit, { sessionContent: "", rulesToCheck: rulesList }).length;
+            const needsWindows = promptOverhead + content.length > MAX_AUDIT_PROMPT_CHARS;
+            const transcriptBudget = MAX_AUDIT_PROMPT_CHARS - promptOverhead - (needsWindows ? 512 : 0);
+            for (const window of auditTranscriptWindows(content, transcriptBudget)) {
+              if (evaluations >= MAX_AUDIT_EVALUATIONS_PER_SESSION) {
+                stage = "limit";
+                throw new Error("Audit evaluation limit reached before complete transcript coverage");
               }
-              if (res.status === "violated") {
-                batchFindings.push({
-                  bulletId: bullet.id,
-                  bulletContent: sanitize(bullet.content, redaction),
-                  sessionPath: displayPath,
-                  evidence: sanitize(evidence!, redaction),
-                  severity: bullet.maturity === "proven" ? "high" : "medium",
-                  timestamp: new Date().toISOString(),
-                });
+              const suppliedEvidence = normalizeAuditEvidence(window.content);
+              const coverage = needsWindows
+                ? "Audit transcript window " + window.index + ": characters " + (window.start + 1) + "-" + window.end + " of " + content.length + ".\n" +
+                  "This is a contiguous excerpt with boundary overlap. Evaluate only actions evidenced here. Earlier or later windows may contain prerequisites or consequences; their absence here is not a violation. Use not_applicable when this excerpt cannot establish applicability or a verdict. A followed verdict here does not erase a violation elsewhere.\n\n"
+                : "";
+              const prompt = coverage + fillPrompt(PROMPTS.audit, {
+                sessionContent: window.content,
+                rulesToCheck: rulesList,
+              });
+              if (prompt.length > MAX_AUDIT_PROMPT_CHARS) throw new Error("Audit prompt exceeds input limit");
+              evaluations++;
+              const result = await llmWithFallback(AuditOutputSchema, prompt, policy, io);
+              const remaining = new Map(batch.map(({ bullet }) => [bullet.id, bullet] as const));
+              const requested = new Set(remaining.keys());
+              const windowFindings: AuditViolation[] = [];
+              for (const res of result.results) {
+                // Stray IDs are never evidence for a rule outside this batch.
+                if (!requested.has(res.ruleId)) continue;
+                const bullet = remaining.get(res.ruleId);
+                if (!bullet || !res.status) throw new Error("Ambiguous audit verdict");
+                remaining.delete(res.ruleId);
+                const evidence = res.status === "not_applicable" ? undefined
+                  : groundAuditEvidence(res.evidence, originalEvidence, suppliedEvidence);
+                if (res.status !== "not_applicable" && evidence === undefined) {
+                  throw new Error("Audit verdict is not grounded in the supplied transcript");
+                }
+                if (res.status === "violated") {
+                  windowFindings.push({
+                    bulletId: bullet.id,
+                    bulletContent: sanitize(bullet.content, redaction),
+                    sessionPath: displayPath,
+                    evidence: sanitize(evidence!, redaction),
+                    severity: bullet.maturity === "proven" ? "high" : "medium",
+                    timestamp: new Date().toISOString(),
+                  });
+                }
+              }
+              if (remaining.size) throw new Error("Missing audit verdicts");
+              // Publish only a fully grounded window. Later failed windows or
+              // batches must not discard findings already independently verified.
+              for (const finding of windowFindings) {
+                const key = JSON.stringify([finding.bulletId, finding.evidence]);
+                if (seenFindings.has(key)) continue;
+                seenFindings.add(key);
+                findings.push(finding);
               }
             }
-            if (remaining.size) throw new Error("Missing audit verdicts");
-            for (const id of requested) {
-              checked.push(JSON.stringify([owners?.repoBulletIds.has(id) ? owners.repoRoot : null, id]));
+            // A rule is checked only after every transcript window is evaluated.
+            for (const { bullet } of batch) {
+              checked.push(JSON.stringify([owners?.repoBulletIds.has(bullet.id) ? owners.repoRoot : null, bullet.id]));
             }
-            findings.push(...batchFindings);
           }
           return { checked, findings };
         } catch {

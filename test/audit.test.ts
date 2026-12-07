@@ -34,6 +34,12 @@ function createCassRunnerStub(opts: { timeline: string; exportText: string }): C
   };
 }
 
+function suppliedAuditTranscript(prompt: string): string {
+  const match = prompt.match(/<session_content>\n([\s\S]*)\n<\/session_content>/);
+  if (!match) throw new Error("Audit prompt omitted its transcript");
+  return match[1]!;
+}
+
 async function withEnvAsync<T>(
   overrides: Record<string, string | undefined>,
   fn: () => Promise<T>,
@@ -364,7 +370,8 @@ describe("audit command - Unit Tests", () => {
       const io: LLMIO = {
         generateObject: async <T>(options: any) => {
           expect(options.prompt).not.toContain(hidden);
-          expect(options.prompt).toContain("[...truncated...]");
+          expect(options.prompt).toContain("Audit transcript window 1:");
+          expect(options.prompt).not.toContain("[...truncated...]");
           return { object: { results: [{ ruleId: rule.id, status: "violated", evidence }], summary: null } as T };
         },
       };
@@ -376,6 +383,163 @@ describe("audit command - Unit Tests", () => {
           failures: [{ sessionPath: "/sessions/long", stage: "evaluation" }],
         });
       }
+    });
+  });
+
+  test("covers the whole long transcript and finds a violation only present in its middle", async () => {
+    await withTempCassHome(async () => {
+      const rule = createTestBullet({ id: "b-complete", content: "Complete security review before publishing." });
+      const violation = "The release explicitly bypassed the required security review.";
+      const transcript = "Preparation completed without publishing. 🧵\n".repeat(1000) +
+        violation + "\n" + "Release cleanup completed successfully. 🧵\n".repeat(1000);
+      const windows: Array<{ start: number; end: number }> = [];
+      const io: LLMIO = {
+        generateObject: async <T>(options: any) => {
+          const prompt = String(options.prompt);
+          const supplied = suppliedAuditTranscript(prompt);
+          const bounds = prompt.match(/^Audit transcript window (\d+): characters (\d+)-(\d+) of (\d+)\./);
+          expect(bounds).not.toBeNull();
+          const start = Number(bounds![2]) - 1;
+          const end = Number(bounds![3]);
+          expect(Number(bounds![1])).toBe(windows.length + 1);
+          expect(Number(bounds![4])).toBe(transcript.length);
+          expect(prompt.length).toBeLessThanOrEqual(30_000);
+          expect(supplied).toBe(transcript.slice(start, end));
+          expect(supplied).not.toMatch(/^[\udc00-\udfff]|[\ud800-\udbff]$/);
+          expect(prompt).toContain("their absence here is not a violation");
+          expect(start).toBeLessThanOrEqual(windows.at(-1)?.end ?? 0);
+          expect(end).toBeGreaterThan(windows.at(-1)?.end ?? 0);
+          windows.push({ start, end });
+          const violated = supplied.includes(violation);
+          return { object: { results: [{ ruleId: rule.id,
+            status: violated ? "violated" : "not_applicable", evidence: violated ? violation : "" }], summary: null } as T };
+        },
+      };
+      const result = await auditSessions([{ path: "/sessions/complete" }], createTestPlaybook([rule]),
+        createTestConfig({ apiKey: "audit-fixture-key" }), io, createCassRunnerStub({ timeline: "", exportText: transcript }));
+      expect(windows.length).toBeGreaterThan(2);
+      expect(windows[0]!.start).toBe(0);
+      expect(windows.at(-1)!.end).toBe(transcript.length);
+      expect(result).toMatchObject({ sessionsScanned: 1, rulesChecked: 1, failures: [],
+        violations: [{ bulletId: rule.id, evidence: violation }] });
+      expect(result.violations).toHaveLength(1);
+    });
+  });
+
+  test("deduplicates repeated window findings and preserves violations despite later compliance or replay", async () => {
+    await withTempCassHome(async () => {
+      const rule = createTestBullet({ id: "b-aggregate", content: "Review changes before publishing.",
+        helpfulCount: 3, feedbackEvents: [{ type: "helpful", timestamp: "2026-01-01T00:00:00.000Z" }] });
+      const violation = "Published the release without the required review.";
+      const followed = "The final deployment completed the required review.";
+      const transcript = (violation + "\n" + "Preparation completed.\n".repeat(1800)).repeat(3) + followed;
+      const playbook = createTestPlaybook([rule]);
+      const original = JSON.stringify(playbook);
+      const statuses: string[] = [];
+      const io: LLMIO = {
+        generateObject: async <T>(options: any) => {
+          const supplied = suppliedAuditTranscript(String(options.prompt));
+          const status = supplied.includes(violation) ? "violated" : supplied.includes(followed) ? "followed" : "not_applicable";
+          statuses.push(status);
+          return { object: { results: [{ ruleId: rule.id, status,
+            evidence: status === "violated" ? violation : status === "followed" ? followed : "" }], summary: null } as T };
+        },
+      };
+      for (let replay = 0; replay < 2; replay++) {
+        statuses.length = 0;
+        const result = await auditSessions([{ path: "/sessions/repeated" }], playbook,
+          createTestConfig({ apiKey: "audit-fixture-key" }), io, createCassRunnerStub({ timeline: "", exportText: transcript }));
+        expect(statuses.filter(status => status === "violated").length).toBeGreaterThan(1);
+        expect(statuses).toContain("followed");
+        expect(result).toMatchObject({ sessionsScanned: 1, rulesChecked: 1, failures: [] });
+        expect(result.violations.map(finding => finding.evidence)).toEqual([violation]);
+        expect(JSON.stringify(playbook)).toBe(original);
+      }
+    });
+  });
+
+  test("retains grounded early-window findings when a later window is missing, fabricated or unavailable", async () => {
+    await withTempCassHome(async () => {
+      const rule = createTestBullet({ id: "b-partial", content: "Review changes before publishing." });
+      const violation = "The release was published without review.";
+      const transcript = violation + "\n" + "Release preparation completed.\n".repeat(2200);
+      for (const failure of ["missing", "fabricated", "provider"] as const) {
+        let calls = 0;
+        const io: LLMIO = {
+          generateObject: async <T>() => {
+            calls++;
+            if (calls === 1) return { object: { results: [{ ruleId: rule.id,
+              status: "violated", evidence: violation }], summary: null } as T };
+            if (failure === "provider") throw Object.assign(new Error("Audit provider rejected this request"), { statusCode: 400 });
+            return { object: { results: failure === "missing" ? [] : [{ ruleId: rule.id,
+              status: "followed", evidence: "A review was completed." }], summary: null } as T };
+          },
+        };
+        const result = await auditSessions([{ path: "/sessions/partial" }], createTestPlaybook([rule]),
+          createTestConfig({ apiKey: "audit-fixture-key" }), io, createCassRunnerStub({ timeline: "", exportText: transcript }));
+        expect(calls).toBe(2);
+        expect(result).toMatchObject({ sessionsScanned: 0, rulesChecked: 0,
+          failures: [{ sessionPath: "/sessions/partial", stage: "evaluation" }] });
+        expect(result.violations.map(finding => finding.evidence)).toEqual([violation]);
+      }
+    });
+  });
+
+  test("redacts complete multiline secrets before partitioning long audit evidence", async () => {
+    await withTempCassHome(async () => {
+      const rule = createTestBullet({ id: "b-redacted-windows", content: "Review changes before publishing." });
+      const violation = "The final release skipped the required review.";
+      const transcript = "Build preparation completed.\n".repeat(1100) +
+        "PRIVATE_BEGIN\n" + "PRIVATE_PAYLOAD\n".repeat(3000) + "PRIVATE_END\n" +
+        "Build preparation completed.\n".repeat(1100) + violation;
+      const io: LLMIO = {
+        generateObject: async <T>(options: any) => {
+          const prompt = String(options.prompt);
+          expect(prompt).not.toMatch(/PRIVATE_BEGIN|PRIVATE_PAYLOAD|PRIVATE_END/);
+          const supplied = suppliedAuditTranscript(prompt);
+          const violated = supplied.includes(violation);
+          return { object: { results: [{ ruleId: rule.id,
+            status: violated ? "violated" : "not_applicable", evidence: violated ? violation : "" }], summary: null } as T };
+        },
+      };
+      const result = await auditSessions([{ path: "/sessions/private" }], createTestPlaybook([rule]),
+        createTestConfig({ apiKey: "audit-fixture-key",
+          sanitization: { enabled: true, extraPatterns: ["PRIVATE_BEGIN[\\s\\S]*?PRIVATE_END"], auditLog: false, auditLevel: "info" } }),
+        io, createCassRunnerStub({ timeline: "", exportText: transcript }));
+      expect(result).toMatchObject({ sessionsScanned: 1, rulesChecked: 1, failures: [] });
+      expect(result.violations.map(finding => finding.evidence)).toEqual([violation]);
+      expect(JSON.stringify(result)).not.toMatch(/PRIVATE_BEGIN|PRIVATE_PAYLOAD|PRIVATE_END/);
+    });
+  });
+
+  test("bounds audit evaluation work and reports an uncovered tail instead of a clean audit", async () => {
+    await withTempCassHome(async () => {
+      const rule = createTestBullet({ id: "b-bounded", content: "Review changes before publishing." });
+      const violation = "The release explicitly skipped review.";
+      const transcript = violation + "\n" + "The requested deployment review completed.\n".repeat(100_000);
+      let calls = 0;
+      let lastEnd = 0;
+      const io: LLMIO = {
+        generateObject: async <T>(options: any) => {
+          calls++;
+          const prompt = String(options.prompt);
+          const bounds = prompt.match(/^Audit transcript window \d+: characters \d+-(\d+) of \d+\./);
+          lastEnd = Number(bounds![1]);
+          expect(prompt.length).toBeLessThanOrEqual(30_000);
+          const violated = suppliedAuditTranscript(prompt).includes(violation);
+          return { object: { results: [{ ruleId: rule.id,
+            status: violated ? "violated" : "not_applicable", evidence: violated ? violation : "" }], summary: null } as T };
+        },
+      };
+      const result = await auditSessions([{ path: "/sessions/huge" }], createTestPlaybook([rule]),
+        createTestConfig({ apiKey: "audit-fixture-key",
+          budget: { dailyLimit: 1000, monthlyLimit: 1000, warningThreshold: 80, currency: "USD" } }),
+        io, createCassRunnerStub({ timeline: "", exportText: transcript }));
+      expect(calls).toBe(128);
+      expect(lastEnd).toBeLessThan(transcript.length);
+      expect(result).toMatchObject({ sessionsScanned: 0, rulesChecked: 0,
+        failures: [{ sessionPath: "/sessions/huge", stage: "limit" }] });
+      expect(result.violations.map(finding => finding.evidence)).toEqual([violation]);
     });
   });
 

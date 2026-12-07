@@ -1437,6 +1437,13 @@ or a pitfall to avoid. A `followed` or `violated` verdict must quote text that i
 present in the sanitized session excerpt supplied to the model. Missing verdicts,
 ambiguous scope, invented evidence, and failed exports produce an incomplete audit
 instead of an all-clear result; findings from completed batches remain available.
+Long transcripts are evaluated in contiguous windows with a small overlap, so
+actions in the middle are examined too. Every window must return grounded
+verdicts for each applicable rule before the session counts as fully scanned.
+Repeated quotes are reported once per rule and session; later compliant actions
+do not erase earlier violations. Each provider prompt is bounded to 30,000
+characters. An audit stops after 128 evaluations for one session and reports
+incomplete coverage, retaining findings from the windows it finished.
 Use `--workspace <path>` to select a project's sessions in rule or trauma mode.
 Each session uses its own project's playbook and block decisions. The recorded
 directory and structured export take precedence over the index. Tool calls and
