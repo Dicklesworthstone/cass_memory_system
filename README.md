@@ -1417,6 +1417,10 @@ cm outcome-apply --workspace ~/code/api
 # Validate a proposed rule against history
 cm validate "Always check null before dereferencing"
 
+# Validate applicability and whether the text describes a pitfall
+cm validate "Close database connections after work completes" --scope language --scope-key Python --json
+cm validate "Retry every payment request after a timeout" --workspace . --anti-pattern --json
+
 # Deprecate a rule permanently
 cm forget b-xyz789 --reason "Superseded by better pattern"
 

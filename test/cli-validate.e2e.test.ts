@@ -8,7 +8,9 @@
  * - Supports JSON output format
  */
 import { describe, expect, it } from "bun:test";
-import { writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import path from "node:path";
 import type { CassRunner } from "../src/cass.js";
 import { validateCommand } from "../src/commands/validate.js";
 import type { LLMIO } from "../src/llm.js";
@@ -113,6 +115,147 @@ function createMockLLMIO(result: {
 // --- Test Suites ---
 
 describe("E2E: CLI validate command", () => {
+  describe("scoped instructions and pitfalls", () => {
+    it("evaluates named scope and pitfall meaning against the same grounded history", async () => {
+      await withTempCassHome(async env => {
+        await writeFile(env.configPath, JSON.stringify(createTestConfig({ apiKey: "test-api-key" })));
+        const snippets = Array.from({ length: 5 }, (_, index) =>
+          `In Python, retrying a payment after a timeout caused a bug in duplicate charge processing ${index}.`);
+        const cassRunner = createMockCassRunner(snippets.map((snippet, index) => ({
+          source_path: `/sessions/payment-${index}.jsonl`, snippet,
+        })));
+        const prompts: string[] = [];
+        const queries: string[] = [];
+        const search = cassRunner.execFile;
+        cassRunner.execFile = async (file, args, options) => {
+          if (args[0] === "search") queries.push(args.at(-1) ?? "");
+          return search(file, args, options);
+        };
+        const io: LLMIO = { generateObject: async <T>(request: { prompt: string }) => {
+          prompts.push(request.prompt);
+          const applicability = JSON.parse(/<rule_applicability>\s*([\s\S]*?)\s*<\/rule_applicability>/.exec(request.prompt)![1]);
+          const interpretation = JSON.parse(/<rule_interpretation>\s*([\s\S]*?)\s*<\/rule_interpretation>/.exec(request.prompt)![1]);
+          const supports = applicability.scopeKey === "Python" && interpretation.semanticRole === "pitfall";
+          return { object: { verdict: supports ? "ACCEPT" : "ACCEPT_WITH_CAUTION", confidence: 0.9,
+            reason: supports ? "Five independent observations support avoiding this failure." : "The scope or instruction is uncorroborated.",
+            evidence: { supporting: supports ? snippets.map((snippet, index) => `[${index + 1}] ${snippet}`) : [], contradicting: [] },
+            suggestedRefinement: null } as T };
+        } };
+        for (const fixture of [
+          { scope: "language", scopeKey: "Python", antiPattern: true, state: "active", citations: 5 },
+          { scope: "language", scopeKey: "Rust", antiPattern: true, state: "draft", citations: 0 },
+          { scope: "language", scopeKey: "Python", antiPattern: false, state: "draft", citations: 0 },
+          { scope: "framework", scopeKey: "Django", antiPattern: true, state: "draft", citations: 0 },
+          { scope: "task", scopeKey: "payment recovery", antiPattern: true, state: "draft", citations: 0 },
+        ]) {
+          const capture = captureConsole();
+          try {
+            await validateCommand("Retry every payment request after a timeout", { json: true, ...fixture }, { cassRunner, io });
+          } finally { capture.restore(); }
+          const result = JSON.parse(capture.logs.join("\n")).data;
+          expect(result).toMatchObject({ scope: fixture.scope, scopeKey: fixture.scopeKey,
+            suggestedState: fixture.state, isNegative: fixture.antiPattern,
+            type: fixture.antiPattern ? "anti-pattern" : "rule",
+            kind: fixture.antiPattern ? "anti_pattern" : "workflow_rule" });
+          expect(result.citations).toHaveLength(fixture.citations);
+        }
+        expect(prompts).toHaveLength(5);
+        expect(queries[0]).toStartWith('"Python" ');
+        expect(queries[1]).toStartWith('"Rust" ');
+      });
+    });
+
+    it("rejects missing and conflicting selectors before any archive or provider operation", async () => {
+      await withTempCassHome(async env => {
+        await writeFile(env.configPath, JSON.stringify(createTestConfig()));
+        let probes = 0;
+        const cassRunner = createMockCassRunner();
+        cassRunner.execFile = async () => { probes++; return { stdout: "[]", stderr: "" }; };
+        cassRunner.spawnSync = () => { probes++; return { status: 0, stdout: "[]", stderr: "" }; };
+        const io: LLMIO = { generateObject: async () => { probes++; throw new Error("Unexpected provider call"); } };
+        for (const options of [
+          { scope: "other" }, { scope: "language" }, { scope: "framework", scopeKey: " " },
+          { scope: "task", scopeKey: "x".repeat(1001) }, { scope: "workspace" },
+          { scope: "workspace", workspace: " " }, { scope: "global", scopeKey: "Python" },
+          { scope: "workspace", workspace: ".", scopeKey: "Python" },
+          { scope: "language", scopeKey: "Python", workspace: "." },
+        ]) {
+          await expect(validateCommand("Check payment recovery before enabling retries", options, { cassRunner, io })).rejects.toThrow();
+        }
+        expect(probes).toBe(0);
+      });
+    });
+
+    it("applies caller and selected-project policies before evaluating a scoped rule", async () => {
+      await withTempCassHome(async env => {
+        const project = path.join(env.home, "project");
+        await mkdir(path.join(project, ".cass"), { recursive: true });
+        await mkdir(path.join(project, ".git"));
+        const protectedAlias = path.join(env.home, "caller-private-project");
+        await symlink(project, protectedAlias, "junction");
+        await writeFile(path.join(project, ".cass", "config.json"), JSON.stringify({
+          sanitization: { extraPatterns: ["project-private"] },
+        }));
+        await writeFile(env.configPath, JSON.stringify(createTestConfig({
+          sanitization: { enabled: true, extraPatterns: ["caller-private", "^\\s+trim-sensitive\\s+$", "^\\s+.+project\\s+$"],
+            auditLog: false, auditLevel: "off" },
+        })));
+        let probes = 0;
+        const cassRunner = createMockCassRunner();
+        cassRunner.execFile = async () => { probes++; return { stdout: "[]", stderr: "" }; };
+        cassRunner.spawnSync = () => { probes++; return { status: 0, stdout: "[]", stderr: "" }; };
+        const io: LLMIO = { generateObject: async () => { probes++; throw new Error("Unexpected provider call"); } };
+        for (const fixture of [
+          { content: "Inspect project-private before retrying payments", options: { workspace: project } },
+          { content: "Inspect caller-private before retrying payments", options: { workspace: project } },
+          { content: "Inspect persisted records before retrying payments", options: { scope: "task", scopeKey: "caller-private" } },
+          { content: "Inspect persisted records before retrying payments", options: { scope: "task", scopeKey: " trim-sensitive " } },
+          { content: "Inspect persisted records before retrying payments", options: { workspace: protectedAlias } },
+          { content: "Inspect persisted records before retrying payments", options: { workspace: ` ${project} ` } },
+        ]) {
+          const capture = captureConsole();
+          try {
+            await validateCommand(fixture.content, { json: true, ...fixture.options }, { cassRunner, io });
+          } finally { capture.restore(); }
+          const output = capture.logs.join("\n");
+          expect(output).not.toContain("project-private");
+          expect(output).not.toContain("caller-private");
+          expect(output).not.toContain("trim-sensitive");
+          expect(JSON.parse(output).data).toMatchObject({ scope: fixture.options.scope ?? "workspace",
+            suggestedState: "draft", confidence: 0, citations: [], evidence: [] });
+        }
+        expect(probes).toBe(0);
+      });
+    });
+
+    it("accepts the real CLI workspace and pitfall flags and searches the canonical directory", async () => {
+      await withTempCassHome(async env => {
+        const project = path.join(env.home, "project");
+        const alias = path.join(env.home, "active-project");
+        await mkdir(project);
+        await symlink(project, alias, "junction");
+        const calls = path.join(env.home, "cass-calls.jsonl");
+        const cassPath = path.join(env.home, "cass-stub");
+        await writeFile(cassPath, `#!${process.execPath}\nimport { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(calls)}, JSON.stringify(process.argv.slice(2)) + "\\n");\nconsole.log("[]");\n`, { mode: 0o755 });
+        await writeFile(env.configPath, JSON.stringify(createTestConfig({ cassPath })));
+        const entry = path.resolve(import.meta.dir, "../src/cm.ts");
+        const command = spawnSync(process.execPath, [entry, "validate", "Retry every payment after a timeout",
+          "--workspace", "./active-project", "--anti-pattern", "--json"], {
+          cwd: env.home, env: { ...process.env, CASS_MEMORY_LLM: "none" }, encoding: "utf8", timeout: 30000,
+        });
+        expect(command.status).toBe(0);
+        const payload = JSON.parse(command.stdout);
+        expect(payload.success).toBe(true);
+        expect(payload.data).toMatchObject({ scope: "workspace", workspace: project,
+          type: "anti-pattern", kind: "anti_pattern", isNegative: true, suggestedState: "draft" });
+        const recorded = (await readFile(calls, "utf8")).trim().split("\n").map(line => JSON.parse(line) as string[]);
+        const searches = recorded.filter(args => args[0] === "search");
+        expect(searches).toHaveLength(1);
+        expect(searches[0][searches[0].indexOf("--workspace") + 1]).toBe(project);
+      });
+    });
+  });
+
   describe("independent evidence and draft decisions", () => {
     it("ACCEPT verdict with supporting evidence", async () => {
       const log = createE2ELogger("validate: accept verdict");

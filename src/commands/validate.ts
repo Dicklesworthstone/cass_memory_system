@@ -1,14 +1,20 @@
 import chalk from "chalk";
 import type { CassRunner } from "../cass.js";
 import { getSanitizeConfig, loadConfig } from "../config.js";
-import { type LLMIO, type ValidatorResult, runValidator } from "../llm.js";
+import { getValidatorInputIssue, type LLMIO, type ValidatorResult, runValidator, VALIDATOR_SCOPE_KEY_CHARS } from "../llm.js";
+import { resolveRuleSanitization } from "../rule-privacy.js";
 import { sanitize } from "../sanitize.js";
-import type { SessionStatus } from "../types.js";
+import { BulletScopeEnum, type RuleDefinition, type SessionStatus } from "../types.js";
 import { printJsonResult } from "../utils.js";
 import { collectValidationEvidence, formatValidationEvidence, groundValidatorVerdict, hasValidationOutcomeSignal } from "../validate.js";
+import { normalizeWorkspacePath } from "../workspace.js";
 
 type ValidateOptions = {
   json?: boolean;
+  scope?: string;
+  scopeKey?: string;
+  workspace?: string;
+  antiPattern?: boolean;
 };
 
 type ValidateDeps = {
@@ -16,7 +22,7 @@ type ValidateDeps = {
   cassRunner?: CassRunner;
 };
 
-interface ValidationOutput {
+interface ValidationOutput extends Omit<RuleDefinition, "content"> {
   proposedRule: string;
   verdict: "ACCEPT" | "REJECT" | "ACCEPT_WITH_CAUTION";
   confidence: number;
@@ -39,12 +45,59 @@ export async function validateCommand(
     throw new Error("Proposed rule text is required");
   }
 
-  const config = await loadConfig();
-  const displayedRule = sanitize(proposedRule, getSanitizeConfig(config));
+  const parsedScope = BulletScopeEnum.safeParse(options.scope ?? (options.workspace === undefined ? "global" : "workspace"));
+  if (!parsedScope.success) throw new Error("Scope must be global, workspace, language, framework, or task");
+  const scope = parsedScope.data;
+  const namedScope = scope !== "global" && scope !== "workspace";
+  const scopeKey = options.scopeKey?.trim();
+  if (namedScope && (!scopeKey || scopeKey.length > VALIDATOR_SCOPE_KEY_CHARS)) {
+    throw new Error(`A ${scope} rule requires --scope-key with 1 to ${VALIDATOR_SCOPE_KEY_CHARS} characters`);
+  }
+  if (!namedScope && options.scopeKey !== undefined) {
+    throw new Error("--scope-key requires language, framework, or task scope");
+  }
+  const requestedWorkspace = options.workspace?.trim();
+  if (scope === "workspace" && !requestedWorkspace) {
+    throw new Error("Workspace scope requires --workspace with a directory path");
+  }
+  if (scope !== "workspace" && options.workspace !== undefined) {
+    throw new Error("--workspace requires workspace scope");
+  }
+  const workspace = requestedWorkspace ? normalizeWorkspacePath(requestedWorkspace) : undefined;
+  const loadedConfig = await loadConfig({}, { cwd: workspace });
+  const sanitization = await resolveRuleSanitization([], loadedConfig, { workspace });
+  const config = { ...loadedConfig, sanitization };
+  const policy = getSanitizeConfig(config);
+  const redact = (value: string) => sanitize(value, policy);
+  const interpretation = options.antiPattern
+    ? { kind: "anti_pattern", type: "anti-pattern", isNegative: true } as const
+    : { kind: "workflow_rule", type: "rule", isNegative: false } as const;
+  const applicability = { scope, ...interpretation,
+    ...(namedScope ? { scopeKey } : {}), ...(workspace ? { workspace } : {}) };
+  // Check the operator's complete spelling before canonicalization can erase
+  // protected path segments. The model and archive then share one identity.
+  const inputIssue = getValidatorInputIssue(proposedRule, config, {
+    ...applicability, scopeKey: options.scopeKey, workspace: options.workspace,
+  })
+    ?? getValidatorInputIssue(proposedRule, config, applicability);
+  const displayedRule = redact(proposedRule);
+  const displaySelector = (original: string, resolved: string) =>
+    redact(original) === original ? redact(resolved) : "[REDACTED]";
+  const displayedApplicability = { ...applicability,
+    ...(scopeKey ? { scopeKey: displaySelector(options.scopeKey ?? scopeKey, scopeKey) } : {}),
+    ...(workspace ? { workspace: displaySelector(options.workspace ?? workspace, workspace) } : {}) };
+  if (inputIssue) {
+    return printResult({ ...displayedApplicability, proposedRule: displayedRule,
+      verdict: "ACCEPT_WITH_CAUTION", confidence: 0, reason: inputIssue,
+      suggestedState: "draft", citations: [], evidence: [] }, options, { command, startedAtMs });
+  }
 
   // Step 1: collect independent history and observed outcomes. Outcome counts
   // do not tell us whether the proposed instruction was followed or correct.
-  const { gate, hits } = await collectValidationEvidence(proposedRule, config, deps.cassRunner);
+  const { gate, hits } = await collectValidationEvidence(proposedRule, config, deps.cassRunner, {
+    type: "add", sourceSession: "", reason: "Manual rule validation",
+    bullet: { content: proposedRule, category: "general", ...applicability },
+  });
 
   const evidence = hits.map((h) => ({
     session: h.source_path,
@@ -58,6 +111,7 @@ export async function validateCommand(
   // consistently with reflection. Failure-only history still needs judgment.
   if (gate.historyIssues?.length || !hasValidationOutcomeSignal(gate)) {
     const output: ValidationOutput = {
+      ...displayedApplicability,
       proposedRule: displayedRule,
       verdict: "ACCEPT_WITH_CAUTION",
       confidence: 0.6,
@@ -73,10 +127,11 @@ export async function validateCommand(
   // Judge the same bounded evidence that produced the gate decision.
   const formattedEvidence = formatValidationEvidence(hits);
 
-  const rawResult = await runValidator(proposedRule, formattedEvidence, config, deps.io);
+  const rawResult = await runValidator(proposedRule, formattedEvidence, config, deps.io, applicability);
   const { result: llmResult, suggestedState } = groundValidatorVerdict(rawResult, hits);
 
   const output: ValidationOutput = {
+    ...displayedApplicability,
     proposedRule: displayedRule,
     verdict: llmResult.verdict as ValidationOutput["verdict"],
     confidence: llmResult.confidence,
@@ -131,6 +186,9 @@ function printResult(
 
   console.log(chalk.bold("\nValidation Result"));
   console.log(`Rule: ${result.proposedRule}`);
+  const selector = result.scope === "workspace" ? result.workspace : result.scopeKey;
+  console.log(`Scope: ${result.scope}${selector ? ` (${selector})` : ""}`);
+  console.log(`Meaning: ${result.isNegative || result.type === "anti-pattern" || result.kind === "anti_pattern" ? "Pitfall to avoid" : "Instruction to follow"}`);
   console.log(
     `Verdict: ${verdictColor(result.verdict)} (confidence ${result.confidence.toFixed(2)})`,
   );

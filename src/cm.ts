@@ -606,11 +606,17 @@ export function createProgram(argv: string[] = process.argv): Command {
     .command("validate")
     .description("Scientifically validate a proposed rule against history")
     .argument("<rule>", "Proposed rule text")
+    .option("--scope <scope>", "Rule applicability (global, workspace, language, framework, task)")
+    .option("--scope-key <selector>", "Exact language, framework, or task selector")
+    .option("--workspace <path>", "Workspace to validate within (implies workspace scope)")
+    .option("--anti-pattern", "Evaluate the rule text as a pitfall to avoid")
     .option("-j, --json", "Output JSON")
     .addHelpText("after", () =>
       formatCommandExamples([
         'validate "Always check user input before processing"',
         'validate "Prefer atomic writes for config files" --json',
+        'validate "Close database connections after work completes" --scope language --scope-key Python --json',
+        'validate "Retry every payment request after a timeout" --workspace . --anti-pattern --json',
       ]),
     )
     .action(async (rule: string, opts: any) => await validateCommand(rule, opts));
