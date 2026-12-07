@@ -112,14 +112,17 @@ export function establishValidatedSuccessor(
   record: RuleValidationRecord | undefined,
   config: Config,
   options: { targetWorkspace?: string; sourceAgentsBySession?: ReadonlyMap<string, string>; reason?: string;
-    disputedSuccessors?: ReadonlySet<string>; ambiguousIds?: ReadonlySet<string> } = {},
+    disputedSuccessors?: ReadonlySet<string>; ambiguousIds?: ReadonlySet<string>; shadowedIds?: ReadonlySet<string> } = {},
 ): PlaybookBullet | undefined {
   if (!qualifiedSuccessorValidation(record, definition, sources, options)) return undefined;
   const matches = targetPlaybook.bullets.filter(bullet => sameValidationDefinition(bullet, record.rule, options.targetWorkspace));
   if (matches.some(bullet => options.disputedSuccessors?.has(bullet.id))) return undefined;
-  let successor = matches.find(bullet => !bullet.deprecated && bullet.maturity !== "deprecated" && bullet.state !== "retired");
+  // replacedBy stores an ID. In a repository a same-ID rule in its own
+  // playbook wins lookup, even when the global definition is an exact match.
+  let successor = matches.find(bullet => !options.shadowedIds?.has(bullet.id) &&
+    !bullet.deprecated && bullet.maturity !== "deprecated" && bullet.state !== "retired");
   if (successor && (options.ambiguousIds ?? ambiguousRuleIds(targetPlaybook)).has(successor.id)) return undefined;
-  // Exact retired instructions must not be resurrected through a rewrite or merge.
+  // A retired or shadowed exact match cannot be revived or cloned to bypass the guard.
   if (!successor && matches.length > 0) return undefined;
   if (!successor) {
     successor = addBullet(targetPlaybook, {
@@ -495,6 +498,8 @@ export function curatePlaybook(
     targetWorkspace?: string;
     /** Includes ID collisions with stored occurrences hidden from this session. */
     ambiguousIds?: ReadonlySet<string>;
+    /** IDs owned by an overriding layer when resolving stored replacement links. */
+    shadowedIds?: ReadonlySet<string>;
     /** Only reflection batches whose additions passed the system validator set this. */
     useValidatedState?: boolean;
     feedbackAttribution?: FeedbackAttribution;
@@ -1068,14 +1073,14 @@ export function curatePlaybook(
           };
           const successor = establishValidatedSuccessor(targetPlaybook, definition, [bullet],
             options.validationRecords?.get(delta), config, {
-              disputedSuccessors, ambiguousIds,
+              disputedSuccessors, ambiguousIds, shadowedIds: options.shadowedIds,
               targetWorkspace: options.targetWorkspace,
               sourceAgentsBySession: options.sourceAgentsBySession,
               reason: delta.reason,
             });
           if (!successor) {
             logDecision(decisionLog, "add", "rejected",
-              "Replacement requires independent validation of the exact successor and its source, with no disputed or retired successor", {
+              "Replacement requires independent validation of the exact successor and its source, with an active, unambiguous successor that is neither disputed nor shadowed", {
                 bulletId: bullet.id, content: delta.newContent.slice(0, 100),
                 details: { previousContent: oldContent.slice(0, 100) },
               });
@@ -1204,7 +1209,7 @@ export function curatePlaybook(
         };
         const merged = establishValidatedSuccessor(targetPlaybook, definition, bulletsToMerge,
           options.validationRecords?.get(delta), config, {
-            disputedSuccessors, ambiguousIds,
+            disputedSuccessors, ambiguousIds, shadowedIds: options.shadowedIds,
             targetWorkspace: options.targetWorkspace,
             sourceAgentsBySession: options.sourceAgentsBySession,
             reason: delta.reason,

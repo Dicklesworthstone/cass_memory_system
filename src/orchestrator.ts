@@ -1747,6 +1747,9 @@ async function reflectBatch(
       const repoLayer = storedRepo ? curationLayer(storedRepo, context, true, isBlocked) : null;
       const globalPlaybook = globalLayer.playbook;
       const repoPlaybook = repoLayer?.playbook ?? null;
+      // Repository ownership is resolved before filtering rules by activity
+      // or workspace. Even a hidden override shadows this ID during retrieval.
+      const repoIds = new Set(storedRepo?.bullets.map(bullet => bullet.id));
       let localGlobalResult: CurationResult | undefined;
       let localRepoResult: CurationResult | undefined;
       const recordResult = (target: Playbook, result: CurationResult) => {
@@ -1855,6 +1858,7 @@ async function reflectBatch(
       // Apply Curation
       if (globalDeltas.length > 0) {
         recordResult(globalPlaybook, curatePlaybook(globalPlaybook, globalDeltas, config, freshMerged, {
+          shadowedIds: repoIds,
           ambiguousIds: globalLayer.ambiguousIds,
           semanticIndex,
           feedbackAttribution,
@@ -1894,8 +1898,8 @@ async function reflectBatch(
       // The same ID in another playbook may represent different guidance.
       const globalDisputes = disputedSuccessorIds(globalDeltas);
       const repoDisputes = disputedSuccessorIds(repoDeltas);
+      for (const bullet of repoPlaybook?.bullets ?? []) repoIds.add(bullet.id);
       for (const delta of mergeDeltas) {
-        const repoIds = new Set(repoPlaybook?.bullets.map((bullet) => bullet.id) ?? []);
         const owner = (id: string): Playbook => {
           const ownerPath = context.ruleOwners.get(id);
           if (ownerPath) return repoPlaybook && ownerPath === repoPath
@@ -1948,15 +1952,17 @@ async function reflectBatch(
           category: first.category, tags: [...new Set(sources.flatMap(bullet => bullet.tags))] };
         const record = validationRecords.get(delta);
         const replacement = establishValidatedSuccessor(target, definition, scopedSources, record, config, {
+          shadowedIds: target === globalPlaybook ? repoIds : undefined,
           ambiguousIds: target === repoPlaybook ? repoLayer!.ambiguousIds : globalLayer.ambiguousIds,
           disputedSuccessors: target === repoPlaybook ? repoDisputes : globalDisputes,
           targetWorkspace: target === repoPlaybook && repoDir ? path.dirname(repoDir) : undefined,
           sourceAgentsBySession, reason: delta.reason || "Merged from existing rules",
         });
         if (!replacement) {
-          rejectMerge("exact successor and every source instruction require independent validation; disputed or retired successors cannot replace sources");
+          rejectMerge("exact successor and every source instruction require independent validation; disputed, retired, ambiguous or shadowed successors cannot replace sources");
           continue;
         }
+        if (target === repoPlaybook) repoIds.add(replacement.id);
         recordResult(target, {
           playbook: target, applied: 1, skipped: 0, conflicts: [], promotions: [], inversions: [], pruned: 0,
           decisionLog: [{ timestamp: now(), phase: "add", action: "accepted", bulletId: replacement.id,

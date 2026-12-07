@@ -990,6 +990,40 @@ describe("orchestrator merge applicability and retention", () => {
     });
   });
 
+  test.each([false, true])("a cross-layer merge cannot link to a shadowed global successor (shadow is a source: %s)", async shadowIsSource => {
+    const first = createBullet({ content: "Review migration dependencies.", state: "active" });
+    const successor = createBullet({ content: "Check dependencies and compatibility before applying migrations." });
+    const shadow = createBullet({ id: successor.id, content: "Review the repository migration log.", state: "active" });
+    const second = shadowIsSource ? shadow : createBullet({ content: "Verify migration compatibility.", state: "active" });
+    await withMergeReflection([first, successor], shadowIsSource ? [shadow] : [shadow, second], [{
+      type: "merge", bulletIds: [first.id, second.id], mergedContent: successor.content,
+    }], ({ global, repo, validatedContents, outcome }) => {
+      expect(validatedContents).toEqual([successor.content]);
+      expect(global.find(b => b.id === first.id)).toMatchObject({ state: "active", deprecated: false });
+      expect(repo.find(b => b.id === second.id)).toMatchObject({ state: "active", deprecated: false });
+      expect(global.find(b => b.id === successor.id)?.validationHistory).toBeUndefined();
+      expect(repo.find(b => b.id === shadow.id)?.content).toBe(shadow.content);
+      expect(outcome.globalResult?.decisionLog?.some(entry => entry.action === "rejected" && entry.reason.includes("shadowed"))).toBe(true);
+    });
+  });
+
+  test("a repository merge can link to its own visible override of a global rule", async () => {
+    const globalRule = createBullet({ content: "Use the global default deployment checks." });
+    const successor = createBullet({ id: globalRule.id, content: "Run the local migration tests before release." });
+    const sources = [
+      createBullet({ content: "Run local migration tests." }),
+      createBullet({ content: "Check migration compatibility before release." }),
+    ];
+    await withMergeReflection([globalRule], [...sources, successor], [{
+      type: "merge", bulletIds: sources.map(b => b.id), mergedContent: successor.content,
+    }], ({ global, repo, validatedContents }) => {
+      expect(validatedContents).toEqual([successor.content]);
+      expect(global.find(b => b.id === globalRule.id)?.validationHistory).toBeUndefined();
+      expect(repo.find(b => b.id === successor.id)).toMatchObject({ state: "active", deprecated: false, content: successor.content });
+      for (const source of sources) expect(repo.find(b => b.id === source.id)).toMatchObject({ deprecated: true, replacedBy: successor.id });
+    });
+  });
+
   test("a later merge rechecks sources retired by an earlier merge", async () => {
     const sources = [
       createBullet({ content: "Review migration scripts." }),
