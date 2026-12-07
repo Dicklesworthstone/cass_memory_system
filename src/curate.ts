@@ -43,6 +43,17 @@ export function disputedSuccessorIds(deltas: readonly PlaybookDelta[]): Set<stri
     delta.type === "harmful" || delta.type === "deprecate" ? [delta.bulletId] : []));
 }
 
+/** IDs may repeat in a legacy playbook. A proposal cannot name one occurrence. */
+export function ambiguousRuleIds(playbook: Playbook): Set<string> {
+  const seen = new Set<string>();
+  const ambiguous = new Set<string>();
+  for (const bullet of playbook.bullets) {
+    if (seen.has(bullet.id)) ambiguous.add(bullet.id);
+    seen.add(bullet.id);
+  }
+  return ambiguous;
+}
+
 function sameValidationDefinition(a: NewBulletData, b: RuleValidationRecord["rule"], targetWorkspace?: string): boolean {
   const definition = snapshotRuleDefinition(a);
   const withOwner = (rule: RuleValidationRecord["rule"]) => ({ ...rule,
@@ -101,12 +112,13 @@ export function establishValidatedSuccessor(
   record: RuleValidationRecord | undefined,
   config: Config,
   options: { targetWorkspace?: string; sourceAgentsBySession?: ReadonlyMap<string, string>; reason?: string;
-    disputedSuccessors?: ReadonlySet<string> } = {},
+    disputedSuccessors?: ReadonlySet<string>; ambiguousIds?: ReadonlySet<string> } = {},
 ): PlaybookBullet | undefined {
   if (!qualifiedSuccessorValidation(record, definition, sources, options)) return undefined;
   const matches = targetPlaybook.bullets.filter(bullet => sameValidationDefinition(bullet, record.rule, options.targetWorkspace));
   if (matches.some(bullet => options.disputedSuccessors?.has(bullet.id))) return undefined;
   let successor = matches.find(bullet => !bullet.deprecated && bullet.maturity !== "deprecated" && bullet.state !== "retired");
+  if (successor && (options.ambiguousIds ?? ambiguousRuleIds(targetPlaybook)).has(successor.id)) return undefined;
   // Exact retired instructions must not be resurrected through a rewrite or merge.
   if (!successor && matches.length > 0) return undefined;
   if (!successor) {
@@ -481,6 +493,8 @@ export function curatePlaybook(
     allowImplicitWorkspace?: boolean;
     /** Actual repository owner used to bind portable rules to validation receipts. */
     targetWorkspace?: string;
+    /** Includes ID collisions with stored occurrences hidden from this session. */
+    ambiguousIds?: ReadonlySet<string>;
     /** Only reflection batches whose additions passed the system validator set this. */
     useValidatedState?: boolean;
     feedbackAttribution?: FeedbackAttribution;
@@ -496,10 +510,11 @@ export function curatePlaybook(
   // Optimization: Pre-compute maps for O(1) lookups and conflict detection.
   // This map tracks content hashes from BOTH the reference playbook AND newly added bullets in this batch.
   const bulletContentMap = new Map<string, PlaybookBullet[]>();
-  const indexedHashes = new Map<string, string>();
+  const indexedHashes = new Map<PlaybookBullet, string>();
   const conflictMeta: ConflictMeta[] = [];
-  const metadataById = new Map<string, ConflictMeta>();
-  const targetBulletIds = new Set(targetPlaybook.bullets.map((b) => b.id));
+  const metadataByBullet = new Map<PlaybookBullet, ConflictMeta>();
+  const ambiguousIds = options.ambiguousIds ?? ambiguousRuleIds(targetPlaybook);
+  const targetById = new Map(targetPlaybook.bullets.map(bullet => [bullet.id, bullet]));
   const scopeKeys = new Map<PlaybookBullet, string | undefined>();
   const scopeKeyFor = (bullet: PlaybookBullet): string | undefined => {
     if (!scopeKeys.has(bullet)) scopeKeys.set(bullet, ruleScopeKey(bullet));
@@ -511,14 +526,14 @@ export function curatePlaybook(
       // Portable repo rules have no absolute workspace. Their shared owner is
       // established only for the target layer, never an arbitrary merged layer.
       return options.allowImplicitWorkspace === true && existingKey === undefined && incomingKey === undefined
-        && targetBulletIds.has(bullet.id);
+        && targetById.has(bullet.id);
     }
     return existingKey === incomingKey;
   };
   const indexBullet = (bullet: PlaybookBullet): void => {
-    const oldHash = indexedHashes.get(bullet.id);
+    const oldHash = indexedHashes.get(bullet);
     if (oldHash !== undefined) {
-      const remaining = (bulletContentMap.get(oldHash) ?? []).filter((b) => b.id !== bullet.id);
+      const remaining = (bulletContentMap.get(oldHash) ?? []).filter((b) => b !== bullet);
       if (remaining.length > 0) bulletContentMap.set(oldHash, remaining);
       else bulletContentMap.delete(oldHash);
     }
@@ -526,23 +541,33 @@ export function curatePlaybook(
     const bucket = bulletContentMap.get(hash) ?? [];
     bucket.push(bullet);
     bulletContentMap.set(hash, bucket);
-    indexedHashes.set(bullet.id, hash);
+    indexedHashes.set(bullet, hash);
     const next = computeConflictMeta(bullet);
-    const previous = metadataById.get(bullet.id);
+    const previous = metadataByBullet.get(bullet);
     if (previous) Object.assign(previous, next);
     else {
       conflictMeta.push(next);
-      metadataById.set(bullet.id, next);
+      metadataByBullet.set(bullet, next);
     }
   };
-  for (const bullet of referencePlaybook.bullets) indexBullet(bullet);
   // A merged context can shadow an id with a different rule from another
   // layer. Writes and feedback must use the target's actual object/content.
   if (referencePlaybook !== targetPlaybook) {
-    for (const bullet of targetPlaybook.bullets) indexBullet(bullet);
+    for (const bullet of referencePlaybook.bullets) {
+      const effective = targetById.get(bullet.id) ?? bullet;
+      if (!metadataByBullet.has(effective)) indexBullet(effective);
+    }
+  }
+  for (const bullet of targetPlaybook.bullets) {
+    if (!metadataByBullet.has(bullet)) indexBullet(bullet);
   }
 
   const decisionLog: DecisionLogEntry[] = [];
+  const rejectAmbiguous = (id: string, phase: DecisionLogEntry["phase"]) => {
+    if (!ambiguousIds.has(id)) return false;
+    logDecision(decisionLog, phase, "rejected", "Ambiguous bullet ID; multiple stored rules share this target", { bulletId: id });
+    return true;
+  };
 
   const result: CurationResult = {
     playbook: targetPlaybook, // Mutating target
@@ -661,6 +686,13 @@ export function curatePlaybook(
   ];
   for (const delta of orderedDeltas) {
     let applied = false;
+    if (delta.type === "merge"
+      ? delta.bulletIds.some(id => rejectAmbiguous(id, "add"))
+      : "bulletId" in delta && rejectAmbiguous(delta.bulletId,
+        delta.type === "deprecate" ? "demotion" : delta.type === "replace" ? "add" : "feedback")) {
+      result.skipped++;
+      continue;
+    }
 
     switch (delta.type) {
       case "add": {
@@ -710,6 +742,7 @@ export function curatePlaybook(
           ?? exactCandidates[0];
 
         if (exactMatch) {
+          if (rejectAmbiguous(exactMatch.id, "dedup")) break;
           const isDeprecated =
             Boolean(exactMatch.deprecated) ||
             exactMatch.maturity === "deprecated" ||
@@ -730,7 +763,7 @@ export function curatePlaybook(
           }
 
           // Try to find it in the target playbook (the one we are writing to)
-          const targetBullet = findBullet(targetPlaybook, exactMatch.id);
+          const targetBullet = targetById.get(exactMatch.id);
 
           if (targetBullet) {
             applied = reinforceDuplicate(targetBullet, delta, "exact");
@@ -768,6 +801,7 @@ export function curatePlaybook(
         const similar = lexicalSimilar ?? semanticMatch?.bullet;
 
         if (similar) {
+          if (rejectAmbiguous(similar.id, "dedup")) break;
           const similarIsDeprecated =
             Boolean(similar.deprecated) ||
             similar.maturity === "deprecated" ||
@@ -789,7 +823,7 @@ export function curatePlaybook(
             break;
           }
 
-          const targetSimilar = findBullet(targetPlaybook, similar.id);
+          const targetSimilar = targetById.get(similar.id);
           if (targetSimilar) {
             const targetIsDeprecated =
               Boolean(targetSimilar.deprecated) ||
@@ -864,7 +898,7 @@ export function curatePlaybook(
         }
 
         // Update caches to catch duplicates later in this batch
-        targetBulletIds.add(newBullet.id);
+        targetById.set(newBullet.id, newBullet);
         indexBullet(newBullet);
 
         applied = true;
@@ -1001,10 +1035,10 @@ export function curatePlaybook(
         if (hasEvidence) {
           // A reused successor must survive existing feedback before it can
           // replace useful guidance, just as in the merge path below.
-          applyCurationLifecycle(targetPlaybook, config, result, newHarmfulEvidence);
+          applyCurationLifecycle(targetPlaybook, config, result, newHarmfulEvidence, ambiguousIds);
           for (const current of targetPlaybook.bullets) {
-            if (!metadataById.has(current.id)) {
-              targetBulletIds.add(current.id);
+            if (!metadataByBullet.has(current)) {
+              targetById.set(current.id, current);
               indexBullet(current);
             }
           }
@@ -1034,7 +1068,7 @@ export function curatePlaybook(
           };
           const successor = establishValidatedSuccessor(targetPlaybook, definition, [bullet],
             options.validationRecords?.get(delta), config, {
-              disputedSuccessors,
+              disputedSuccessors, ambiguousIds,
               targetWorkspace: options.targetWorkspace,
               sourceAgentsBySession: options.sourceAgentsBySession,
               reason: delta.reason,
@@ -1047,7 +1081,7 @@ export function curatePlaybook(
               });
             break;
           }
-          targetBulletIds.add(successor.id);
+          targetById.set(successor.id, successor);
           indexBullet(successor);
           deprecateBullet(targetPlaybook, bullet.id, `Replaced by validated rule ${successor.id}`, successor.id);
           applied = true;
@@ -1089,14 +1123,7 @@ export function curatePlaybook(
       }
 
       case "deprecate": {
-        const candidates = targetPlaybook.bullets.filter(bullet => bullet.id === delta.bulletId);
-        if (candidates.length > 1) {
-          logDecision(decisionLog, "demotion", "rejected", "Ambiguous bullet ID; multiple rules share the retirement target", {
-            bulletId: delta.bulletId,
-          });
-          break;
-        }
-        const bullet = candidates[0];
+        const bullet = findBullet(targetPlaybook, delta.bulletId);
         if (!bullet) {
           logDecision(decisionLog, "demotion", "rejected", "Failed to deprecate bullet", {
             bulletId: delta.bulletId,
@@ -1140,10 +1167,10 @@ export function curatePlaybook(
       }
 
       case "merge": {
-        applyCurationLifecycle(targetPlaybook, config, result, newHarmfulEvidence);
+        applyCurationLifecycle(targetPlaybook, config, result, newHarmfulEvidence, ambiguousIds);
         for (const bullet of targetPlaybook.bullets) {
-          if (!metadataById.has(bullet.id)) {
-            targetBulletIds.add(bullet.id);
+          if (!metadataByBullet.has(bullet)) {
+            targetById.set(bullet.id, bullet);
             indexBullet(bullet);
           }
         }
@@ -1177,7 +1204,7 @@ export function curatePlaybook(
         };
         const merged = establishValidatedSuccessor(targetPlaybook, definition, bulletsToMerge,
           options.validationRecords?.get(delta), config, {
-            disputedSuccessors,
+            disputedSuccessors, ambiguousIds,
             targetWorkspace: options.targetWorkspace,
             sourceAgentsBySession: options.sourceAgentsBySession,
             reason: delta.reason,
@@ -1189,7 +1216,7 @@ export function curatePlaybook(
             });
           break;
         }
-        targetBulletIds.add(merged.id);
+        targetById.set(merged.id, merged);
         indexBullet(merged);
 
         // A replacement must be active in the target before any source can be
@@ -1212,7 +1239,7 @@ export function curatePlaybook(
     else result.skipped++;
   }
 
-  applyCurationLifecycle(targetPlaybook, config, result, newHarmfulEvidence);
+  applyCurationLifecycle(targetPlaybook, config, result, newHarmfulEvidence, ambiguousIds);
   return result;
 }
 
@@ -1220,7 +1247,8 @@ function applyCurationLifecycle(
   targetPlaybook: Playbook,
   config: Config,
   result: CurationResult,
-  newHarmfulEvidence: ReadonlySet<string> = new Set(),
+  newHarmfulEvidence: ReadonlySet<string>,
+  ambiguousIds: ReadonlySet<string>,
 ): void {
   const decisionLog = result.decisionLog ?? (result.decisionLog = []);
   // --- Post-Processing on TARGET ---
@@ -1235,7 +1263,7 @@ function applyCurationLifecycle(
   for (const bullet of [...targetPlaybook.bullets].filter(bullet =>
     (!bullet.deprecated && bullet.maturity !== "deprecated" && bullet.state !== "retired") ||
     (newHarmfulEvidence.has(bullet.id) && isFeedbackRetired(bullet)))) {
-    if (bullet.pinned) continue;
+    if (bullet.pinned || ambiguousIds.has(bullet.id)) continue;
 
     const { decayedHarmful, decayedHelpful } = getDecayedCounts(bullet, config);
     const pruneThreshold = config.pruneHarmfulThreshold ?? 3;
@@ -1287,7 +1315,7 @@ function applyCurationLifecycle(
 
   // 2. Promotions & Demotions (after inversion so we don't double-deprecate)
   for (const bullet of getActiveBullets(targetPlaybook)) {
-    if (invertedBulletIds.has(bullet.id)) continue;
+    if (invertedBulletIds.has(bullet.id) || ambiguousIds.has(bullet.id)) continue;
 
     const oldMaturity = bullet.maturity;
     const promoted = checkForPromotion(bullet, config);

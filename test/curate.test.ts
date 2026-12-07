@@ -877,6 +877,38 @@ describe("curatePlaybook", () => {
       }
     });
 
+    it("preserves both legacy occurrences through feedback, edits, deduplication and lifecycle", () => {
+      for (const reverse of [false, true]) {
+        const first = createTestBullet({ content: "Back up the payment database before migrations." });
+        const second = createTestBullet({
+          id: first.id, content: "Pin compiler versions in the build manifest.", type: "anti-pattern",
+          state: "active", harmfulCount: 4,
+          feedbackEvents: Array.from({ length: 4 }, (_, index) =>
+            createFeedbackEvent("harmful", { sessionPath: `/sessions/compiler-${index}` })),
+        });
+        const distinct = createTestBullet({ content: "Require a deployment approval." });
+        const playbook = createTestPlaybook(reverse ? [second, first, distinct] : [first, second, distinct]);
+        const before = structuredClone(playbook.bullets.slice(0, 2));
+        const merge: PlaybookDelta = { type: "merge", bulletIds: [first.id, distinct.id], mergedContent: "Check approvals and backups." };
+        const result = curatePlaybook(playbook, [
+          { type: "helpful", bulletId: first.id, sourceSession: "/sessions/help" },
+          { type: "harmful", bulletId: first.id, sourceSession: "/sessions/harm" },
+          { type: "replace", bulletId: first.id, newContent: "Record release notes." },
+          { type: "add", bullet: { content: first.content, category: first.category },
+            reason: "Repeated backup guidance", sourceSession: "/sessions/backup" },
+          { type: "add", bullet: { content: second.content, category: second.category, type: second.type },
+            reason: "Repeated compiler guidance", sourceSession: "/sessions/compiler" },
+          merge,
+          { type: "helpful", bulletId: distinct.id, sourceSession: "/sessions/release" },
+        ], config, undefined, { validationRecords: new Map([[merge, successorValidation([first, distinct], merge.mergedContent)]]) });
+        expect(result.applied).toBe(1);
+        expect(result.skipped).toBe(6);
+        expect(playbook.bullets).toHaveLength(3);
+        expect(playbook.bullets.slice(0, 2)).toEqual(before);
+        expect(distinct).toMatchObject({ helpfulCount: 1, deprecated: false });
+      }
+    });
+
     it("preserves active, pinned, evidenced, and externally supplied rules", () => {
       const protectedRules: Partial<PlaybookBullet>[] = [
         { state: "active" },

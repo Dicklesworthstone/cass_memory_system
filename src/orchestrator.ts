@@ -14,7 +14,7 @@ import {
 } from "./cass.js";
 import { HOOK_ACTIVE_ENV } from "./commands/hook.js";
 import { getSanitizeConfig, loadConfig } from "./config.js";
-import { curatePlaybook, disputedSuccessorIds, establishValidatedSuccessor, validateMergeSources, wouldAppendFeedback } from "./curate.js";
+import { ambiguousRuleIds, curatePlaybook, disputedSuccessorIds, establishValidatedSuccessor, validateMergeSources, wouldAppendFeedback } from "./curate.js";
 import { generateDiaryFromContent, inferOutcome } from "./diary.js";
 import { InputLimitError } from "./input-limits.js";
 import type { LLMIO } from "./llm.js";
@@ -398,6 +398,7 @@ function curationLayer(stored: Playbook, context: ReflectionContext, repository:
   return {
     playbook,
     excluded,
+    ambiguousIds: ambiguousRuleIds(stored),
     restore(): Playbook {
       const retained = new Set(playbook.bullets);
       const originals = new Set(stored.bullets);
@@ -1758,6 +1759,7 @@ async function reflectBatch(
           (allowFeedbackRetired ? context.outcomeOwners.get(id) : undefined);
         if (!ownerPath) return undefined;
         const layer = ownerPath === repoPath ? repoLayer : globalLayer;
+        if (layer?.ambiguousIds.has(id)) return undefined;
         const current = layer && findBullet(layer.playbook, id);
         if (!current) {
           if (layer && [...layer.excluded].some(b => b.id === id)) return undefined;
@@ -1845,7 +1847,7 @@ async function reflectBatch(
           recordResult(globalPlaybook, {
             playbook: globalPlaybook, applied: 0, skipped: 1, conflicts: [], promotions: [], inversions: [], pruned: 0,
             decisionLog: [{ timestamp: now(), phase: "feedback", action: "rejected", bulletId: delta.bulletId,
-              reason: "Rule is missing or outside the session's workspace; no other project's rule was changed" }],
+              reason: "Rule is missing, ambiguous, or outside the session's workspace; no other project's rule was changed" }],
           });
         }
       }
@@ -1853,6 +1855,7 @@ async function reflectBatch(
       // Apply Curation
       if (globalDeltas.length > 0) {
         recordResult(globalPlaybook, curatePlaybook(globalPlaybook, globalDeltas, config, freshMerged, {
+          ambiguousIds: globalLayer.ambiguousIds,
           semanticIndex,
           feedbackAttribution,
           sourceAgentsBySession,
@@ -1863,6 +1866,7 @@ async function reflectBatch(
 
       if (repoDeltas.length > 0 && repoPlaybook && repoPath) {
         recordResult(repoPlaybook, curatePlaybook(repoPlaybook, repoDeltas, config, freshMerged, {
+          ambiguousIds: repoLayer!.ambiguousIds,
           semanticIndex,
           feedbackAttribution,
           sourceAgentsBySession,
@@ -1878,11 +1882,11 @@ async function reflectBatch(
         // replacement. Otherwise a rule can look active during selection and
         // be retired by curation immediately after every source points to it.
         recordResult(globalPlaybook, curatePlaybook(
-          globalPlaybook, [], config, mergeContext(), { semanticIndex, feedbackAttribution },
+          globalPlaybook, [], config, mergeContext(), { semanticIndex, feedbackAttribution, ambiguousIds: globalLayer.ambiguousIds },
         ));
         if (repoPlaybook) recordResult(repoPlaybook, curatePlaybook(
           repoPlaybook, [], config, mergeContext(),
-          { semanticIndex, feedbackAttribution, allowImplicitWorkspace: true },
+          { semanticIndex, feedbackAttribution, allowImplicitWorkspace: true, ambiguousIds: repoLayer!.ambiguousIds },
         ));
       }
 
@@ -1944,6 +1948,7 @@ async function reflectBatch(
           category: first.category, tags: [...new Set(sources.flatMap(bullet => bullet.tags))] };
         const record = validationRecords.get(delta);
         const replacement = establishValidatedSuccessor(target, definition, scopedSources, record, config, {
+          ambiguousIds: target === repoPlaybook ? repoLayer!.ambiguousIds : globalLayer.ambiguousIds,
           disputedSuccessors: target === repoPlaybook ? repoDisputes : globalDisputes,
           targetWorkspace: target === repoPlaybook && repoDir ? path.dirname(repoDir) : undefined,
           sourceAgentsBySession, reason: delta.reason || "Merged from existing rules",

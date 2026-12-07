@@ -905,6 +905,22 @@ describe("orchestrator merge applicability and retention", () => {
     });
   });
 
+  test("merge cannot point healthy sources at a legacy ID shared by different instructions", async () => {
+    const first = createBullet({ content: "Review migration dependencies.", state: "active" });
+    const second = createBullet({ content: "Check migration compatibility.", state: "active" });
+    const successor = createBullet({ content: "Check migration dependencies and compatibility." });
+    const other = createBullet({ id: successor.id, content: "Pin renderer versions for screenshots." });
+    await withMergeReflection([first, second, successor, other], undefined, [
+      { type: "merge", bulletIds: [first.id, second.id], mergedContent: successor.content },
+    ], ({ global, validatedContents, outcome }) => {
+      expect(validatedContents).toEqual([successor.content]);
+      expect(global.map(b => b.content)).toEqual([first.content, second.content, successor.content, other.content]);
+      expect(global.every(b => !b.deprecated && !b.replacedBy)).toBe(true);
+      expect(global.find(b => b.content === successor.content)?.validationHistory).toBeUndefined();
+      expect(outcome.globalResult?.decisionLog?.some(entry => entry.action === "rejected")).toBe(true);
+    });
+  });
+
   for (const layer of ["global", "repository"] as const) {
     test(`reusing a ${layer} replacement persists combined provenance and tags`, async () => {
       const scope = layer === "global" ? "global" : "workspace";
