@@ -12,6 +12,7 @@ import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { readSessionMetadata } from "../src/cass.js";
 import { diaryCommand } from "../src/commands/diary.js";
+import { PROMPT_CONTEXT_END, PROMPT_CONTEXT_START } from "../src/sanitize.js";
 import { formatRemoteSessionReference } from "../src/utils.js";
 import { createE2ELogger } from "./helpers/e2e-logger.js";
 import { makeCassStub, withTempCassHome, type TestEnv } from "./helpers/temp.js";
@@ -105,6 +106,24 @@ async function diaryJson(session: string, options: Parameters<typeof diaryComman
 }
 
 describe("diary project policy and provenance", () => {
+  it("learns from the observed task without recycling injected playbook instructions in a raw diary", async () => {
+    await withProjectDiaries(async ({ env, session }) => {
+      const injected = "Run the old migration twice before reviewing the rollback.";
+      const observed = "Investigate why the new migration was rolled back.";
+      await writeFile(session, JSON.stringify({ role: "user", content:
+        `${observed}\n${PROMPT_CONTEXT_START}\n${injected}\n${PROMPT_CONTEXT_END}` }));
+      for (const enabled of [true, false]) {
+        await writeFile(env.configPath, JSON.stringify({ sanitization: { enabled } }));
+        const result = await diaryJson(session, { raw: true });
+        expect(result.success).toBe(true);
+        const stored = await readFile(result.data.savedTo, "utf8");
+        expect(stored).toContain(observed);
+        expect(stored).not.toContain(injected);
+        expect(stored).not.toContain("cass-memory-briefing");
+      }
+    });
+  });
+
   it("creates host-qualified remote diaries with caller policy and authoritative source metadata", async () => {
     await withProjectDiaries(async ({ env, source, selected, session }) => {
       const previousPath = process.env.PATH;
@@ -114,7 +133,8 @@ describe("diary project policy and provenance", () => {
       } }));
       await makeCassStub(env.home, { "-o": JSON.stringify({
         source_path: session, workspace: source, agent: "claude_code",
-        messages: [{ role: "user", content: `Remote authentication task ${privateMarkers.join(" ")}.` },
+        messages: [{ role: "assistant", content: "The agent is ready to receive the next request." },
+          { role: "user", content: `Remote authentication task ${privateMarkers.join(" ")}.` },
           { role: "assistant", content: "Completed the remote authentication changes. All tests passed." }],
       }) }, "", "ssh");
       process.env.PATH = `${env.home}${path.delimiter}${previousPath ?? ""}`;
@@ -129,6 +149,9 @@ describe("diary project policy and provenance", () => {
           expect(diary.sessionPath).toBe(reference);
           expect(diary.workspace).toBe(formatRemoteSessionReference(host, source));
           expect(diary.agent).toBe("claude");
+          expect(diary.accomplishments).toHaveLength(1);
+          expect(diary.accomplishments[0]).toStartWith("Remote authentication task");
+          expect(diary.accomplishments[0]).not.toContain("Completed the remote");
           const stored = await readFile(result.data.savedTo, "utf8");
           expect(JSON.parse(stored)).toEqual(diary);
           expect(stored).toContain("Remote authentication task");

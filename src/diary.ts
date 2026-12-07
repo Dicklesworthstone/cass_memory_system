@@ -392,6 +392,8 @@ function extractFilePaths(content: string): string[] {
 function extractFirstUserMessage(content: string): string | undefined {
   // Look for user message patterns
   const patterns = [
+    // Structured exports delimit records with bracketed speaker or tool labels.
+    /(?:^|\n)\[(?:user|human)\][ \t]+(.+?)(?=\r?\n\[[^\]\r\n]+\][ \t]|$)/is,
     /\*\*user\*\*:\s*(.+?)(?=\n\n|\n\*\*|$)/is,
     /\*\*human\*\*:\s*(.+?)(?=\n\n|\n\*\*|$)/is,
     /user:\s*(.+?)(?=\n\n|assistant:|$)/is,

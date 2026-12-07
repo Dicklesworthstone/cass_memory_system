@@ -104,7 +104,7 @@ export async function diaryCommand(
         ...sanitizeConfig,
         extraPatterns: compileExtraPatterns(sanitizeConfig.extraPatterns),
       };
-      const sanitized = sanitize(formatted, compiledConfig);
+      const sanitized = sanitize(formatted, compiledConfig, "learning");
 
       diary = await generateDiaryFromContent(validatedPath, sanitized, config, metadata);
     } else {
