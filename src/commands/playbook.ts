@@ -86,6 +86,7 @@ import {
   printStructuredResult,
   readStdinText,
   reportError,
+  shellEscapeForUserCommand,
   truncate,
   validateOneOf,
 } from "../utils.js";
@@ -1551,10 +1552,16 @@ export async function playbookCommand(
     };
     const candidate = removalCandidate(checkPlaybook, `Bullet ${id} not found`);
     if (!candidate) return;
-    const preview = truncate(candidate.content.trim().replace(/\s+/g, " "), 100);
+    const privacy = { repoRoot: repoPath && path.dirname(path.dirname(repoPath)) };
+    const selector = /^[A-Za-z0-9_-]+$/.test(id) ? id : shellEscapeForUserCommand(id);
+    const previewContent = (content: string) => truncate(content.trim().replace(/\s+/g, " "), 100);
 
-    // Handle --dry-run: show what would happen without making changes
     if (flags.dryRun) {
+      const redact = await createRuleRedactor([candidate], config, privacy);
+      const preview = previewContent(redact(candidate.content));
+      const category = redact(candidate.category);
+      const reason = flags.reason && redact(flags.reason) === flags.reason
+        ? ` --reason ${shellEscapeForUserCommand(flags.reason)}` : "";
       const cli = getCliName();
       const actionType = flags.hard ? "delete" : "deprecate";
       const plan = {
@@ -1563,15 +1570,15 @@ export async function playbookCommand(
         bulletId: id,
         path: savePath,
         preview,
-        category: candidate?.category,
+        category,
         helpfulCount: candidate?.helpfulCount,
         harmfulCount: candidate?.harmfulCount,
         wouldChange: flags.hard
           ? "Bullet would be permanently removed from playbook"
           : "Bullet would be marked as deprecated (can be restored with cm undo)",
         applyCommand: flags.hard
-          ? `${cli} playbook remove ${id} --hard --yes`
-          : `${cli} playbook remove ${id}${flags.reason ? ` --reason "${flags.reason}"` : ""}`,
+          ? `${cli} playbook remove ${selector} --hard --yes`
+          : `${cli} playbook remove ${selector}${reason}`,
       };
 
       if (flags.json) {
@@ -1584,8 +1591,8 @@ export async function playbookCommand(
         console.log(`Bullet ID: ${chalk.cyan(id)}`);
         console.log(`File: ${chalk.gray(savePath)}`);
         console.log(`Preview: ${chalk.cyan(`"${preview}"`)}`);
-        if (candidate?.category) {
-          console.log(`Category: ${chalk.cyan(candidate.category)}`);
+        if (category) {
+          console.log(`Category: ${chalk.cyan(category)}`);
         }
         console.log(
           `Feedback: ${candidate?.helpfulCount || 0}+ / ${candidate?.harmfulCount || 0}-`,
@@ -1599,6 +1606,8 @@ export async function playbookCommand(
     }
 
     if (flags.hard) {
+      const redact = await createRuleRedactor([candidate], config, privacy);
+      const preview = previewContent(redact(candidate.content));
       const confirmed = await confirmDangerousAction({
         action: `Permanently delete bullet ${id}`,
         details: [
@@ -1615,9 +1624,9 @@ export async function playbookCommand(
         const cli = getCliName();
         reportError("Confirmation required for --hard deletion", {
           code: ErrorCode.MISSING_REQUIRED,
-          hint: `${cli} playbook remove ${id} --hard --yes`,
+          hint: `${cli} playbook remove ${selector} --hard --yes`,
           recovery: [
-            `Re-run with: ${cli} playbook remove ${id} --hard --yes`,
+            `Re-run with: ${cli} playbook remove ${selector} --hard --yes`,
             "Or omit --hard to deprecate instead.",
           ],
           details: { bulletId: id },
@@ -1636,8 +1645,15 @@ export async function playbookCommand(
       const bullet = removalCandidate(playbook, `Bullet ${id} disappeared during lock acquisition`);
       if (!bullet) return;
 
+      if (feedbackDefinitionHash(bullet) !== feedbackDefinitionHash(candidate)) {
+        reportError("The selected rule changed during removal. Review it and retry.", {
+          code: ErrorCode.VALIDATION_FAILED, details: { bulletId: id }, json: flags.json, command, startedAtMs,
+        });
+        return;
+      }
       if (flags.hard) {
-        const bulletPreview = truncate(bullet.content.trim().replace(/\s+/g, " "), 100);
+        const redact = await createRuleRedactor([bullet], config, privacy);
+        const bulletPreview = previewContent(redact(bullet.content));
         playbook.bullets.splice(playbook.bullets.indexOf(bullet), 1);
         await savePlaybook(playbook, savePath);
 
@@ -1728,16 +1744,19 @@ async function handleScrub(
     for (const target of targets) {
       const report = await withLock(target.path, async () => {
         const playbook = await loadPlaybook(target.path);
-        const scrub = scrubFeedbackFromSessions(playbook, matches, config);
-        const deprecated: string[] = [];
-        if (flags.deprecateOrphans) {
-          for (const b of scrub.bullets) {
-            if (!(b.noRemainingFeedback || b.noRemainingSources)) continue;
-            const bullet = findBullet(playbook, b.id);
-            if (!bullet || bullet.deprecated || bullet.pinned) continue;
-            deprecateBullet(playbook, b.id, "Scrubbed: no genuine support left after cm playbook scrub");
-            b.maturity.after = "deprecated";
-            deprecated.push(b.id);
+        // Only the affected rules contribute to this report. Resolve their
+        // original provenance before writing, even when the scrub removed it.
+        const originals: PlaybookBullet[] = [];
+        const scrub = scrubFeedbackFromSessions(playbook, matches, config, {
+          deprecateOrphans: flags.deprecateOrphans,
+          onMatch: bullet => originals.push(bullet),
+        });
+        if (originals.length) {
+          const redact = await createRuleRedactor(originals, config, {
+            repoRoot: repoPath && path.dirname(path.dirname(repoPath)),
+          });
+          for (const [index, report] of scrub.bullets.entries()) {
+            report.preview = truncate(redact(originals[index].content).trim().replace(/\s+/g, " "), 100);
           }
         }
 
@@ -1748,7 +1767,7 @@ async function handleScrub(
           await copyFile(target.path, backupPath);
           await savePlaybook(playbook, target.path);
         }
-        return { ...scrub, path: target.path, scope: target.scope, backupPath, deprecated };
+        return { ...scrub, path: target.path, scope: target.scope, backupPath, deprecated: scrub.deprecated ?? [] };
       });
       reports.push(report);
     }

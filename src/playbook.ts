@@ -1873,6 +1873,7 @@ export interface ScrubResult {
   bullets: ScrubbedBulletReport[];
   /** Unchanged warnings whose generating harmful evidence was removed. */
   withdrawnInverseIds?: string[];
+  deprecated?: string[];
 }
 
 /**
@@ -1882,7 +1883,7 @@ export interface ScrubResult {
  *
  * Bullets left with no feedback, or learned only from matching sessions, are
  * reported (`noRemainingFeedback` / `noRemainingSources`) but never removed
- * here; deprecating them is the caller's explicit choice. Maturity is
+ * implicitly; deprecateOrphans opts into retirement. Maturity is
  * recomputed but never raised, and pinned and deprecated bullets keep theirs
  * (calculateMaturityState respects both).
  */
@@ -1890,9 +1891,15 @@ export function scrubFeedbackFromSessions(
   playbook: Playbook,
   matches: (sessionPath: string) => boolean,
   config: Config,
+  options: {
+    deprecateOrphans?: boolean;
+    /** Collect the original source references for a batch projection of the report. */
+    onMatch?: (bullet: PlaybookBullet) => void;
+  } = {},
 ): ScrubResult {
   const result: ScrubResult = { bulletsTouched: 0, eventsRemoved: 0, sourcesRemoved: 0, bullets: [] };
 
+  const orphans: Array<{ bullet: PlaybookBullet; report: ScrubbedBulletReport }> = [];
   for (const bullet of playbook.bullets) {
     const events = bullet.feedbackEvents || [];
     const sources = bullet.sourceSessions || [];
@@ -1926,6 +1933,7 @@ export function scrubFeedbackFromSessions(
     const removedValidations = history.length - keptValidations.length;
     if (removedEvents === 0 && removedSources === 0 && removedValidations === 0) continue;
 
+    options.onMatch?.({ ...bullet });
     const before = {
       helpful: bullet.helpfulCount || 0,
       harmful: bullet.harmfulCount || 0,
@@ -1957,7 +1965,7 @@ export function scrubFeedbackFromSessions(
     if (removedValidations > 0) {
       result.validationRecordsRemoved = (result.validationRecordsRemoved ?? 0) + removedValidations;
     }
-    result.bullets.push({
+    const report = {
       id: bullet.id,
       preview: truncate(bullet.content.trim().replace(/\s+/g, " "), 100),
       removedEvents,
@@ -1970,7 +1978,11 @@ export function scrubFeedbackFromSessions(
       effectiveScore: { before: before.score, after: getEffectiveScore(bullet, config) },
       noRemainingFeedback: removedEvents > 0 && keptEvents.length === 0,
       noRemainingSources: removedSources > 0 && keptSources.length === 0,
-    });
+    };
+    result.bullets.push(report);
+    if (options.deprecateOrphans && (report.noRemainingFeedback || report.noRemainingSources)) {
+      orphans.push({ bullet, report });
+    }
   }
 
   if (result.eventsRemoved > 0) {
@@ -1981,6 +1993,15 @@ export function scrubFeedbackFromSessions(
       changedBulletIds: new Set(result.bullets.filter(bullet => bullet.removedEvents > 0).map(bullet => bullet.id)),
     });
     if (withdrawn.length) result.withdrawnInverseIds = withdrawn;
+  }
+  // Legacy playbooks can contain distinct rules sharing an ID. Retire the
+  // exact occurrence that lost support and preserve any unrelated namesake.
+  for (const { bullet, report } of orphans) {
+    if (bullet.deprecated || bullet.pinned) continue;
+    retireBullet(bullet, "Scrubbed: no genuine support left after cm playbook scrub");
+    report.maturity.after = bullet.maturity;
+    report.effectiveScore.after = getEffectiveScore(bullet, config);
+    (result.deprecated ??= []).push(bullet.id);
   }
   return result;
 }

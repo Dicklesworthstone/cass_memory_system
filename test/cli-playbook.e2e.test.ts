@@ -2306,7 +2306,7 @@ describe("E2E: cm playbook decay", () => {
         await mutation;
         const result = JSON.parse(capture.logs.join("\n"));
         expect(result.success).toBe(false);
-        expect(result.error.code).toBe("PLAYBOOK_CORRUPT");
+        expect(result.error.code).toBe(code);
         expect(await readFile(env.playbookPath, "utf8")).toBe(concurrent);
       } finally {
         capture.restore();
@@ -2408,11 +2408,15 @@ describe("E2E: ambiguous playbook mutations", () => {
     });
   });
 
-  it("rechecks uniqueness after a concurrent writer adds a duplicate before hard removal obtains its lock", async () => {
+  it.each([
+    { change: "duplicate", code: "PLAYBOOK_CORRUPT" },
+    { change: "replacement", code: "VALIDATION_FAILED" },
+  ])("rejects a concurrent $change before confirmed hard removal obtains its lock", async ({ change, code }) => {
     await withTempCassHome(async (env) => {
       const first = createTestBullet({ id: "duplicate-after-preview", content: "Keep the first rule" });
       const original = yaml.stringify(createTestPlaybook([first]));
-      const concurrent = yaml.stringify(createTestPlaybook([first, { ...first, content: "Keep the second rule" }]));
+      const other = { ...first, content: "Keep the second rule" };
+      const concurrent = yaml.stringify(createTestPlaybook(change === "duplicate" ? [first, other] : [other]));
       await writeFile(env.playbookPath, original);
       const capture = captureConsole();
       const exitCode = process.exitCode;
@@ -2431,7 +2435,7 @@ describe("E2E: ambiguous playbook mutations", () => {
         });
         await removal;
         const result = JSON.parse(capture.logs.join("\n"));
-        expect(result.error.code).toBe("PLAYBOOK_CORRUPT");
+        expect(result.error.code).toBe(code);
         expect(await readFile(env.playbookPath, "utf8")).toBe(concurrent);
       } finally {
         capture.restore();

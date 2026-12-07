@@ -3,10 +3,11 @@
  * references by session path, with rescoring and backups.
  */
 import { describe, expect, it } from "bun:test";
-import { readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import yaml from "yaml";
 import { playbookCommand } from "../src/commands/playbook.js";
+import { undoCommand } from "../src/commands/undo.js";
 import { applyOutcomeFeedback, prepareOutcome } from "../src/outcome.js";
 import {
   applyFeedbackInversion, getActiveBullets, loadPlaybook, reconcileFeedbackInversions,
@@ -20,6 +21,7 @@ import {
 } from "../src/subprocess-tag.js";
 import type { FeedbackEvent } from "../src/types.js";
 import { createTestBullet, createTestConfig, createTestPlaybook } from "./helpers/factories.js";
+import { withTempGitRepo } from "./helpers/git.js";
 import { withTempCassHome } from "./helpers/temp.js";
 
 const NOW = new Date().toISOString();
@@ -472,6 +474,92 @@ describe("cm playbook scrub / conflicts human output", () => {
           cap.restore();
         }
         expect(cap.text()).toContain("No direct rule conflicts detected");
+      });
+    });
+  });
+});
+
+describe("rule maintenance uses source privacy and exact occurrences", () => {
+  it("protects remove, restore, hard delete and scrub reports before shortening rule text or removing provenance", async () => {
+    await withTempCassHome(async env => {
+      await withTempGitRepo(async source => {
+        await mkdir(path.join(source, ".cass"));
+        await writeFile(path.join(source, ".cass", "config.json"),
+          JSON.stringify({ sanitization: { extraPatterns: ["PRIVATE_[A-Z]+_END"] } }));
+        const session = path.join(env.home, "polluted-session.jsonl");
+        await writeFile(session, JSON.stringify({ cwd: source }) + "\n");
+        const secret = "PRIVATE_" + "X".repeat(120) + "_END";
+        const rule = createTestBullet({ id: "private-rule", content: "Handle " + secret,
+          category: "Category " + secret, sourceSessions: [session] });
+        const raw = yaml.stringify(createTestPlaybook([rule]));
+        const output = async (fn: () => Promise<unknown>) => {
+          const capture = captureConsole();
+          try { await fn(); } finally { capture.restore(); }
+          const text = capture.logs.join("\n");
+          expect(text + capture.errors.join("\n")).not.toContain("PRIVATE_");
+          return text;
+        };
+        await inDir(env.home, async () => {
+          await writeFile(env.playbookPath, raw);
+          const remove = (flags: Parameters<typeof playbookCommand>[2]) =>
+            output(() => playbookCommand("remove", [rule.id], flags));
+          const undo = (flags: Parameters<typeof undoCommand>[1]) =>
+            output(() => undoCommand(rule.id, flags));
+          const scrub = (dryRun: boolean) => output(() => playbookCommand("scrub", [], {
+            fromSessions: ["polluted-session"], dryRun, json: true,
+          }));
+          const preview = JSON.parse(await remove({ dryRun: true, json: true, reason: secret })).data.plan;
+          expect(preview.preview).toContain("[REDACTED]");
+          expect(preview.category).toContain("[REDACTED]");
+          expect(JSON.parse(await scrub(true)).data.playbooks[0].bullets[0].preview).toContain("[REDACTED]");
+          expect(await readFile(env.playbookPath, "utf8")).toBe(raw);
+          await remove({ reason: secret });
+          expect((await loadPlaybook(env.playbookPath)).bullets[0].deprecationReason).toBe(secret);
+          expect(JSON.parse(await undo({ dryRun: true, json: true })).data.plan.preview).toContain("[REDACTED]");
+          expect(JSON.parse(await undo({ json: true })).data.before.deprecationReason).toBe("[REDACTED]");
+          expect((await loadPlaybook(env.playbookPath)).bullets[0].content).toBe(rule.content);
+          expect(await undo({ hard: true, dryRun: true })).toContain("[REDACTED]");
+          expect(JSON.parse(await undo({ hard: true, yes: true, json: true })).data.preview).toContain("[REDACTED]");
+          await writeFile(env.playbookPath, raw);
+          expect(JSON.parse(await remove({ hard: true, yes: true, json: true })).data.preview).toContain("[REDACTED]");
+          await writeFile(env.playbookPath, raw);
+          expect(JSON.parse(await scrub(false)).data.playbooks[0].bullets[0].preview).toContain("[REDACTED]");
+          const saved = (await loadPlaybook(env.playbookPath)).bullets[0];
+          expect(saved.sourceSessions).toEqual([]);
+          expect(saved.content).toBe(rule.content);
+        });
+      });
+    });
+  });
+
+  it("retires only the orphan in a legacy playbook with a duplicate rule ID", async () => {
+    await withTempCassHome(async env => {
+      const id = "legacy-shared";
+      const original = yaml.stringify(createTestPlaybook([
+        createTestBullet({ id, content: "Keep supported advice", sourceSessions: [GENUINE] }),
+        createTestBullet({ id, content: "Retire the polluted advice", sourceSessions: [POLLUTED] }),
+      ]));
+      await writeFile(env.playbookPath, original);
+      await inDir(env.home, async () => {
+        for (const dryRun of [true, false]) {
+          const capture = captureConsole();
+          try {
+            await playbookCommand("scrub", [], {
+              dryRun, deprecateOrphans: true, fromSessions: ["llm-subprocess-cwd"], json: true,
+            });
+          } finally { capture.restore(); }
+          const result = JSON.parse(capture.logs.join("\n")).data;
+          expect(result.deprecated).toEqual([id]);
+          expect(result.playbooks[0].bullets).toMatchObject([
+            { id, preview: "Retire the polluted advice", maturity: { after: "deprecated" } },
+          ]);
+          if (dryRun) expect(await readFile(env.playbookPath, "utf8")).toBe(original);
+        }
+        const [supported, orphan] = (await loadPlaybook(env.playbookPath)).bullets;
+        expect(supported.deprecated).toBe(false);
+        expect(supported.sourceSessions).toEqual([GENUINE]);
+        expect(orphan.deprecated).toBe(true);
+        expect(orphan.sourceSessions).toEqual([]);
       });
     });
   });

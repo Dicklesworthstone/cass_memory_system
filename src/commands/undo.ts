@@ -88,11 +88,11 @@ interface BulletLocation {
 /**
  * Un-deprecate a bullet - restore it to active state
  */
-function undeprecateBullet(bullet: PlaybookBullet): UndoResult["before"] {
+function undeprecateBullet(bullet: PlaybookBullet, displayed: PlaybookBullet): UndoResult["before"] {
   const before = {
     deprecated: bullet.deprecated,
     deprecatedAt: bullet.deprecatedAt,
-    deprecationReason: bullet.deprecationReason,
+    deprecationReason: displayed.deprecationReason,
     state: bullet.state,
     maturity: bullet.maturity,
   };
@@ -407,10 +407,10 @@ async function undoInWorkspace(
       const eventLabel = targeted ? "selected" : "last";
       // Resolve source policies before removing the observation whose session
       // establishes provenance. The stored event still supplies its exact identity.
-      const displayed = flags.feedback
-        ? redactPlaybookForDisplay({ ...currentPlaybook, bullets: [bullet] },
-          await createRuleRedactor([bullet], config, { workspace, repoRoot: repoPath && path.dirname(path.dirname(repoPath)) })).bullets[0]
-        : bullet;
+      const redact = await createRuleRedactor([bullet], config, {
+        workspace, repoRoot: repoPath && path.dirname(path.dirname(repoPath)),
+      });
+      const displayed = redactPlaybookForDisplay({ ...currentPlaybook, bullets: [bullet] }, redact).bullets[0];
       const preview = truncate(displayed.content.trim().replace(/\s+/g, " "), 100);
 
       const blockedDir = loc === "repo" ? path.dirname(playbookPath) : resolveGlobalDir();
@@ -628,7 +628,7 @@ async function undoInWorkspace(
         const withdraw = inverse !== undefined && !inverse.deprecated;
         const before = restore.alreadyRestored
           ? { deprecated: bullet.deprecated, state: bullet.state, maturity: bullet.maturity }
-          : undeprecateBullet(bullet);
+          : undeprecateBullet(bullet, displayed);
 
         if (restore.alreadyRestored) {
           await removeFromBlockedLog(bulletId, blockPath, restore.decisions);
