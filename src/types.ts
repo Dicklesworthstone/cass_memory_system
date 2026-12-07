@@ -863,6 +863,8 @@ export const ContextResultSchema = z.object({
   relevantBullets: z.array(ContextBulletSchema),
   antiPatterns: z.array(ContextBulletSchema),
   historySnippets: z.array(CassSearchHitSchema),
+  /** Local policy used for a history query. A protected pathname is represented by its SHA-256 digest. */
+  historyWorkspace: z.union([z.string(), z.object({ sha256: z.string() })]).optional(),
   deprecatedWarnings: z.array(z.string()),
   suggestedCassQueries: z.array(z.string()),
   degraded: DegradedSummarySchema.optional(),

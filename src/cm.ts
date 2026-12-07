@@ -4,6 +4,7 @@ import { auditCommand } from "./commands/audit.js";
 import { contextCommand } from "./commands/context.js";
 import { diaryCommand } from "./commands/diary.js";
 import { doctorCommand } from "./commands/doctor.js";
+import { evidenceCommand } from "./commands/evidence.js";
 import { forgetCommand } from "./commands/forget.js";
 import { guardCommand } from "./commands/guard.js";
 import { hookCommand } from "./commands/hook.js";
@@ -149,6 +150,17 @@ export function createProgram(argv: string[] = process.argv): Command {
       ]),
     )
     .action(async (task: string | undefined, opts: any) => await contextCommand(task, opts));
+
+  program
+    .command("evidence")
+    .description("Read the exact archived message for a history hit from cm context --json on stdin")
+    .option("--hit <n>", "One-based history hit to open (default: 1)", toInt)
+    .option("--context-lines <n>", "Neighboring messages on each side (0–100, default: 5)", toInt)
+    .option("--max-chars <n>", "Message content budget (1–50000, default: 20000)", toInt)
+    .option("--workspace <path>", "Use the same caller workspace as the context request")
+    .option("-j, --json", "Output JSON")
+    .addHelpText("after", () => `\nExample:\n  ${getCliName()} context "migration" --json | ${getCliName()} evidence --hit 2 --json\n`)
+    .action(evidenceCommand);
 
   // --- Similar ---
   program

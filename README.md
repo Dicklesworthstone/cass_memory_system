@@ -1273,6 +1273,17 @@ history, and context-log location for that project. In a linked worktree, an
 existing local playbook takes precedence; otherwise the main worktree's playbook
 is used. Context logging and outcome feedback follow that same playbook owner.
 
+To read the archived message behind a history snippet, pipe the JSON context result
+to `cm evidence`. Hits are numbered from 1 in the order returned. The command
+uses the hit's archive, conversation and message coordinates for local and
+configured SSH sources. It applies caller, context workspace and local source
+redaction before limiting message text. If a redaction policy protects the
+context workspace's pathname, pass the original path to `evidence --workspace`.
+
+```bash
+cm context "migration" --workspace . --json | cm evidence --hit 2 --context-lines 1 --json
+```
+
 Use `--language`, `--framework`, and `--task-type` to filter rules with the
 corresponding named scope before ranking. Values match the rule's `scopeKey`
 exactly after trimming whitespace. A supplied selector excludes other values and

@@ -26,6 +26,8 @@ export interface HistoryEvidenceInput {
   conversationId?: number;
   origin?: CassHitOrigin;
   workspace?: string;
+  /** Additional local policy from a context envelope. Never selects a subprocess or SSH configuration. */
+  contextPolicyWorkspace?: string;
   sourceWorkspace?: string;
   maxChars?: number;
 }
@@ -176,7 +178,9 @@ export async function readHistoryEvidence(
     !Number.isSafeInteger(contextLines) || contextLines < 0 || contextLines > CASS_MESSAGE_CONTEXT_MAX ||
     !Number.isSafeInteger(maxChars) || maxChars < 1 || maxChars > HISTORY_EVIDENCE_MAX_CHARS ||
     (input.conversationId !== undefined && (!Number.isSafeInteger(input.conversationId) || input.conversationId < 1)) ||
-    [input.workspace, input.sourceWorkspace].some(value =>
+    (input.contextPolicyWorkspace !== undefined && (typeof input.contextPolicyWorkspace !== "string" ||
+      !path.isAbsolute(input.contextPolicyWorkspace))) ||
+    [input.workspace, input.sourceWorkspace, input.contextPolicyWorkspace].some(value =>
       value !== undefined && (typeof value !== "string" || !value.trim() || value.includes("\0")))) {
     return failure("INVALID_INPUT");
   }
@@ -204,8 +208,8 @@ export async function readHistoryEvidence(
       // used to identify this session in the archive.
       const recordedWorkspace = remote ? undefined : readSessionWorkspace(path.resolve(sessionPath));
       const sourceWorkspaces = new Set(remote
-        ? [callerWorkspace, workspace]
-        : [callerWorkspace, workspace, input.sourceWorkspace, recordedWorkspace]);
+        ? [callerWorkspace, workspace, input.contextPolicyWorkspace]
+        : [callerWorkspace, workspace, input.contextPolicyWorkspace, input.sourceWorkspace, recordedWorkspace]);
       for (const sourceWorkspace of sourceWorkspaces) {
         if (!sourceWorkspace) continue;
         for (const pattern of await loadSourceRedactions(sourceWorkspace)) patterns.add(pattern);

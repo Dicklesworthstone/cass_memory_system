@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { chmod, mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   CASS_MESSAGE_WINDOW_MAX_BYTES,
   CassMessageReadError,
@@ -12,7 +13,7 @@ import { readHistoryEvidence, type HistoryEvidenceInput } from "../src/history-e
 import { CassHitSchema } from "../src/types.js";
 import { formatRemoteSessionReference } from "../src/utils.js";
 import { createTestConfig } from "./helpers/factories.js";
-import { withTempCassHome, writeFileInDir, type TestEnv } from "./helpers/temp.js";
+import { makeCassStub, withTempCassHome, writeFileInDir, type TestEnv } from "./helpers/temp.js";
 
 type RobotMessage = {
   line: number;
@@ -90,6 +91,52 @@ const input: HistoryEvidenceInput = {
 };
 
 describe("canonical history evidence", () => {
+  test("CLI opens the selected context hit with its exact archive identity and source policy", async () => {
+    await isolated(async (env, caller) => {
+      const source = path.join(env.home, "source");
+      const project = path.join(env.home, "project");
+      await policyRepository(caller, ["CALLER-ONLY"]);
+      await policyRepository(project, ["PROJECT-ONLY"]);
+      await policyRepository(source, ["PRIVATE-EVIDENCE"]);
+      const hits = [1, 7].map((index, rank) => ({
+        source_path: "/archive/multiple conversations.db", line_number: index,
+        source_id: "local", conversation_id: rank ? 41 : 20,
+        workspace: source, agent: "codex", snippet: "migration", score: 1 - rank / 10,
+      }));
+      const cass = await makeCassStub(env.home, {
+        exitCode: 0, search: JSON.stringify(hits),
+        expand: JSON.stringify([archiveMessage(4, "neighbor"), archiveMessage(7, "PRIVATE-EVIDENCE PROJECT-ONLY CALLER-ONLY decision")]),
+      });
+      const binary = [process.execPath, fileURLToPath(new URL("../src/cm.ts", import.meta.url))];
+      const options = {
+        cwd: caller, env: { ...process.env, HOME: env.home, CASS_PATH: cass },
+        stdout: "pipe" as const, stderr: "pipe" as const,
+      };
+      const context = Bun.spawnSync([...binary, "context", "migration", "--workspace", project, "--limit", "0", "--json"], options);
+      expect(context.exitCode).toBe(0);
+      const open = (hit: string) => Bun.spawnSync([...binary, "evidence", "--hit", hit, "--json"], {
+        ...options, stdin: context.stdout,
+      });
+      const selected = open("2");
+      expect(selected.exitCode).toBe(0);
+      const { data } = JSON.parse(selected.stdout.toString());
+      expect(data).toMatchObject({ conversationId: 41, lineNumber: 7, sourceId: "local" });
+      expect(data.messages.map((message: {messageIndex: number}) => message.messageIndex)).toEqual([4, 7]);
+      expect(data.messages[1].content).toContain("decision");
+      expect(selected.stdout.toString()).not.toContain("PRIVATE-EVIDENCE");
+      expect(selected.stdout.toString()).not.toContain("CALLER-ONLY");
+      expect(selected.stdout.toString()).not.toContain("PROJECT-ONLY");
+      // The stub always returns conversation 41. Hit 1 belongs to a different
+      // conversation at the same path, so the shared reader must reject it.
+      const wrong = open("1");
+      expect(wrong.exitCode).not.toBe(0);
+      expect(JSON.parse(wrong.stdout.toString())).toMatchObject({ success: false, error: { code: "INVALID_RESPONSE" } });
+      const missing = open("3");
+      expect(missing.exitCode).not.toBe(0);
+      expect(JSON.parse(missing.stdout.toString())).toMatchObject({ success: false, error: { code: "INVALID_INPUT" } });
+    });
+  }, 30_000);
+
   test("retains the archive identity needed to follow a search hit", () => {
     const hit = CassHitSchema.parse({
       source_path: "/sessions/provider.db", line_number: 17, agent: "codex", snippet: "Chosen evidence",

@@ -1,4 +1,5 @@
 import fsSync from "node:fs";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import chalk from "chalk";
@@ -879,6 +880,11 @@ export async function generateContextResult(
   if (degraded) {
     result.degraded = degraded;
   }
+  if (cassHits.length > 0 && effectiveWorkspace) {
+    result.historyWorkspace = redact(effectiveWorkspace) === effectiveWorkspace
+      ? effectiveWorkspace
+      : { sha256: createHash("sha256").update(effectiveWorkspace).digest("hex") };
+  }
   result.retrieval = selectionStats;
   if (traumaWarning) result.traumaWarning = traumaWarning;
   if (conflicts.length > 0) result.conflicts = conflicts;
@@ -1382,6 +1388,7 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
         if (cassHits.length > shown) {
           console.log(`- … and ${cassHits.length - shown} more`);
         }
+        console.log(`\nPipe JSON context output to \`${cli} evidence --hit N\` to read a history hit (1-based).`);
         console.log("");
       }
 
@@ -1519,6 +1526,7 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
         }
         console.log("");
       });
+      console.log(chalk.dim(`Pipe JSON context output to '${cli} evidence --hit N' to read a numbered hit.\n`));
     } else if (historySkipped) {
       console.log(chalk.bold("HISTORY (0)"));
       console.log(divider);
