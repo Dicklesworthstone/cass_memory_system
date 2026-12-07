@@ -14,7 +14,7 @@ import {
 } from "./cass.js";
 import { HOOK_ACTIVE_ENV } from "./commands/hook.js";
 import { getSanitizeConfig, loadConfig } from "./config.js";
-import { curatePlaybook, establishValidatedSuccessor, validateMergeSources, wouldAppendFeedback } from "./curate.js";
+import { curatePlaybook, disputedSuccessorIds, establishValidatedSuccessor, validateMergeSources, wouldAppendFeedback } from "./curate.js";
 import { generateDiaryFromContent, inferOutcome } from "./diary.js";
 import { InputLimitError } from "./input-limits.js";
 import type { LLMIO } from "./llm.js";
@@ -1886,6 +1886,10 @@ async function reflectBatch(
         ));
       }
 
+      // Disputes belong to the physical layer that received the proposal.
+      // The same ID in another playbook may represent different guidance.
+      const globalDisputes = disputedSuccessorIds(globalDeltas);
+      const repoDisputes = disputedSuccessorIds(repoDeltas);
       for (const delta of mergeDeltas) {
         const repoIds = new Set(repoPlaybook?.bullets.map((bullet) => bullet.id) ?? []);
         const owner = (id: string): Playbook => {
@@ -1940,11 +1944,12 @@ async function reflectBatch(
           category: first.category, tags: [...new Set(sources.flatMap(bullet => bullet.tags))] };
         const record = validationRecords.get(delta);
         const replacement = establishValidatedSuccessor(target, definition, scopedSources, record, config, {
+          disputedSuccessors: target === repoPlaybook ? repoDisputes : globalDisputes,
           targetWorkspace: target === repoPlaybook && repoDir ? path.dirname(repoDir) : undefined,
           sourceAgentsBySession, reason: delta.reason || "Merged from existing rules",
         });
         if (!replacement) {
-          rejectMerge("exact successor and every source instruction require independent validation; retired successors cannot be revived");
+          rejectMerge("exact successor and every source instruction require independent validation; disputed or retired successors cannot replace sources");
           continue;
         }
         recordResult(target, {

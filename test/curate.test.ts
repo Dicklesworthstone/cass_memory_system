@@ -1107,6 +1107,25 @@ describe("curatePlaybook", () => {
   // DELTA HANDLING: MERGE
   // =========================================================================
   describe("merge delta", () => {
+    it("keeps source rules when their proposed successor receives harmful feedback in the batch", () => {
+      for (const mergeFirst of [true, false]) {
+        const sources = [
+          createTestBullet({ content: "Check migration dependencies.", state: "active" }),
+          createTestBullet({ content: "Review database migrations.", state: "active" }),
+        ];
+        const successor = createTestBullet({ content: "Review migrations and check dependencies.", pinned: true });
+        const merge: PlaybookDelta = { type: "merge", bulletIds: sources.map(b => b.id), mergedContent: successor.content };
+        const harm: PlaybookDelta = { type: "harmful", bulletId: successor.id, sourceSession: "/sessions/regression" };
+        const result = curatePlaybook(createTestPlaybook([...sources, successor]),
+          mergeFirst ? [merge, harm] : [harm, merge], config, undefined,
+          { validationRecords: new Map([[merge, successorValidation(sources, successor.content)]]) });
+        expect(sources.every(b => b.state === "active" && !b.deprecated && !b.replacedBy)).toBe(true);
+        expect(successor.harmfulCount).toBe(1);
+        expect(successor.validationHistory).toBeUndefined();
+        expect(result.decisionLog?.some(entry => entry.action === "rejected" && entry.reason.includes("disputed"))).toBe(true);
+      }
+    });
+
     it("merges multiple bullets into one", () => {
       const bullet1 = createTestBullet({
         id: "bullet-1",

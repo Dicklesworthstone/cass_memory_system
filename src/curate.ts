@@ -37,6 +37,12 @@ export function hasRuleEvidence(bullet: PlaybookBullet): boolean {
     !!bullet.validationHistory?.some(record => record.evidence.length > 0);
 }
 
+/** Retirement must not rely on a successor disputed in this curation batch. */
+export function disputedSuccessorIds(deltas: readonly PlaybookDelta[]): Set<string> {
+  return new Set(deltas.flatMap(delta =>
+    delta.type === "harmful" || delta.type === "deprecate" ? [delta.bulletId] : []));
+}
+
 function sameValidationDefinition(a: NewBulletData, b: RuleValidationRecord["rule"], targetWorkspace?: string): boolean {
   const definition = snapshotRuleDefinition(a);
   const withOwner = (rule: RuleValidationRecord["rule"]) => ({ ...rule,
@@ -94,10 +100,12 @@ export function establishValidatedSuccessor(
   sources: readonly PlaybookBullet[],
   record: RuleValidationRecord | undefined,
   config: Config,
-  options: { targetWorkspace?: string; sourceAgentsBySession?: ReadonlyMap<string, string>; reason?: string } = {},
+  options: { targetWorkspace?: string; sourceAgentsBySession?: ReadonlyMap<string, string>; reason?: string;
+    disputedSuccessors?: ReadonlySet<string> } = {},
 ): PlaybookBullet | undefined {
   if (!qualifiedSuccessorValidation(record, definition, sources, options)) return undefined;
   const matches = targetPlaybook.bullets.filter(bullet => sameValidationDefinition(bullet, record.rule, options.targetWorkspace));
+  if (matches.some(bullet => options.disputedSuccessors?.has(bullet.id))) return undefined;
   let successor = matches.find(bullet => !bullet.deprecated && bullet.maturity !== "deprecated" && bullet.state !== "retired");
   // Exact retired instructions must not be resurrected through a rewrite or merge.
   if (!successor && matches.length > 0) return undefined;
@@ -553,8 +561,7 @@ export function curatePlaybook(
     delta.type === "replace" ? [delta.bulletId] : delta.type === "merge" ? delta.bulletIds : []));
   // Reusing one of these rules as a replacement before its later change is
   // applied could leave both the original and the successor retired.
-  const disputedSuccessors = new Set(deltas.flatMap(delta =>
-    delta.type === "harmful" || delta.type === "deprecate" ? [delta.bulletId] : []));
+  const disputedSuccessors = disputedSuccessorIds(deltas);
   const newHarmfulEvidence = new Set<string>();
   for (const delta of deltas) {
     if (delta.type !== "helpful" && delta.type !== "harmful") continue;
@@ -1025,23 +1032,16 @@ export function curatePlaybook(
             ...snapshotRuleDefinition(bullet), content: delta.newContent,
             category: bullet.category, tags: bullet.tags,
           };
-          if (targetPlaybook.bullets.some(candidate => disputedSuccessors.has(candidate.id) &&
-              sameValidationDefinition(candidate, snapshotRuleDefinition(definition), options.targetWorkspace))) {
-            logDecision(decisionLog, "add", "rejected",
-              "Replacement successor receives harmful feedback or retirement in this batch; original preserved", {
-                bulletId: bullet.id, content: delta.newContent.slice(0, 100),
-              });
-            break;
-          }
           const successor = establishValidatedSuccessor(targetPlaybook, definition, [bullet],
             options.validationRecords?.get(delta), config, {
+              disputedSuccessors,
               targetWorkspace: options.targetWorkspace,
               sourceAgentsBySession: options.sourceAgentsBySession,
               reason: delta.reason,
             });
           if (!successor) {
             logDecision(decisionLog, "add", "rejected",
-              "Replacement requires independent validation of the exact successor and its source; propose a separate rule until qualified", {
+              "Replacement requires independent validation of the exact successor and its source, with no disputed or retired successor", {
                 bulletId: bullet.id, content: delta.newContent.slice(0, 100),
                 details: { previousContent: oldContent.slice(0, 100) },
               });
@@ -1177,13 +1177,14 @@ export function curatePlaybook(
         };
         const merged = establishValidatedSuccessor(targetPlaybook, definition, bulletsToMerge,
           options.validationRecords?.get(delta), config, {
+            disputedSuccessors,
             targetWorkspace: options.targetWorkspace,
             sourceAgentsBySession: options.sourceAgentsBySession,
             reason: delta.reason,
           });
         if (!merged) {
           logDecision(decisionLog, "add", "rejected",
-            "Merge requires independent validation of the exact successor and all source instructions; originals preserved", {
+            "Merge requires independent validation of the exact successor and all source instructions, with no disputed or retired successor", {
               content: delta.mergedContent.slice(0, 100), details: { sourceIds: delta.bulletIds },
             });
           break;

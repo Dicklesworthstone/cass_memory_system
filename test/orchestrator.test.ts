@@ -867,6 +867,23 @@ describe("orchestrator merge applicability and retention", () => {
     });
   });
 
+  test("cross-layer merge keeps both sources when the destination rule is disputed", async () => {
+    const first = createBullet({ content: "Review migration dependencies.", state: "active" });
+    const second = createBullet({ content: "Check migration compatibility.", state: "active" });
+    const successor = createBullet({ content: "Check migration dependencies and compatibility.", state: "active" });
+    await withMergeReflection([first, successor], [second], [
+      { type: "merge", bulletIds: [first.id, second.id], mergedContent: successor.content },
+      { type: "deprecate", bulletId: successor.id, reason: "This instruction may be obsolete." },
+    ], ({ global, repo, validatedContents, outcome }) => {
+      expect(validatedContents).toEqual([successor.content]);
+      expect(global.find(b => b.id === first.id)).toMatchObject({ state: "active", deprecated: false });
+      expect(repo.find(b => b.id === second.id)).toMatchObject({ state: "active", deprecated: false });
+      expect(global.find(b => b.id === successor.id)?.validationHistory).toBeUndefined();
+      expect(outcome.globalResult?.decisionLog?.some(entry =>
+        entry.action === "rejected" && entry.reason.includes("disputed"))).toBe(true);
+    });
+  });
+
   test("identical text in an anti-pattern cannot replace ordinary rules", async () => {
     const content = "Validate database migrations against the current schema.";
     const antiPattern = createBullet({ content, type: "anti-pattern", isNegative: true, kind: "anti_pattern" });
