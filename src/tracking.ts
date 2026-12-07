@@ -942,7 +942,7 @@ export class ProcessedLog {
     const normalized = normalizeSessionPathForLog(sessionPath);
     if (!normalized) return false;
     const entry = this.entries.get(normalized);
-    return entry !== undefined && entry.status !== "failed";
+    return entry !== undefined && entry.status !== "failed" && !entry.deferredReflection;
   }
 
   get(sessionPath: string): ProcessedEntry | undefined {
@@ -984,11 +984,11 @@ export class ProcessedLog {
     this.localUpdates.set(normalized, update);
   }
 
-  /** Paths of processed sessions (failed attempts excluded). */
+  /** Paths of processed sessions (failed attempts and deferred extraction excluded). */
   getProcessedPaths(): Set<string> {
     const paths = new Set<string>();
     for (const [p, entry] of this.entries) {
-      if (entry.status !== "failed") paths.add(p);
+      if (entry.status !== "failed" && !entry.deferredReflection) paths.add(p);
     }
     return paths;
   }
@@ -1012,6 +1012,13 @@ function pickIncrementalFields(raw: Record<string, unknown>): Partial<ProcessedE
     out.remoteReflection = binding.data;
   }
   if (str(raw.lastRecordHash)) out.lastRecordHash = raw.lastRecordHash;
+  if (raw.deferredReflection !== undefined) {
+    const deferred = ProcessedEntrySchema.shape.deferredReflection.unwrap().safeParse(raw.deferredReflection);
+    if (!deferred.success) {
+      throw new ReflectionCommitRecoveryError("Processed log contains an invalid deferred reflection boundary; repair it before resuming learning");
+    }
+    out.deferredReflection = deferred.data;
+  }
   if (nonNeg(raw.messageCount)) out.messageCount = raw.messageCount;
   if (str(raw.endedAt)) out.endedAt = raw.endedAt;
   if (nonNeg(raw.sizeBytes)) out.sizeBytes = raw.sizeBytes;
@@ -1103,10 +1110,19 @@ export function classifySessionForReflection(
   observed: ObservedSessionState,
   policy: SessionRetryPolicy,
   nowMs: number = Date.now(),
+  reflectionDisabled = false,
 ): SessionEligibility {
   if (!entry) return "new";
   if (entry.status === "failed") {
     return nowMs >= nextRetryAtMs(entry, policy) ? "retry" : "skip";
+  }
+  if (entry.deferredReflection) {
+    // Previously consumed feedback is not completed model extraction. Once
+    // extraction is enabled it remains work even without transcript growth.
+    if (!reflectionDisabled) return "grown";
+    const feedbackCount = entry.deferredReflection.feedbackRecordCount;
+    if (feedbackCount !== undefined && (entry.totalRecordCount ?? feedbackCount) > feedbackCount) return "grown";
+    return sessionHasGrown(entry, observed) ? "grown" : "skip";
   }
   // No watermark: re-reflecting would re-count every earlier turn.
   if (entry.recordCount === undefined) return "skip";

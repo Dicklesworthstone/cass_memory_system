@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { getProcessedLogPath, ProcessedLog } from "../src/tracking.js";
+import { classifySessionForReflection, getProcessedLogPath, ProcessedLog } from "../src/tracking.js";
 import { formatRemoteSessionReference } from "../src/utils.js";
 
 async function createTmpDir(prefix = "tracking-test-") {
@@ -23,6 +23,45 @@ describe("getProcessedLogPath", () => {
 });
 
 describe("ProcessedLog", () => {
+  it("preserves deferred feedback through append, compaction, and model availability changes", async () => {
+    const dir = await createTmpDir();
+    const logPath = path.join(dir, "deferred.processed.log");
+    const sessionPath = path.join(dir, "deferred.jsonl");
+    const marker = { reason: "llm-disabled" as const, feedbackRecordCount: 4, feedbackPrefixHash: "a".repeat(64) };
+    const log = new ProcessedLog(logPath);
+    await log.append({ sessionPath, processedAt: "2026-12-02T00:00:00Z", deltasGenerated: 0,
+      recordCount: 1, totalRecordCount: 4, deferredReflection: marker });
+    const loaded = new ProcessedLog(logPath);
+    await loaded.load();
+    expect(loaded.get(sessionPath)?.deferredReflection).toEqual(marker);
+    expect(loaded.has(sessionPath)).toBe(false);
+    expect(loaded.getProcessedPaths().has(sessionPath)).toBe(false);
+    await loaded.save();
+    const compacted = new ProcessedLog(logPath);
+    await compacted.load();
+    const saved = compacted.get(sessionPath)!;
+    expect(saved.deferredReflection).toEqual(marker);
+    const retry = { maxFailures: 3, cooldownMs: 0 };
+    expect(classifySessionForReflection(saved, {}, retry, Date.now(), true)).toBe("skip");
+    expect(classifySessionForReflection(saved, {}, retry, Date.now(), false)).toBe("grown");
+    expect(classifySessionForReflection({ ...saved, totalRecordCount: 5 }, {}, retry, Date.now(), true)).toBe("grown");
+    await fs.appendFile(logPath, JSON.stringify({ sessionPath, deferredReflection: {
+      reason: "llm-disabled", feedbackRecordCount: 4,
+    } }) + "\n");
+    await expect(new ProcessedLog(logPath).load()).rejects.toThrow("invalid deferred reflection boundary");
+  });
+
+  it("does not reinterpret historical zero-delta completion as deferred extraction", async () => {
+    const dir = await createTmpDir();
+    const log = new ProcessedLog(path.join(dir, "legacy.processed.log"));
+    await log.append({ sessionPath: "old-session", processedAt: "2025-12-01T00:00:00Z", deltasGenerated: 0,
+      recordCount: 4, totalRecordCount: 4 });
+    const saved = log.get("old-session")!;
+    expect(log.has("old-session")).toBe(true);
+    expect(saved.deferredReflection).toBeUndefined();
+    expect(classifySessionForReflection(saved, {}, { maxFailures: 3, cooldownMs: 0 }, Date.now(), false)).toBe("skip");
+  });
+
   it("preserves remote host identity across durable completion log reloads", async () => {
     const dir = await createTmpDir();
     const logPath = path.join(dir, "remote.processed.log");

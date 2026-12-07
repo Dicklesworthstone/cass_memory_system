@@ -1286,6 +1286,16 @@ async function handleToolCall(name: string, args: any): Promise<any> {
         if (failed) throw new ToolExecutionError(payload);
         return payload;
       };
+      const withDeferredNotice = (message: string) => {
+        const deferred = outcome.deferredSessions;
+        if (!deferred?.length) return message;
+        const nextStep = deferred.some(session => session.blocked)
+          ? "Enable LLM reflection and run again to extract the remaining lessons."
+          : "Run again to continue extracting the deferred lessons.";
+        const prefix = message && !message.endsWith(".") ? `${message}.` : message;
+        return [prefix, `${deferred.length} session(s) still need LLM extraction.`, nextStep]
+          .filter(Boolean).join(" ");
+      };
 
       if (dryRun) {
         const deltas = dryRunDeltas || [];
@@ -1327,7 +1337,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
             }
             return base;
           }),
-          message: `${failed ? "Reflection completed with errors. " : ""}Would apply ${outcome.deltasGenerated} changes from ${outcome.sessionsProcessed} sessions`,
+          message: withDeferredNotice(`${failed ? "Reflection completed with errors. " : ""}Would apply ${outcome.deltasGenerated} changes from ${outcome.sessionsProcessed} sessions`),
         });
       }
 
@@ -1337,7 +1347,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
         // changes for an invocation that may have finished pending writes.
         return finish({
           ...summary,
-          message: `${failed ? "Reflection completed with errors. " : ""}Recovered ${outcome.recoveredCommits.length} interrupted reflection commit(s). No new sessions were reflected; run again to process new work.`,
+          message: withDeferredNotice(`${failed ? "Reflection completed with errors. " : ""}Recovered ${outcome.recoveredCommits.length} interrupted reflection commit(s). No new sessions were reflected; run again to process new work.`),
         });
       }
 
@@ -1352,14 +1362,15 @@ async function handleToolCall(name: string, args: any): Promise<any> {
         deltasApplied: applied,
         skipped,
         inversions,
-        message:
+        message: withDeferredNotice(
           failed
             ? `Reflection completed with errors. Applied ${applied} changes from ${outcome.sessionsProcessed} sessions`
             : outcome.deltasGenerated > 0
             ? `Applied ${applied} changes from ${outcome.sessionsProcessed} sessions`
             : outcome.autoOutcome
             ? `Recorded ${outcome.autoOutcome.outcomesRecorded} outcome(s) and applied ${outcome.autoOutcome.feedbackApplied} feedback update(s).`
-            : "No new insights found",
+            : outcome.deferredSessions?.length ? "" : "No new insights found",
+        ),
       });
     }
     default:

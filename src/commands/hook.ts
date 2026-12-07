@@ -387,7 +387,9 @@ export async function drainSessionReflection(
   const stop = (stopReason: string, drainStatus: "pending" | "failed" = "pending", exitCode = 1): SessionDrainResult =>
     ({ exitCode, drainStatus, passes, stopReason });
   try {
-    let previousRecords = (await readCursor())?.recordCount ?? 0;
+    const initial = await readCursor();
+    let previousRecords = initial?.recordCount ?? 0;
+    let previousFeedbackRecords = initial?.deferredReflection?.feedbackRecordCount ?? previousRecords;
     for (;;) {
       passes++;
       const pass = await runPass();
@@ -400,28 +402,58 @@ export async function drainSessionReflection(
       if (result?.success !== true || result?.command !== "reflect" ||
           !Array.isArray(data?.errors) || data.errors.length > 0 ||
           !Number.isSafeInteger(data?.sessionsProcessed) || data.sessionsProcessed < 0 ||
-          (data.pendingSessions !== undefined && !Array.isArray(data.pendingSessions))) {
+          (data.pendingSessions !== undefined && !Array.isArray(data.pendingSessions)) ||
+          (data.deferredSessions !== undefined && !Array.isArray(data.deferredSessions))) {
         return stop("Reflection did not report a successful result; inspect the preceding log", "failed");
       }
       const pending = (data.pendingSessions ?? []).filter((entry: any) =>
         typeof entry?.sessionPath === "string" && normalizeWorkspacePath(entry.sessionPath) === transcript);
-      if (pending.length > 1) return stop("Reflection returned conflicting transcript boundaries", "failed");
+      const deferred = (data.deferredSessions ?? []).filter((entry: any) =>
+        typeof entry?.sessionPath === "string" && normalizeWorkspacePath(entry.sessionPath) === transcript);
+      if (pending.length > 1 || deferred.length > 1) return stop("Reflection returned conflicting transcript boundaries", "failed");
       const committed = await readCursor();
       if (committed?.status === "failed") return stop("Reflection left a failed durable session entry", "failed");
       const count = committed?.recordCount;
       const total = committed?.totalRecordCount;
       const recovered = Array.isArray(data.recoveredCommits) && data.recoveredCommits.length > 0;
-      if (recovered && data.sessionsProcessed === 0 && (count === undefined || count <= previousRecords)) {
-        // The orchestrator returns immediately after recovering a transaction.
-        // Even an old complete cursor cannot prove a newly appended tail was
-        // examined when that recovered transaction belonged to another source.
+      const feedbackCount = committed?.deferredReflection?.feedbackRecordCount;
+      if (recovered && data.sessionsProcessed === 0 && (count === undefined || count <= previousRecords) &&
+          (feedbackCount === undefined || feedbackCount <= previousFeedbackRecords)) {
+        // Recovery can belong to another source. Observe this transcript once
+        // before accepting either its old extraction or old feedback boundary.
         if (recoveryRetry) { recoveryRetry = false; continue; }
         return stop("Commit recovery did not advance the requested transcript");
+      }
+      const waiting = deferred[0];
+      if (waiting && (waiting.reason !== "llm-disabled" || typeof waiting.blocked !== "boolean")) {
+        return stop("Reflection returned an invalid deferred source state", "failed");
+      }
+      if (waiting?.blocked) {
+        const feedback = committed?.deferredReflection;
+        if (!feedback || (waiting.reflectedRecords !== undefined && waiting.reflectedRecords !== count) ||
+            (waiting.feedbackRecords !== undefined && waiting.feedbackRecords !== feedback.feedbackRecordCount)) {
+          return stop("Deferred reflection result does not match the durable transcript boundary", "failed");
+        }
+        const reason = "LLM reflection is disabled; feedback is saved. Enable LLM reflection and run again to learn the deferred source";
+        if (feedback.feedbackTextHash) return stop(reason);
+        const consumed = feedback.feedbackRecordCount;
+        if (count === undefined || total === undefined || consumed === undefined ||
+            !Number.isSafeInteger(consumed) || consumed < count || consumed > total) {
+          return stop("Deferred reflection has an invalid durable feedback boundary", "failed");
+        }
+        // Drain only new feedback up to the first observed end. Extraction
+        // stays pending while the LLM is disabled; never spin on that cursor.
+        observedTotal ??= total;
+        if (consumed >= observedTotal || consumed <= previousFeedbackRecords) {
+          return { ...stop(reason), pendingRecords: total - count };
+        }
+        previousFeedbackRecords = consumed;
+        continue;
       }
       if (!pending.length) {
         // A successful exit alone is not completion: a budget block or a
         // recovered unrelated transaction may precede this source's first commit.
-        if (committed && (total === undefined || (count !== undefined && count >= total))) {
+        if (committed && !committed.deferredReflection && (total === undefined || (count !== undefined && count >= total))) {
           return { exitCode: 0, drainStatus: "complete", passes };
         }
         return stop("No complete durable transcript boundary was confirmed");

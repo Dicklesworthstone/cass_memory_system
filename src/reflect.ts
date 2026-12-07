@@ -425,12 +425,27 @@ export function shouldExitEarly(
 export interface ReflectionResult {
   deltas: PlaybookDelta[];
   decisionLog: DecisionLogEntry[];
+  /** No extraction ran; feedback may still be committed without acknowledging source learning. */
+  skipped?: "llm-disabled";
   /**
    * Error that interrupted reflection, including failures after a successful
    * pass. Earlier proposals remain in deltas for inspection, but an incomplete
    * session must not be committed or marked processed.
    */
   failure?: string;
+}
+
+/** Intentional no-LLM mode, distinct from a provider that was tried and failed. */
+export function isReflectionDisabled(io?: LLMIO): boolean {
+  if (io || process.env.CASS_MEMORY_LLM !== "none") return false;
+  // Subprocess fixtures supply actual reflector output even in no-LLM mode.
+  // Invalid fixtures fall through to the same disabled path as the reflector.
+  try {
+    const stubs = JSON.parse(process.env.CM_REFLECTOR_STUBS ?? "null");
+    return !Array.isArray(stubs) || !stubs.every(entry => Array.isArray(entry?.deltas));
+  } catch {
+    return true;
+  }
 }
 
 export async function reflectOnSession(
@@ -490,7 +505,7 @@ export async function reflectOnSession(
       reason: "LLM disabled (CASS_MEMORY_LLM=none); no reflection performed",
       details: { llmDisabled: true },
     });
-    return { deltas: allDeltas, decisionLog };
+    return { deltas: allDeltas, decisionLog, skipped: "llm-disabled" };
   }
 
   // Resolve per attempt: availability and runtime failover can switch between

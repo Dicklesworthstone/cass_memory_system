@@ -1106,6 +1106,19 @@ export const RemoteReflectionBindingSchema = z.object({
   projectRuleRouting: z.enum(["off", "scoped", "repo"]),
 }).strict();
 
+const DeferredReflectionSchema = z.object({
+  reason: z.literal("llm-disabled"),
+  // Extraction and feedback have independent boundaries while no model runs.
+  // Hash the complete consumed prefix so catch-up cannot regrade rewritten
+  // source merely because its final record happens to be unchanged.
+  feedbackRecordCount: z.number().int().nonnegative().optional(),
+  feedbackPrefixHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  feedbackTextHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+}).strict().refine(value => value.feedbackRecordCount !== undefined
+  ? value.feedbackPrefixHash !== undefined && value.feedbackTextHash === undefined
+  : value.feedbackTextHash !== undefined && value.feedbackPrefixHash === undefined,
+{ message: "Deferred reflection requires a complete record or text feedback boundary" });
+
 export const ProcessedEntrySchema = z.object({
   sessionPath: z.string(),
   processedAt: z.string(),
@@ -1128,6 +1141,9 @@ export const ProcessedEntrySchema = z.object({
   // Hash of the last reflected record; a mismatch means the file was
   // rewritten, so the watermark cannot be trusted.
   lastRecordHash: z.string().optional(),
+  // Only explicit disabled-extraction runs set this marker. Historical
+  // zero-delta completions retain their meaning and are never guessed at.
+  deferredReflection: DeferredReflectionSchema.optional(),
   // Growth signals observed when the entry was written: cass timeline's
   // message_count / ended_at and the session file size.
   messageCount: z.number().nonnegative().optional(),

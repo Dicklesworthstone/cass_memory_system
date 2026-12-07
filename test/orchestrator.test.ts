@@ -555,6 +555,279 @@ function readPlaybook(playbookPath: string): any {
   return yaml.parse(readFileSync(playbookPath, "utf-8"));
 }
 
+describe("deferred reflection without an LLM", () => {
+  test.each(["", "Hi"])("does not defer deliberately ignored source %j", async content => {
+    await withIsolatedHome(async env => {
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+      const session = path.join(env.home, "sessions", "ignored.jsonl");
+      writeJsonlSession(session, content ? [{ role: "assistant", cwd: env.home, content }] : []);
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        cassPath: content ? "/__missing__/cass" : await makeCassStub(env.home, { export: "[]" }),
+        validationEnabled: false, semanticSearchEnabled: false });
+      await withEnv({ CASS_MEMORY_LLM: "none", CM_REFLECTOR_STUBS: undefined }, async () => {
+        const ignored = await orchestrateReflection(config, { session });
+        expect(ignored.errors).toEqual([]);
+        expect(ignored.deferredSessions).toBeUndefined();
+        const ledger = new ProcessedLog(getProcessedLogPath());
+        await ledger.load();
+        expect(ledger.get(session)?.deferredReflection).toBeUndefined();
+        await withLlmShim({ reflector: () => { throw new Error("Ignored source needs no extraction"); } }, async io => {
+          const resumed = await orchestrateReflection(config, { session, io });
+          expect(resumed.errors).toEqual([]);
+          expect(resumed.sessionsProcessed).toBe(0);
+          expect(resumed.deferredSessions).toBeUndefined();
+        });
+      });
+    });
+  });
+
+  test("learns previously unreflected source after enabling a model without replaying its feedback", async () => {
+    await withIsolatedHome(async env => {
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createBullet({ id: "b-defer111", content: "Verify a migration against representative fixture rows.", helpfulCount: 0, feedbackEvents: [] }),
+        createBullet({ id: "b-auto111", content: "Run the schema checker before declaring a migration complete.", helpfulCount: 0, feedbackEvents: [] }),
+      ])));
+      const session = path.join(env.home, "sessions", "deferred.jsonl");
+      writeJsonlSession(session, [
+        { role: "user", cwd: env.home, content: "Migrate the archived invoices and verify all of the resulting schema artifacts." },
+        { role: "assistant", cwd: env.home, content: "// [cass: helpful b-defer111] - The fixtures caught the missing invoice field. Following b-auto111, I ran the schema checker. All tests passed and the migration works correctly now." },
+      ]);
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        cassPath: "/__missing__/cass", validationEnabled: false, semanticSearchEnabled: false, maxReflectorIterations: 1 });
+      const learned = "Regenerate invoice schema artifacts after changing migration fixtures.";
+      await withEnv({ CASS_MEMORY_LLM: "none", CM_REFLECTOR_STUBS: undefined }, async () => {
+        const disabled = await orchestrateReflection(config, { session });
+        const before = readPlaybook(env.playbookPath).bullets as PlaybookBullet[];
+        expect(before.find(rule => rule.id === "b-defer111")!.helpfulCount).toBe(1);
+        expect(before.find(rule => rule.id === "b-auto111")!.helpfulCount).toBe(1);
+        const feedback = before.map(rule => rule.feedbackEvents);
+        let prompts = 0;
+        await withLlmShim({ reflector: prompt => {
+          prompts++;
+          expect(prompt).toContain("missing invoice field");
+          return { deltas: [
+            { type: "add", bullet: { content: learned, category: "database" } },
+            { type: "harmful", bulletId: "b-defer111", reason: "contradicted_requirements" },
+            { type: "helpful", bulletId: "b-auto111" },
+          ] };
+        } }, async io => {
+          const resumed = await orchestrateReflection(config, { session, io });
+          expect(resumed.errors).toEqual([]);
+          expect(resumed.sessionsProcessed).toBe(1);
+          expect(prompts).toBe(1);
+        });
+        const after = readPlaybook(env.playbookPath).bullets as PlaybookBullet[];
+        expect(after.some(rule => rule.content === learned)).toBe(true);
+        expect(after.filter(rule => ["b-defer111", "b-auto111"].includes(rule.id)).map(rule => rule.feedbackEvents)).toEqual(feedback);
+        expect(disabled.sessionsProcessed).toBe(0);
+        const ledger = new ProcessedLog(getProcessedLogPath());
+        await ledger.load();
+        expect(ledger.get(session)?.recordCount).toBe(2);
+        expect(ledger.get(session)?.deferredReflection).toBeUndefined();
+      });
+    });
+  });
+
+  test("extracts a short deferred feedback source without mistaking its consumed grading text for noise", async () => {
+    await withIsolatedHome(async env => {
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createBullet({ id: "b-ttl555", content: "Honor the configured cache expiry when serving cached responses.", helpfulCount: 0, feedbackEvents: [] }),
+      ])));
+      const session = path.join(env.home, "sessions", "short-deferred.jsonl");
+      writeJsonlSession(session, [{ role: "assistant", cwd: env.home, content: "// [cass: helpful b-ttl555] - TTL" }]);
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        cassPath: "/__missing__/cass", validationEnabled: false, semanticSearchEnabled: false, maxReflectorIterations: 1 });
+      await withEnv({ CASS_MEMORY_LLM: "none", CM_REFLECTOR_STUBS: undefined }, async () => {
+        const initial = await orchestrateReflection(config, { session });
+        expect(initial.errors).toEqual([]);
+        expect(initial.deferredSessions).toHaveLength(1);
+        let calls = 0;
+        await withLlmShim({ reflector: () => { calls++; return { deltas: [] }; } }, async io => {
+          const resumed = await orchestrateReflection(config, { session, io });
+          expect(resumed.errors).toEqual([]);
+          expect(resumed.sessionsProcessed).toBe(1);
+          expect(resumed.deferredSessions).toBeUndefined();
+          expect(calls).toBe(1);
+        });
+        const saved = (readPlaybook(env.playbookPath).bullets as PlaybookBullet[])[0]!;
+        expect(saved.feedbackEvents).toHaveLength(1);
+        expect(saved.helpfulCount).toBe(1);
+      });
+    });
+  });
+
+  test("keeps growing feedback-only windows distinct from bounded extraction catch-up", async () => {
+    await withIsolatedHome(async env => {
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createBullet({ id: "b-defer222", content: "Check every restored archive against its manifest.", helpfulCount: 0, feedbackEvents: [] }),
+      ])));
+      const session = path.join(env.home, "sessions", "growing-deferred.jsonl");
+      const turn = (index: number) => ({ role: "assistant", cwd: env.home,
+        content: `// [cass: helpful b-defer222] - Archive ${index} passed its manifest checks. ${"Preserve the archive index and verify every checksum. ".repeat(4)}` });
+      writeJsonlSession(session, [turn(1), turn(2), turn(3)]);
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        cassPath: "/__missing__/cass", validationEnabled: false, semanticSearchEnabled: false,
+        maxReflectorIterations: 1, reflectSessionMaxChars: 150 });
+      const entry = async () => { const ledger = new ProcessedLog(getProcessedLogPath()); await ledger.load(); return ledger.get(session)!; };
+      const feedback = () => (readPlaybook(env.playbookPath).bullets as PlaybookBullet[])[0]!.feedbackEvents;
+      await withEnv({ CASS_MEMORY_LLM: "none", CM_REFLECTOR_STUBS: undefined }, async () => {
+        for (let index = 1; index <= 3; index++) {
+          const result = await orchestrateReflection(config, { session });
+          expect(result.errors).toEqual([]);
+          expect(result.sessionsProcessed).toBe(0);
+          expect(await entry()).toMatchObject({ recordCount: 0, totalRecordCount: 3,
+            deferredReflection: { feedbackRecordCount: index } });
+          expect(feedback()).toHaveLength(index);
+        }
+        const saved = readFileSync(env.playbookPath, "utf8");
+        expect((await orchestrateReflection(config, { session })).errors).toEqual([]);
+        expect(readFileSync(env.playbookPath, "utf8")).toBe(saved);
+        appendJsonl(session, [turn(4)]);
+        expect((await orchestrateReflection(config, { session })).errors).toEqual([]);
+        expect(feedback()).toHaveLength(4);
+        let calls = 0;
+        await withLlmShim({ reflector: () => {
+          calls++;
+          return { deltas: [{ type: "harmful", bulletId: "b-defer222", reason: "contradicted_requirements" }] };
+        } }, async io => {
+          for (let index = 1; index <= 4; index++) {
+            const result = await orchestrateReflection(config, { session, io });
+            expect(result.errors).toEqual([]);
+            expect(result.sessionsProcessed).toBe(1);
+            expect((await entry()).recordCount).toBe(index);
+            expect(feedback()).toHaveLength(4);
+          }
+          expect((await entry()).deferredReflection).toBeUndefined();
+          expect(calls).toBe(4);
+          appendJsonl(session, [turn(5)]);
+          expect((await orchestrateReflection(config, { session, io })).errors).toEqual([]);
+          expect(feedback()).toHaveLength(5);
+          expect(feedback().every(event => event.type === "helpful")).toBe(true);
+        });
+      });
+    });
+  });
+
+  test.each(["global", "workspace"] as const)("withholds %s duplicate reinforcement from deferred evidence while grading a newly appended tail", async scope => {
+    await withIsolatedHome(async env => {
+      const oldInstruction = "Retry import transactions only after verifying their commit state.";
+      const project = path.join(env.home, "project");
+      const repoPath = path.join(project, ".cass", "playbook.yaml");
+      mkdirSync(path.dirname(repoPath), { recursive: true });
+      expect(Bun.spawnSync(["git", "init", "--quiet", project]).exitCode).toBe(0);
+      const target = scope === "workspace" ? repoPath : env.playbookPath;
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+      writeFileSync(target, yaml.stringify(createTestPlaybook([
+        createBullet({ id: "b-prior444", content: oldInstruction, category: "database", scope, helpfulCount: 0, feedbackEvents: [] }),
+        createBullet({ id: "b-tail444", content: "Validate archive manifest IDs before starting an import.", scope, helpfulCount: 0, feedbackEvents: [] }),
+      ])));
+      const session = path.join(env.home, "sessions", "deferred-with-tail.jsonl");
+      writeJsonlSession(session, [{ role: "assistant", cwd: project,
+        content: "// [cass: harmful b-prior444] - The transaction retry duplicated an import because this instruction missed the actual commit state." }]);
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        cassPath: "/__missing__/cass", validationEnabled: false, semanticSearchEnabled: false,
+        maxReflectorIterations: 1, projectRuleRouting: "repo" });
+      writeFileSync(env.configPath, JSON.stringify(config));
+      await withEnv({ CASS_MEMORY_LLM: "none", CM_REFLECTOR_STUBS: undefined }, async () => {
+        expect((await orchestrateReflection(config, { session })).errors).toEqual([]);
+        const before = (readPlaybook(target).bullets as PlaybookBullet[])[0]!;
+        expect(before.harmfulCount).toBe(1);
+        appendJsonl(session, [{ role: "assistant", cwd: project,
+          content: "// [cass: helpful b-tail444] - The manifest ID check caught the duplicate archive before the new import was committed." }]);
+        await withLlmShim({ reflector: { deltas: [
+          { type: "add", bullet: { content: oldInstruction, category: "database", scope } },
+          { type: "helpful", bulletId: "b-prior444" },
+          { type: "harmful", bulletId: "b-tail444", reason: "contradicted_requirements" },
+        ] } }, async io => {
+          const caughtUp = await orchestrateReflection(config, { session, io });
+          expect(caughtUp.errors).toEqual([]);
+          expect(caughtUp.sessionsProcessed).toBe(1);
+          expect(caughtUp.deferredSessions).toBeUndefined();
+        });
+        const after = readPlaybook(target).bullets as PlaybookBullet[];
+        expect(after.find(rule => rule.id === "b-prior444")!.feedbackEvents).toEqual(before.feedbackEvents);
+        expect(after.find(rule => rule.id === "b-prior444")!.helpfulCount).toBe(0);
+        expect(after.find(rule => rule.id === "b-tail444")!).toMatchObject({ helpfulCount: 1, harmfulCount: 0 });
+      });
+    });
+  });
+
+  test("discovers deferred source outside the timeline after extraction becomes available", async () => {
+    await withIsolatedHome(async env => {
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+      const session = path.join(env.home, "sessions", "old-deferred.jsonl");
+      writeJsonlSession(session, [{ role: "assistant", cwd: env.home,
+        content: "A deployment succeeded after validating the manifest before unpacking the release artifacts." }]);
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        cassPath: "/__missing__/cass", validationEnabled: false, semanticSearchEnabled: false,
+        maxReflectorIterations: 1, sessionIncludeAll: true });
+      await withEnv({ CASS_MEMORY_LLM: "none", CM_REFLECTOR_STUBS: undefined }, async () => {
+        expect((await orchestrateReflection(config, { session })).errors).toEqual([]);
+        config.cassPath = await makeCassStub(env.home, { timeline: '{"groups":[]}', search: "[]" });
+        const idle = await orchestrateReflection(config, { days: 1 });
+        expect(idle.errors).toEqual([]);
+        expect(idle.sessionsProcessed).toBe(0);
+        let calls = 0;
+        await withLlmShim({ reflector: () => { calls++; return { deltas: [{ type: "add", bullet: {
+          content: "Validate release manifests before unpacking deployment artifacts.", category: "deployment",
+        } }] }; } }, async io => {
+          const resumed = await orchestrateReflection(config, { days: 1, io });
+          expect(resumed.errors).toEqual([]);
+          expect(resumed.sessionsProcessed).toBe(1);
+          expect(calls).toBe(1);
+        });
+      });
+    });
+  });
+
+  test.each(["jsonl", "md"])("retains %s deferred work through provider failure and rejects rewritten feedback evidence", async extension => {
+    await withIsolatedHome(async env => {
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createBullet({ id: "b-defer333", content: "Verify transaction boundaries before importing archive data.", helpfulCount: 0, feedbackEvents: [] }),
+      ])));
+      const session = path.join(env.home, "sessions", `deferred-retry.${extension}`);
+      const content = "// [cass: helpful b-defer333] - The transaction check caught a partial archive import before committing it.";
+      const write = (text: string) => {
+        if (extension === "jsonl") writeJsonlSession(session, [{ role: "assistant", cwd: env.home, content: text },
+          { role: "assistant", cwd: env.home, content: "The archive import is complete and all of the checks passed." }]);
+        else { mkdirSync(path.dirname(session), { recursive: true }); writeFileSync(session, text); }
+      };
+      write(content);
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        cassPath: "/__missing__/cass", validationEnabled: false, semanticSearchEnabled: false, maxReflectorIterations: 1 });
+      const entry = async () => { const ledger = new ProcessedLog(getProcessedLogPath()); await ledger.load(); return ledger.get(session)!; };
+      await withEnv({ CASS_MEMORY_LLM: "none", CM_REFLECTOR_STUBS: undefined }, async () => {
+        expect((await orchestrateReflection(config, { session })).errors).toEqual([]);
+        const marker = (await entry()).deferredReflection;
+        expect(marker).toBeDefined();
+        await withLlmShim({ errors: { reflector: new Error("invalid_api_key: provider unavailable") } }, async io => {
+          const failed = await orchestrateReflection(config, { session, io });
+          expect(failed.sessionsProcessed).toBe(0);
+          expect(failed.errors).toHaveLength(1);
+        });
+        expect(await entry()).toMatchObject({ status: "failed", deferredReflection: marker });
+        // Keep the final record unchanged: the full consumed feedback prefix,
+        // not only its final record, must protect attribution during catch-up.
+        write(content.replace("caught", "missed"));
+        let calls = 0;
+        await withLlmShim({ reflector: () => { calls++; return { deltas: [{ type: "harmful", bulletId: "b-defer333", reason: "contradicted_requirements" }] }; } }, async io => {
+          const rewritten = await orchestrateReflection(config, { session, io });
+          expect(rewritten.errors.join(" ")).toContain("Deferred transcript");
+          expect(calls).toBe(0);
+          const forced = await orchestrateReflection(config, { session, force: true, io });
+          expect(forced.errors).toEqual([]);
+          expect(forced.sessionsProcessed).toBe(1);
+          expect(calls).toBe(1);
+        });
+        expect((await entry()).deferredReflection).toBeUndefined();
+        const saved = (readPlaybook(env.playbookPath).bullets as PlaybookBullet[])[0]!;
+        expect(saved.helpfulCount).toBe(1);
+        expect(saved.harmfulCount).toBe(0);
+      });
+    });
+  });
+});
+
 async function withMergeReflection(
   globalRules: PlaybookBullet[],
   repoRules: PlaybookBullet[] | undefined,

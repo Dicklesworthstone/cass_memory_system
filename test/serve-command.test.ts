@@ -1478,7 +1478,7 @@ describe("successful tool calls", () => {
           try {
             process.chdir(launchRepo);
             process.env.CASS_MEMORY_LLM = "none";
-            process.env.CM_REFLECTOR_STUBS = JSON.stringify([{ deltas: [] }]);
+            delete process.env.CM_REFLECTOR_STUBS;
             const response = await routeRequest({
               jsonrpc: "2.0", id: 1, method: "tools/call",
               params: { name: "memory_reflect", arguments: { workspace: requestedRepo, session } },
@@ -1489,8 +1489,15 @@ describe("successful tool calls", () => {
             expect(response.result.isError).toBeUndefined();
             expect(payload.success).toBe(true);
             expect(payload.errors).toEqual([]);
-            expect(payload.sessionsProcessed).toBe(1);
+            expect(payload.sessionsProcessed).toBe(0);
             expect(payload.deltasApplied).toBe(1);
+            expect(payload.deferredSessions).toEqual([{
+              sessionPath: session, reason: "llm-disabled", blocked: true,
+              reflectedRecords: 0, feedbackRecords: 1,
+            }]);
+            expect(payload.message).toContain("still need LLM extraction");
+            expect(payload.message).toContain("Enable LLM reflection and run again");
+            expect(response.result.structuredContent).toEqual(payload);
             expect(payload.repoResult.applied).toBe(1);
             expect(payload.repoResult.playbook).toBeUndefined();
             expect(payload.projectResults).toHaveLength(1);

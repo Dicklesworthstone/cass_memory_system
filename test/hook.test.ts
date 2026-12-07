@@ -884,6 +884,96 @@ describe("finished-session drain stop conditions", () => {
     success: true, command: "reflect", data: { sessionsProcessed: 1, errors: [], ...data },
   });
 
+  it("drains bounded feedback while disabled and stops pending at the observed end", async () => {
+    let cursor: ProcessedEntry | undefined;
+    let calls = 0;
+    const result = await drainSessionReflection(transcript, async () => {
+      if (++calls > 3) throw new Error("Deferred extraction must not spin");
+      cursor = { ...entry(0, calls === 1 ? 3 : 5), deferredReflection: {
+        reason: "llm-disabled", feedbackRecordCount: calls, feedbackPrefixHash: "a".repeat(64),
+      } };
+      return { exitCode: 0, stdout: output({ sessionsProcessed: 0,
+        pendingSessions: [pending(0, cursor.totalRecordCount!)],
+        deferredSessions: [{ sessionPath: transcript, reason: "llm-disabled", blocked: true,
+          reflectedRecords: 0, feedbackRecords: calls }],
+      }) };
+    }, async () => cursor);
+    expect(result).toMatchObject({ drainStatus: "pending", passes: 3, pendingRecords: 5 });
+    expect(result.stopReason).toContain("Enable LLM reflection");
+    expect(cursor?.recordCount).toBe(0);
+    expect(calls).toBe(3);
+  });
+
+  it("does not spin when all feedback is saved or text-only extraction remains deferred", async () => {
+    for (const cursor of [
+      { ...entry(0, 3), deferredReflection: { reason: "llm-disabled" as const,
+        feedbackRecordCount: 3, feedbackPrefixHash: "a".repeat(64) } },
+      { sessionPath: transcript, processedAt: "2026-01-01T00:00:00Z", deltasGenerated: 0,
+        deferredReflection: { reason: "llm-disabled" as const, feedbackTextHash: "a".repeat(64) } },
+    ]) {
+      let calls = 0;
+      const result = await drainSessionReflection(transcript, async () => {
+        if (++calls > 1) throw new Error("Unchanged deferred source must not be retried");
+        return { exitCode: 0, stdout: output({ sessionsProcessed: 0,
+          deferredSessions: [{ sessionPath: transcript, reason: "llm-disabled", blocked: true }],
+        }) };
+      }, async () => cursor);
+      expect(result).toMatchObject({ drainStatus: "pending", passes: 1 });
+      expect(result.stopReason).toContain("Enable LLM reflection");
+    }
+  });
+
+  it("drains extraction once enabled without demanding feedback progress", async () => {
+    let calls = 0;
+    let cursor: ProcessedEntry = { ...entry(0, 3), deferredReflection: {
+      reason: "llm-disabled", feedbackRecordCount: 3, feedbackPrefixHash: "a".repeat(64),
+    } };
+    const result = await drainSessionReflection(transcript, async () => {
+      if (++calls > 3) throw new Error("Completed extraction must not be retried");
+      cursor = { ...entry(calls, 3), ...(calls < 3 ? { deferredReflection: cursor.deferredReflection } : {}) };
+      return { exitCode: 0, stdout: output(calls < 3 ? {
+        pendingSessions: [pending(calls, 3)],
+        deferredSessions: [{ sessionPath: transcript, reason: "llm-disabled", blocked: false,
+          reflectedRecords: calls, feedbackRecords: 3 }],
+      } : {}) };
+    }, async () => cursor);
+    expect(result).toEqual({ exitCode: 0, drainStatus: "complete", passes: 3 });
+  });
+
+  it("rejects a deferred result whose feedback boundary was not committed", async () => {
+    const result = await drainSessionReflection(transcript, async () => ({
+      exitCode: 0, stdout: output({ sessionsProcessed: 0,
+        deferredSessions: [{ sessionPath: transcript, reason: "llm-disabled", blocked: true,
+          reflectedRecords: 0, feedbackRecords: 3 }],
+      }),
+    }), async () => ({ ...entry(0, 3), deferredReflection: {
+      reason: "llm-disabled", feedbackRecordCount: 2, feedbackPrefixHash: "a".repeat(64),
+    } }));
+    expect(result).toMatchObject({ drainStatus: "failed", passes: 1 });
+    expect(result.stopReason).toContain("does not match the durable");
+  });
+
+  it("checks newly appended feedback after recovering an unrelated commit", async () => {
+    let calls = 0;
+    let cursor: ProcessedEntry = { ...entry(0, 3), deferredReflection: {
+      reason: "llm-disabled", feedbackRecordCount: 3, feedbackPrefixHash: "a".repeat(64),
+    } };
+    const result = await drainSessionReflection(transcript, async () => {
+      if (++calls > 2) throw new Error("Disabled extraction must stop after catching up feedback");
+      if (calls === 2) cursor = { ...entry(0, 4), deferredReflection: {
+        reason: "llm-disabled", feedbackRecordCount: 4, feedbackPrefixHash: "b".repeat(64),
+      } };
+      return { exitCode: 0, stdout: output({ sessionsProcessed: 0,
+        ...(calls === 1 ? { recoveredCommits: [{ id: "unrelated", sessionsProcessed: 1 }] } : {}),
+        pendingSessions: [pending(0, cursor.totalRecordCount!)],
+        deferredSessions: [{ sessionPath: transcript, reason: "llm-disabled", blocked: true,
+          reflectedRecords: 0, feedbackRecords: cursor.deferredReflection!.feedbackRecordCount }],
+      }) };
+    }, async () => cursor);
+    expect(result).toMatchObject({ drainStatus: "pending", passes: 2, pendingRecords: 4 });
+    expect(result.stopReason).toContain("Enable LLM reflection");
+  });
+
   it("stops at an unchanged committed boundary instead of repeatedly spending on the same window", async () => {
     let calls = 0;
     const result = await drainSessionReflection(transcript, async () => {

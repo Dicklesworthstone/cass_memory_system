@@ -1158,6 +1158,16 @@ cm hook session-end --transcript ~/.codex/sessions/2026/10/06/rollout.jsonl
 
 Ordinary reflection selects up to `reflectSessionMaxChars` rendered characters per session (200,000 by default), stopping at a complete record boundary. A single larger record stays intact and is covered through multiple bounded reflector requests. The saved cursor advances only with the committed rules and feedback. `cm reflect --json` reports `pendingSessions` with processed, total, and remaining record counts; rerun `cm reflect` to continue even if the transcript has not grown or its timeline entry has aged out. Secret patterns see the full transcript before any window is selected, and feedback is restricted to the selected records. If an unfinished transcript is rewritten, cm preserves its cursor and reports the problem instead of discarding unseen evidence. Restore the original source or use `cm reflect --session <path> --force` to deliberately examine its current contents. `--force` revisits the full transcript while preventing already processed turns from receiving duplicate feedback.
 
+With `CASS_MEMORY_LLM=none`, reflection can save feedback while leaving lesson
+extraction pending. It records separate extraction and feedback boundaries, so
+enabling a model and rerunning `cm reflect` learns the deferred source without
+counting that feedback again. JSON and MCP results expose `deferredSessions`;
+the CLI explains when a model is required. Session-end hooks drain new feedback
+and then stop with a pending status instead of looping or claiming completion.
+Deferred sources remain discoverable after their timeline entries age out.
+Rewritten source requires restoration or an explicit `--force`; historical
+zero-delta completions are not automatically reinterpreted as deferred work.
+
 An exporter that exits successfully must still supply complete, untruncated
 structured records. For local sessions, cm can recover from invalid exports by
 reading the complete original JSON or JSONL file within its existing size limit.

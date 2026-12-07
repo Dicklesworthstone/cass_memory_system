@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import {
   cassExport,
@@ -45,7 +46,7 @@ import {
   ruleBlockDecisionKey,
   type BlockCandidate,
 } from "./playbook.js";
-import { reflectOnSession } from "./reflect.js";
+import { isReflectionDisabled, reflectOnSession } from "./reflect.js";
 import { resolveRuleSanitization } from "./rule-privacy.js";
 import {
   discoverPendingOutcomeLogs, PENDING_OUTCOME_LIMITS, PendingOutcomeTargetError, prunePendingOutcomeLog,
@@ -127,23 +128,25 @@ function reflectionSessionPath(address: string, cwd = process.cwd()): string {
 
 function classifyDiscoveredSession(
   entry: ProcessedEntry | undefined, session: DiscoveredSession,
-  policy: SessionRetryPolicy, remote: boolean, nowMs = Date.now(),
+  policy: SessionRetryPolicy, remote: boolean, nowMs = Date.now(), reflectionDisabled = false,
 ) {
+  const cursor = reflectionDisabled && entry?.deferredReflection
+    ? entry.deferredReflection.feedbackRecordCount : entry?.recordCount;
   const eligibility = classifySessionForReflection(entry, {
     messageCount: session.messageCount, endedAt: session.endedAt,
-    sizeBytes: !remote && entry?.recordCount !== undefined && entry.status !== "failed"
+    sizeBytes: !remote && entry && (cursor !== undefined || entry.deferredReflection) && entry.status !== "failed"
       ? statSizeSync(reflectionSessionPath(session.path)) : undefined,
-  }, policy, nowMs);
+  }, policy, nowMs, reflectionDisabled);
   // Explicit reflection has no timeline counters. Observe the first timeline
   // baseline through a verified export, which may already contain new turns.
-  if (eligibility === "skip" && remote && entry?.status !== "failed" && entry?.recordCount !== undefined &&
+  if (eligibility === "skip" && remote && entry && entry.status !== "failed" && cursor !== undefined &&
       ((session.messageCount !== undefined && entry.messageCount === undefined) ||
        (session.endedAt !== undefined && entry.endedAt === undefined))) return "grown";
   // Older timelines omit all growth signals. Discovery performs a bounded
   // complete-export probe, then reclassifies using its distinct record count.
-  if (eligibility === "skip" && remote && entry?.status !== "failed" && entry?.recordCount !== undefined &&
+  if (eligibility === "skip" && remote && entry && entry.status !== "failed" && cursor !== undefined &&
       session.messageCount === undefined && session.endedAt === undefined &&
-      (session.recordCount === undefined || session.recordCount !== entry.recordCount)) return "grown";
+      (session.recordCount === undefined || session.recordCount !== cursor)) return "grown";
   return eligibility;
 }
 
@@ -158,8 +161,11 @@ async function discoverReflectionSessions(
   const pendingSessions = [...processedLog.getSessionPaths()].flatMap(address => {
     const entry = processedLog.get(address)!;
     if (!!parseRemoteSessionReference(address) !== remote) return [];
-    const hasBacklog = entry.recordCount !== undefined && (entry.totalRecordCount ?? entry.recordCount) > entry.recordCount;
-    if (!hasBacklog && !(remote && entry.status === "failed" && entry.remoteReflection)) return [];
+    const reflectionDisabled = isReflectionDisabled(options.io);
+    const cursor = reflectionDisabled && entry.deferredReflection ? entry.deferredReflection.feedbackRecordCount : entry.recordCount;
+    const hasBacklog = cursor !== undefined && (entry.totalRecordCount ?? cursor) > cursor;
+    const deferred = entry.deferredReflection && !reflectionDisabled;
+    if (!hasBacklog && !deferred && !(remote && entry.status === "failed" && entry.remoteReflection)) return [];
     const sessionPath = reflectionSessionPath(address);
     const metadata = remote ? {} : readSessionMetadata(sessionPath);
     return [{
@@ -178,7 +184,7 @@ async function discoverReflectionSessions(
     pendingSessions,
     classify: (session: DiscoveredSession) => {
       const sessionPath = reflectionSessionPath(session.path);
-      return classifyDiscoveredSession(entryFor(sessionPath), session, retryPolicy, remote, nowMs);
+      return classifyDiscoveredSession(entryFor(sessionPath), session, retryPolicy, remote, nowMs, isReflectionDisabled(options.io));
     },
   };
   if (remote) {
@@ -247,6 +253,15 @@ export interface ReflectionOutcome {
     totalRecords: number;
     pendingRecords: number;
   }>;
+  /** Feedback was consumed while extraction was disabled; this source still needs a model. */
+  deferredSessions?: Array<{
+    sessionPath: string;
+    reason: "llm-disabled";
+    /** True while this invocation cannot perform extraction. */
+    blocked: boolean;
+    reflectedRecords?: number;
+    feedbackRecords?: number;
+  }>;
   /** Uncommitted reflector proposals retained for review after a session failed. */
   failedSessions?: Array<{
     sessionPath: string;
@@ -314,6 +329,16 @@ function watermarkFor(
   return endRecord > 0
     ? { recordCount: endRecord, totalRecordCount: records.length, lastRecordHash: hashRecord(records[endRecord - 1]) }
     : { recordCount: 0, totalRecordCount: records.length };
+}
+
+function feedbackPrefixHash(records: readonly unknown[], count: number): string {
+  const hash = createHash("sha256");
+  for (let index = 0; index < count; index++) hash.update(JSON.stringify(records[index]) ?? "undefined").update("\n");
+  return hash.digest("hex");
+}
+
+function feedbackTextHash(content: string): string {
+  return createHash("sha256").update(content).digest("hex");
 }
 
 /** Keep complete records and always admit one nonempty record to make progress. */
@@ -452,6 +477,7 @@ function combineReflectionOutcomes(results: ReflectionOutcome[], errors: string[
     combined.deltasGenerated += result.deltasGenerated;
     combined.errors.push(...result.errors);
     if (result.pendingSessions) (combined.pendingSessions ??= []).push(...result.pendingSessions);
+    if (result.deferredSessions) (combined.deferredSessions ??= []).push(...result.deferredSessions);
     if (result.failedSessions) (combined.failedSessions ??= []).push(...result.failedSessions);
     if (result.recoveredCommits) (combined.recoveredCommits ??= []).push(...result.recoveredCommits);
     if (result.dryRunDeltas) (combined.dryRunDeltas ??= []).push(...result.dryRunDeltas);
@@ -714,7 +740,8 @@ async function reflectBatch(
       }
       return aliases.length ? processedLog.get(aliases[0]!) : undefined;
     };
-    const backlogSummary = (updates: ProcessedEntry[] = []): Pick<ReflectionOutcome, "pendingSessions"> => {
+    const deferredThisRun = new Set<string>();
+    const backlogSummary = (updates: ProcessedEntry[] = []): Pick<ReflectionOutcome, "pendingSessions" | "deferredSessions"> => {
       const entries = new Map([...processedLog.getSessionPaths()].map(sessionPath => [
         sessionPathFor(sessionPath), processedLog.get(sessionPath)!,
       ] as const));
@@ -726,7 +753,17 @@ async function reflectBatch(
           ? [{ sessionPath, processedRecords, totalRecords, pendingRecords: totalRecords - processedRecords }]
           : [];
       });
-      return pendingSessions.length ? { pendingSessions } : {};
+      const deferredSessions = [...entries].flatMap(([sessionPath, entry]) => entry.deferredReflection ? [{
+        sessionPath, reason: entry.deferredReflection.reason,
+        blocked: isReflectionDisabled(options.io) || deferredThisRun.has(sessionPath),
+        ...(entry.recordCount !== undefined ? { reflectedRecords: entry.recordCount } : {}),
+        ...(entry.deferredReflection.feedbackRecordCount !== undefined
+          ? { feedbackRecords: entry.deferredReflection.feedbackRecordCount } : {}),
+      }] : []);
+      return {
+        ...(pendingSessions.length ? { pendingSessions } : {}),
+        ...(deferredSessions.length ? { deferredSessions } : {}),
+      };
     };
     const errors: string[] = [];
     const failedSessions: NonNullable<ReflectionOutcome["failedSessions"]> = [];
@@ -857,7 +894,8 @@ async function reflectBatch(
         if (selection) {
           // A different invocation may have committed since selection. Use
           // its current watermark and retry policy under the ledger lock.
-          const eligibility = classifyDiscoveredSession(processedSession(sessionPath), session, retryPolicy, selection.remote);
+          const eligibility = classifyDiscoveredSession(processedSession(sessionPath), session, retryPolicy, selection.remote,
+            Date.now(), isReflectionDisabled(options.io));
           if (eligibility === "skip") continue;
         }
         sessions.push(sessionPath);
@@ -872,7 +910,7 @@ async function reflectBatch(
       if (!options.session) return true;
       const entry = processedSession(s);
       if (!entry || entry.status === "failed" || options.force) return true;
-      return entry.recordCount !== undefined;
+      return entry.recordCount !== undefined || entry.deferredReflection !== undefined;
     });
     if (unprocessed.length === 0) {
       return { sessionsProcessed: 0, deltasGenerated: 0, errors, autoOutcome, ...backlogSummary() };
@@ -909,7 +947,7 @@ async function reflectBatch(
       const prior = processedSession(sessionPath);
       // Preserve the last successful boundary. A forced legacy session with
       // no watermark must retain its processed marker to prevent double grading.
-      if (!prior || prior.status === "failed" || prior.recordCount !== undefined) pendingFailureEntries.push({
+      if (!prior || prior.status === "failed" || prior.recordCount !== undefined || prior.deferredReflection) pendingFailureEntries.push({
         ...(prior ?? {}),
         ...sourceProvenance.get(sessionPath),
         sessionPath,
@@ -938,13 +976,19 @@ async function reflectBatch(
       const prior = processedSession(sessionPath);
       const priorDone = prior !== undefined && prior.status !== "failed";
       const watermark = prior?.recordCount;
+      const deferred = prior?.deferredReflection;
+      const reflectionDisabled = isReflectionDisabled(options.io);
+      // Extraction and feedback advance independently while the model is off.
+      // Enabling it resumes the unreflected source, without grading it twice.
+      const feedbackWatermark = deferred?.feedbackRecordCount ?? watermark;
+      const processingWatermark = reflectionDisabled ? feedbackWatermark : watermark;
       // Turns before the watermark (or, without one, a processed session's
       // whole transcript) were graded by an earlier pass.
-      const previouslyGraded = priorDone || watermark !== undefined;
+      const previouslyGraded = priorDone || watermark !== undefined || deferred !== undefined;
       const discovered = discoveryInfo.get(sessionPath);
       const forceFull = !!options.force && !!options.session;
       // Resume from the watermark: reflect only records added since (#85).
-      const incremental = watermark !== undefined && !forceFull;
+      const incremental = processingWatermark !== undefined && !forceFull;
       // Size is read BEFORE exporting: growth during the export then shows up
       // as growth next time instead of being hidden behind the stored size.
       const growthSignals: Pick<ProcessedEntry, "messageCount" | "endedAt" | "sizeBytes"> = {};
@@ -1010,7 +1054,7 @@ async function reflectBatch(
           throw new Error(`Incomplete JSONL transcript: ${malformedLines} malformed record(s); retry after the transcript is repaired`);
         }
         const structuredTranscript = [".json", ".jsonl"].includes(path.extname(sessionPath).toLowerCase());
-        if (records === null && (remote || watermark !== undefined || structuredTranscript)) {
+        if (records === null && (remote || watermark !== undefined || deferred?.feedbackRecordCount !== undefined || structuredTranscript)) {
           // Neither a partial first pass nor --force may replace resumable
           // progress with a legacy marker that hides later continuations.
           // Genuinely text-only archives can still use their ordinary export.
@@ -1134,23 +1178,37 @@ async function reflectBatch(
           sourceWorkspace,
           ...(remoteReflection ? { remoteReflection } : {}),
         });
+        // The old end-record hash remains the legacy extraction contract.
+        // Newly deferred feedback also pins its entire prefix: a rewrite in
+        // the middle must not turn previously graded evidence into new use.
+        let deferredSourceChanged = false;
+        if (deferred?.feedbackRecordCount !== undefined && records) {
+          const count = deferred.feedbackRecordCount;
+          deferredSourceChanged = count > records.length || count < (watermark ?? 0) ||
+            feedbackPrefixHash(records, Math.min(count, records.length)) !== deferred.feedbackPrefixHash;
+        } else if (deferred?.feedbackTextHash && records) deferredSourceChanged = true;
+        if (deferredSourceChanged && !forceFull) {
+          throw new Error("Deferred transcript was rewritten before extraction could resume; restore the original transcript or use --force to deliberately learn its current contents without regrading old feedback");
+        }
+        const extractionBoundaryIntact = !records || watermark === undefined ||
+          (records.length >= watermark && (watermark === 0 || prior?.lastRecordHash === undefined ||
+            hashRecord(records[watermark - 1]) === prior.lastRecordHash));
         if (incremental) {
           if (records === null) {
             throw new Error(`Failed to export session: ${sessionPath}`);
           }
           const total = records.length;
-          const observedTotal = prior?.totalRecordCount ?? watermark;
-          const hasBacklog = observedTotal > watermark;
+          const cursor = processingWatermark!;
+          const observedTotal = prior?.totalRecordCount ?? cursor;
+          const hasBacklog = observedTotal > cursor;
           const rewritten =
-            total < watermark ||
+            total < cursor ||
             (hasBacklog && total < observedTotal) ||
-            (watermark > 0 &&
-              prior?.lastRecordHash !== undefined &&
-              hashRecord(records[watermark - 1]) !== prior.lastRecordHash);
-          if (rewritten && hasBacklog) {
+            !extractionBoundaryIntact;
+          if (rewritten && (hasBacklog || deferred)) {
             throw new Error("Unfinished transcript was rewritten before its saved boundary could be resumed; restore the original transcript or use --force to deliberately reflect its current contents");
           }
-          if (rewritten || total === watermark) {
+          if (rewritten || total === cursor) {
             // Nothing to reflect. A rewritten transcript cannot be sliced
             // safely, so its current end becomes the new watermark rather than
             // re-reflecting (and re-counting) turns seen before.
@@ -1161,7 +1219,8 @@ async function reflectBatch(
               sessionPath,
               reason: rewritten
                 ? "Transcript was rewritten since it was last reflected; only turns added from now on will be reflected"
-                : "No new messages since the last reflection",
+                : deferred && reflectionDisabled ? "No new feedback; extraction awaits an enabled LLM"
+                  : "No new messages since the last reflection",
             });
             if (!options.session || !priorDone || rewritten) {
               pendingRefreshEntries.push({
@@ -1171,7 +1230,8 @@ async function reflectBatch(
                 deltasGenerated: prior?.deltasGenerated ?? 0,
                 pendingOutcomes: prior?.pendingOutcomes,
                 ...sourceProvenance.get(sessionPath),
-                ...watermarkFor(records),
+                ...watermarkFor(records, deferred ? (watermark ?? 0) : records.length),
+                ...(deferred ? { deferredReflection: deferred } : {}),
                 ...growthSignals,
               });
             }
@@ -1184,14 +1244,16 @@ async function reflectBatch(
         // patterns as well as the run's protections.
         const sourceParts = records
           ? formatSessionRecordParts(records, sessionConfig, { includeToolEvidence: true }) : [];
-        const startRecord = incremental ? (watermark ?? 0) : 0;
+        const startRecord = incremental ? (processingWatermark ?? 0) : 0;
         const endRecord = records
           ? forceFull ? records.length : boundedRecordEnd(sourceParts, startRecord, sessionConfig.reflectSessionMaxChars ?? 200_000)
           : 0;
         const watermarkFields = records ? watermarkFor(records, endRecord) : {};
         const rendered = sourceParts.slice(startRecord, endRecord).join("");
         if (incremental) {
-          sliceNote = `[Continuation of a session reflected earlier: records ${startRecord + 1}-${endRecord} only. Earlier turns were already reflected.]\n\n`;
+          sliceNote = reflectionDisabled
+            ? `[Feedback continuation: records ${startRecord + 1}-${endRecord} only. Earlier feedback was already consumed; extraction is deferred.]\n\n`
+            : `[Continuation of a session reflected earlier: records ${startRecord + 1}-${endRecord} only. Earlier turns were already reflected.]\n\n`;
         }
         if (records && endRecord < records.length) {
           sliceNote += `[Source backlog: this pass covers records ${startRecord + 1}-${endRecord} of ${records.length}. Later records will be reflected in a subsequent pass.]\n\n`;
@@ -1206,23 +1268,53 @@ async function reflectBatch(
         content = rendered || sanitize(content, {
           ...sanitization, extraPatterns: compileExtraPatterns(sanitization.extraPatterns),
         });
+        if (deferred?.feedbackTextHash) {
+          deferredSourceChanged ||= feedbackTextHash(content) !== deferred.feedbackTextHash;
+          if (deferredSourceChanged && !forceFull) {
+            throw new Error("Deferred transcript was rewritten before extraction could resume; restore the original transcript or use --force to deliberately learn its current contents without regrading old feedback");
+          }
+          if (reflectionDisabled && !forceFull && !deferredSourceChanged) {
+            options.onProgress?.({ phase: "session_skip", index: i + 1, totalSessions: unprocessed.length,
+              sessionPath, reason: "No new feedback; extraction awaits an enabled LLM" });
+            continue;
+          }
+        }
+        const progressFields = (extractionSkipped: boolean): Pick<ProcessedEntry,
+          "recordCount" | "totalRecordCount" | "lastRecordHash" | "deferredReflection"> => {
+          if (extractionSkipped) {
+            if (!records) return { deferredReflection: { reason: "llm-disabled", feedbackTextHash: feedbackTextHash(content) } };
+            const retained = forceFull ? 0 : (watermark ?? 0);
+            const consumed = deferredSourceChanged ? endRecord : Math.max(endRecord, deferred?.feedbackRecordCount ?? 0);
+            return {
+              ...watermarkFor(records, retained),
+              deferredReflection: { reason: "llm-disabled", feedbackRecordCount: consumed,
+                feedbackPrefixHash: feedbackPrefixHash(records, consumed) },
+            };
+          }
+          return { ...watermarkFields,
+            ...(!deferredSourceChanged && deferred?.feedbackRecordCount !== undefined && endRecord < deferred.feedbackRecordCount
+              ? { deferredReflection: deferred } : {}),
+          };
+        };
         // Tool inputs/results explain what happened, but a tool listing rules
         // is not evidence that the agent followed or judged those rules.
         // Keep attribution on conversational records, including abstention
         // when a continuation contains only tool evidence.
         const gradingParts = records ? formatSessionRecordParts(records, sessionConfig) : [];
-        let gradingSource = records ? gradingParts.slice(startRecord, endRecord).join("") : content;
-        let gradingStartRecord = startRecord;
+        let gradingStartRecord = records
+          ? Math.max(startRecord, Math.min(endRecord, feedbackWatermark ?? startRecord)) : startRecord;
+        let gradingSource = records ? gradingParts.slice(gradingStartRecord, endRecord).join("") : content;
+        if (deferred?.feedbackTextHash) gradingSource = "";
         if (forceFull && previouslyGraded) {
           gradingSource = "";
+          gradingStartRecord = endRecord;
           // Force may revisit the whole transcript for rule extraction, but
           // feedback still requires the same intact boundary as an ordinary
           // incremental pass. A longer rewritten transcript is not new use.
-          if (records && watermark !== undefined && records.length > watermark &&
-            (watermark === 0 || prior?.lastRecordHash === undefined ||
-              hashRecord(records[watermark - 1]) === prior.lastRecordHash)) {
-            gradingStartRecord = watermark;
-            gradingSource = gradingParts.slice(watermark, endRecord).join("");
+          if (records && feedbackWatermark !== undefined && records.length > feedbackWatermark &&
+              extractionBoundaryIntact && !deferredSourceChanged) {
+            gradingStartRecord = feedbackWatermark;
+            gradingSource = gradingParts.slice(feedbackWatermark, endRecord).join("");
           }
         }
 
@@ -1273,7 +1365,7 @@ async function reflectBatch(
         const hasRecordWindow = records && (startRecord > 0 || endRecord < records.length);
         const hasExplicitFeedback = content.length < 50 && parseInlineFeedback(gradingSource)
           .some(feedback => context.outcomeOwners.has(feedback.bulletId));
-        if (content.length === 0 || (content.length < 50 && !hasRecordWindow && !hasExplicitFeedback)) {
+        if (content.length === 0 || (content.length < 50 && !hasRecordWindow && !hasExplicitFeedback && !deferred)) {
           options.onProgress?.({
             phase: "session_skip",
             index: i + 1,
@@ -1282,16 +1374,20 @@ async function reflectBatch(
             reason: "Session content too short",
           });
 
-          // Mark as processed so we don't retry (defer via pendingProcessedEntries)
+          // Deliberately ignored noise needs no future model pass. If an
+          // earlier meaningful window was deferred, retain that work while
+          // acknowledging this empty feedback window independently.
+          const keepDeferred = reflectionDisabled && deferred !== undefined;
           pendingProcessedEntries.push({
             sessionPath,
             processedAt: now(),
             deltasGenerated: 0,
             pendingOutcomes: prior?.pendingOutcomes,
             ...sourceProvenance.get(sessionPath),
-            ...watermarkFields,
+            ...progressFields(keepDeferred),
             ...growthSignals,
           });
+          if (keepDeferred) deferredThisRun.add(sessionPath);
           continue;
         }
 
@@ -1324,7 +1420,7 @@ async function reflectBatch(
         // contributes rule changes only (#85). Tool-only evidence can teach
         // new procedures, but cannot grade rules returned by those tools.
         const reflectedDeltas =
-          (forceFull && previouslyGraded) || !gradingSource.trim()
+          (forceFull && previouslyGraded) || gradingStartRecord > startRecord || !gradingSource.trim()
             ? reflectResult.deltas.filter((d) => d.type !== "helpful" && d.type !== "harmful")
             : reflectResult.deltas;
 
@@ -1410,6 +1506,12 @@ async function reflectBatch(
         let sessionEvidence: Map<string, string[]> | undefined;
         const sessionDeltaEvidence = new Map<PlaybookDelta, string[]>();
         const sessionOutcomes: Array<{ input: OutcomeInput; context: ReflectionContext }> = [];
+        if (deferred && (gradingStartRecord > startRecord || deferred.feedbackTextHash)) {
+          // Additions can reinforce an existing instruction during curation.
+          // A catch-up proposal cannot claim fresh confidence from already
+          // consumed feedback, even when its delta is phrased as a rule add.
+          for (const delta of validatedDeltas) sessionDeltaEvidence.set(delta, []);
+        }
 
         // 4b. Auto-outcome: extract rule IDs, inline feedback, and classify session
         //
@@ -1523,7 +1625,7 @@ async function reflectBatch(
           sourceAgent: diary.agent,
           deltasGenerated: validatedDeltas.length,
           pendingOutcomes: prior?.pendingOutcomes,
-          ...watermarkFields,
+          ...progressFields(reflectResult.skipped === "llm-disabled"),
           ...growthSignals,
         };
 
@@ -1548,7 +1650,8 @@ async function reflectBatch(
         inlineFeedbackDeltaCount += sessionInlineFeedbackCount;
         if (sessionOutcomes.length > 0) pendingOutcomes.set(sessionPath, sessionOutcomes);
         pendingProcessedEntries.push(processedEntry);
-        sessionsProcessed++;
+        if (reflectResult.skipped === "llm-disabled") deferredThisRun.add(sessionPath);
+        else sessionsProcessed++;
       } catch (err: any) {
         const message = err?.message || String(err);
         recordSessionFailure(sessionPath, message, proposedDeltas);
@@ -1615,7 +1718,7 @@ async function reflectBatch(
     // when no deltas were generated (empty sessions, no insights) we still
     // mark them processed to avoid infinite loops, and the global playbook's
     // reflection counters advance by exactly this many (#72).
-    let committedSessionCount = pendingProcessedEntries.length;
+    let committedSessionCount = pendingProcessedEntries.filter(entry => !deferredThisRun.has(entry.sessionPath)).length;
 
     // 5. Merge Phase: Lock Playbooks, Reload, Curate, Save
     // We lock Global first, then Repo (if exists) to prevent deadlocks.
@@ -1835,6 +1938,8 @@ async function reflectBatch(
             const routed = { ...delta, bullet };
             const record = validationRecords.get(delta);
             if (record) validationRecords.set(routed, record);
+            const evidence = feedbackByDelta.get(delta);
+            if (evidence !== undefined) feedbackByDelta.set(routed, evidence);
             repoDeltas.push(routed);
           } else globalDeltas.push(delta);
           continue;
@@ -2044,8 +2149,8 @@ async function reflectBatch(
               if (retainedDeltas.length) batches.set(context, retainedDeltas);
               else batches.delete(context);
             }
-            sessionsProcessed -= conflicts.size;
-            committedSessionCount = pendingProcessedEntries.length;
+            sessionsProcessed -= [...conflicts.keys()].filter(sessionPath => !deferredThisRun.has(sessionPath)).length;
+            committedSessionCount = pendingProcessedEntries.filter(entry => !deferredThisRun.has(entry.sessionPath)).length;
             for (const [sessionPath, message] of conflicts) {
               inlineFeedbackDeltaCount -= sessionInlineFeedbackCounts.get(sessionPath) ?? 0;
               recordSessionFailure(sessionPath, message, completedProposals.get(sessionPath));

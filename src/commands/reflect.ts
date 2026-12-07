@@ -326,9 +326,15 @@ export async function reflectCommand(
     deltasGenerated: result.deltasGenerated,
     errors: result.errors,
     ...(result.pendingSessions ? { pendingSessions: result.pendingSessions } : {}),
+    ...(result.deferredSessions ? { deferredSessions: result.deferredSessions } : {}),
     ...(result.failedSessions ? { failedSessions: result.failedSessions } : {}),
     ...(result.recoveredCommits ? { recoveredCommits: result.recoveredCommits } : {}),
   };
+  const learningBlocked = result.deferredSessions?.some(session => session.blocked) ?? false;
+  const deferredNotice = learningBlocked
+    ? `LLM reflection is disabled; source learning remains pending. Enable LLM reflection and run ${cli} reflect again to learn the deferred source.`
+    : result.deferredSessions?.length
+      ? `Run ${cli} reflect again to finish learning source whose feedback was already saved.` : undefined;
   const printResult = (data: Record<string, unknown>): void => {
     if (failure) {
       // Retain data.errors and the existing warnings for consumers that show
@@ -359,7 +365,7 @@ export async function reflectCommand(
 
   if (normalizedOptions.json && progressRef.current) {
     if (failure) progressRef.current.fail("Reflection completed with errors");
-    else progressRef.current.complete("Reflection complete");
+    else progressRef.current.complete(result.deferredSessions?.length ? "Reflection pass complete; learning remains pending" : "Reflection complete");
     progressRef.current = null;
   }
 
@@ -393,10 +399,13 @@ export async function reflectCommand(
             ...(result.pendingSessions?.length ? [{
               key: "Records remaining after this preview", value: String(result.pendingSessions.reduce((n, s) => n + s.pendingRecords, 0)),
             }] : []),
+            ...(result.deferredSessions?.length ? [{ key: "Sessions awaiting extraction", value: String(result.deferredSessions.length) }] : []),
           ],
           { indent: "  ", width: maxWidth },
         ),
       );
+
+      if (deferredNotice) console.log(chalk.yellow(`\n${deferredNotice}`));
 
       console.log("");
       console.log(chalk.bold("Proposed changes (by type):"));
@@ -456,17 +465,20 @@ export async function reflectCommand(
 
   // CLI Output
   if (result.sessionsProcessed === 0 && result.errors.length === 0
-    && !result.recoveredCommits?.length && !result.pendingSessions?.length && !result.autoOutcome) {
+    && !result.recoveredCommits?.length && !result.pendingSessions?.length && !result.deferredSessions?.length && !result.autoOutcome) {
     console.log(chalk.green("No new sessions to reflect on."));
   } else {
     console.log(failure
       ? chalk.yellow(`\n${iconPrefix("warning")}Reflection completed with errors.`)
-      : chalk.green(`\n${iconPrefix("check")}Reflection complete.`));
+      : result.deferredSessions?.length
+        ? chalk.yellow(`\n${iconPrefix("warning")}Reflection pass complete; learning remains pending.`)
+        : chalk.green(`\n${iconPrefix("check")}Reflection complete.`));
     console.log(
       formatKv(
         [
           { key: "Sessions processed", value: String(result.sessionsProcessed) },
           { key: "Deltas generated", value: String(result.deltasGenerated) },
+          ...(result.deferredSessions?.length ? [{ key: "Sessions awaiting extraction", value: String(result.deferredSessions.length) }] : []),
           ...(result.pendingSessions?.length ? [
             { key: "Sessions with pending source", value: String(result.pendingSessions.length) },
             { key: "Records remaining", value: String(result.pendingSessions.reduce((n, s) => n + s.pendingRecords, 0)) },
@@ -483,7 +495,10 @@ export async function reflectCommand(
     );
     console.log("");
 
-    if (result.pendingSessions?.length) {
+    if (deferredNotice) {
+      console.log(chalk.yellow(deferredNotice));
+      console.log("");
+    } else if (result.pendingSessions?.length) {
       console.log(chalk.gray(`Run ${cli} reflect again to continue pending records from their saved boundaries.`));
       console.log("");
     }
