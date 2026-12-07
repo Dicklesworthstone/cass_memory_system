@@ -17,7 +17,7 @@ import {
 import { createRuleRedactor, redactConflictForDisplay, redactPlaybookForDisplay, resolveRuleSanitization } from "../rule-privacy.js";
 import { analyzeScoreDistribution, getEffectiveScore, isStale } from "../scoring.js";
 import { compileExtraPatterns, sanitize, type SanitizationConfig } from "../sanitize.js";
-import { type CassSearchHit, type Config, type ContextResult, type CurationResult, ErrorCode, MAX_HISTORY_POLICY_WORKSPACES, type PlaybookBullet } from "../types.js";
+import { CassSearchHitSchema, type CassSearchHit, type Config, type ContextResult, type CurationResult, ErrorCode, MAX_HISTORY_POLICY_WORKSPACES, type PlaybookBullet } from "../types.js";
 import {
   expandPath,
   extractKeywords,
@@ -427,14 +427,18 @@ const TOOL_DEFS = [
   },
   {
     name: "memory_read",
-    description: "Read an archived message from a local or enabled SSH source. Pass a complete memory_search cass hit as hit to reapply every original source privacy policy, including when reading saved results elsewhere. Protected policy directories can be supplied through policyWorkspaces. Direct reads accept path, lineNumber and archive identity fields. Complete messages are sanitized before truncation.",
+    description: "Read an archived message from a local or enabled SSH source. Pass a complete cm_context historySnippets entry or memory_search cass entry as hit to reapply every original source privacy policy, including when reading saved results elsewhere. Protected policy directories can be supplied through policyWorkspaces. Direct reads accept path, lineNumber and archive identity fields. Complete messages are sanitized before truncation.",
     inputSchema: {
       type: "object",
       properties: {
         hit: {
           type: "object",
-          description: "Complete unmodified cass hit returned by memory_search, including archive identity and historyPolicyWorkspaces",
-          required: ["path", "lineNumber", "sourceId", "conversationId", "origin", "historyPolicyWorkspaces"],
+          description: "Complete unmodified cm_context historySnippets entry or memory_search cass entry, including archive identity and historyPolicyWorkspaces. Use one coordinate spelling throughout.",
+          required: ["origin", "historyPolicyWorkspaces"],
+          oneOf: [
+            { required: ["path", "lineNumber", "sourceId", "conversationId"] },
+            { required: ["source_path", "line_number", "source_id", "conversation_id", "agent", "snippet"] },
+          ],
         },
         policyWorkspaces: {
           type: "array", maxItems: MAX_HISTORY_POLICY_WORKSPACES,
@@ -1197,11 +1201,28 @@ async function handleToolCall(name: string, args: any): Promise<any> {
         let reason = "INVALID_INPUT";
         try {
           if (!selected || typeof selected !== "object" || Array.isArray(selected) ||
-              !selected.origin || typeof selected.sourceId !== "string" || !selected.sourceId ||
-              !Number.isSafeInteger(selected.conversationId) || selected.conversationId < 1 ||
               ["path", "lineNumber", "sourceId", "conversationId", "origin", "sourceWorkspace"]
                 .some(field => args[field] !== undefined)) {
             throw new Error("Pass a complete history hit with its original archive identity and separate read limits.");
+          }
+          const contextCoordinates = ["source_path", "line_number", "source_id", "conversation_id"];
+          if (contextCoordinates.some(field => Object.hasOwn(selected, field))) {
+            if (["path", "lineNumber", "sourceId", "conversationId"].some(field => Object.hasOwn(selected, field))) {
+              throw new Error("A history hit must use one complete coordinate format.");
+            }
+            const parsed = CassSearchHitSchema.safeParse(selected);
+            if (!parsed.success) throw new Error("The context history hit has invalid archive coordinates.");
+            selected = {
+              ...selected,
+              path: parsed.data.source_path,
+              lineNumber: parsed.data.line_number,
+              sourceId: parsed.data.source_id,
+              conversationId: parsed.data.conversation_id,
+            };
+          }
+          if (!selected.origin || typeof selected.sourceId !== "string" || !selected.sourceId ||
+              !Number.isSafeInteger(selected.conversationId) || selected.conversationId < 1) {
+            throw new Error("The history hit lacks its original archive identity. Repeat context or search.");
           }
           reason = "SOURCE_POLICY_UNAVAILABLE";
           contextPolicyWorkspaces = resolveHistoryPolicyWorkspaces(selected.historyPolicyWorkspaces, {
@@ -1211,7 +1232,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
           throw new ToolExecutionError({ success: false, degraded: {
             reason, retryable: false,
             message: error instanceof Error ? error.message : "Invalid history hit.",
-            suggestedFix: ["Repeat memory_search and pass the complete cass hit as hit.",
+            suggestedFix: ["Repeat cm_context or memory_search and pass the complete history hit as hit.",
               "Supply protected local policy directories through policyWorkspaces."],
           } });
         }

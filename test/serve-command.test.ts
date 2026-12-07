@@ -2426,8 +2426,10 @@ describe("memory_read evidence tools", () => {
     const tool = response.result.tools.find((entry: any) => entry.name === "memory_read");
     expect(tool).toBeDefined();
     expect(tool.inputSchema.oneOf).toEqual([{ required: ["hit"] }, { required: ["path", "lineNumber"] }]);
-    expect(tool.inputSchema.properties.hit.required).toEqual([
-      "path", "lineNumber", "sourceId", "conversationId", "origin", "historyPolicyWorkspaces",
+    expect(tool.inputSchema.properties.hit.required).toEqual(["origin", "historyPolicyWorkspaces"]);
+    expect(tool.inputSchema.properties.hit.oneOf).toEqual([
+      { required: ["path", "lineNumber", "sourceId", "conversationId"] },
+      { required: ["source_path", "line_number", "source_id", "conversation_id", "agent", "snippet"] },
     ]);
     expect(tool.inputSchema.properties.policyWorkspaces).toMatchObject({ type: "array", maxItems: 128 });
     expect(tool.inputSchema.properties.lineNumber).toMatchObject({
@@ -2504,7 +2506,7 @@ describe("memory_read evidence tools", () => {
     }, "serve-read-archived-message");
   });
 
-  it("reopens saved search hits with every original source policy after the transcript moves", async () => {
+  it.each(["memory_search", "cm_context"] as const)("reopens saved %s hits with every original source policy after the transcript moves", async producer => {
     await withTempCassHome(async env => {
       const caller = path.join(env.home, "caller");
       const project = path.join(env.home, "project");
@@ -2545,11 +2547,14 @@ describe("memory_read evidence tools", () => {
         process.chdir(caller);
         const search = payload(await routeRequest({
           jsonrpc: "2.0", id: 2, method: "tools/call",
-          params: { name: "memory_search", arguments: { query: "migration", workspace: project } },
+          params: { name: producer, arguments: producer === "memory_search"
+            ? { query: "migration", workspace: project }
+            : { task: "migration", workspace: project } },
         }));
         expect(search.isError).toBeUndefined();
-        expect(search.data.playbook.map((rule: any) => rule.id)).toEqual(["migration"]);
-        const hit = JSON.parse(JSON.stringify(search.data.cass[0]));
+        const rules = producer === "memory_search" ? search.data.playbook : search.data.relevantBullets;
+        expect(rules.map((rule: any) => rule.id)).toEqual(["migration"]);
+        const hit = JSON.parse(JSON.stringify(producer === "memory_search" ? search.data.cass[0] : search.data.historySnippets[0]));
         expect(JSON.stringify(search.data)).not.toContain("RULE-ONLY");
         expect(JSON.stringify(search.data)).not.toContain("RECORDED-ONLY");
         expect(JSON.stringify(search.data)).not.toContain("hidden-rule-source");
@@ -2571,19 +2576,32 @@ describe("memory_read evidence tools", () => {
         for (const secret of ["CALLER-ONLY", "PROJECT-ONLY", "SOURCE-ONLY", "RECORDED-ONLY", "RULE-ONLY", "READER-ONLY", "NEW-ONLY"]) {
           expect(JSON.stringify(result.data)).not.toContain(secret);
         }
-        for (const field of ["path", "lineNumber", "sourceId", "conversationId", "origin", "historyPolicyWorkspaces"]) {
+        const fields = producer === "memory_search"
+          ? ["path", "lineNumber", "sourceId", "conversationId"]
+          : ["source_path", "line_number", "source_id", "conversation_id"];
+        for (const field of [...fields, "origin", "historyPolicyWorkspaces"]) {
           const incomplete = { ...hit };
           delete incomplete[field];
           const rejected = payload(await read({ hit: incomplete, policyWorkspaces: [ruleAlias] }));
           expect(rejected.isError).toBe(true);
           expect(rejected.data.messages).toBeUndefined();
         }
-        const wrong = payload(await read({ hit: { ...hit, conversationId: 42 }, policyWorkspaces: [ruleAlias] }));
+        const wrong = payload(await read({ hit: { ...hit, [fields[3]]: 42 }, policyWorkspaces: [ruleAlias] }));
         expect(wrong.isError).toBe(true);
         expect(wrong.data.degraded.reason).toBe("INVALID_RESPONSE");
         const mixed = payload(await read({ hit, path: sessionPath, policyWorkspaces: [ruleAlias] }));
         expect(mixed.isError).toBe(true);
         expect(mixed.data.degraded.reason).toBe("INVALID_INPUT");
+        const alternate = producer === "memory_search"
+          ? ["source_path", "line_number", "source_id", "conversation_id"]
+          : ["path", "lineNumber", "sourceId", "conversationId"];
+        for (const [index, field] of alternate.entries()) {
+          for (const value of [hit[fields[index]], "conflicting-coordinate"]) {
+            const ambiguous = payload(await read({ hit: { ...hit, [field]: value }, policyWorkspaces: [ruleAlias] }));
+            expect(ambiguous.isError).toBe(true);
+            expect(ambiguous.data.degraded.reason).toBe("INVALID_INPUT");
+          }
+        }
         const oversized = payload(await read({ hit: { ...hit, historyPolicyWorkspaces: Array(129).fill(caller) } }));
         expect(oversized.isError).toBe(true);
         expect(oversized.data.degraded.reason).toBe("SOURCE_POLICY_UNAVAILABLE");

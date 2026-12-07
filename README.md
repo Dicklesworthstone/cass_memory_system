@@ -2655,8 +2655,11 @@ ranking stay unchanged. Rules whose text is altered by privacy filtering are
 excluded from automatic semantic deduplication: identical redaction placeholders
 do not establish that the original instructions mean the same thing.
 
-To inspect a historical match, pass the complete object from `memory_search.cass`
-as `hit`, for example `memory_read({ hit: result.cass[0], workspace: "/projects/api" })`.
+To inspect a historical match from `cm_context`, pass a complete `historySnippets`
+item as `hit`. For `memory_search`, pass a complete `cass` item. For example,
+`memory_read({ hit: result.historySnippets[0], workspace: "/projects/api" })`
+opens an item from a context result. Both producer formats retain their original
+coordinate fields.
 The hit carries its exact archive identity and the local policy directories
 consulted during search. Reading a saved hit reloads their current policies,
 including policies from selected rules and the original transcript workspace.
