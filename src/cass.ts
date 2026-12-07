@@ -1248,6 +1248,27 @@ export async function handleSessionExportFailure(
 /** Largest complete structured session accepted from an exporter or local file. */
 const SESSION_RECORDS_MAX_BYTES = 50 * 1024 * 1024;
 
+function isSessionRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function exportMatchesSession(envelope: Record<string, unknown> | undefined, matches: (claim: string) => boolean): boolean {
+  if (!Array.isArray(envelope?.messages)) return true;
+  return ["source_path", "session_path", "sessionPath", "path"].every(key => {
+    const claim = envelope[key];
+    return claim === undefined || (typeof claim === "string" && !!claim.trim() && matches(claim));
+  });
+}
+
+function sameLocalTranscript(claim: string, requested: string): boolean {
+  const source = path.resolve(expandPath(claim));
+  const target = path.resolve(expandPath(requested));
+  if (source === target) return true;
+  // Only an existing file alias can override a disagreement in the paths.
+  try { return fsSync.realpathSync(source) === fsSync.realpathSync(target); }
+  catch { return false; }
+}
+
 function parseCompleteRecordExport(stdout: string): {
   records: unknown[];
   envelope?: Record<string, unknown>;
@@ -1267,7 +1288,7 @@ function parseCompleteRecordExport(stdout: string): {
     : Array.isArray(envelope?.messages) ? envelope.messages
     : envelope && (typeof envelope.role === "string" || typeof envelope.type === "string") ? [envelope]
     : null;
-  if (!records || records.some(record => !record || typeof record !== "object" || Array.isArray(record))) return null;
+  if (!records || !records.every(isSessionRecord)) return null;
   return { records, ...(envelope ? { envelope } : {}) };
 }
 
@@ -1333,12 +1354,8 @@ export async function cassExportRecordSnapshot(
       const { records, envelope } = snapshot;
       // An envelope can provide metadata omitted from its message list, but
       // it cannot silently substitute a different transcript or workspace.
+      if (!exportMatchesSession(envelope, claim => claim === remote.sessionPath)) return { records: null, malformedLines: 0 };
       if (envelope && Array.isArray(envelope.messages)) {
-        for (const key of ["source_path", "session_path", "sessionPath", "path"]) {
-          if (envelope[key] !== undefined && envelope[key] !== remote.sessionPath) {
-            return { records: null, malformedLines: 0 };
-          }
-        }
         const envelopeWorkspace = extractSessionWorkspace([envelope]);
         const recordWorkspace = extractSessionWorkspace(records);
         if (envelopeWorkspace && recordWorkspace && envelopeWorkspace !== recordWorkspace) {
@@ -1369,7 +1386,9 @@ export async function cassExportRecordSnapshot(
       { ...transcriptExecOptions(timeoutSeconds), maxBuffer: SESSION_RECORDS_MAX_BYTES },
     );
     const snapshot = parseCompleteRecordExport(stdout);
-    if (snapshot) return localRecordSnapshot(snapshot);
+    if (snapshot && exportMatchesSession(snapshot.envelope, claim => sameLocalTranscript(claim, sessionPath))) {
+      return localRecordSnapshot(snapshot);
+    }
   } catch {
     // Fall through to reading the file directly.
   }
@@ -1385,7 +1404,9 @@ export async function cassExportRecordSnapshot(
         const trimmed = line.trim();
         if (!trimmed) continue;
         try {
-          records.push(JSON.parse(trimmed));
+          const record: unknown = JSON.parse(trimmed);
+          if (isSessionRecord(record)) records.push(record);
+          else malformedLines++;
         } catch {
           malformedLines++;
         }

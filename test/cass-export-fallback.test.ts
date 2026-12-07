@@ -189,6 +189,46 @@ describe("cassExport fallback integration", () => {
       metadata: { workspace: "/source/project" } });
   });
 
+  it("recovers the requested transcript when a local exporter returns another session's messages", async () => {
+    const local = { role: "user", content: "The requested session's evidence." };
+    const foreign = { role: "user", content: "A different session's evidence." };
+    const file = await writeTempSession(".jsonl", JSON.stringify(local));
+    for (const field of ["source_path", "session_path", "sessionPath", "path"]) {
+      const mismatch = recordExportRunner(JSON.stringify({
+        source_path: file, [field]: file + ".other", messages: [foreign],
+      }));
+      expect(await cassExportRecords(file, "cass", mismatch)).toEqual([local]);
+      expect(await cassExportRecords(file + ".unavailable", "cass", mismatch)).toBeNull();
+    }
+    // Some record types have their own path field. Only the export envelope
+    // declares which transcript cass read.
+    const tool = { type: "tool", path: "src/index.ts", content: "Inspected source." };
+    expect(await cassExportRecords(file, "cass", recordExportRunner(JSON.stringify(tool)))).toEqual([tool]);
+  });
+
+  it.skipIf(process.platform === "win32")("recognizes a symlink to the requested local session", async () => {
+    const file = await writeTempSession(".jsonl", '{"role":"user","content":"raw file"}');
+    const alias = file + ".alias";
+    await fs.symlink(file, alias);
+    const message = { role: "user", content: "Canonical export with retained metadata." };
+    const runner = recordExportRunner(JSON.stringify({ source_path: file, messages: [message] }));
+    expect(await cassExportRecords(alias, "cass", runner)).toEqual([message]);
+  });
+
+  it("counts parseable non-record JSONL lines as incomplete evidence", async () => {
+    const record = { role: "assistant", content: "Keep this recovered record." };
+    const invalidLines = ["null", "false", '"truncated record"', "2", "[]"];
+    const file = await writeTempSession(".jsonl", [JSON.stringify(record), ...invalidLines].join("\n"));
+    const runner = recordExportRunner("not an export");
+    expect(await cassExportRecordSnapshot(file, "cass", runner)).toEqual({
+      records: [record], malformedLines: invalidLines.length,
+    });
+    await fs.writeFile(file, invalidLines.join("\n"));
+    expect(await cassExportRecordSnapshot(file, "cass", runner)).toEqual({
+      records: null, malformedLines: invalidLines.length,
+    });
+  });
+
   it.skipIf(process.platform === "win32")("rejects a FIFO without waiting for a writer", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cass-export-pipe-"));
     const file = path.join(dir, "session.jsonl");
