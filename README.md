@@ -2608,7 +2608,7 @@ server does not enable cross-origin browser access with CORS headers.
 | `cm_outcome` | Record a session outcome and apply implicit feedback | `sessionId: string, outcome: "success" \| "failure" \| "mixed" \| "partial", rulesUsed?: string[], workspace?: string, apply?: boolean (default true)` |
 | `cm_outcome_apply` | Replay stored outcomes without counting feedback twice | `workspace?: string, sessionId?: string, outcomeId?: string, limit?: number (1–1000, default 50), playbook?: string` |
 | `memory_search` | Search rules with configured semantic/keyword ranking and/or cass history | `query: string, scope?: "playbook" \| "cass" \| "both", limit?: number, days?: number, workspace?: string, language?: string, framework?: string, taskType?: string` |
-| `memory_read` | Open a local or enabled SSH search hit at its exact historical message | `path: string, lineNumber: number, sourceId?: string, conversationId?: number, origin?: object, workspace?: string, sourceWorkspace?: string, contextLines?: number (0–100), maxChars?: number (1–50000)` |
+| `memory_read` | Open a local or enabled SSH search hit at its exact historical message | `hit?: object, policyWorkspaces?: string[], path?: string, lineNumber?: number, sourceId?: string, conversationId?: number, origin?: object, workspace?: string, sourceWorkspace?: string, contextLines?: number (0–100), maxChars?: number (1–50000)` |
 | `memory_reflect` | Reflect on recent sessions or an explicit mapped remote source | `days?: number, maxSessions?: number, dryRun?: boolean, workspace?: string, agent?: string, session?: string, destinationWorkspace?: string` |
 | `cm_why` | Explain a rule using its recorded sources, feedback and matching cass history | `bulletId: string, workspace?: string, history?: boolean, verbose?: boolean` |
 | `cm_conflicts` | List directly opposing instructions with clause evidence for scope review | `category?: string, workspace?: string` |
@@ -2640,12 +2640,21 @@ ranking stay unchanged. Rules whose text is altered by privacy filtering are
 excluded from automatic semantic deduplication: identical redaction placeholders
 do not establish that the original instructions mean the same thing.
 
-To inspect a historical match, call `memory_read` with the hit's `path`,
-`lineNumber`, `sourceId`, `conversationId`, and `origin`, plus its `workspace`
-as `sourceWorkspace`. Pass the same caller `workspace` used for search. The
-reader resolves the indexed message through cass, including archived sessions
-whose original files are gone. `lineNumber` is a message coordinate, so it must
-not be treated as a physical JSONL line.
+To inspect a historical match, pass the complete object from `memory_search.cass`
+as `hit`, for example `memory_read({ hit: result.cass[0], workspace: "/projects/api" })`.
+The hit carries its exact archive identity and the local policy directories
+consulted during search. Reading a saved hit reloads their current policies,
+including policies from selected rules and the original transcript workspace.
+This continues to protect the evidence when the original transcript moves or
+the reader runs from another project. Protected directory names are represented
+by digests. Supply their local paths through `policyWorkspaces` when requested.
+
+Direct reads accept `path` and `lineNumber`, with `sourceId`, `conversationId`,
+`origin`, and the source's `workspace` passed as `sourceWorkspace`. Choose either
+a complete `hit` or direct coordinates. The caller's `workspace` selects the
+current project configuration. The reader resolves the indexed message through
+cass, including archived sessions whose original files are gone. `lineNumber`
+uses cass's canonical message coordinates.
 
 The response identifies `coordinateSpace: "message_index"`, the exact target
 with `isTarget: true`, and neighboring messages in their original order.

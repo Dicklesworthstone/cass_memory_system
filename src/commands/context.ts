@@ -1,11 +1,11 @@
 import fsSync from "node:fs";
-import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import chalk from "chalk";
 import { safeCassSearchWithDegraded } from "../cass.js";
 import { findBulletConflicts } from "../curate.js";
 import { getSanitizeConfig, loadConfig } from "../config.js";
+import { captureHistoryPolicyWorkspaces } from "../history-evidence.js";
 import { createRuleRedactor, redactConflictForDisplay, resolveRuleSanitization, RulePrivacyError } from "../rule-privacy.js";
 import { withLock } from "../lock.js";
 import {
@@ -34,7 +34,6 @@ import {
   type ContextBullet,
   type ContextResult,
   ErrorCode,
-  MAX_HISTORY_POLICY_WORKSPACES,
   type PlaybookBullet,
   type ScoredBullet,
 } from "../types.js";
@@ -897,13 +896,9 @@ export async function generateContextResult(
   for (const [index, snippet] of result.historySnippets.entries()) {
     const hitPolicy = hitPolicies.get(cassHits[index]);
     const protect = hitPolicy?.redact ?? redact;
-    const hidden = new Map<string, boolean>();
-    for (const [supplied, physical] of [...policyWorkspaces, ...(hitPolicy?.addresses ?? [])]) {
-      hidden.set(physical, Boolean(hidden.get(physical)) || protect(supplied) !== supplied || protect(physical) !== physical);
-    }
-    snippet.historyPolicyWorkspaces = hidden.size > MAX_HISTORY_POLICY_WORKSPACES ? null :
-      [...hidden].map(([source, protectedPath]) => protectedPath
-        ? { sha256: createHash("sha256").update(source).digest("hex") } : source);
+    snippet.historyPolicyWorkspaces = captureHistoryPolicyWorkspaces(
+      [...policyWorkspaces, ...(hitPolicy?.addresses ?? [])], protect,
+    );
   }
   result.retrieval = selectionStats;
   if (traumaWarning) result.traumaWarning = traumaWarning;

@@ -1,9 +1,6 @@
-import { createHash } from "node:crypto";
-import path from "node:path";
-import { readHistoryEvidence } from "../history-evidence.js";
-import { CassSearchHitSchema, ErrorCode, HistoryPolicyWorkspacesSchema, MAX_HISTORY_POLICY_WORKSPACES } from "../types.js";
-import { expandPath, getCliName, printJsonResult, readStdinText, reportError } from "../utils.js";
-import { resolveWorkspaceFilter } from "./context.js";
+import { readHistoryEvidence, resolveHistoryPolicyWorkspaces } from "../history-evidence.js";
+import { CassSearchHitSchema, ErrorCode } from "../types.js";
+import { getCliName, printJsonResult, readStdinText, reportError } from "../utils.js";
 
 interface EvidenceFlags {
   hit?: number;
@@ -56,45 +53,22 @@ export async function evidenceCommand(flags: EvidenceFlags): Promise<void> {
     });
     return;
   }
-  const bindings = hits[ordinal - 1].historyPolicyWorkspaces;
-  if (!Array.isArray(bindings) || !bindings.length || bindings.length > MAX_HISTORY_POLICY_WORKSPACES ||
-      (flags.policyWorkspace?.length ?? 0) > MAX_HISTORY_POLICY_WORKSPACES) {
-    reportError("Missing or oversized history policy provenance. Rerun context with the current CLI and fewer rules.", {
+  let contextPolicyWorkspaces: string[];
+  try {
+    contextPolicyWorkspaces = resolveHistoryPolicyWorkspaces(hits[ordinal - 1].historyPolicyWorkspaces, {
+      workspace: flags.workspace, policyWorkspaces: flags.policyWorkspace,
+    });
+  } catch (error) {
+    reportError(error instanceof Error ? error.message : "Invalid history policy provenance.", {
       ...output, code: ErrorCode.INVALID_INPUT,
+      hint: "Repeat context, or supply protected source directories with --policy-workspace.",
     });
     return;
-  }
-  const parsed = HistoryPolicyWorkspacesSchema.safeParse(bindings);
-  if (!parsed.success || parsed.data.some(binding => typeof binding === "string" && !path.isAbsolute(binding))) {
-    reportError("The context contains an invalid policy address.", { ...output, code: ErrorCode.INVALID_INPUT });
-    return;
-  }
-  const contextPolicyWorkspaces = new Set<string>();
-  const candidates = new Map<string, string>();
-  if (parsed.data.some(binding => typeof binding !== "string")) {
-    for (const directory of [process.cwd(), flags.workspace, ...(flags.policyWorkspace ?? [])]) {
-      if (!directory) continue;
-      // A rule can record a symlink spelling while context resolved the same
-      // project to its physical path. Keep the spelling that was protected.
-      for (const candidate of [path.resolve(expandPath(directory)), resolveWorkspaceFilter(directory)]) {
-        if (candidate) candidates.set(createHash("sha256").update(candidate).digest("hex"), candidate);
-      }
-    }
-  }
-  for (const binding of parsed.data) {
-    const source = typeof binding === "string" ? binding : candidates.get(binding.sha256);
-    if (!source) {
-      reportError("A protected source policy is unresolved. Supply its directory with --policy-workspace.", {
-        ...output, code: ErrorCode.INVALID_INPUT,
-      });
-      return;
-    }
-    contextPolicyWorkspaces.add(source);
   }
   const result = await readHistoryEvidence({
     sessionPath: source_path, lineNumber: line_number, sourceId: source_id ?? undefined,
     conversationId: conversation_id ?? undefined, origin, sourceWorkspace: workspace,
-    workspace: flags.workspace, contextPolicyWorkspaces: [...contextPolicyWorkspaces],
+    workspace: flags.workspace, contextPolicyWorkspaces,
     contextLines: flags.contextLines, maxChars: flags.maxChars,
   });
   if (!result.success) {

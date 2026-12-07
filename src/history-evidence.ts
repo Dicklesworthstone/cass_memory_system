@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
 import path from "node:path";
 import {
   CASS_MESSAGE_CONTEXT_MAX,
@@ -11,10 +13,73 @@ import {
 } from "./cass.js";
 import { getSanitizeConfig, loadConfig, loadSourceRedactions } from "./config.js";
 import { compileExtraPatterns, sanitize, type SanitizationConfig } from "./sanitize.js";
-import { type CassHitOrigin, type Config, DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS } from "./types.js";
+import {
+  type CassHitOrigin,
+  type Config,
+  DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS,
+  HistoryPolicyWorkspacesSchema,
+  MAX_HISTORY_POLICY_WORKSPACES,
+} from "./types.js";
 import { expandPath, formatRemoteSessionReference, parseRemoteSessionReference } from "./utils.js";
 
 export const HISTORY_EVIDENCE_MAX_CHARS = 50_000;
+
+/** Retain every consulted local policy without exposing protected directory names. */
+export function captureHistoryPolicyWorkspaces(
+  addresses: Iterable<readonly [string, string]>,
+  redact: (value: string) => string,
+): Array<string | { sha256: string }> | null {
+  const hidden = new Map<string, boolean>();
+  for (const [supplied, physical] of addresses) {
+    hidden.set(physical, Boolean(hidden.get(physical)) || redact(supplied) !== supplied || redact(physical) !== physical);
+  }
+  if (hidden.size > MAX_HISTORY_POLICY_WORKSPACES) return null;
+  return [...hidden].map(([source, protectedPath]) => protectedPath
+    ? { sha256: createHash("sha256").update(source).digest("hex") } : source);
+}
+
+/** Resolve a saved hit's policy addresses before any archive content can be read. */
+export function resolveHistoryPolicyWorkspaces(
+  bindings: unknown,
+  options: { workspace?: string; policyWorkspaces?: readonly string[] } = {},
+): string[] {
+  const supplied = options.policyWorkspaces === undefined ? [] : options.policyWorkspaces;
+  if (!Array.isArray(bindings) || !bindings.length || bindings.length > MAX_HISTORY_POLICY_WORKSPACES ||
+      !Array.isArray(supplied) || supplied.length > MAX_HISTORY_POLICY_WORKSPACES ||
+      !supplied.every(value => typeof value === "string" && value.trim() && !value.includes("\0"))) {
+    throw new Error("Missing or oversized history policy provenance. Repeat the search with the current CLI and fewer rules.");
+  }
+  const parsed = HistoryPolicyWorkspacesSchema.safeParse(bindings);
+  if (!parsed.success || parsed.data.some(binding => typeof binding === "string" && !path.isAbsolute(binding))) {
+    throw new Error("The search hit contains an invalid policy address.");
+  }
+  const candidates = new Map<string, string>();
+  if (parsed.data.some(binding => typeof binding !== "string")) {
+    for (const directory of [process.cwd(), options.workspace, ...supplied]) {
+      if (!directory) continue;
+      if (typeof directory !== "string" || directory.includes("\0")) {
+        throw new Error("A supplied policy directory is invalid.");
+      }
+      const lexical = path.resolve(expandPath(directory));
+      let physical = path.resolve(expandPath(directory.trim()));
+      try {
+        physical = realpathSync(physical);
+      } catch {
+        // Retain the absolute address when this directory is unavailable.
+      }
+      for (const candidate of [lexical, physical]) {
+        candidates.set(createHash("sha256").update(candidate).digest("hex"), candidate);
+      }
+    }
+  }
+  const workspaces = new Set<string>();
+  for (const binding of parsed.data) {
+    const source = typeof binding === "string" ? binding : candidates.get(binding.sha256);
+    if (!source) throw new Error("A protected source policy is unresolved. Supply its directory as a policy workspace.");
+    workspaces.add(source);
+  }
+  return [...workspaces];
+}
 
 export interface HistoryEvidenceInput {
   sessionPath: string;

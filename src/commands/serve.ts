@@ -6,7 +6,7 @@ import { performance } from "node:perf_hooks";
 import { readSessionWorkspace, safeCassSearchWithDegraded } from "../cass.js";
 import { getSanitizeConfig, loadConfig, loadSourceRedactions } from "../config.js";
 import { loadAllDiaries } from "../diary.js";
-import { readHistoryEvidence } from "../history-evidence.js";
+import { captureHistoryPolicyWorkspaces, readHistoryEvidence, resolveHistoryPolicyWorkspaces } from "../history-evidence.js";
 import { applyOutcomeFeedback, loadOutcomes, recordOutcome, replayOutcomeLog, scoreImplicitFeedback } from "../outcome.js";
 import { findBulletConflicts } from "../curate.js";
 import {
@@ -17,7 +17,7 @@ import {
 import { createRuleRedactor, redactConflictForDisplay, redactPlaybookForDisplay, resolveRuleSanitization } from "../rule-privacy.js";
 import { analyzeScoreDistribution, getEffectiveScore, isStale } from "../scoring.js";
 import { compileExtraPatterns, sanitize, type SanitizationConfig } from "../sanitize.js";
-import { type Config, type ContextResult, type CurationResult, ErrorCode, type PlaybookBullet } from "../types.js";
+import { type CassSearchHit, type Config, type ContextResult, type CurationResult, ErrorCode, MAX_HISTORY_POLICY_WORKSPACES, type PlaybookBullet } from "../types.js";
 import {
   expandPath,
   extractKeywords,
@@ -408,7 +408,7 @@ const TOOL_DEFS = [
   },
   {
     name: "memory_search",
-    description: "Search playbook rules with configured semantic/keyword ranking and/or cass history. semanticMode reports the playbook mode; partial or unavailable history is reported in degraded.cass and degraded.remoteCass.",
+    description: "Search playbook rules with configured semantic/keyword ranking and/or cass history. Pass a complete cass hit to memory_read as hit to preserve its archive identity and source privacy policies. semanticMode reports the playbook mode; partial or unavailable history is reported in degraded.cass and degraded.remoteCass.",
     inputSchema: {
       type: "object",
       properties: {
@@ -427,10 +427,20 @@ const TOOL_DEFS = [
   },
   {
     name: "memory_read",
-    description: "Read the exact historical message returned by memory_search from the local archive or an enabled SSH source. Complete messages are sanitized before truncation. Pass the hit's path, lineNumber, sourceId, conversationId, origin, and workspace as sourceWorkspace. SSH reads use the caller's sanitization policy and never open remote paths locally.",
+    description: "Read an archived message from a local or enabled SSH source. Pass a complete memory_search cass hit as hit to reapply every original source privacy policy, including when reading saved results elsewhere. Protected policy directories can be supplied through policyWorkspaces. Direct reads accept path, lineNumber and archive identity fields. Complete messages are sanitized before truncation.",
     inputSchema: {
       type: "object",
       properties: {
+        hit: {
+          type: "object",
+          description: "Complete unmodified cass hit returned by memory_search, including archive identity and historyPolicyWorkspaces",
+          required: ["path", "lineNumber", "sourceId", "conversationId", "origin", "historyPolicyWorkspaces"],
+        },
+        policyWorkspaces: {
+          type: "array", maxItems: MAX_HISTORY_POLICY_WORKSPACES,
+          items: { type: "string", minLength: 1, maxLength: 4096 },
+          description: "Local directories needed to resolve protected policy addresses in hit",
+        },
         path: { type: "string", minLength: 1, description: "Session path returned by memory_search" },
         lineNumber: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Canonical message coordinate returned by memory_search; not a physical file line" },
         contextLines: { type: "integer", minimum: 0, maximum: 100, default: 5, description: "Neighboring messages to request on each side of the target" },
@@ -450,7 +460,7 @@ const TOOL_DEFS = [
         sourceWorkspace: { type: "string", minLength: 1, description: "Workspace recorded in the search hit; local sources add that repository's sanitization policy, while SSH source paths remain remote provenance" },
         maxChars: { type: "integer", minimum: 1, maximum: 50000, default: 20000, description: "Total returned message content budget; the target receives priority" },
       },
-      required: ["path", "lineNumber"],
+      oneOf: [{ required: ["hit"] }, { required: ["path", "lineNumber"] }],
     },
   },
   {
@@ -786,7 +796,7 @@ export { computePlaybookStats };
 /** Search only the eligible corpus so another project's vocabulary cannot affect ranking. */
 async function searchPlaybookRules(
   bullets: PlaybookBullet[], query: string, limit: number, config: Config,
-  options: { workspace?: string; repoRoot?: string | null; originalQuery?: string } = {},
+  options: { workspace?: string; repoRoot?: string | null; originalQuery?: string; policyWorkspaces?: Map<string, string> } = {},
 ) {
   const q = query.toLowerCase();
   const documents = bullets.map((b) => ({
@@ -1120,6 +1130,8 @@ async function handleToolCall(name: string, args: any): Promise<any> {
 
       const result: { playbook?: any[]; cass?: any[]; degraded?: ContextResult["degraded"] } & Partial<ScoreBulletsMeta> = {};
       let policy: Config["sanitization"] | undefined;
+      const policyWorkspaces = new Map<string, string>([[process.cwd(), process.cwd()]]);
+      if (effectiveWorkspace) policyWorkspaces.set(effectiveWorkspace, effectiveWorkspace);
 
       if (scope === "playbook" || scope === "both") {
         const t0 = performance.now();
@@ -1128,7 +1140,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
           bulletAppliesToWorkspace(b, effectiveWorkspace, sources) && bulletAppliesToNamedScopes(b, namedScopes),
         );
         const { policy: selectedPolicy, ...found } = await searchPlaybookRules(bullets, queryCheck.value, limit, config, {
-          workspace: effectiveWorkspace, repoRoot: sources.repoRoot, originalQuery: args.query,
+          workspace: effectiveWorkspace, repoRoot: sources.repoRoot, originalQuery: args.query, policyWorkspaces,
         });
         Object.assign(result, found);
         policy = selectedPolicy;
@@ -1137,14 +1149,16 @@ async function handleToolCall(name: string, args: any): Promise<any> {
 
       if (scope === "cass" || scope === "both") {
         const t0 = performance.now();
-        policy ??= await resolveRuleSanitization([], config, { workspace: effectiveWorkspace });
+        policy ??= await resolveRuleSanitization([], config, { workspace: effectiveWorkspace, policyWorkspaces });
         const historyConfig = { ...config, sanitization: policy };
+        const hitPolicies = new Map<CassSearchHit, { addresses: Map<string, string>; redact: (value: string) => string }>();
         // Only the cass-backed branch contends on `cassPath`; a playbook-only
         // search stays unbounded and fast.
         const history = await withCassAdmission("memory_search", () =>
           safeCassSearchWithDegraded(
             queryCheck.value,
             { limit, days, agent, workspace, localWorkspace: workspace ? effectiveWorkspace : undefined,
+              onHitPolicy: (hit, addresses, redact) => hitPolicies.set(hit, { addresses, redact }),
               originalSearchValues: [args.query, args.agent, args.workspace]
               .filter((value): value is string => typeof value === "string") },
             config.cassPath,
@@ -1166,21 +1180,52 @@ async function handleToolCall(name: string, args: any): Promise<any> {
           score: h.score,
           snippet: h.snippet,
           timestamp: h.timestamp,
+          historyPolicyWorkspaces: captureHistoryPolicyWorkspaces(
+            [...policyWorkspaces, ...(hitPolicies.get(h)?.addresses ?? [])],
+            hitPolicies.get(h)?.redact ?? (value => sanitize(value, policy)),
+          ),
         }));
       }
 
       return result;
     }
     case "memory_read": {
+      let selected = args;
+      let contextPolicyWorkspaces: string[] | undefined;
+      if (args?.hit !== undefined) {
+        selected = args.hit;
+        let reason = "INVALID_INPUT";
+        try {
+          if (!selected || typeof selected !== "object" || Array.isArray(selected) ||
+              !selected.origin || typeof selected.sourceId !== "string" || !selected.sourceId ||
+              !Number.isSafeInteger(selected.conversationId) || selected.conversationId < 1 ||
+              ["path", "lineNumber", "sourceId", "conversationId", "origin", "sourceWorkspace"]
+                .some(field => args[field] !== undefined)) {
+            throw new Error("Pass a complete history hit with its original archive identity and separate read limits.");
+          }
+          reason = "SOURCE_POLICY_UNAVAILABLE";
+          contextPolicyWorkspaces = resolveHistoryPolicyWorkspaces(selected.historyPolicyWorkspaces, {
+            workspace: args.workspace, policyWorkspaces: args.policyWorkspaces,
+          });
+        } catch (error) {
+          throw new ToolExecutionError({ success: false, degraded: {
+            reason, retryable: false,
+            message: error instanceof Error ? error.message : "Invalid history hit.",
+            suggestedFix: ["Repeat memory_search and pass the complete cass hit as hit.",
+              "Supply protected local policy directories through policyWorkspaces."],
+          } });
+        }
+      }
       const result = await withCassAdmission("memory_read", () => readHistoryEvidence({
-        sessionPath: args?.path,
-        lineNumber: args?.lineNumber,
+        sessionPath: selected?.path,
+        lineNumber: selected?.lineNumber,
         contextLines: args?.contextLines,
-        sourceId: args?.sourceId,
-        conversationId: args?.conversationId,
-        origin: args?.origin,
+        sourceId: selected?.sourceId,
+        conversationId: selected?.conversationId,
+        origin: selected?.origin,
         workspace: args?.workspace,
-        sourceWorkspace: args?.sourceWorkspace,
+        sourceWorkspace: args?.hit === undefined ? args?.sourceWorkspace : selected?.workspace,
+        contextPolicyWorkspaces,
         maxChars: args?.maxChars,
       }));
       if (!result.success) throw new ToolExecutionError({ ...result });

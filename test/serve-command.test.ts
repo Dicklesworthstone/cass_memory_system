@@ -7,7 +7,7 @@
  * - computePlaybookStats calculation
  */
 import { describe, expect, it } from "bun:test";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import yaml from "yaml";
 import { CONFIG_INPUT_LIMITS, PLAYBOOK_INPUT_LIMITS } from "../src/input-limits.js";
@@ -2425,7 +2425,11 @@ describe("memory_read evidence tools", () => {
     if (!("result" in response)) throw new Error(JSON.stringify(response));
     const tool = response.result.tools.find((entry: any) => entry.name === "memory_read");
     expect(tool).toBeDefined();
-    expect(tool.inputSchema.required).toEqual(["path", "lineNumber"]);
+    expect(tool.inputSchema.oneOf).toEqual([{ required: ["hit"] }, { required: ["path", "lineNumber"] }]);
+    expect(tool.inputSchema.properties.hit.required).toEqual([
+      "path", "lineNumber", "sourceId", "conversationId", "origin", "historyPolicyWorkspaces",
+    ]);
+    expect(tool.inputSchema.properties.policyWorkspaces).toMatchObject({ type: "array", maxItems: 128 });
     expect(tool.inputSchema.properties.lineNumber).toMatchObject({
       type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER,
     });
@@ -2498,6 +2502,95 @@ describe("memory_read evidence tools", () => {
       expect(targets[0].content).toContain("[REDACTED]");
       expect(JSON.stringify(result.data)).not.toContain("DO_NOT_EXPOSE");
     }, "serve-read-archived-message");
+  });
+
+  it("reopens saved search hits with every original source policy after the transcript moves", async () => {
+    await withTempCassHome(async env => {
+      const caller = path.join(env.home, "caller");
+      const project = path.join(env.home, "project");
+      const source = path.join(env.home, "source");
+      const recorded = path.join(env.home, "recorded");
+      const ruleDirectory = path.join(env.home, "physical-rule-source");
+      const ruleAlias = path.join(env.home, "hidden-rule-source");
+      const reader = path.join(env.home, "reader");
+      for (const [directory, patterns] of [
+        [caller, ["CALLER-ONLY"]], [project, ["PROJECT-ONLY"]], [source, ["SOURCE-ONLY"]],
+        [recorded, ["RECORDED-ONLY"]], [ruleDirectory, ["RULE-ONLY", "hidden-rule-source"]],
+        [reader, ["READER-ONLY"]],
+      ] as Array<[string, string[]]>) {
+        await mkdir(path.join(directory, ".git"), { recursive: true });
+        await mkdir(path.join(directory, ".cass"), { recursive: true });
+        await writeFile(path.join(directory, ".cass", "config.json"), JSON.stringify({
+          sanitization: { extraPatterns: patterns },
+        }));
+      }
+      await symlink(ruleDirectory, ruleAlias, "junction");
+      const sessionPath = path.join(env.home, "archived-session.jsonl");
+      await writeFile(sessionPath, JSON.stringify({ type: "session_meta", payload: { cwd: recorded } }) + "\n");
+      const messages = archivedMessages();
+      messages[1].content = "CALLER-ONLY PROJECT-ONLY SOURCE-ONLY RECORDED-ONLY RULE-ONLY READER-ONLY NEW-ONLY decision";
+      const cassPath = await makeCassStub(env.home, {
+        search: JSON.stringify([{
+          source_path: sessionPath, line_number: 7, source_id: "local", conversation_id: 41,
+          workspace: source, agent: "codex", snippet: "migration RULE-ONLY RECORDED-ONLY", score: 1,
+        }]),
+        expand: JSON.stringify(messages),
+      });
+      await writeFile(env.configPath, JSON.stringify({ cassPath, semanticSearchEnabled: false }));
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createTestBullet({ id: "migration", content: "Migration", scope: "global", workspace: ruleAlias }),
+      ])));
+      const originalCwd = process.cwd();
+      try {
+        process.chdir(caller);
+        const search = payload(await routeRequest({
+          jsonrpc: "2.0", id: 2, method: "tools/call",
+          params: { name: "memory_search", arguments: { query: "migration", workspace: project } },
+        }));
+        expect(search.isError).toBeUndefined();
+        expect(search.data.playbook.map((rule: any) => rule.id)).toEqual(["migration"]);
+        const hit = JSON.parse(JSON.stringify(search.data.cass[0]));
+        expect(JSON.stringify(search.data)).not.toContain("RULE-ONLY");
+        expect(JSON.stringify(search.data)).not.toContain("RECORDED-ONLY");
+        expect(JSON.stringify(search.data)).not.toContain("hidden-rule-source");
+        expect(hit.historyPolicyWorkspaces.some((value: unknown) => typeof value === "object")).toBe(true);
+
+        await rename(sessionPath, sessionPath + ".moved");
+        await writeFile(path.join(ruleDirectory, ".cass", "config.json"), JSON.stringify({
+          sanitization: { extraPatterns: ["RULE-ONLY", "hidden-rule-source", "NEW-ONLY"] },
+        }));
+        process.chdir(reader);
+        const unresolved = payload(await read({ hit }));
+        expect(unresolved.isError).toBe(true);
+        expect(unresolved.data.degraded.reason).toBe("SOURCE_POLICY_UNAVAILABLE");
+        const result = payload(await read({ hit, policyWorkspaces: [ruleAlias], contextLines: 1, maxChars: 4000 }));
+        expect(result.isError).toBeUndefined();
+        expect(result.data).toMatchObject({ success: true, conversationId: 41, lineNumber: 7, sourceId: "local" });
+        expect(result.data.messages.map((message: any) => message.messageIndex)).toEqual([4, 7]);
+        expect(result.data.messages[1].content).toContain("decision");
+        for (const secret of ["CALLER-ONLY", "PROJECT-ONLY", "SOURCE-ONLY", "RECORDED-ONLY", "RULE-ONLY", "READER-ONLY", "NEW-ONLY"]) {
+          expect(JSON.stringify(result.data)).not.toContain(secret);
+        }
+        for (const field of ["path", "lineNumber", "sourceId", "conversationId", "origin", "historyPolicyWorkspaces"]) {
+          const incomplete = { ...hit };
+          delete incomplete[field];
+          const rejected = payload(await read({ hit: incomplete, policyWorkspaces: [ruleAlias] }));
+          expect(rejected.isError).toBe(true);
+          expect(rejected.data.messages).toBeUndefined();
+        }
+        const wrong = payload(await read({ hit: { ...hit, conversationId: 42 }, policyWorkspaces: [ruleAlias] }));
+        expect(wrong.isError).toBe(true);
+        expect(wrong.data.degraded.reason).toBe("INVALID_RESPONSE");
+        const mixed = payload(await read({ hit, path: sessionPath, policyWorkspaces: [ruleAlias] }));
+        expect(mixed.isError).toBe(true);
+        expect(mixed.data.degraded.reason).toBe("INVALID_INPUT");
+        const oversized = payload(await read({ hit: { ...hit, historyPolicyWorkspaces: Array(129).fill(caller) } }));
+        expect(oversized.isError).toBe(true);
+        expect(oversized.data.degraded.reason).toBe("SOURCE_POLICY_UNAVAILABLE");
+      } finally {
+        process.chdir(originalCwd);
+      }
+    }, "serve-read-saved-policies");
   });
 
   it("rejects invalid coordinates and budgets before executing cass", async () => {
