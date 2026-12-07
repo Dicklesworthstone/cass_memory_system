@@ -827,6 +827,7 @@ export async function generateContextResult(
         onHitPolicy: (hit, addresses, redact) => hitPolicies.set(hit, { addresses, redact }),
         days: flags.days ?? config.historyLookbackDays,
         workspace: flags.workspace,
+        localWorkspace: flags.workspace ? effectiveWorkspace : undefined,
         timeout: config.cassHistoryTimeoutSeconds ?? DEFAULT_CASS_HISTORY_TIMEOUT_SECONDS,
       },
       config.cassPath,

@@ -5,7 +5,7 @@
  * from playbook rules and session history.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import yaml from "yaml";
@@ -381,9 +381,14 @@ describe("E2E: CLI context command", () => {
         const frontend = path.join(env.home, "frontend");
         const backend = path.join(env.home, "backend");
         await Promise.all([mkdir(frontend), mkdir(backend)]);
+        const alias = path.join(env.home, "active-project");
+        await symlink(frontend, alias, "junction");
+        const cassPath = await makeCassStub(env.home, { [frontend]: JSON.stringify([{
+          source_path: "/history/frontend.jsonl", agent: "codex", line_number: 1, snippet: "Frontend API decision",
+        }]) });
         await writeFile(env.configPath, JSON.stringify(createTestConfig({
           playbookPath: env.playbookPath, diaryDir: env.diaryDir,
-          semanticSearchEnabled: false, maxHistoryInContext: 0,
+          cassPath, semanticSearchEnabled: false, maxHistoryInContext: 1,
         })));
         const playbook = createTestPlaybook([
           createTestBullet({
@@ -419,9 +424,10 @@ describe("E2E: CLI context command", () => {
         await writeFile(env.playbookPath, yaml.stringify(playbook));
 
         const { result } = await generateContextResult("build API endpoint", {
-          workspace: path.relative(process.cwd(), frontend),
+          workspace: path.relative(process.cwd(), alias),
         });
 
+        expect(result.historySnippets.map(hit => hit.snippet)).toEqual(["Frontend API decision"]);
         const ids = result.relevantBullets.map((b) => b.id);
         expect(ids).toContain("global-1");
         expect(ids).toContain("workspace-1");

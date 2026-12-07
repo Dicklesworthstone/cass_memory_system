@@ -1144,7 +1144,8 @@ async function handleToolCall(name: string, args: any): Promise<any> {
         const history = await withCassAdmission("memory_search", () =>
           safeCassSearchWithDegraded(
             queryCheck.value,
-            { limit, days, agent, workspace, originalSearchValues: [args.query, args.agent, args.workspace]
+            { limit, days, agent, workspace, localWorkspace: workspace ? effectiveWorkspace : undefined,
+              originalSearchValues: [args.query, args.agent, args.workspace]
               .filter((value): value is string => typeof value === "string") },
             config.cassPath,
             historyConfig,

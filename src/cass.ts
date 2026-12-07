@@ -539,6 +539,8 @@ export function cassSessionReference(hit: CassHit): string {
 }
 
 export interface CassSearchOptions {
+  /** Physical caller path for local archive lookup. SSH searches retain the operator's own filter. */
+  localWorkspace?: string;
   /** Report the actual local source policy consulted for each accepted hit, before its raw transcript can move. */
   onHitPolicy?: (hit: CassHit, addresses: Map<string, string>, redact: (value: string) => string) => void;
   /** Original input values for privacy checks before a caller normalized its search arguments. */
@@ -988,8 +990,9 @@ export async function safeCassSearchWithDegraded(
       suggestedFix: ["cargo install coding-agent-search", "cass index"],
     };
   } else {
+    const localOptions = options.localWorkspace ? { ...options, workspace: options.localWorkspace } : options;
     try {
-      localHits = await cassSearch(query, options, resolvedCassPath, runner);
+      localHits = await cassSearch(query, localOptions, resolvedCassPath, runner);
     } catch (err) {
       degraded = classifyCassSearchError(err, query);
       if (privateRequest && degraded.reason === "OTHER") {
@@ -1004,7 +1007,7 @@ export async function safeCassSearchWithDegraded(
       // Forced searches may recover usable stdout even after a non-zero exit.
       if (force) {
         try {
-          const alt = runner.spawnSync(resolvedCassPath, buildCassSearchArgs(query, options), {
+          const alt = runner.spawnSync(resolvedCassPath, buildCassSearchArgs(query, localOptions), {
             encoding: "utf-8",
             maxBuffer: 50 * 1024 * 1024,
             timeout: (options.timeout || 30) * 1000,
