@@ -2,12 +2,14 @@
  * E2E Tests for CLI privacy command - Cross-agent settings
  */
 import { describe, expect, it } from "bun:test";
-import { readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { privacyCommand } from "../src/commands/privacy.js";
 import { loadConfig } from "../src/config.js";
+import { generateDiaryFromContent } from "../src/diary.js";
 import { createE2ELogger } from "./helpers/e2e-logger.js";
 import { createTestConfig } from "./helpers/factories.js";
-import { type TestEnv, withTempCassHome } from "./helpers/temp.js";
+import { makeCassStub, type TestEnv, withTempCassHome } from "./helpers/temp.js";
 
 function captureConsole() {
   const logs: string[] = [];
@@ -186,6 +188,93 @@ describe("E2E: CLI privacy command", () => {
         expect(loadedAfter.crossAgent.enabled).toBe(false);
       });
     });
+  });
+
+  it.serial("denial prevents actual diary enrichment for unrestricted and exhausted allowlists", async () => {
+    await withTempCassHome(async (env) => {
+      const previousLlm = process.env.CASS_MEMORY_LLM;
+      const previousCass = process.env.CASS_PATH;
+      const llm = path.join(env.home, "diary-provider");
+      const diaryOutput = JSON.stringify({
+        status: "success", accomplishments: ["Fixed authentication expiry checks"],
+        decisions: [], challenges: [], preferences: [],
+        keyLearnings: ["Verify authentication expiry before retrying"], tags: ["authentication"],
+      });
+      await writeFile(llm, `#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '${diaryOutput}'\n`);
+      await chmod(llm, 0o755);
+      const cass = await makeCassStub(env.home, { search: JSON.stringify([
+        { source_path: path.join(env.home, "claude.jsonl"), line_number: 1, agent: "claude_code",
+          snippet: "Claude verified authentication expiry", score: 0.9 },
+        { source_path: path.join(env.home, "cursor.jsonl"), line_number: 1, agent: "cursor",
+          snippet: "Cursor verified authentication expiry", score: 0.8 },
+      ]) });
+      try {
+        process.env.CASS_MEMORY_LLM = "cli";
+        process.env.CASS_PATH = cass;
+        await withCwd(env.home, async () => {
+          for (const agents of [[], ["claude"]]) {
+            await writeFile(env.configPath, JSON.stringify(createTestConfig({
+              provider: "cli", model: "default", cliCommand: llm,
+              cliSubprocessCwd: path.join(env.home, "model-work"),
+              cassPath: cass, playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+              crossAgent: { enabled: true, consentGiven: true, agents, auditLog: true },
+            })));
+            const session = path.join(env.home, `codex-${agents.length}.jsonl`);
+            const generate = async () => generateDiaryFromContent(
+              session, "Fixed authentication expiry checks. All tests passed.", await loadConfig(), { agent: "codex" },
+            );
+            const before = await generate();
+            expect(before.statusSource).toBe("model");
+            expect(before.relatedSessions.map((related) => related.agent)).toEqual(
+              agents.length ? ["claude_code"] : ["claude_code", "cursor"],
+            );
+
+            const capture = captureConsole();
+            try {
+              await privacyCommand("deny", ["CLAUDE-CODE"], { json: true });
+              const denied = JSON.parse(capture.logs.join("\n"));
+              expect(denied.success).toBe(true);
+              expect(denied.data.crossAgent.enabled).toBe(agents.length === 0);
+            } finally {
+              capture.restore();
+            }
+            const after = await generate();
+            expect(after.statusSource).toBe("model");
+            expect(after.relatedSessions.map((related) => related.agent)).toEqual(agents.length ? [] : ["cursor"]);
+            const persisted = JSON.parse(await readFile(path.join(env.diaryDir, `${after.id}.json`), "utf8"));
+            expect(persisted.relatedSessions).toEqual(after.relatedSessions);
+            expect(JSON.stringify(persisted.relatedSessions)).not.toContain("Claude verified");
+          }
+        });
+      } finally {
+        if (previousLlm === undefined) delete process.env.CASS_MEMORY_LLM;
+        else process.env.CASS_MEMORY_LLM = previousLlm;
+        if (previousCass === undefined) delete process.env.CASS_PATH;
+        else process.env.CASS_PATH = previousCass;
+      }
+    }, "privacy-diary-enrichment");
+  });
+
+  it.serial("repository overrides cannot remove an explicit user denial", async () => {
+    await withTempCassHome(async (env) => {
+      const repo = path.join(env.home, "repo");
+      await mkdir(path.join(repo, ".cass"), { recursive: true });
+      const initialized = Bun.spawnSync(["git", "init", "--quiet", repo], {
+        env: process.env, stdout: "pipe", stderr: "pipe",
+      });
+      expect(initialized.exitCode).toBe(0);
+      await writeFile(env.configPath, JSON.stringify(createTestConfig({
+        playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        crossAgent: { enabled: true, consentGiven: true, agents: [], deniedAgents: ["claude"], auditLog: true },
+      })));
+      await writeFile(path.join(repo, ".cass", "config.json"), JSON.stringify({
+        crossAgent: { enabled: true, consentGiven: true, agents: [], deniedAgents: [], auditLog: false },
+      }));
+      const loaded = await loadConfig({}, { cwd: repo });
+      expect(loaded.crossAgent).toMatchObject({
+        enabled: true, consentGiven: true, agents: [], deniedAgents: ["claude"], auditLog: true,
+      });
+    }, "privacy-user-authority");
   });
 
   it.serial("rejects invalid days parameter", async () => {

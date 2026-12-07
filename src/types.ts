@@ -434,6 +434,8 @@ export const CrossAgentConfigSchema = z.object({
    * Empty means "no allowlist restriction" (all agents are allowed) when enabled.
    */
   agents: z.array(z.string()).max(CONFIG_INPUT_LIMITS.maxArrayLength).default([]),
+  /** Explicit exclusions also apply when the allowlist is unrestricted. */
+  deniedAgents: z.array(z.string().trim().min(1)).max(CONFIG_INPUT_LIMITS.maxArrayLength).optional(),
   /** When true, writes audit events when cross-agent enrichment occurs. */
   auditLog: z.boolean().default(true),
 });

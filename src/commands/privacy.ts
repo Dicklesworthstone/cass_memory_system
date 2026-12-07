@@ -184,6 +184,9 @@ export async function privacyCommand(
         `Allowlist: ${formatAgentList((config.crossAgent.agents || []).map(normalizeAgentName))}`,
       );
       console.log(
+        `Denied agents: ${(config.crossAgent.deniedAgents || []).map(normalizeAgentName).join(", ") || "(none)"}`,
+      );
+      console.log(
         `Audit log: ${config.crossAgent.auditLog === false ? chalk.yellow("off") : chalk.green("on")}`,
       );
 
@@ -209,27 +212,45 @@ export async function privacyCommand(
     }
 
     case "enable": {
+      const requested = args.map(normalizeAgentName);
+      if (requested.some((agent) => !agent)) {
+        reportError("Agent names must not be empty", {
+          code: ErrorCode.INVALID_INPUT,
+          hint: `Example: ${cli} privacy enable claude cursor --json`,
+          json: flags.json,
+          command,
+          startedAtMs,
+        });
+        return;
+      }
       await withLock(globalConfigPath, async () => {
         // Reload config inside lock to ensure atomic update
         config = await loadGlobalConfigEnsuringInit();
 
-        const requested = args.map(normalizeAgentName).filter(Boolean);
         const discoveredCounts = await getCassAgentCounts(days, config.cassPath, runner);
         const discoveredAgents = discoveredCounts ? Object.keys(discoveredCounts) : [];
+        // Naming agents explicitly grants access to those agents. A bare
+        // enable retains prior denials when inventory/defaults are refreshed.
+        const denied = new Set((config.crossAgent.deniedAgents || []).map(normalizeAgentName));
+        for (const agent of requested) denied.delete(agent);
 
-        const allowlist =
+        const candidates =
           requested.length > 0
             ? Array.from(new Set(requested)).sort()
             : discoveredAgents.length > 0
               ? discoveredAgents.sort()
               : [...DEFAULT_CROSS_AGENT_ALLOWLIST];
+        const allowlist = candidates.filter((agent) => !denied.has(agent));
 
         config.crossAgent = {
           ...config.crossAgent,
-          enabled: true,
+          // [] ordinarily means every agent. Do not convert a fully denied
+          // inventory into unrestricted access while enabling enrichment.
+          enabled: allowlist.length > 0,
           consentGiven: true,
           consentDate: config.crossAgent.consentDate || now(),
           agents: allowlist,
+          ...(config.crossAgent.deniedAgents !== undefined ? { deniedAgents: [...denied].sort() } : {}),
         };
 
         await saveConfig(config);
@@ -237,8 +258,13 @@ export async function privacyCommand(
         if (flags.json) {
           printJsonResult(command, { crossAgent: config.crossAgent }, { startedAtMs });
         } else {
-          console.log(chalk.green(`${icon("success")} Cross-agent enrichment enabled`));
-          console.log(`  Allowlist: ${formatAgentList(allowlist)}`);
+          if (config.crossAgent.enabled) {
+            console.log(chalk.green(`${icon("success")} Cross-agent enrichment enabled`));
+            console.log(`  Allowlist: ${formatAgentList(allowlist)}`);
+          } else {
+            console.log(chalk.yellow("Cross-agent enrichment remains disabled: all selected agents are denied."));
+          }
+          if (denied.size) console.log(`  Denied agents: ${[...denied].sort().join(", ")}`);
         }
       });
       return;
@@ -260,7 +286,7 @@ export async function privacyCommand(
     }
 
     case "allow": {
-      const agent = args[0];
+      const agent = args[0]?.trim();
       if (!agent) {
         reportError("privacy allow requires <agent>", {
           code: ErrorCode.MISSING_REQUIRED,
@@ -283,6 +309,10 @@ export async function privacyCommand(
         config.crossAgent = {
           ...config.crossAgent,
           agents: next,
+          ...(config.crossAgent.deniedAgents !== undefined ? {
+            deniedAgents: [...new Set(config.crossAgent.deniedAgents.map(normalizeAgentName))]
+              .filter((denied) => denied !== normalized).sort(),
+          } : {}),
         };
         await saveConfig(config);
 
@@ -297,7 +327,7 @@ export async function privacyCommand(
     }
 
     case "deny": {
-      const agent = args[0];
+      const agent = args[0]?.trim();
       if (!agent) {
         reportError("privacy deny requires <agent>", {
           code: ErrorCode.MISSING_REQUIRED,
@@ -313,14 +343,21 @@ export async function privacyCommand(
       await withLock(globalConfigPath, async () => {
         config = await loadGlobalConfigEnsuringInit();
         const normalized = normalizeAgentName(agent);
+        const hadAllowlist = config.crossAgent.agents.length > 0;
         const next = (config.crossAgent.agents || [])
           .map(normalizeAgentName)
-          .filter((a) => a !== normalized)
+          .filter((a) => a && a !== normalized)
           .sort();
+        const denied = [...new Set([
+          ...(config.crossAgent.deniedAgents || []).map(normalizeAgentName), normalized,
+        ])].sort();
 
         config.crossAgent = {
           ...config.crossAgent,
           agents: next,
+          deniedAgents: denied,
+          // An exhausted explicit allowlist must never become "all agents".
+          enabled: hadAllowlist && next.length === 0 ? false : config.crossAgent.enabled,
         };
         await saveConfig(config);
 
@@ -328,9 +365,10 @@ export async function privacyCommand(
           printJsonResult(command, { crossAgent: config.crossAgent }, { startedAtMs });
         } else {
           console.log(
-            chalk.green(`${icon("success")} Removed agent '${normalized}' from allowlist`),
+            chalk.green(`${icon("success")} Removed agent '${normalized}' from enrichment (persisted denial)`),
           );
-          console.log(`  Allowlist: ${formatAgentList(next)}`);
+          console.log(`  Allowlist: ${hadAllowlist && next.length === 0 ? "(empty; enrichment disabled)" : formatAgentList(next)}`);
+          console.log(`  Denied agents: ${denied.join(", ")}`);
         }
       });
       return;

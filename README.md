@@ -2097,6 +2097,7 @@ back to whichever file is active, in its own format.
     "enabled": false,
     "consentGiven": false,
     "agents": [],
+    "deniedAgents": [],
     "auditLog": true
   },
 
@@ -2296,6 +2297,7 @@ priced API usage and remain outside this monetary accounting.
 | `crossAgent.enabled` | `false` | Enable cross-agent diary enrichment |
 | `crossAgent.consentGiven` | `false` | Explicit consent flag |
 | `crossAgent.agents` | `[]` | Allowlist; empty means "all agents". Codebuff and Freebuff share one session store (`~/.config/manicode`) that cass reports as `codebuff`, so `codebuff` admits sessions from either app |
+| `crossAgent.deniedAgents` | None | Explicit exclusions, including when the allowlist is empty. Agent aliases such as `claude-code` and `claude_code` share the same denial |
 | `crossAgent.auditLog` | `true` | Log enrichment events |
 
 #### Remote History (SSH)
@@ -3356,6 +3358,14 @@ When cross-agent enrichment is enabled:
 - An audit log is written to `privacy-audit.jsonl`
 - You can filter by agent with `crossAgent.agents` allowlist
 - Consent date is recorded for compliance
+
+`cm privacy deny <agent>` persists an exclusion even when the allowlist admits all agents.
+Removing the final explicitly allowed agent disables enrichment. `cm privacy allow <agent>`
+removes that agent's exclusion and adds it to the allowlist; it does not enable enrichment or
+grant consent. `cm privacy enable <agents...>` explicitly enables the named agents and clears
+their denials. Bare `cm privacy enable` selects the discovered/default agents while retaining
+previous denials, and stays disabled if none remain allowed. These settings govern new diary
+enrichment; they do not erase related sessions already stored in older diaries.
 
 ### Threat Model
 

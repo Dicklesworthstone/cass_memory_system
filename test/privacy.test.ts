@@ -11,6 +11,7 @@ import { statsCommand } from "../src/commands/stats.js";
 import { topCommand } from "../src/commands/top.js";
 import { getDefaultConfig, loadConfig } from "../src/config.js";
 import { type Config, DEFAULT_ANTHROPIC_MODEL } from "../src/types.js";
+import { DEFAULT_CROSS_AGENT_ALLOWLIST } from "../src/utils.js";
 import { createTestBullet, createTestPlaybook, createTestValidationRecord } from "./helpers/factories.js";
 import { type TestEnv, withTempCassHome } from "./helpers/temp.js";
 
@@ -350,7 +351,101 @@ describe("privacy command (unit)", () => {
 
       const persisted = JSON.parse(await readFile(env.configPath, "utf-8"));
       expect(persisted.crossAgent.agents).toEqual(["claude", "cursor"]);
+      expect(persisted.crossAgent.deniedAgents).toEqual(["codex"]);
     }, "privacy-allow-deny");
+  });
+
+  test("denying the final allowed agent disables enrichment and aliases can restore access explicitly", async () => {
+    await withTempCassHome(async (env) => {
+      await seedGlobalConfig(env, {
+        cassPath: "/__missing__/cass",
+        crossAgent: {
+          enabled: true, consentGiven: true, consentDate: "2026-01-01T00:00:00.000Z",
+          agents: ["Claude_Code"], deniedAgents: ["cursor"], auditLog: true,
+        },
+      });
+      for (const alias of ["claude-code", " CLAUDE "]) {
+        const output = await captureConsoleOutput(() => privacyCommand("deny", [alias], { json: true }));
+        expect(JSON.parse(output.stdout).data.crossAgent).toMatchObject({
+          enabled: false, consentGiven: true, consentDate: "2026-01-01T00:00:00.000Z",
+          agents: [], deniedAgents: ["claude", "cursor"],
+        });
+      }
+      await captureConsoleOutput(() => privacyCommand("allow", ["Claude_Code"], { json: true }));
+      const allowed = JSON.parse(await readFile(env.configPath, "utf8")).crossAgent;
+      expect(allowed).toMatchObject({ enabled: false, agents: ["claude"], deniedAgents: ["cursor"] });
+      const enabled = await captureConsoleOutput(() => privacyCommand("enable", ["claude-code"], { json: true }));
+      expect(JSON.parse(enabled.stdout).data.crossAgent).toMatchObject({
+        enabled: true, agents: ["claude"], deniedAgents: ["cursor"],
+      });
+    }, "privacy-deny-final");
+  });
+
+  test("unrestricted denials persist without broadening an unrelated explicit allowlist", async () => {
+    await withTempCassHome(async (env) => {
+      for (const agents of [[], ["codex"]]) {
+        await seedGlobalConfig(env, {
+          cassPath: "/__missing__/cass",
+          crossAgent: { enabled: true, consentGiven: true, agents, auditLog: true },
+        });
+        await captureConsoleOutput(() => privacyCommand("deny", ["Claude_Code"], { json: true }));
+        const persisted = JSON.parse(await readFile(env.configPath, "utf8")).crossAgent;
+        expect(persisted).toMatchObject({ enabled: true, agents, deniedAgents: ["claude"] });
+        const status = await captureConsoleOutput(() => privacyCommand("status", [], {}));
+        expect(status.stdout).toContain("Denied agents: claude");
+      }
+    }, "privacy-deny-unrestricted");
+  });
+
+  test("bare enable preserves denials and cannot reopen a fully denied default inventory", async () => {
+    await withTempCassHome(async (env) => {
+      await seedGlobalConfig(env, {
+        cassPath: "/__missing__/cass",
+        crossAgent: {
+          enabled: false, consentGiven: true, agents: [], auditLog: true,
+          deniedAgents: [...DEFAULT_CROSS_AGENT_ALLOWLIST],
+        },
+      });
+      const output = await captureConsoleOutput(() => privacyCommand("enable", [], { json: true }));
+      expect(JSON.parse(output.stdout).data.crossAgent).toMatchObject({
+        enabled: false, agents: [], deniedAgents: [...DEFAULT_CROSS_AGENT_ALLOWLIST].sort(),
+      });
+      const granted = await captureConsoleOutput(() => privacyCommand("enable", ["Claude_Code"], { json: true }));
+      expect(JSON.parse(granted.stdout).data.crossAgent).toMatchObject({
+        enabled: true, agents: ["claude"],
+        deniedAgents: DEFAULT_CROSS_AGENT_ALLOWLIST.filter((agent) => agent !== "claude").sort(),
+      });
+    }, "privacy-enable-denied-defaults");
+  });
+
+  test("bare enable keeps a denied agent out of the discovered inventory", async () => {
+    await withTempCassHome(async (env) => {
+      await seedGlobalConfig(env, {
+        crossAgent: {
+          enabled: false, consentGiven: true, agents: [], deniedAgents: ["Claude_Code"], auditLog: true,
+        },
+      });
+      const runner = createCassRunnerForTimeline(JSON.stringify({ groups: [{ date: "2026-01-01", sessions: [
+        { path: "/sessions/claude.jsonl", agent: "claude_code" },
+        { path: "/sessions/cursor.jsonl", agent: "cursor" },
+      ] }] }));
+      const output = await captureConsoleOutput(() => privacyCommand("enable", [], { json: true }, { cassRunner: runner }));
+      expect(JSON.parse(output.stdout).data.crossAgent).toMatchObject({
+        enabled: true, agents: ["cursor"], deniedAgents: ["claude"],
+      });
+    }, "privacy-enable-denied-inventory");
+  });
+
+  test("blank agent selectors cannot turn enable into implicit unrestricted consent", async () => {
+    await withTempCassHome(async (env) => {
+      await seedGlobalConfig(env, { cassPath: "/__missing__/cass" });
+      const original = await readFile(env.configPath, "utf8");
+      for (const action of ["enable", "allow", "deny"] as const) {
+        const output = await captureConsoleOutput(() => privacyCommand(action, ["   "], { json: true }));
+        expect(JSON.parse(output.stdout).success).toBe(false);
+        expect(await readFile(env.configPath, "utf8")).toBe(original);
+      }
+    }, "privacy-blank-agent");
   });
 
   test("status --json returns per-agent session counts when cass is available", async () => {

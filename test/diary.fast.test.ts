@@ -317,7 +317,7 @@ describe("Fast Diary Extraction", () => {
       try {
         await withTempCassHome(async (env) => {
           const sessionPath = path.join(env.home, "session.jsonl");
-          const secret = "sk-test-12345678901234567890";
+          const secret = "sk-test-12345678901234567890"; // ubs:ignore[js.security.hardcoded-secrets] Synthetic credential required to verify redaction.
           const sessionLines = [
             JSON.stringify({ role: "user", content: `Please fix the bug. apiKey=${secret}` }),
             JSON.stringify({ role: "assistant", content: "Working on it." }),
@@ -401,5 +401,24 @@ describe("selectCrossAgentRelated (cross-agent enrichment allowlist)", () => {
       "claude_code",
       "codex",
     ]);
+  });
+
+  test("explicit denials apply to unrestricted and finite allowlists, including aliases and remote hits", () => {
+    const remote = { ...hit("claude-code", 4), origin: { kind: "remote" as const, host: "peer" } };
+    const candidates = [...hits, remote];
+    for (const allowlist of [[], ["claude", "codebuff", "codex"]]) {
+      const related = selectCrossAgentRelated(candidates, "codex", allowlist, {
+        deniedAgents: [" CLAUDE_CODE "],
+      });
+      expect(related.map((session) => session.agent)).toEqual(["codebuff"]);
+    }
+  });
+
+  test("denying the shared Manicode store excludes both Codebuff aliases without matching unrelated agents", () => {
+    const related = selectCrossAgentRelated(
+      [hit("codebuff", 1), hit("manicode", 2), hit("code-buff", 3), hit("cursor", 4)],
+      "claude", [], { deniedAgents: ["code-buff"] },
+    );
+    expect(related.map((session) => session.agent)).toEqual(["cursor"]);
   });
 });

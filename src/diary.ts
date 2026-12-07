@@ -72,6 +72,7 @@ async function appendCrossAgentAuditLog(
       relatedSessionCount: related.length,
       relatedAgents,
       allowlistAgents: (config.crossAgent?.agents || []).map(normalizeAgentName).filter(Boolean),
+      deniedAgents: (config.crossAgent?.deniedAgents || []).map(normalizeAgentName).filter(Boolean),
     };
 
     // Use withLock to safely append to audit log
@@ -221,7 +222,8 @@ function extractSessionMetadata(
 
 /**
  * The cass hits a diary may cite as related sessions: other agents only, and
- * only agents on the consented allowlist (empty = every agent). Agent names
+ * only agents on the consented allowlist (empty = every agent), minus explicit
+ * denials. Agent names
  * are compared as cm slugs, so cass's `claude_code` matches `claude`.
  * @public - Exported for testing
  */
@@ -229,9 +231,10 @@ export function selectCrossAgentRelated(
   hits: CassHit[],
   diaryAgent: string | undefined,
   allowlistAgents: string[] | undefined,
-  options: { sessionPath?: string; maxSessions?: number; cliSubprocessCwd?: string } = {},
+  options: { sessionPath?: string; maxSessions?: number; cliSubprocessCwd?: string; deniedAgents?: string[] } = {},
 ): RelatedSession[] {
   const allowlist = new Set((allowlistAgents || []).map(normalizeAgentName).filter(Boolean));
+  const denied = new Set((options.deniedAgents || []).map(normalizeAgentName).filter(Boolean));
   const own = normalizeAgentName(diaryAgent);
   const excluded = new Set<string>();
   if (options.sessionPath) {
@@ -251,7 +254,7 @@ export function selectCrossAgentRelated(
       continue;
     }
     const agent = normalizeAgentName(hit.agent);
-    if (excluded.has(key) || !agent || agent === "unknown" || agent === own ||
+    if (excluded.has(key) || !agent || agent === "unknown" || agent === own || denied.has(agent) ||
         (allowlist.size > 0 && !allowlist.has(agent))) continue;
     const previous = best.get(key);
     if (!previous || (hit.score ?? 0) > (previous.score ?? 0)) best.set(key, hit);
@@ -300,7 +303,7 @@ async function enrichWithRelatedSessions(diary: DiaryEntry, config: Config): Pro
     hits.push(...batch);
     related = selectCrossAgentRelated(hits, diary.agent, cross.agents, {
       sessionPath: diary.sessionPath, cliSubprocessCwd: config.cliSubprocessCwd,
-      maxSessions: config.maxRelatedSessions,
+      maxSessions: config.maxRelatedSessions, deniedAgents: cross.deniedAgents,
     });
     if (related.length >= config.maxRelatedSessions || batch.length < pageSize) break;
   }
