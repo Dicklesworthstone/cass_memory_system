@@ -8,7 +8,7 @@
  * - Error handling paths
  */
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import yaml from "yaml";
 import {
@@ -1396,6 +1396,208 @@ describe("generateContextResult", () => {
         });
       });
     });
+  });
+
+  describe("canonical history workspace selection", () => {
+    type Surface = "cli" | "cm_context" | "memory_search";
+
+    async function withIndexedHistory(
+      surface: Surface,
+      run: (fixture: {
+        project: string;
+        other: string;
+        alias: string;
+        home: string;
+        read: (workspace?: string) => Promise<any>;
+        lastSearchWorkspace: () => string | null;
+        enableRemote: () => void;
+        remoteCalls: () => number;
+        lastRemoteCommand: () => string;
+      }) => Promise<void>,
+    ) {
+      await withTempCassHome(async env => {
+        const project = path.join(env.home, "project with spaces");
+        const other = path.join(env.home, "other project");
+        for (const directory of [project, other]) {
+          mkdirSync(path.join(directory, ".git"), { recursive: true });
+          mkdirSync(path.join(directory, ".cass"), { recursive: true });
+        }
+        const alias = path.join(env.home, "project alias");
+        symlinkSync(project, alias, process.platform === "win32" ? "junction" : "dir");
+        const canonicalProject = realpathSync(project);
+        const canonicalOther = realpathSync(other);
+        const rows = [canonicalProject, canonicalOther].map((workspace, index) => ({
+          source_path: path.join(workspace, "archived-session.jsonl"),
+          line_number: 1,
+          agent: "codex",
+          workspace,
+          snippet: "Use migration transactions for this project.",
+          score: 10 - index,
+        }));
+        const cassPath = path.join(env.home, "workspace-cass");
+        const callsPath = path.join(env.home, "history-calls.jsonl");
+        const sshCallsPath = path.join(env.home, "ssh-calls.jsonl");
+        writeFileSync(cassPath, [
+          "#!" + process.execPath,
+          'import { appendFileSync } from "node:fs";',
+          "const args = process.argv.slice(2);",
+          'if (args[0] !== "search") process.exit(0);',
+          'const position = args.indexOf("--workspace");',
+          "const workspace = position < 0 ? null : args[position + 1];",
+          "appendFileSync(" + JSON.stringify(callsPath) + ', JSON.stringify(workspace) + "\\n");',
+          "const rows = " + JSON.stringify(rows) + ";",
+          "console.log(JSON.stringify(workspace === null ? rows : rows.filter(row => row.workspace === workspace)));",
+        ].join("\n"), { mode: 0o755 });
+        writeFileSync(path.join(env.home, "ssh"), [
+          "#!" + process.execPath,
+          'import { appendFileSync } from "node:fs";',
+          "appendFileSync(" + JSON.stringify(sshCallsPath) + ', JSON.stringify(process.argv.slice(2)) + "\\n");',
+          "console.log(" + JSON.stringify(JSON.stringify([rows[0]])) + ");",
+        ].join("\n"), { mode: 0o755 });
+        const config = createTestConfig({
+          cassPath, playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+          semanticSearchEnabled: false,
+        });
+        writeFileSync(env.configPath, JSON.stringify(config));
+        writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+          createTestBullet({ id: "b-history-project", scope: "workspace", workspace: canonicalProject,
+            content: "Use migration transactions for this project.", tags: ["migration"] }),
+          createTestBullet({ id: "b-history-other", scope: "workspace", workspace: canonicalOther,
+            content: "Use migration transactions for the other project.", tags: ["migration"] }),
+        ])));
+        const previousCwd = process.cwd();
+        const previousPath = process.env.PATH;
+        process.env.PATH = env.home + path.delimiter + (previousPath ?? "");
+        try {
+          const read = async (workspace?: string) => {
+            let data: any;
+            if (surface === "cli") {
+              const capture = captureConsole();
+              try {
+                await contextCommand("migration transactions", { workspace, history: 10, json: true });
+                const output = JSON.parse(capture.getOutput());
+                expect(output.success).toBe(true);
+                data = output.data;
+              } finally {
+                capture.restore();
+              }
+            } else {
+              const response = await serveTest.routeRequest({
+                jsonrpc: "2.0", id: 1, method: "tools/call",
+                params: { name: surface, arguments: surface === "cm_context"
+                  ? { task: "migration transactions", workspace, history: 10 }
+                  : { query: "migration transactions", workspace, scope: "both", limit: 10 } },
+              });
+              if (!("result" in response)) throw new Error(JSON.stringify(response));
+              expect(response.result.isError).toBeUndefined();
+              data = JSON.parse(response.result.content[0].text);
+            }
+            return {
+              ruleIds: (data.relevantBullets ?? data.playbook).map((rule: { id: string }) => rule.id),
+              hits: data.historySnippets ?? data.cass,
+              degraded: data.degraded,
+            };
+          };
+          await run({
+            project: canonicalProject, other: canonicalOther, alias, home: env.home, read,
+            lastSearchWorkspace: () => JSON.parse(readFileSync(callsPath, "utf8").trim().split("\n").at(-1)!),
+            enableRemote: () => {
+              writeFileSync(env.configPath, JSON.stringify({
+                ...config,
+                remoteCass: { enabled: true, hosts: [{ host: "history-peer" }] },
+                sanitization: { ...config.sanitization, extraPatterns: [
+                  "^\\./project alias$", "^  \\./project with spaces  $",
+                ] },
+              }));
+            },
+            remoteCalls: () => existsSync(sshCallsPath)
+              ? readFileSync(sshCallsPath, "utf8").trim().split("\n").length : 0,
+            lastRemoteCommand: () => JSON.parse(readFileSync(sshCallsPath, "utf8").trim().split("\n").at(-1)!).at(-1),
+          });
+        } finally {
+          process.chdir(previousCwd);
+          if (previousPath === undefined) delete process.env.PATH;
+          else process.env.PATH = previousPath;
+        }
+      });
+    }
+
+    for (const surface of ["cli", "cm_context", "memory_search"] as const) {
+      test(surface + " retrieves the selected project's history through local path aliases", async () => {
+        await withIndexedHistory(surface, async fixture => {
+          // Omitting the selector intentionally keeps cross-project history.
+          process.chdir(fixture.project);
+          const unscoped = await fixture.read();
+          expect(unscoped.hits.map((hit: { workspace: string }) => hit.workspace))
+            .toEqual([fixture.project, fixture.other]);
+          expect(unscoped.ruleIds).toEqual(["b-history-project"]);
+          expect(fixture.lastSearchWorkspace()).toBeNull();
+
+          const absolute = await fixture.read(fixture.project);
+          expect(absolute.hits).toHaveLength(1);
+          expect(absolute.ruleIds).toEqual(["b-history-project"]);
+          expect(fixture.lastSearchWorkspace()).toBe(fixture.project);
+
+          for (const workspace of [".", "../project with spaces", "~/project with spaces",
+            fixture.alias, "../project alias", "../other project/../project with spaces"]) {
+            const selected = await fixture.read(workspace);
+            expect(selected.hits.map((hit: { workspace: string }) => hit.workspace)).toEqual([fixture.project]);
+            expect(selected.ruleIds).toEqual(["b-history-project"]);
+            expect(fixture.lastSearchWorkspace()).toBe(fixture.project);
+          }
+
+          const missing = await fixture.read("../missing project");
+          expect(missing.hits).toEqual([]);
+          expect(missing.ruleIds).toEqual([]);
+          expect(fixture.lastSearchWorkspace()).toBe(path.join(fixture.home, "missing project"));
+        });
+      });
+
+      test(surface + " canonicalizes local history while keeping SSH workspace selectors in their remote namespace", async () => {
+        await withIndexedHistory(surface, async fixture => {
+          fixture.enableRemote();
+          process.chdir(fixture.project);
+          const unscoped = await fixture.read();
+          expect(unscoped.hits.filter((hit: { origin: { kind: string } }) => hit.origin.kind === "local")
+            .map((hit: { workspace: string }) => hit.workspace)).toEqual([fixture.project, fixture.other]);
+          expect(fixture.lastSearchWorkspace()).toBeNull();
+          expect(fixture.lastRemoteCommand()).not.toContain("--workspace");
+
+          const selectors = [".", "~/project with spaces", "../project alias", fixture.alias];
+          for (const workspace of selectors) {
+            const selected = await fixture.read(workspace);
+            expect(selected.hits.map((hit: { origin: { kind: string } }) => hit.origin.kind))
+              .toEqual(["local", "remote"]);
+            expect(selected.ruleIds).toEqual(["b-history-project"]);
+            expect(fixture.lastSearchWorkspace()).toBe(fixture.project);
+            expect(fixture.lastRemoteCommand()).toContain(`'--workspace' '${workspace}'`);
+            expect(fixture.lastRemoteCommand()).not.toContain(`'--workspace' '${fixture.project}'`);
+          }
+          expect(fixture.remoteCalls()).toBe(1 + selectors.length);
+        });
+      });
+
+      test(surface + " keeps protected original workspace selectors off SSH after normalization", async () => {
+        await withIndexedHistory(surface, async fixture => {
+          fixture.enableRemote();
+          process.chdir(fixture.home);
+          const publicRequest = await fixture.read(fixture.project);
+          expect(publicRequest.hits.map((hit: { origin: { kind: string } }) => hit.origin.kind))
+            .toEqual(["local", "remote"]);
+          expect(fixture.remoteCalls()).toBe(1);
+
+          for (const workspace of ["./project alias", "  ./project with spaces  "]) {
+            const protectedRequest = await fixture.read(workspace);
+            expect(protectedRequest.hits.map((hit: { workspace: string }) => hit.workspace)).toEqual([fixture.project]);
+            expect(protectedRequest.hits[0].origin.kind).toBe("local");
+            expect(protectedRequest.ruleIds).toEqual(["b-history-project"]);
+            expect(protectedRequest.degraded.remoteCass[0].message).toContain("sanitization policy");
+            expect(fixture.lastSearchWorkspace()).toBe(fixture.project);
+            expect(fixture.remoteCalls()).toBe(1);
+          }
+        });
+      });
+    }
   });
 
   test("result always includes semanticMode (issue #42)", async () => {

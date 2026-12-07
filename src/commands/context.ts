@@ -729,6 +729,8 @@ export async function generateContextResult(
   options: {
     /** Preserve complete CLI input for privacy matching while ranking the normalized task. */
     originalTask?: string;
+    /** Preserve the complete selector for privacy matching before normalization. */
+    originalWorkspace?: string;
     /** Prompt hooks must finish locally without probing or invoking an embedding backend. */
     promptHook?: boolean;
     onProgress?: (event: ContextProgressEvent) => void;
@@ -737,6 +739,7 @@ export async function generateContextResult(
 ): Promise<ContextComputation> {
   const filters = parseContextFilters(flags);
   const privacyTask = options.originalTask ?? task;
+  const privacyWorkspace = options.originalWorkspace ?? flags.workspace;
 
   // Default workspace to cwd and canonicalize so repo-local (workspace-scoped)
   // rules surface automatically, and `--workspace .`/relative paths match the
@@ -826,8 +829,12 @@ export async function generateContextResult(
         limit: historyLimit,
         onHitPolicy: (hit, addresses, redact) => hitPolicies.set(hit, { addresses, redact }),
         days: flags.days ?? config.historyLookbackDays,
+        // Local history uses the same physical path as rules. SSH keeps the
+        // operator's selector in the remote archive's namespace. Retain the
+        // complete original spelling for privacy checks before normalization.
         workspace: flags.workspace,
         localWorkspace: flags.workspace ? effectiveWorkspace : undefined,
+        originalSearchValues: privacyWorkspace === undefined ? [] : [privacyWorkspace],
         timeout: config.cassHistoryTimeoutSeconds ?? DEFAULT_CASS_HISTORY_TIMEOUT_SECONDS,
       },
       config.cassPath,
@@ -1285,6 +1292,7 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
     const { result, rules, antiPatterns, cassHits, warnings, suggestedQueries, historySkipped } =
       await generateContextResult(normalizedTask, normalizedFlags, {
         originalTask: task,
+        originalWorkspace: flags.workspace,
         onTraumaWarning: (warning) => {
           // Emit before retrieval work, including for JSON/TOON callers.
           // The shared builder includes the same sanitized warning in data.

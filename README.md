@@ -1273,6 +1273,14 @@ history, and context-log location for that project. In a linked worktree, an
 existing local playbook takes precedence; otherwise the main worktree's playbook
 is used. Context logging and outcome feedback follow that same playbook owner.
 
+Explicit workspace paths are resolved consistently for rules and local history,
+including `.`, `~`, parent-directory segments, and symlinks. This also applies to
+MCP `cm_context` and `memory_search`. SSH history keeps the original workspace
+selector in the remote archive's namespace. Omitting the workspace keeps history search
+across projects; an explicit missing path remains a filter and never broadens
+the search. Privacy checks retain the complete original selector, including
+whitespace, before deciding whether a query can reach an SSH archive.
+
 To read the archived message behind a history snippet, pipe the JSON context result
 to `cm evidence`. Hits are numbered from 1 in the order returned. The command
 uses the hit's archive, conversation and message coordinates for local and
@@ -2268,6 +2276,8 @@ priced API usage and remain outside this monetary accounting.
 #### Remote History (SSH)
 
 Remote cass is **opt-in** and queries other machines via SSH (using your existing SSH config/keys). Remote hits are tagged with `historySnippets[].origin.kind="remote"`, `origin.host` (the display label), and `origin.sshTarget` (the configured SSH target).
+
+Workspace filters keep their original spelling for SSH searches; local path expansion and symlink resolution apply to the local archive.
 
 `cm context` removes protected text before building its history query. If a task contains only protected text, it skips history search. For an explicit `memory_search` query, a protected search expression, workspace, or agent filter keeps the search local. The response identifies each withheld SSH archive in `degraded.remoteCass`.
 

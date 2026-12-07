@@ -881,7 +881,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
           session: sessionId.value,
           logContext: args?.logContext,
           json: true,
-        }, { originalTask: args.task });
+        }, { originalTask: args.task, originalWorkspace: args.workspace });
       const context =
         history.value === 0
           ? await computeContext()
