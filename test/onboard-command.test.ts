@@ -14,7 +14,7 @@ import { onboardCommand } from "../src/commands/onboard.js";
 import { playbookCommand } from "../src/commands/playbook.js";
 import { formatRemoteSessionReference } from "../src/utils.js";
 import { loadOnboardState, markSessionProcessed } from "../src/onboard-state.js";
-import { getProcessedLogPath, getRemoteProcessedLogPath, ProcessedLog } from "../src/tracking.js";
+import { classifySessionForReflection, getProcessedLogPath, getRemoteProcessedLogPath, ProcessedLog } from "../src/tracking.js";
 import { createTestBullet, createTestPlaybook } from "./helpers/factories.js";
 import { withTempGitRepo } from "./helpers/git.js";
 import { makeCassStub, withTempCassHome, type TestEnv } from "./helpers/temp.js";
@@ -718,6 +718,47 @@ if (process.argv[2] === "export") {
         expect(local.has(reflectedReference)).toBe(false);
       }
       expect(process.cwd()).toBe(projectA);
+    });
+  });
+
+  test.each(["deferred", "failed"] as const)("completion preserves %s remote learning and pending feedback for its original destination", async state => {
+    await withProjectOnboarding(async ({ env, projectA, projectB, sessionPath }) => {
+      const reference = formatRemoteSessionReference("peer-a", sessionPath);
+      const sourceWorkspace = formatRemoteSessionReference("peer-a", "/srv/project");
+      const logPath = getRemoteProcessedLogPath();
+      const recordedAt = "2026-11-01T12:00:00.000Z";
+      const pendingOutcome = {
+        id: "onboard-pending-feedback", sessionId: reference, outcome: "success" as const,
+        workspace: projectB, globalPlaybookPath: env.playbookPath,
+        recordedAt, path: path.join(projectB, ".cass", "outcomes.jsonl"),
+        rulesUsed: ["b-b-local"],
+        ruleTargets: [{ ruleId: "b-b-local", playbookPath: path.join(projectB, ".cass", "playbook.yaml") }],
+      };
+      const continuation = {
+        sessionPath: reference, processedAt: recordedAt, diaryId: "unfinished-remote-diary",
+        deltasGenerated: 2, recordCount: 1, totalRecordCount: 4, lastRecordHash: "saved-boundary",
+        sourceAgent: "codex", sourceWorkspace, status: state === "failed" ? "failed" as const : "processed" as const,
+        ...(state === "failed" ? { failures: 1, lastFailureAt: recordedAt, lastError: "provider unavailable" } : {}),
+        deferredReflection: { reason: "llm-disabled" as const, feedbackRecordCount: 2, feedbackPrefixHash: "a".repeat(64) },
+        remoteReflection: {
+          sourceWorkspace, destinationWorkspace: projectB, globalPlaybookPath: env.playbookPath,
+          repoPlaybookPath: path.join(projectB, ".cass", "playbook.yaml"),
+          projectRoot: projectB, projectRuleRouting: "repo" as const,
+        },
+        pendingOutcomes: [pendingOutcome],
+      };
+      await new ProcessedLog(logPath).appendCommittedBatch(env.playbookPath, "unfinished-learning", [continuation]);
+      const before = readFileSync(logPath, "utf8");
+
+      expect((await onboardJson({ markDone: reference, workspace: projectA })).success).toBe(true);
+      expect(readFileSync(logPath, "utf8")).toBe(before);
+      const ledger = new ProcessedLog(logPath);
+      await ledger.load();
+      expect(ledger.get(reference)).toEqual(continuation);
+      expect(ledger.has(reference)).toBe(false);
+      expect(ledger.getPendingOutcomeEntries(env.playbookPath)).toEqual([continuation]);
+      expect(classifySessionForReflection(ledger.get(reference), {}, { maxFailures: 3, cooldownMs: 1000 }))
+        .toBe(state === "failed" ? "retry" : "grown");
     });
   });
 

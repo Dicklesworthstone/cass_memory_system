@@ -62,23 +62,17 @@ function sameValidationDefinition(a: NewBulletData, b: RuleValidationRecord["rul
     definition.isNegative === b.isNegative && sameRuleScope(withOwner(definition), withOwner(b));
 }
 
-/** Only this operation's trusted, exact observation can authorize destructive succession. */
-export function qualifiedSuccessorValidation(
+/** Current independent support must describe the exact instruction being activated. */
+function qualifiedRuleValidation(
   record: RuleValidationRecord | undefined,
   definition: NewBulletData,
-  sources: readonly PlaybookBullet[],
   options: { targetWorkspace?: string } = {},
 ): record is RuleValidationRecord {
   if (!record || record.method !== "history" || record.verdict !== "ACCEPT" ||
       record.suggestedState !== "active" || record.historyIssues?.length ||
       !record.sourceSession.trim() ||
       (record.rule.scope !== "global" && record.rule.scope !== "workspace" && !record.rule.scopeKey?.trim()) ||
-      !sameValidationDefinition(definition, record.rule, options.targetWorkspace) ||
-      sources.length === 0 || record.replacedRules?.length !== sources.length) return false;
-  const expected = new Map(record.replacedRules.map(source => [source.id, source.rule]));
-  if (expected.size !== sources.length || new Set(sources.map(source => source.id)).size !== sources.length ||
-      sources.some(source => !expected.has(source.id) ||
-        !sameValidationDefinition(source, expected.get(source.id)!, options.targetWorkspace))) return false;
+      !sameValidationDefinition(definition, record.rule, options.targetWorkspace)) return false;
 
   const sessionKey = (sessionPath: string, host?: string) => {
     if (host) return JSON.stringify(["remote", host, sessionPath]);
@@ -102,6 +96,21 @@ export function qualifiedSuccessorValidation(
     independent.add(identity);
   }
   return independent.size >= 5;
+}
+
+/** Only this operation's trusted, exact observation can authorize destructive succession. */
+export function qualifiedSuccessorValidation(
+  record: RuleValidationRecord | undefined,
+  definition: NewBulletData,
+  sources: readonly PlaybookBullet[],
+  options: { targetWorkspace?: string } = {},
+): record is RuleValidationRecord {
+  if (!qualifiedRuleValidation(record, definition, options) ||
+      sources.length === 0 || record.replacedRules?.length !== sources.length) return false;
+  const expected = new Map(record.replacedRules.map(source => [source.id, source.rule]));
+  return expected.size === sources.length && new Set(sources.map(source => source.id)).size === sources.length &&
+    sources.every(source => expected.has(source.id) &&
+      sameValidationDefinition(source, expected.get(source.id)!, options.targetWorkspace));
 }
 
 /** Establish the successor before callers retire sources, without transferring earned feedback. */
@@ -625,13 +634,25 @@ export function curatePlaybook(
     const sourceSession = delta.sourceSession || undefined;
     const record = options.validationRecords?.get(delta);
     const recordedValidation = record ? appendValidationHistory(bullet, [record]) > 0 : false;
-    if (recordedValidation) bullet.updatedAt = now();
+    const activated = bullet.state === "draft" && match === "exact" && options.useValidatedState === true &&
+      delta.bullet.state === "active" && !disputedSuccessors.has(bullet.id) &&
+      qualifiedRuleValidation(record, bullet, { targetWorkspace: options.targetWorkspace }) &&
+      sameValidationDefinition(delta.bullet, record.rule, options.targetWorkspace);
+    if (activated) {
+      bullet.state = "active";
+      bullet.lastValidatedAt = record.validatedAt;
+      logDecision(decisionLog, "promotion", "accepted", "Draft activated by independent validation of its exact definition", {
+        bulletId: bullet.id, content: bullet.content.slice(0, 100),
+        details: { from: "draft", to: "active", validatedAt: record.validatedAt },
+      });
+    }
+    if (recordedValidation || activated) bullet.updatedAt = now();
     if (judgedRules.get(sourceSession ?? "")?.has(bullet.id) ||
         options.feedbackAttribution?.judgedRules?.get(sourceSession ?? "")?.has(bullet.id)) {
       logDecision(decisionLog, "dedup", "skipped", "Rule-specific feedback takes precedence over duplicate reinforcement", {
         bulletId: bullet.id, content: delta.bullet.content.slice(0, 100), details,
       });
-      return recordedValidation;
+      return recordedValidation || activated;
     }
     // Original record keys distinguish new occurrences from a replay. Without
     // them, retain the conservative session-level check against both the
@@ -650,7 +671,7 @@ export function curatePlaybook(
       logDecision(decisionLog, "dedup", "skipped", "Duplicate insight's transcript evidence was already consumed or retracted", {
         bulletId: bullet.id, content: delta.bullet.content.slice(0, 100), details,
       });
-      return recordedValidation;
+      return recordedValidation || activated;
     }
     const addedProvenance = sourceSession !== undefined && !sourceAlreadyKnown;
     if (addedProvenance) {
@@ -668,7 +689,7 @@ export function curatePlaybook(
           content: delta.bullet.content.slice(0, 100),
           details,
         });
-      return addedProvenance || recordedValidation;
+      return addedProvenance || recordedValidation || activated;
     }
 
     bullet.helpfulCount++;

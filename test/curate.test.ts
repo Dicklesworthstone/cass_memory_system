@@ -111,6 +111,73 @@ describe("curatePlaybook", () => {
       expect(validationMatchesRule(record, result)).toBe(false);
     });
 
+    it("activates an existing draft from fresh exact validation without replaying consumed feedback", () => {
+      const bullet = createTestBullet({ content: "Verify transaction boundaries before retrying database writes." });
+      const record = successorValidation([bullet], bullet.content, { replacedRules: undefined });
+      bullet.sourceSessions = [record.sourceSession];
+      const delta: PlaybookDelta = { type: "add", sourceSession: record.sourceSession, reason: "Independent corroboration",
+        bullet: { ...record.rule, category: bullet.category, state: "active" } };
+      const result = curatePlaybook(createTestPlaybook([bullet]), [delta], config, undefined, {
+        useValidatedState: true, validationRecords: new Map([[delta, record]]),
+      });
+      expect(result.applied).toBe(1);
+      expect(result.playbook.bullets).toHaveLength(1);
+      expect(bullet.state).toBe("active");
+      expect(bullet.lastValidatedAt).toBe(record.validatedAt);
+      expect(bullet.validationHistory).toEqual([record]);
+      expect(bullet.helpfulCount).toBe(0);
+      expect(bullet.feedbackEvents).toEqual([]);
+      expect(result.decisionLog?.some(entry => entry.phase === "promotion" && entry.bulletId === bullet.id)).toBe(true);
+    });
+
+    it("keeps duplicate drafts inactive when current validation cannot approve their exact definition", () => {
+      const changes: Array<(record: RuleValidationRecord) => void> = [
+        record => { record.method = "disabled"; },
+        record => { record.verdict = "ACCEPT_WITH_CAUTION"; },
+        record => { record.suggestedState = "draft"; },
+        record => { record.rule.content = record.rule.content.toUpperCase(); },
+        record => { record.rule.kind = "anti_pattern"; },
+        record => { record.rule.scope = "language"; record.rule.scopeKey = "python"; },
+        record => { record.evidence = record.evidence.slice(0, 4); },
+        record => { record.evidence[0].sessionPath = record.sourceSession; },
+        record => { record.evidence[0].supports = false; },
+        record => { record.historyIssues = ["Archive unavailable"]; },
+      ];
+      for (const change of changes) {
+        const bullet = createTestBullet({ content: "Verify transaction boundaries before retrying database writes." });
+        const record = successorValidation([bullet], bullet.content, { replacedRules: undefined });
+        change(record);
+        const delta: PlaybookDelta = { type: "add", sourceSession: record.sourceSession, reason: "Reconsider draft",
+          bullet: { ...snapshotRuleDefinition(bullet), category: bullet.category, state: "active" } };
+        curatePlaybook(createTestPlaybook([bullet]), [delta], config, undefined, {
+          useValidatedState: true, validationRecords: new Map([[delta, record]]),
+        });
+        expect(bullet.state).toBe("draft");
+        expect(bullet.lastValidatedAt).toBeUndefined();
+      }
+    });
+
+    it("requires current activation authorization and preserves disputed or retired duplicate drafts", () => {
+      for (const reason of ["historical", "unapproved", "harmful", "deprecate", "retired"] as const) {
+        const bullet = createTestBullet({ content: "Verify transaction boundaries before retrying database writes.",
+          helpfulCount: 10, feedbackEvents: Array.from({ length: 10 }, () => createFeedbackEvent("helpful")),
+          ...(reason === "retired" ? { state: "retired" as const, deprecated: true } : {}) });
+        const record = successorValidation([bullet], bullet.content, { replacedRules: undefined });
+        bullet.validationHistory = [record];
+        const delta: PlaybookDelta = { type: "add", sourceSession: record.sourceSession, reason: "Reconsider draft",
+          bullet: { ...record.rule, category: bullet.category, state: "active" } };
+        const deltas: PlaybookDelta[] = [delta];
+        if (reason === "harmful") deltas.push({ type: "harmful", bulletId: bullet.id, reason: "caused_bug", sourceSession: record.sourceSession });
+        if (reason === "deprecate") deltas.push({ type: "deprecate", bulletId: bullet.id, reason: "Disputed in this batch" });
+        curatePlaybook(createTestPlaybook([bullet]), deltas, config, undefined, {
+          useValidatedState: reason !== "unapproved",
+          validationRecords: reason === "historical" ? undefined : new Map([[delta, record]]),
+        });
+        expect(bullet.state).toBe(reason === "retired" ? "retired" : "draft");
+        expect(bullet.lastValidatedAt).toBeUndefined();
+      }
+    });
+
     it("reinforces exact duplicate content with helpful feedback", () => {
       const initialHelpfulCount = 0;
       const existingBullet = createTestBullet({

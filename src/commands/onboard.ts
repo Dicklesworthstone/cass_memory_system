@@ -953,8 +953,9 @@ export async function onboardCommand(
     await withLock(logPath, async () => {
       const processedLog = new ProcessedLog(logPath);
       await processedLog.load({ budget: { remainingBytes: PROCESSED_LOG_RECOVERY_MAX_BYTES } });
-      // A reflected session already has its own marker and growth watermark.
-      if (!processedLog.has(sessionPath)) {
+      // Existing reflection records own their retry cursor, deferred extraction,
+      // destination binding and pending feedback, even before learning finishes.
+      if (!processedLog.get(sessionPath)) {
         await processedLog.append({ sessionPath, processedAt: now(), deltasGenerated: 0 }, { skipLock: true });
       }
     });

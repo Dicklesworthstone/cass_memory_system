@@ -14,6 +14,7 @@ import path from "node:path";
 import yaml from "yaml";
 
 import { recordFeedback } from "../src/commands/mark.js";
+import { onboardCommand } from "../src/commands/onboard.js";
 import * as diaryModule from "../src/diary.js";
 import { withLock } from "../src/lock.js";
 import type { LLMIO } from "../src/llm.js";
@@ -752,7 +753,7 @@ describe("deferred reflection without an LLM", () => {
     });
   });
 
-  test("discovers deferred source outside the timeline after extraction becomes available", async () => {
+  test("resumes deferred source after onboarding completion when extraction becomes available outside the timeline", async () => {
     await withIsolatedHome(async env => {
       writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
       const session = path.join(env.home, "sessions", "old-deferred.jsonl");
@@ -763,6 +764,15 @@ describe("deferred reflection without an LLM", () => {
         maxReflectorIterations: 1, sessionIncludeAll: true });
       await withEnv({ CASS_MEMORY_LLM: "none", CM_REFLECTOR_STUBS: undefined }, async () => {
         expect((await orchestrateReflection(config, { session })).errors).toEqual([]);
+        const logPath = getProcessedLogPath();
+        const beforeCompletion = readFileSync(logPath, "utf8");
+        const output = spyOn(console, "log").mockImplementation(() => {});
+        try {
+          await onboardCommand({ markDone: session, json: true });
+        } finally {
+          output.mockRestore();
+        }
+        expect(readFileSync(logPath, "utf8")).toBe(beforeCompletion);
         config.cassPath = await makeCassStub(env.home, { timeline: '{"groups":[]}', search: "[]" });
         const idle = await orchestrateReflection(config, { days: 1 });
         expect(idle.errors).toEqual([]);
@@ -823,6 +833,65 @@ describe("deferred reflection without an LLM", () => {
         const saved = (readPlaybook(env.playbookPath).bullets as PlaybookBullet[])[0]!;
         expect(saved.helpfulCount).toBe(1);
         expect(saved.harmfulCount).toBe(0);
+      });
+    });
+  });
+});
+
+describe("orchestrator draft activation", () => {
+  test.each(["global", "repository"] as const)("activates an existing %s draft after independent corroboration", async (layer) => {
+    await withIsolatedHome(async (env) => {
+      const workspace = path.join(env.home, "project");
+      mkdirSync(workspace, { recursive: true });
+      expect(Bun.spawnSync(["git", "init", "--quiet", workspace]).exitCode).toBe(0);
+      process.chdir(workspace);
+      const scope = layer === "repository" ? "workspace" : "global";
+      const draft = createBullet({ content: "Verify transaction boundaries before retrying database writes.",
+        state: "draft", scope, sourceSessions: ["/sessions/original-draft.jsonl"] });
+      const target = layer === "repository" ? path.join(workspace, ".cass", "playbook.yaml") : env.playbookPath;
+      mkdirSync(path.dirname(target), { recursive: true });
+      writeFileSync(target, yaml.stringify(createTestPlaybook([draft])));
+      const sessionPath = path.join(env.home, "sessions", "corroborated-draft.jsonl");
+      writeJsonlSession(sessionPath, [
+        { role: "user", content: "Review the successful migration and extract its reusable procedure.", cwd: workspace },
+        { role: "assistant", content: "We verified transaction boundaries before retrying database writes. The migration completed successfully.", cwd: workspace },
+      ]);
+      const hits = Array.from({ length: 5 }, (_, index) => ({
+        source_path: path.join(env.home, "archive", `corroboration-${index}.jsonl`), workspace,
+        source_id: "local", conversation_id: index + 1, line_number: 1, agent: "codex",
+        snippet: `Independent migration ${index} completed successfully. We verified transaction boundaries before retrying database writes.`,
+      }));
+      for (const hit of hits) writeJsonlSession(hit.source_path, [{ role: "assistant", content: hit.snippet, cwd: workspace }]);
+      const cassPath = await makeCassStub(env.home, { search: JSON.stringify(hits) });
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir, cassPath,
+        validationEnabled: true, semanticSearchEnabled: false, maxReflectorIterations: 1,
+        projectRuleRouting: layer === "repository" ? "repo" : "off" });
+      writeFileSync(env.configPath, JSON.stringify(config));
+      await withEnv({ CASS_MEMORY_LLM: "none", CM_FORCE_CASS_SEARCH: "1" }, async () => {
+        await withLlmShim({ reflector: { deltas: [{ type: "add", sourceSession: sessionPath,
+          reason: "Observed the same successful procedure", bullet: { content: draft.content, category: draft.category, scope } }] } }, async (io) => {
+          const validatingIO: LLMIO = { ...io, generateObject: async <T>(request: any) => {
+            if (!request.prompt.includes("<proposed_rule>")) return io.generateObject<T>(request);
+            for (const hit of hits) expect(request.prompt).toContain(hit.snippet);
+            return { object: { verdict: "ACCEPT", confidence: 0.95,
+              reason: "Five independent successful migrations support the exact procedure.",
+              evidence: { supporting: hits.map((hit, index) => `[${index + 1}] ${hit.snippet}`), contradicting: [] },
+              suggestedRefinement: null } as T };
+          } };
+          const first = await orchestrateReflection(config, { session: sessionPath, io: validatingIO });
+          expect(first.errors).toEqual([]);
+          expect(first.sessionsProcessed).toBe(1);
+          const rules = readPlaybook(target).bullets as PlaybookBullet[];
+          expect(rules).toHaveLength(1);
+          expect(rules[0]).toMatchObject({ id: draft.id, content: draft.content, state: "active", helpfulCount: 1 });
+          expect(rules[0].validationHistory?.at(-1)?.evidence).toHaveLength(5);
+          expect(rules[0].lastValidatedAt).toBe(rules[0].validationHistory?.at(-1)?.validatedAt);
+          const retry = await orchestrateReflection(config, { session: sessionPath, force: true, io: validatingIO });
+          expect(retry.errors).toEqual([]);
+          const retried = readPlaybook(target).bullets as PlaybookBullet[];
+          expect(retried).toHaveLength(1);
+          expect(retried[0]).toMatchObject({ id: draft.id, state: "active", helpfulCount: 1 });
+        });
       });
     });
   });

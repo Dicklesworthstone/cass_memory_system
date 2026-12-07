@@ -221,6 +221,12 @@ when available, and the actual SSH target for remote evidence. A disabled or
 skipped check is recorded explicitly; it does not invent a successful validation.
 Repeated observations are deduplicated and these records add no helpful votes.
 
+When later reflection validates the exact instruction and applicability of a
+stored draft against five independent supporting sessions, that rule becomes
+active and records the validation time. Current contradictory feedback or
+retirement proposals block activation. Duplicate feedback remains counted once,
+including when a previously processed transcript is deliberately revisited.
+
 ### Graceful Degradation
 
 The system works even when components are missing:
@@ -1167,6 +1173,11 @@ and then stop with a pending status instead of looping or claiming completion.
 Deferred sources remain discoverable after their timeline entries age out.
 Rewritten source requires restoration or an explicit `--force`; historical
 zero-delta completions are not automatically reinterpreted as deferred work.
+
+For sessions with automatic reflection records, `cm onboard mark-done` records
+manual onboarding progress and retains the extraction cursor, retry state,
+remote destination, and pending outcome receipts. Automatic learning can then
+resume from its saved boundary.
 
 An exporter that exits successfully must still supply complete, untruncated
 structured records. For local sessions, cm can recover from invalid exports by
