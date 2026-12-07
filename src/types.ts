@@ -858,13 +858,20 @@ export const DegradedSummarySchema = z
   .partial();
 export type DegradedSummary = z.infer<typeof DegradedSummarySchema>;
 
+export const MAX_HISTORY_POLICY_WORKSPACES = 128;
+export const HistoryPolicyWorkspacesSchema = z.array(z.union([
+  z.string().min(1).max(4096).refine(value => !value.includes("\0")),
+  z.object({ sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
+])).max(MAX_HISTORY_POLICY_WORKSPACES);
+
 export const ContextResultSchema = z.object({
   task: z.string(),
   relevantBullets: z.array(ContextBulletSchema),
   antiPatterns: z.array(ContextBulletSchema),
-  historySnippets: z.array(CassSearchHitSchema),
-  /** Local policy used for a history query. A protected pathname is represented by its SHA-256 digest. */
-  historyWorkspace: z.union([z.string(), z.object({ sha256: z.string() })]).optional(),
+  historySnippets: z.array(CassSearchHitSchema.and(z.object({
+    /** Every local policy consulted for this hit. Null means safe limits were exceeded. */
+    historyPolicyWorkspaces: HistoryPolicyWorkspacesSchema.nullable().optional(),
+  }))),
   deprecatedWarnings: z.array(z.string()),
   suggestedCassQueries: z.array(z.string()),
   degraded: DegradedSummarySchema.optional(),

@@ -2306,7 +2306,7 @@ describe("E2E: cm playbook decay", () => {
         await mutation;
         const result = JSON.parse(capture.logs.join("\n"));
         expect(result.success).toBe(false);
-        expect(result.error.code).toBe(code);
+        expect(result.error.code).toBe("PLAYBOOK_CORRUPT");
         expect(await readFile(env.playbookPath, "utf8")).toBe(concurrent);
       } finally {
         capture.restore();

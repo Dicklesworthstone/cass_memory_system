@@ -1276,9 +1276,12 @@ is used. Context logging and outcome feedback follow that same playbook owner.
 To read the archived message behind a history snippet, pipe the JSON context result
 to `cm evidence`. Hits are numbered from 1 in the order returned. The command
 uses the hit's archive, conversation and message coordinates for local and
-configured SSH sources. It applies caller, context workspace and local source
-redaction before limiting message text. If a redaction policy protects the
-context workspace's pathname, pass the original path to `evidence --workspace`.
+configured SSH sources. Before limiting message text it reapplies the current
+redaction policies of the original caller, context workspace and selected rules'
+sources, along with the reader's and local hit's policies. When a policy protects
+a source directory's pathname, supply its path with `evidence --policy-workspace`.
+Rerun the context search if a saved result predates policy provenance. A hit
+must include its original source, conversation ID and origin for an exact read.
 
 ```bash
 cm context "migration" --workspace . --json | cm evidence --hit 2 --context-lines 1 --json

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmod, mkdir, readFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -12,7 +12,7 @@ import {
 import { readHistoryEvidence, type HistoryEvidenceInput } from "../src/history-evidence.js";
 import { CassHitSchema } from "../src/types.js";
 import { formatRemoteSessionReference } from "../src/utils.js";
-import { createTestConfig } from "./helpers/factories.js";
+import { createTestBullet, createTestConfig, createTestPlaybook } from "./helpers/factories.js";
 import { makeCassStub, withTempCassHome, writeFileInDir, type TestEnv } from "./helpers/temp.js";
 
 type RobotMessage = {
@@ -95,27 +95,47 @@ describe("canonical history evidence", () => {
     await isolated(async (env, caller) => {
       const source = path.join(env.home, "source");
       const project = path.join(env.home, "project");
+      const ruleSource = path.join(env.home, "rule-provenance-project");
+      const ruleDirectory = path.join(env.home, "physical-rule-source");
+      const reader = path.join(env.home, "reader");
+      await policyRepository(ruleDirectory, ["RULE-ONLY"]);
+      await symlink(ruleDirectory, ruleSource, "junction");
+      await policyRepository(reader, ["READER-ONLY"]);
+      await writeFile(env.playbookPath, JSON.stringify(createTestPlaybook([
+        createTestBullet({ id: "migration", content: "Migration", scope: "global", workspace: ruleSource }),
+      ])));
+      await writeFile(env.configPath, JSON.stringify({ semanticSearchEnabled: false }));
       await policyRepository(caller, ["CALLER-ONLY"]);
       await policyRepository(project, ["PROJECT-ONLY"]);
       await policyRepository(source, ["PRIVATE-EVIDENCE"]);
+      const recorded = path.join(env.home, "recorded-project");
+      await policyRepository(recorded, ["RECORDED-ONLY"]);
+      const transcript = await writeFileInDir(env.home, "archive/sessions.jsonl",
+        JSON.stringify({ type: "session_meta", payload: { cwd: recorded } }) + "\n");
       const hits = [1, 7].map((index, rank) => ({
-        source_path: "/archive/multiple conversations.db", line_number: index,
+        source_path: transcript, line_number: index,
         source_id: "local", conversation_id: rank ? 41 : 20,
-        workspace: source, agent: "codex", snippet: "migration", score: 1 - rank / 10,
+        workspace: source, agent: "codex", snippet: "migration RULE-ONLY RECORDED-ONLY", score: 1 - rank / 10,
       }));
       const cass = await makeCassStub(env.home, {
         exitCode: 0, search: JSON.stringify(hits),
-        expand: JSON.stringify([archiveMessage(4, "neighbor"), archiveMessage(7, "PRIVATE-EVIDENCE PROJECT-ONLY CALLER-ONLY decision")]),
+        expand: JSON.stringify([archiveMessage(4, "neighbor"), archiveMessage(7, "PRIVATE-EVIDENCE PROJECT-ONLY CALLER-ONLY RULE-ONLY READER-ONLY RECORDED-ONLY decision")]),
       });
       const binary = [process.execPath, fileURLToPath(new URL("../src/cm.ts", import.meta.url))];
       const options = {
         cwd: caller, env: { ...process.env, HOME: env.home, CASS_PATH: cass },
         stdout: "pipe" as const, stderr: "pipe" as const,
       };
-      const context = Bun.spawnSync([...binary, "context", "migration", "--workspace", project, "--limit", "0", "--json"], options);
+      const search = () => Bun.spawnSync([...binary, "context", "migration", "--workspace", project, "--json"], options);
+      const context = search();
       expect(context.exitCode).toBe(0);
-      const open = (hit: string) => Bun.spawnSync([...binary, "evidence", "--hit", hit, "--json"], {
-        ...options, stdin: context.stdout,
+      const envelope = JSON.parse(context.stdout.toString());
+      expect(context.stdout.toString()).not.toContain("RECORDED-ONLY");
+      expect(context.stdout.toString()).not.toContain("RULE-ONLY");
+      await rename(transcript, transcript + ".moved");
+      expect(envelope.data.relevantBullets.map((b: {id: string}) => b.id)).toEqual(["migration"]);
+      const open = (hit: string, stdin = context.stdout, args: string[] = []) => Bun.spawnSync([...binary, "evidence", "--hit", hit, "--json", ...args], {
+        ...options, cwd: reader, stdin,
       });
       const selected = open("2");
       expect(selected.exitCode).toBe(0);
@@ -126,6 +146,9 @@ describe("canonical history evidence", () => {
       expect(selected.stdout.toString()).not.toContain("PRIVATE-EVIDENCE");
       expect(selected.stdout.toString()).not.toContain("CALLER-ONLY");
       expect(selected.stdout.toString()).not.toContain("PROJECT-ONLY");
+      expect(selected.stdout.toString()).not.toContain("RULE-ONLY");
+      expect(selected.stdout.toString()).not.toContain("READER-ONLY");
+      expect(selected.stdout.toString()).not.toContain("RECORDED-ONLY");
       // The stub always returns conversation 41. Hit 1 belongs to a different
       // conversation at the same path, so the shared reader must reject it.
       const wrong = open("1");
@@ -134,6 +157,22 @@ describe("canonical history evidence", () => {
       const missing = open("3");
       expect(missing.exitCode).not.toBe(0);
       expect(JSON.parse(missing.stdout.toString())).toMatchObject({ success: false, error: { code: "INVALID_INPUT" } });
+      const stale = structuredClone(envelope);
+      delete stale.data.historySnippets[1].historyPolicyWorkspaces;
+      expect(open("2", Buffer.from(JSON.stringify(stale))).exitCode).not.toBe(0);
+      for (const field of ["conversation_id", "source_id", "origin"]) {
+        const incomplete = structuredClone(envelope);
+        delete incomplete.data.historySnippets[1][field];
+        expect(open("2", Buffer.from(JSON.stringify(incomplete))).exitCode).not.toBe(0);
+      }
+      await policyRepository(ruleSource, ["RULE-ONLY", "rule-provenance-project"]);
+      const hidden = search();
+      expect(hidden.exitCode).toBe(0);
+      expect(hidden.stdout.toString()).not.toContain("rule-provenance-project");
+      expect(open("2", hidden.stdout).exitCode).not.toBe(0);
+      const supplied = open("2", hidden.stdout, ["--policy-workspace", ruleSource]);
+      expect(supplied.exitCode).toBe(0);
+      expect(supplied.stdout.toString()).not.toContain("RULE-ONLY");
     });
   }, 30_000);
 

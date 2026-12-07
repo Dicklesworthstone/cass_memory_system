@@ -128,6 +128,8 @@ export async function snapshotRuleSourceProvenance(
 interface RulePrivacyOptions {
   workspace?: string;
   repoRoot?: string | null;
+  /** Retain policy provenance for a later read, including workspaces with no current extra patterns. */
+  policyWorkspaces?: Map<string, string>;
   /** Reuse evidence already loaded for a detailed explanation. */
   diaries?: Iterable<DiaryEntry>;
 }
@@ -192,7 +194,7 @@ export async function resolveRuleSanitization(
       }
     }
     for (const source of workspaces) {
-      for (const pattern of await loadSourceRedactions(source)) patterns.add(pattern);
+      for (const pattern of await loadSourceRedactions(source, options.policyWorkspaces)) patterns.add(pattern);
     }
     const extraPatterns = [...patterns];
     if (compileExtraPatterns(extraPatterns).length !== extraPatterns.length) throw new RulePrivacyError();

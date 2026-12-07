@@ -158,6 +158,7 @@ export function createProgram(argv: string[] = process.argv): Command {
     .option("--context-lines <n>", "Neighboring messages on each side (0–100, default: 5)", toInt)
     .option("--max-chars <n>", "Message content budget (1–50000, default: 20000)", toInt)
     .option("--workspace <path>", "Use the same caller workspace as the context request")
+    .option("--policy-workspace <paths...>", "Resolve protected policy directories in a saved context result")
     .option("-j, --json", "Output JSON")
     .addHelpText("after", () => `\nExample:\n  ${getCliName()} context "migration" --json | ${getCliName()} evidence --hit 2 --json\n`)
     .action(evidenceCommand);

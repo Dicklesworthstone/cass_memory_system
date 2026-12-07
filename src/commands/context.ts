@@ -34,6 +34,7 @@ import {
   type ContextBullet,
   type ContextResult,
   ErrorCode,
+  MAX_HISTORY_POLICY_WORKSPACES,
   type PlaybookBullet,
   type ScoredBullet,
 } from "../types.js";
@@ -794,9 +795,13 @@ export async function generateContextResult(
     selectionStats.droppedByLimit = activeBullets.length;
   }
 
+  const policyWorkspaces = new Map<string, string>([[process.cwd(), process.cwd()]]);
+  if (effectiveWorkspace) policyWorkspaces.set(effectiveWorkspace, effectiveWorkspace);
+  const hitPolicies = new Map<CassSearchHit, { addresses: Map<string, string>; redact: (value: string) => string }>();
   const policy = await resolveRuleSanitization(topBullets, config, {
     workspace: effectiveWorkspace,
     repoRoot: sources.repoRoot,
+    policyWorkspaces,
   });
   const redact = (text: string) => sanitize(text, policy);
   const { rules, antiPatterns } = groupRulesAndPitfalls(topBullets);
@@ -819,6 +824,7 @@ export async function generateContextResult(
       cassQuery,
       {
         limit: historyLimit,
+        onHitPolicy: (hit, addresses, redact) => hitPolicies.set(hit, { addresses, redact }),
         days: flags.days ?? config.historyLookbackDays,
         workspace: flags.workspace,
         timeout: config.cassHistoryTimeoutSeconds ?? DEFAULT_CASS_HISTORY_TIMEOUT_SECONDS,
@@ -880,10 +886,16 @@ export async function generateContextResult(
   if (degraded) {
     result.degraded = degraded;
   }
-  if (cassHits.length > 0 && effectiveWorkspace) {
-    result.historyWorkspace = redact(effectiveWorkspace) === effectiveWorkspace
-      ? effectiveWorkspace
-      : { sha256: createHash("sha256").update(effectiveWorkspace).digest("hex") };
+  for (const [index, snippet] of result.historySnippets.entries()) {
+    const hitPolicy = hitPolicies.get(cassHits[index]);
+    const protect = hitPolicy?.redact ?? redact;
+    const hidden = new Map<string, boolean>();
+    for (const [supplied, physical] of [...policyWorkspaces, ...(hitPolicy?.addresses ?? [])]) {
+      hidden.set(physical, Boolean(hidden.get(physical)) || protect(supplied) !== supplied || protect(physical) !== physical);
+    }
+    snippet.historyPolicyWorkspaces = hidden.size > MAX_HISTORY_POLICY_WORKSPACES ? null :
+      [...hidden].map(([source, protectedPath]) => protectedPath
+        ? { sha256: createHash("sha256").update(source).digest("hex") } : source);
   }
   result.retrieval = selectionStats;
   if (traumaWarning) result.traumaWarning = traumaWarning;

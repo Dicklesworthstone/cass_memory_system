@@ -539,6 +539,8 @@ export function cassSessionReference(hit: CassHit): string {
 }
 
 export interface CassSearchOptions {
+  /** Report the actual local source policy consulted for each accepted hit, before its raw transcript can move. */
+  onHitPolicy?: (hit: CassHit, addresses: Map<string, string>, redact: (value: string) => string) => void;
   /** Original input values for privacy checks before a caller normalized its search arguments. */
   originalSearchValues?: string[];
   limit?: number;
@@ -1034,11 +1036,13 @@ export async function safeCassSearchWithDegraded(
   // local-first ties and each host's native order on equal scores.
   const hits: CassHit[] = [];
   const sessionWorkspaces = new Map<string, string | undefined>();
+  const sourceAddresses = options.onHitPolicy ? new Map<string, string>() : undefined;
   const sourcePatterns = new Map<string, RegExp[] | null>();
   let withheld = 0;
   for (const hit of [...localHits, ...remoteResults.flatMap((r) => r.hits)]) {
     const origin = hit.origin ?? { kind: "local" as const };
     let policy = compiledConfig;
+    const addresses = options.onHitPolicy ? new Map<string, string>() : undefined;
     if (origin.kind === "local" && compiledConfig.enabled) {
       // Recorded provenance may differ from an older index. Both sources can
       // add redactions. Remote pathnames never authorize local file reads.
@@ -1052,7 +1056,7 @@ export async function safeCassSearchWithDegraded(
         if (!workspace) continue;
         if (!sourcePatterns.has(workspace)) {
           try {
-            const source = await loadSourceRedactions(workspace);
+            const source = await loadSourceRedactions(workspace, sourceAddresses);
             const patterns = compileExtraPatterns(source);
             sourcePatterns.set(workspace, patterns.length === source.length ? patterns : null);
           } catch {
@@ -1060,6 +1064,9 @@ export async function safeCassSearchWithDegraded(
           }
         }
         const extra = sourcePatterns.get(workspace);
+        const supplied = path.resolve(expandPath(workspace));
+        const resolved = sourceAddresses?.get(supplied);
+        if (resolved) addresses?.set(supplied, resolved);
         if (!extra) {
           policyMissing = true;
           break;
@@ -1071,11 +1078,13 @@ export async function safeCassSearchWithDegraded(
         continue;
       }
     }
-    hits.push({
+    const sanitizedHit = {
       ...hit, origin,
       ...(hit.title !== undefined ? { title: sanitize(hit.title, policy) } : {}),
       snippet: sanitize(hit.snippet, policy),
-    });
+    };
+    hits.push(sanitizedHit);
+    if (addresses) options.onHitPolicy?.(sanitizedHit, addresses, value => sanitize(value, policy));
   }
   if (withheld) {
     const message = `Withheld ${withheld} local history hit(s) whose source redaction policy could not be read or applied.`;

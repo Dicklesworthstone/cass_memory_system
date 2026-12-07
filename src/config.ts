@@ -210,7 +210,7 @@ function repoRedactionPatterns(config: Partial<Config>): string[] {
 }
 
 /** A history hit can add its source's redactions, never its provider or other settings. */
-export async function loadSourceRedactions(workspace: string): Promise<string[]> {
+export async function loadSourceRedactions(workspace: string, addresses?: Map<string, string>): Promise<string[]> {
   // Search the physical checkout without relying on git rev-parse, whose
   // missing-binary, permissions and unsafe-ownership errors are not evidence
   // that the project has no policy. A deleted subdirectory may still belong
@@ -223,7 +223,12 @@ export async function loadSourceRedactions(workspace: string): Promise<string[]>
     if (parent === directory) return [];
     directory = parent;
   }
-  directory = await fs.realpath(directory);
+  const existing = directory;
+  directory = await fs.realpath(existing);
+  if (addresses) {
+    const supplied = path.resolve(expandPath(workspace));
+    addresses.set(supplied, path.resolve(directory, path.relative(existing, supplied)));
+  }
   for (;;) {
     if (await fileExists(path.join(directory, ".git"))) {
       const dir = path.join(directory, ".cass");
