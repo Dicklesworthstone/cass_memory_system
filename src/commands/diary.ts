@@ -4,11 +4,9 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import chalk from "chalk";
-import { readSessionMetadata, type SessionMetadata } from "../cass.js";
-import { getSanitizeConfig, loadConfig } from "../config.js";
-import { formatRawSession, generateDiary, generateDiaryFromContent } from "../diary.js";
+import { loadConfig } from "../config.js";
+import { generateDiaryFromContent, prepareDiarySource } from "../diary.js";
 import { iconPrefix } from "../output.js";
-import { compileExtraPatterns, sanitize } from "../sanitize.js";
 import { ErrorCode } from "../types.js";
 import { expandPath, formatRemoteSessionReference, parseRemoteSessionReference, printJsonResult, reportError } from "../utils.js";
 import { normalizeWorkspacePath } from "../workspace.js";
@@ -57,62 +55,41 @@ export async function diaryCommand(
     if (remote && options.raw) {
       throw new Error("Remote sessions require an authorized cass export; omit --raw");
     }
-    // Archived transcripts usually live outside the project they describe.
-    // Read provenance before selecting project policy or exporting content.
-    // Remote workspace metadata belongs to another machine. Only caller and
-    // explicitly selected local policy can protect a remote diary export.
-    const recorded: SessionMetadata = remote ? {} : readSessionMetadata(validatedPath);
+    if (options.workspace && parseRemoteSessionReference(options.workspace)) {
+      throw new Error("Select a local policy directory with --workspace, not a remote source reference");
+    }
     const callerWorkspace = normalizeWorkspacePath(process.cwd());
-    const sourceWorkspace = recorded.workspace ? normalizeWorkspacePath(recorded.workspace) : undefined;
     const selectedWorkspace = options.workspace?.trim() ? normalizeWorkspacePath(options.workspace) : undefined;
     const callerConfig = await loadConfig({}, { cwd: callerWorkspace });
-    const sourceConfig = sourceWorkspace && sourceWorkspace !== callerWorkspace
-      ? await loadConfig({}, { cwd: sourceWorkspace })
-      : callerConfig;
-    const selectedConfig = !selectedWorkspace || selectedWorkspace === sourceWorkspace
-      ? sourceConfig
-      : selectedWorkspace === callerWorkspace
-        ? callerConfig
-        : await loadConfig({}, { cwd: selectedWorkspace });
-    // An explicit destination controls extraction policy, never provenance.
-    // Keep every applicable project's additive redactions at both the raw
-    // and cass-export boundaries; loadConfig still owns the trust policy.
-    const config = {
-      ...selectedConfig,
-      sanitization: {
-        ...selectedConfig.sanitization,
-        extraPatterns: [...new Set([
-          ...callerConfig.sanitization.extraPatterns,
-          ...sourceConfig.sanitization.extraPatterns,
-          ...selectedConfig.sanitization.extraPatterns,
-        ])],
+    const source = await prepareDiarySource(validatedPath, callerConfig, {
+      raw: options.raw,
+      policyWorkspaces: selectedWorkspace ? [selectedWorkspace] : [],
+      selectConfig: async (metadata) => {
+        // Select project settings only from the verified whole source. Remote
+        // working directories remain provenance on their own machine.
+        const sourceWorkspace = remote ? undefined : metadata.workspace;
+        const sourceConfig = sourceWorkspace && sourceWorkspace !== callerWorkspace
+          ? await loadConfig({}, { cwd: sourceWorkspace }) : callerConfig;
+        const selectedConfig = !selectedWorkspace || selectedWorkspace === sourceWorkspace
+          ? sourceConfig : selectedWorkspace === callerWorkspace
+            ? callerConfig : await loadConfig({}, { cwd: selectedWorkspace });
+        return { ...selectedConfig, sanitization: {
+          ...selectedConfig.sanitization,
+          enabled: [callerConfig, sourceConfig, selectedConfig].some(config => config.sanitization.enabled),
+          extraPatterns: [...new Set([
+            ...callerConfig.sanitization.extraPatterns,
+            ...sourceConfig.sanitization.extraPatterns,
+            ...selectedConfig.sanitization.extraPatterns,
+          ])],
+        } };
       },
-    };
-    const metadata = { agent: recorded.agent, workspace: sourceWorkspace };
-
-    // Generate the diary
-    let diary: import("../types.js").DiaryEntry;
-    if (options.raw) {
-      const rawContent = await fs.readFile(validatedPath, "utf-8");
-      const ext = path.extname(validatedPath).toLowerCase();
-      const shouldFormat =
-        ext === ".jsonl" || ext === ".json" || ext === ".md" || ext === ".markdown";
-      const formatted = shouldFormat ? formatRawSession(rawContent, ext) : rawContent;
-
-      const sanitizeConfig = getSanitizeConfig(config);
-      const compiledConfig = {
-        ...sanitizeConfig,
-        extraPatterns: compileExtraPatterns(sanitizeConfig.extraPatterns),
-      };
-      const sanitized = sanitize(formatted, compiledConfig, "learning");
-
-      diary = await generateDiaryFromContent(validatedPath, sanitized, config, metadata);
-    } else {
-      diary = await generateDiary(validatedPath, config, metadata);
-    }
+    });
+    const diary = await generateDiaryFromContent(
+      source.sessionPath, source.sanitizedContent, source.config, source.metadata,
+    );
 
     // Handle output
-    await handleDiaryOutput(diary, options, config, { command, startedAtMs });
+    await handleDiaryOutput(diary, options, source.config, { command, startedAtMs });
   } catch (err: any) {
     const message = err?.message || String(err);
     reportError(`Failed to generate diary: ${message}`, {

@@ -1,12 +1,17 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { cassExport, cassExportRecordSnapshot, cassSessionKey, formatSessionRecords, safeCassSearch } from "./cass.js";
+import {
+  type CassRecordSnapshot, cassExportRecordSnapshot, cassSessionKey, extractSessionAgent,
+  formatSessionRecords, parseLocalSessionSnapshot, safeCassSearch, sessionExportWorkspaces,
+} from "./cass.js";
+import { getSanitizeConfig, loadSourceRedactions } from "./config.js";
+import { readBoundedFile } from "./input-limits.js";
 import { extractDiary, generateSearchQueries } from "./llm.js";
 import { withLock } from "./lock.js";
 import { compileExtraPatterns, sanitize, verifySanitization } from "./sanitize.js";
 import { containsCmSubprocessPayload, isCmSubprocessTranscriptPath } from "./subprocess-tag.js";
-import { normalizeWorkspacePath } from "./workspace.js";
+import { normalizeWorkspacePath, resolveCheckoutRoot } from "./workspace.js";
 import {
   CassHit,
   type Config,
@@ -431,37 +436,196 @@ function generateQuickSummary(content: string, task?: string): string {
   return "Coding session";
 }
 
-/** Remote provenance comes from the authorized source, never a local path lookup. */
-async function exportDiarySource(
+export interface DiarySourceOptions {
+  raw?: boolean;
+  metadata?: SessionMetadataHint;
+  /** Additional local policy sources, such as an explicitly selected project. */
+  policyWorkspaces?: readonly string[];
+  /** CLI project settings are selected only after complete provenance is known. */
+  selectConfig?: (metadata: SessionMetadataHint) => Promise<Config>;
+}
+
+const DIARY_SOURCE_MAX_BYTES = 50 * 1024 * 1024;
+
+/** The raw command also accepts conversation/turns containers and JSON objects. */
+function rawDiarySnapshot(content: string, sessionPath: string): CassRecordSnapshot {
+  const extension = path.extname(sessionPath).toLowerCase();
+  if (extension !== ".json" && extension !== ".jsonl") {
+    // Archived JSON transcripts need the same privacy checks regardless of
+    // their filename. Plain text can also contain structural metadata lines;
+    // retain their provenance without discarding the surrounding conversation.
+    let wholeJson = false;
+    try {
+      const parsed: unknown = JSON.parse(content);
+      wholeJson = parsed !== null && typeof parsed === "object";
+    } catch {
+      // JSONL and ordinary text are handled below.
+    }
+    if (wholeJson) return rawDiarySnapshot(content, `${sessionPath}.json`);
+    const lines = parseLocalSessionSnapshot(content, `${sessionPath}.jsonl`);
+    if (lines.malformedLines === 0) return lines;
+    if (/^\s*(?:\{|\[\s*(?:\{|\]))/u.test(content)) {
+      throw new Error("Incomplete structured diary source; repair the transcript before generating a diary");
+    }
+    const [workspace, ...alternates] = sessionExportWorkspaces(lines);
+    const agent = extractSessionAgent(lines.records ?? []);
+    return { records: null, malformedLines: 0,
+      ...(workspace || agent ? { metadata: { ...(workspace ? { workspace } : {}), ...(agent ? { agent } : {}) } } : {}),
+      ...(alternates.length ? { additionalEnvelopeWorkspaces: alternates } : {}),
+    };
+  }
+  const snapshot = parseLocalSessionSnapshot(content, sessionPath);
+  if (snapshot.malformedLines > 0) {
+    throw new Error("Incomplete JSONL diary source; repair every malformed record before generating a diary");
+  }
+  if (extension !== ".json" || snapshot.records !== null) return snapshot;
+  let parsed: unknown;
+  try { parsed = JSON.parse(content); }
+  catch { throw new Error("Incomplete JSON diary source; repair the transcript before generating a diary"); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Expected a structured JSON diary source");
+  }
+  const envelope = parsed as Record<string, unknown>;
+  const metadata = envelope._meta;
+  if (envelope.truncated === true || (metadata && typeof metadata === "object" &&
+      (metadata as Record<string, unknown>).truncated === true)) {
+    throw new Error("Incomplete JSON diary source; truncated exports cannot establish source privacy");
+  }
+  const records: unknown[] = [envelope];
+  for (const key of ["messages", "conversation", "turns"]) {
+    const messages = envelope[key];
+    if (messages === undefined) continue;
+    if (!Array.isArray(messages) || !messages.every(record =>
+      record !== null && typeof record === "object" && !Array.isArray(record))) {
+      throw new Error("Incomplete JSON diary source; expected structured conversation records");
+    }
+    records.push(...messages);
+  }
+  return { records, malformedLines: 0 };
+}
+
+function diarySourceWorkspace(workspaces: string[]): string | undefined {
+  if (workspaces.length === 0) return undefined;
+  const roots = new Set(workspaces.map(resolveCheckoutRoot));
+  if (roots.size > 1) {
+    throw new Error("Diary transcript contains conflicting source projects; separate their evidence before generating a diary");
+  }
+  // Preserve the most specific recorded directory within the one source
+  // checkout. The caller and an explicit selection never invent provenance.
+  return workspaces.reduce((selected, workspace) => workspace.length > selected.length ? workspace : selected);
+}
+
+/**
+ * Resolve every source policy from the complete image used for extraction.
+ * Remote provenance comes only from the authorized export, never a local path.
+ */
+export async function prepareDiarySource(
   sessionPath: string,
   config: Config,
-  hint?: SessionMetadataHint,
-): Promise<{ sessionPath: string; sanitizedContent: string; metadata?: SessionMetadataHint }> {
+  options: DiarySourceOptions = {},
+): Promise<{ sessionPath: string; sanitizedContent: string; metadata: SessionMetadataHint; config: Config }> {
   const remote = parseRemoteSessionReference(sessionPath.trim());
+  const localWorkspaces = new Set<string>();
+  const policyWorkspaces = new Set([normalizeWorkspacePath(process.cwd())]);
+  for (const workspace of options.policyWorkspaces ?? []) {
+    if (parseRemoteSessionReference(workspace)) throw new Error("Diary policy workspaces must be local directories");
+    policyWorkspaces.add(normalizeWorkspacePath(workspace));
+  }
+  let rawContent: string | undefined;
+  let localSnapshot: CassRecordSnapshot | undefined;
+  let snapshot: CassRecordSnapshot;
+  let metadata: SessionMetadataHint;
+  let reference = sessionPath;
   if (remote) {
-    const reference = formatRemoteSessionReference(remote.host, remote.sessionPath);
-    const snapshot = await cassExportRecordSnapshot(
+    if (options.raw) throw new Error("Remote sessions require an authorized cass export; omit --raw");
+    reference = formatRemoteSessionReference(remote.host, remote.sessionPath);
+    snapshot = await cassExportRecordSnapshot(
       reference, config.cassPath, undefined, config.cassExportTimeoutSeconds, config,
     );
     if (!snapshot.records?.length || snapshot.malformedLines > 0) {
       throw new Error(`Failed to export complete remote session records: ${reference}`);
     }
-    const sanitizedContent = formatSessionRecords(snapshot.records, config, { includeToolEvidence: true });
-    if (!sanitizedContent.trim()) throw new Error(`Remote session content is empty: ${reference}`);
-    return {
-      sessionPath: reference,
-      sanitizedContent,
-      metadata: {
-        agent: snapshot.metadata?.agent ?? extractAgentFromPath(remote.sessionPath),
-        ...(snapshot.metadata?.workspace ? {
-          workspace: formatRemoteSessionReference(remote.host, snapshot.metadata.workspace),
-        } : {}),
-      },
+    let remoteWorkspace: string | undefined;
+    for (const marker of sessionExportWorkspaces(snapshot)) {
+      if (!path.posix.isAbsolute(marker) || marker.includes("\0") || marker.split("/").includes("..")) {
+        throw new Error("Remote diary source has invalid workspace provenance");
+      }
+      const workspace = path.posix.normalize(marker).replace(/\/$/, "") || "/";
+      if (remoteWorkspace && remoteWorkspace !== workspace && remoteWorkspace !== "/" && workspace !== "/" &&
+          !workspace.startsWith(`${remoteWorkspace}/`) && !remoteWorkspace.startsWith(`${workspace}/`)) {
+        throw new Error("Remote diary transcript contains conflicting source projects");
+      }
+      if (!remoteWorkspace || workspace.length > remoteWorkspace.length) remoteWorkspace = workspace;
+    }
+    metadata = {
+      agent: snapshot.metadata?.agent ?? extractAgentFromPath(remote.sessionPath),
+      ...(remoteWorkspace ? {
+        workspace: formatRemoteSessionReference(remote.host, remoteWorkspace),
+      } : {}),
     };
+  } else {
+    try {
+      rawContent = await readBoundedFile(expandPath(sessionPath), DIARY_SOURCE_MAX_BYTES);
+      localSnapshot = rawDiarySnapshot(rawContent, sessionPath);
+    } catch (error: any) {
+      // Indexed archives may outlive their original file. An unreadable or
+      // malformed existing source is never permission to ignore its policy.
+      if (options.raw || error?.code !== "ENOENT") throw error;
+    }
+    if (options.raw && rawContent === undefined) throw new Error("Diary source is unavailable");
+    snapshot = options.raw ? localSnapshot! : await cassExportRecordSnapshot(
+      sessionPath, config.cassPath, undefined, config.cassExportTimeoutSeconds, config,
+      { localSnapshot: localSnapshot ?? { records: null, malformedLines: 0 } },
+    );
+    if (snapshot.malformedLines > 0) throw new Error("Incomplete diary export; repair the transcript before generating a diary");
+    const structured = [".json", ".jsonl"].includes(path.extname(sessionPath).toLowerCase());
+    if (structured && !snapshot.records) throw new Error("Failed to read a complete structured diary source");
+    for (const source of [localSnapshot, snapshot]) {
+      if (source) for (const workspace of sessionExportWorkspaces(source)) {
+        localWorkspaces.add(normalizeWorkspacePath(workspace));
+      }
+    }
+    if (options.metadata?.workspace) {
+      if (parseRemoteSessionReference(options.metadata.workspace)) throw new Error("Local diary provenance cannot name a remote workspace");
+      localWorkspaces.add(normalizeWorkspacePath(options.metadata.workspace));
+    }
+    metadata = {
+      agent: options.metadata?.agent ?? localSnapshot?.metadata?.agent ?? extractSessionAgent(localSnapshot?.records ?? [])
+        ?? snapshot.metadata?.agent ?? extractSessionAgent(snapshot.records ?? []),
+      workspace: diarySourceWorkspace([...localWorkspaces]),
+    };
+    for (const workspace of localWorkspaces) policyWorkspaces.add(workspace);
   }
-  const sanitizedContent = await cassExport(sessionPath, "markdown", config.cassPath, config, undefined, "learning");
-  if (!sanitizedContent) throw new Error(`Failed to export session: ${sessionPath}`);
-  return { sessionPath, sanitizedContent, metadata: hint };
+
+  let sourcePatterns: string[];
+  try {
+    sourcePatterns = (await Promise.all([...policyWorkspaces].map(workspace => loadSourceRedactions(workspace)))).flat();
+  } catch {
+    throw new Error("Cannot resolve privacy policy for every diary workspace; repair its configuration before retrying");
+  }
+  const selected = await options.selectConfig?.(metadata) ?? config;
+  const policies = [getSanitizeConfig(config), getSanitizeConfig(selected)];
+  const patterns = [...new Set([...policies.flatMap(policy => policy.extraPatterns), ...sourcePatterns]
+    .map(pattern => pattern.trim()).filter(Boolean))];
+  const compiled = compileExtraPatterns(patterns);
+  if (compiled.length !== patterns.length) throw new Error("Invalid diary source redaction pattern; repair the policy before retrying");
+  const effectiveConfig: Config = { ...selected, sanitization: {
+    ...selected.sanitization,
+    enabled: policies.some(policy => policy.enabled),
+    extraPatterns: patterns,
+  } };
+  let sanitizedContent: string;
+  if (options.raw || !snapshot.records) {
+    if (rawContent === undefined) throw new Error("Diary source is unavailable");
+    const ext = path.extname(sessionPath).toLowerCase();
+    const formatted = [".jsonl", ".json", ".md", ".markdown"].includes(ext)
+      ? formatRawSession(rawContent, ext) : rawContent;
+    sanitizedContent = sanitize(formatted, { ...getSanitizeConfig(effectiveConfig), extraPatterns: compiled }, "learning");
+  } else {
+    sanitizedContent = formatSessionRecords(snapshot.records, effectiveConfig, { includeToolEvidence: true });
+  }
+  if (!sanitizedContent.trim()) throw new Error(`Session content is empty after sanitization: ${reference}`);
+  return { sessionPath: reference, sanitizedContent, metadata, config: effectiveConfig };
 }
 
 /**
@@ -479,10 +643,9 @@ export async function generateDiaryFast(
   config: Config,
   hint?: SessionMetadataHint,
 ): Promise<DiaryEntry> {
-  const source = await exportDiarySource(sessionPath, config, hint);
+  const source = await prepareDiarySource(sessionPath, config, { metadata: hint });
   const diary = buildFastDiary(source.sessionPath, source.sanitizedContent, source.metadata);
-  await saveDiary(diary, config);
-  return diary;
+  return saveDiary(diary, source.config);
 }
 
 // --- Main Generator ---
@@ -594,8 +757,7 @@ export async function generateDiaryFromContent(
   // Fast path when LLMs are disabled or unavailable
   if (process.env.CASS_MEMORY_LLM === "none") {
     const diary = buildFastDiary(sessionPath, sanitizedContent, options);
-    if (options.persist !== false) await saveDiary(diary, config);
-    return diary;
+    return options.persist === false ? sanitizeDiaryContent(diary, config) : saveDiary(diary, config);
   }
 
   log(`Generating diary for ${sessionPath}...`);
@@ -650,16 +812,15 @@ export async function generateDiaryFromContent(
     relatedSessions: [],
   };
 
-  const anchorText = [...diary.keyLearnings, ...diary.challenges].join(" ");
-  diary.searchAnchors = extractKeywords(anchorText);
+  const safeDiary = sanitizeDiaryContent(diary, config);
+  const anchorText = [...safeDiary.keyLearnings, ...safeDiary.challenges].join(" ");
+  safeDiary.searchAnchors = extractKeywords(anchorText);
 
   // 4. Enrich (Cross-Agent)
-  const enrichedDiary = await enrichWithRelatedSessions(diary, config);
+  const enrichedDiary = await enrichWithRelatedSessions(safeDiary, config);
 
   // 5. Save
-  if (options.persist !== false) await saveDiary(enrichedDiary, config);
-
-  return enrichedDiary;
+  return options.persist === false ? sanitizeDiaryContent(enrichedDiary, config) : saveDiary(enrichedDiary, config);
 }
 
 export async function generateDiary(
@@ -667,16 +828,36 @@ export async function generateDiary(
   config: Config,
   hint?: SessionMetadataHint,
 ): Promise<DiaryEntry> {
-  const source = await exportDiarySource(sessionPath, config, hint);
-  return generateDiaryFromContent(source.sessionPath, source.sanitizedContent, config, source.metadata);
+  const source = await prepareDiarySource(sessionPath, config, { metadata: hint });
+  return generateDiaryFromContent(source.sessionPath, source.sanitizedContent, source.config, source.metadata);
 }
 
 // --- Persistence ---
 
-export async function saveDiary(diary: DiaryEntry, config: Config): Promise<void> {
-  const diaryPath = path.join(expandPath(config.diaryDir), `${diary.id}.json`);
-  await atomicWrite(diaryPath, JSON.stringify(diary, null, 2));
+/** Keep source identities intact for later policy lookup; redact derived text. */
+function sanitizeDiaryContent(diary: DiaryEntry, config: Config): DiaryEntry {
+  const sanitization = getSanitizeConfig(config);
+  const compiled = compileExtraPatterns(sanitization.extraPatterns);
+  const redact = (text: string) => sanitize(text, { ...sanitization, extraPatterns: compiled }, "learning");
+  return {
+    ...diary,
+    accomplishments: diary.accomplishments.map(redact),
+    decisions: diary.decisions.map(redact),
+    challenges: diary.challenges.map(redact),
+    preferences: diary.preferences.map(redact),
+    keyLearnings: diary.keyLearnings.map(redact),
+    tags: diary.tags.map(redact),
+    searchAnchors: diary.searchAnchors.map(redact),
+    relatedSessions: diary.relatedSessions.map(related => ({ ...related, snippet: redact(related.snippet) })),
+  };
+}
+
+export async function saveDiary(diary: DiaryEntry, config: Config): Promise<DiaryEntry> {
+  const safeDiary = sanitizeDiaryContent(diary, config);
+  const diaryPath = path.join(expandPath(config.diaryDir), `${safeDiary.id}.json`);
+  await atomicWrite(diaryPath, JSON.stringify(safeDiary, null, 2));
   log(`Saved diary to ${diaryPath}`);
+  return safeDiary;
 }
 
 /**

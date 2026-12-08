@@ -1205,6 +1205,14 @@ source stays unknown. Redaction patterns from your user settings, the calling
 project, the recorded project, and any explicit workspace are combined before
 content reaches the provider or the saved diary.
 
+Diary extraction inspects the complete source within its size limit before
+choosing project policy, including metadata late in an archived transcript.
+Malformed project privacy settings, incomplete structured input, and transcripts
+that mix unrelated source projects stop extraction before a provider request or
+diary write. The raw and exporter fallback paths use the same inspected source
+image. Model-generated diary text is redacted before related-session searches,
+returned output, and persistence.
+
 For an enabled SSH source, pass its canonical `cass-remote://` session reference
 to `cm diary` without `--raw`. The host must appear in your user-level
 `remoteCass.hosts` allowlist. cm reads complete structured records over SSH,

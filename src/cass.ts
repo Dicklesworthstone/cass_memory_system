@@ -1335,9 +1335,40 @@ export interface CassRecordSnapshot {
 
 function localRecordSnapshot(snapshot: NonNullable<ReturnType<typeof parseCompleteRecordExport>>): CassRecordSnapshot {
   const [workspace, ...alternates] = new Set(recordWorkspaces([snapshot.envelope]));
+  const agent = extractSessionAgent(snapshot.envelope ? [snapshot.envelope] : []);
   return { records: snapshot.records, malformedLines: 0,
-    ...(workspace ? { metadata: { workspace } } : {}),
+    ...(workspace || agent ? { metadata: { ...(workspace ? { workspace } : {}), ...(agent ? { agent } : {}) } } : {}),
     ...(alternates.length ? { additionalEnvelopeWorkspaces: alternates } : {}) };
+}
+
+/** Parse one already-read local transcript without reopening its source. */
+export function parseLocalSessionSnapshot(fileContent: string, sessionPath: string): CassRecordSnapshot {
+  try {
+    const ext = path.extname(sessionPath).toLowerCase();
+    if (ext === ".jsonl") {
+      const records: unknown[] = [];
+      let malformedLines = 0;
+      for (const line of fileContent.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const record: unknown = JSON.parse(trimmed);
+          if (isSessionRecord(record)) records.push(record);
+          else malformedLines++;
+        } catch {
+          malformedLines++;
+        }
+      }
+      return { records: malformedLines > 0 && records.length === 0 ? null : records, malformedLines };
+    }
+    if (ext === ".json") {
+      const snapshot = parseCompleteRecordExport(fileContent);
+      if (snapshot) return localRecordSnapshot(snapshot);
+    }
+  } catch {
+    // An incomplete structured source never becomes a partial snapshot.
+  }
+  return { records: null, malformedLines: 0 };
 }
 
 /** Record offsets are trustworthy only when every nonblank JSONL line parsed. */
@@ -1347,6 +1378,7 @@ export async function cassExportRecordSnapshot(
   runner: CassRunner = DEFAULT_CASS_RUNNER,
   timeoutSeconds = DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS,
   config?: Config,
+  options: { localSnapshot?: CassRecordSnapshot } = {},
 ): Promise<CassRecordSnapshot> {
   // Parse outside the fallback boundary. A malformed reference must never
   // become a local pathname, including when such a file happens to exist.
@@ -1405,30 +1437,14 @@ export async function cassExportRecordSnapshot(
     // Fall through to reading the file directly.
   }
 
+  // A caller that already inspected a complete local source must render that
+  // same image if the exporter fails, even if the file changes in the meantime.
+  if (options.localSnapshot !== undefined) return options.localSnapshot;
+
   try {
     const resolvedPath = expandPath(sessionPath);
     const fileContent = await readBoundedFile(resolvedPath, SESSION_RECORDS_MAX_BYTES);
-    const ext = path.extname(resolvedPath).toLowerCase();
-    if (ext === ".jsonl") {
-      const records: unknown[] = [];
-      let malformedLines = 0;
-      for (const line of fileContent.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        try {
-          const record: unknown = JSON.parse(trimmed);
-          if (isSessionRecord(record)) records.push(record);
-          else malformedLines++;
-        } catch {
-          malformedLines++;
-        }
-      }
-      return { records: malformedLines > 0 && records.length === 0 ? null : records, malformedLines };
-    }
-    if (ext === ".json") {
-      const snapshot = parseCompleteRecordExport(fileContent);
-      if (snapshot) return localRecordSnapshot(snapshot);
-    }
+    return parseLocalSessionSnapshot(fileContent, resolvedPath);
   } catch {
     // Unreadable or unparseable: no records.
   }
@@ -1886,8 +1902,8 @@ export function resolveAuditExportWorkspace(snapshot: CassRecordSnapshot, record
 }
 
 /** Recognize structural metadata only; transcript prose cannot establish agent identity. */
-function extractSessionAgent(records: unknown[]): string | undefined {
-  for (const record of records.slice(0, 500)) {
+export function extractSessionAgent(records: unknown[]): string | undefined {
+  for (const record of records) {
     if (!record || typeof record !== "object") continue;
     const r = record as Record<string, any>;
     for (const candidate of [r.agent, r.meta?.agent, r.type === "session_meta" ? r.payload?.agent : undefined]) {

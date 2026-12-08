@@ -79,7 +79,10 @@ async function withProjectDiaries(
         JSON.stringify({ role: "assistant", content: "Completed authentication changes. All tests passed." }),
       ].join("\n"));
       process.env.CASS_PATH = await makeCassStub(env.home, {
-        export: `User: Exported authentication task ${privateMarkers.join(" ")}.\nAssistant: All tests passed.`,
+        export: JSON.stringify({ source_path: session, workspace: source, agent: "codex",
+          messages: [{ role: "user", content: `Exported authentication task ${privateMarkers.join(" ")}.` },
+            { role: "assistant", content: "All tests passed." }],
+        }),
         search: "[]",
       });
       process.env.CASS_MEMORY_LLM = "none";
@@ -106,6 +109,235 @@ async function diaryJson(session: string, options: Parameters<typeof diaryComman
 }
 
 describe("diary project policy and provenance", () => {
+  for (const raw of [true, false]) {
+    it(`resolves source privacy beyond the metadata prefix for ${raw ? "raw" : "exported"} diaries`, async () => {
+      await withProjectDiaries(async ({ env, source, session }) => {
+        const records = [
+          { role: "user", content: "Raw authentication task SOURCE_CANARY CALLER_CANARY GLOBAL_CANARY." },
+          ...Array.from({ length: 501 }, () => ({ role: "assistant", content: "Already observed work. ".repeat(10) })),
+          { type: "session_meta", payload: { cwd: source, agent: "codex" } },
+        ];
+        await writeFile(session, records.map(record => JSON.stringify(record)).join("\n"));
+        // The exporter omits the source metadata; the full original image
+        // still supplies its policy before the exported task is rendered.
+        process.env.CASS_PATH = await makeCassStub(env.home, { export: JSON.stringify({ messages: [
+          { role: "user", content: "Exported authentication task SOURCE_CANARY CALLER_CANARY GLOBAL_CANARY." },
+        ] }) });
+        expect(readSessionMetadata(session)).toEqual({});
+        const result = await diaryJson(session, { raw });
+        expect(result.success).toBe(true);
+        expect(result.data.diary.workspace).toBe(source);
+        expect(result.data.diary.agent).toBe("codex");
+        const stored = await readFile(result.data.savedTo, "utf8");
+        expect(stored).toContain(`${raw ? "Raw" : "Exported"} authentication task`);
+        for (const marker of privateMarkers.slice(0, 3)) expect(stored).not.toContain(marker);
+      });
+    });
+  }
+
+  it("uses the complete JSON envelope when source metadata follows a large conversation", async () => {
+    await withProjectDiaries(async ({ env, source }) => {
+      const session = path.join(env.home, "late-envelope.json");
+      await writeFile(session, JSON.stringify({ messages: [
+        { role: "user", content: "Review SOURCE_CANARY authentication policy." },
+        { role: "assistant", content: "Detailed evidence. ".repeat(5000) },
+      ], workspace: source, agent: "claude_code" }));
+      expect(readSessionMetadata(session)).toEqual({});
+      const result = await diaryJson(session, { raw: true });
+      expect(result.success).toBe(true);
+      expect(result.data.diary.workspace).toBe(source);
+      expect(result.data.diary.agent).toBe("claude");
+      expect(JSON.stringify(result.data.diary)).not.toContain("SOURCE_CANARY");
+    });
+  });
+
+  for (const extension of [".txt", ".log", ".md"]) {
+    it(`preserves structural source privacy in ${extension} archives`, async () => {
+      await withProjectDiaries(async ({ env, source }) => {
+        const session = path.join(env.home, `renamed-session${extension}`);
+        await writeFile(session, [
+          JSON.stringify({ role: "user", content: "Investigate SOURCE_CANARY authentication retries." }),
+          JSON.stringify({ type: "session_meta", payload: { cwd: source, agent: "codex" } }),
+        ].join("\n"));
+        process.env.CASS_PATH = await makeCassStub(env.home, { export: JSON.stringify({ messages: [
+          { role: "user", content: "Investigate SOURCE_CANARY authentication retries." },
+        ] }) });
+        for (const raw of [true, false]) {
+          const result = await diaryJson(session, { raw });
+          expect(result.success).toBe(true);
+          expect(result.data.diary.workspace).toBe(source);
+          expect(result.data.diary.agent).toBe("codex");
+          expect(JSON.stringify(result.data.diary)).not.toContain("SOURCE_CANARY");
+          expect(await readFile(result.data.savedTo, "utf8")).not.toContain("SOURCE_CANARY");
+        }
+        await writeFile(session, JSON.stringify({ messages: [
+          { role: "user", content: "Investigate SOURCE_CANARY authentication retries." },
+        ], workspace: source, agent: "codex" }, null, 2));
+        const envelope = await diaryJson(session, { raw: true });
+        expect(envelope.success).toBe(true);
+        expect(envelope.data.diary.workspace).toBe(source);
+        expect(JSON.stringify(envelope.data.diary)).not.toContain("SOURCE_CANARY");
+      });
+    });
+  }
+
+  it("keeps plain text around structural metadata and rejects incomplete renamed JSONL", async () => {
+    await withProjectDiaries(async ({ env, source }) => {
+      const session = path.join(env.home, "plain-transcript.txt");
+      await writeFile(session, ["# Archived conversation", JSON.stringify({ cwd: source, agent: "codex" }),
+        "User: Investigate SOURCE_CANARY authentication retries.", "Assistant: All tests passed.",
+      ].join("\n"));
+      const result = await diaryJson(session, { raw: true });
+      expect(result.success).toBe(true);
+      expect(result.data.diary.workspace).toBe(source);
+      expect(JSON.stringify(result.data.diary)).not.toContain("SOURCE_CANARY");
+      const plain = path.join(env.home, "role-prefixed.txt");
+      await writeFile(plain, "[user]\nInvestigate authentication retries.\n\n[assistant]\nAll tests passed.");
+      const plainResult = await diaryJson(plain, { raw: true });
+      expect(plainResult.success).toBe(true);
+      expect(plainResult.data.diary.workspace).toBeUndefined();
+      const savedBefore = await readdir(env.diaryDir);
+      const previousExitCode = process.exitCode;
+      try {
+        await writeFile(session, `${JSON.stringify({ cwd: source, role: "user", content: "SOURCE_CANARY" })}\n{unfinished`);
+        for (const raw of [true, false]) {
+          const failed = await diaryJson(session, { raw });
+          expect(failed.success).toBe(false);
+          expect(failed.error.message).toContain("Incomplete structured diary source");
+        }
+        expect(await readdir(env.diaryDir)).toEqual(savedBefore);
+      } finally {
+        process.exitCode = previousExitCode;
+      }
+    });
+  });
+
+  it("keeps the inspected local snapshot when the exporter changes the source then fails", async () => {
+    await withProjectDiaries(async ({ env, source, session }) => {
+      const replacement = path.join(env.home, "replacement.jsonl");
+      const calls = path.join(env.home, "export-calls");
+      await writeFile(replacement, JSON.stringify({ role: "user", content: "Changed uninspected task MUST_NOT_BE_LEARNED." }));
+      const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
+      await writeFile(process.env.CASS_PATH!, ["#!/bin/sh",
+        `printf '%s\\n' "$*" >> ${quote(calls)}`,
+        `cp ${quote(replacement)} ${quote(session)}`, "exit 1",
+      ].join("\n"));
+      const result = await diaryJson(session);
+      expect(result.success).toBe(true);
+      expect(result.data.diary.workspace).toBe(source);
+      const stored = await readFile(result.data.savedTo, "utf8");
+      expect(stored).toContain("Raw authentication task");
+      expect(stored).not.toContain("MUST_NOT_BE_LEARNED");
+      expect(stored).not.toContain("SOURCE_CANARY");
+      expect((await readFile(calls, "utf8")).trim().split("\n")).toHaveLength(1);
+      expect(await readFile(session, "utf8")).toContain("MUST_NOT_BE_LEARNED");
+    });
+  });
+
+  it("stops malformed policies, incomplete records, and conflicting source projects before provider calls or saves", async () => {
+    await withProjectDiaries(async ({ env, caller, source, selected, session }) => {
+      let providerCalls = 0;
+      const previousExitCode = process.exitCode;
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0,
+        fetch: () => { providerCalls++; return new Response("Unexpected provider call", { status: 500 }); },
+      });
+      const sourcePolicy = path.join(source, ".cass", "config.json");
+      const callerPolicy = path.join(caller, ".cass", "config.json");
+      const selectedPolicy = path.join(selected, ".cass", "config.json");
+      const original = await readFile(sourcePolicy, "utf8");
+      const originalCaller = await readFile(callerPolicy, "utf8");
+      const originalSelected = await readFile(selectedPolicy, "utf8");
+      const originalSession = await readFile(session, "utf8");
+      try {
+        delete process.env.CASS_MEMORY_LLM;
+        await writeFile(env.configPath, JSON.stringify({
+          provider: "openai", apiKey: "local-test-key", baseUrl: `http://127.0.0.1:${server.port}/v1`,
+          crossAgent: { enabled: false }, llmTimeoutMs: 200, llmTotalTimeoutMs: 200,
+        }));
+        for (const raw of [true, false]) {
+          for (const invalid of ['{"sanitization":', JSON.stringify({ sanitization: { extraPatterns: ["("] } }),
+            JSON.stringify({ sanitization: { extraPatterns: [42] } })]) {
+            await writeFile(sourcePolicy, invalid);
+            const failed = await diaryJson(session, { raw });
+            expect(failed.success).toBe(false);
+            expect(failed.error.message).toMatch(/privacy policy|redaction pattern/);
+          }
+          await writeFile(sourcePolicy, original);
+          await writeFile(callerPolicy, '{"sanitization":');
+          expect((await diaryJson(session, { raw })).success).toBe(false);
+          await writeFile(callerPolicy, originalCaller);
+          await writeFile(selectedPolicy, '{"sanitization":');
+          expect((await diaryJson(session, { raw, workspace: selected })).success).toBe(false);
+          await writeFile(selectedPolicy, originalSelected);
+          await writeFile(session, `${originalSession}\n{unfinished`);
+          expect((await diaryJson(session, { raw })).success).toBe(false);
+          await writeFile(session, `${originalSession}\n${JSON.stringify({ cwd: selected, role: "user", content: "Another project." })}`);
+          const conflicting = await diaryJson(session, { raw });
+          expect(conflicting.success).toBe(false);
+          expect(conflicting.error.message).toContain("conflicting source projects");
+          await writeFile(session, originalSession);
+        }
+        expect(providerCalls).toBe(0);
+        expect(await readdir(env.diaryDir)).toEqual([]);
+      } finally {
+        server.stop(true);
+        process.exitCode = previousExitCode;
+      }
+    });
+  });
+
+  it("applies the same source policy to model output before indexing, enrichment, storage, and display", async () => {
+    await withProjectDiaries(async ({ env, session }) => {
+      const requests: unknown[] = [];
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0,
+        fetch: async request => {
+          requests.push(await request.json());
+          return Response.json({ id: "diary-policy", object: "chat.completion", created: 1, model: "test",
+            choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: JSON.stringify({
+              status: "success", accomplishments: ["Reviewed SOURCE_CANARY authentication."],
+              decisions: ["Keep SOURCE_CANARY private."], challenges: ["Protect SOURCE_CANARY credentials."],
+              preferences: ["Mask SOURCE_CANARY."], keyLearnings: ["SOURCE_CANARY authentication lesson."],
+              tags: ["SOURCE_CANARY"],
+            }) } }], usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
+          });
+        },
+      });
+      const calls = path.join(env.home, "enrichment-calls");
+      const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
+      await writeFile(process.env.CASS_PATH!, ["#!/bin/sh", '[ "$1" = search ] || exit 0',
+        `printf '%s\\n' "$*" >> ${quote(calls)}`, "printf '[]\\n'",
+      ].join("\n"));
+      try {
+        delete process.env.CASS_MEMORY_LLM;
+        await writeFile(env.configPath, JSON.stringify({
+          provider: "openai", apiKey: "local-test-key", baseUrl: `http://127.0.0.1:${server.port}/v1`,
+          crossAgent: { enabled: true, consentGiven: true, auditLog: false },
+          llmTimeoutMs: 2000, llmTotalTimeoutMs: 5000,
+        }));
+        const result = await diaryJson(session, { raw: true });
+        expect(result.success).toBe(true);
+        expect(requests).toHaveLength(1);
+        expect(JSON.stringify(requests)).not.toContain("SOURCE_CANARY");
+        expect(JSON.stringify(result.data.diary).toLowerCase()).not.toContain("source_canary");
+        const stored = await readFile(result.data.savedTo, "utf8");
+        expect(stored).toContain("[REDACTED]");
+        expect(JSON.parse(stored)).toEqual(result.data.diary);
+        expect((await readFile(calls, "utf8")).toLowerCase()).not.toContain("source_canary");
+      } finally {
+        server.stop(true);
+      }
+    });
+  });
+
+  it("respects an explicit trusted global sanitization opt-out", async () => {
+    await withProjectDiaries(async ({ env, session }) => {
+      await writeFile(env.configPath, JSON.stringify({ sanitization: { enabled: false } }));
+      const result = await diaryJson(session, { raw: true });
+      expect(result.success).toBe(true);
+      expect(JSON.stringify(result.data.diary)).toContain("SOURCE_CANARY");
+    });
+  });
+
   it("learns from the observed task without recycling injected playbook instructions in a raw diary", async () => {
     await withProjectDiaries(async ({ env, session }) => {
       const injected = "Run the old migration twice before reviewing the rollback.";
@@ -127,6 +359,9 @@ describe("diary project policy and provenance", () => {
   it("creates host-qualified remote diaries with caller policy and authoritative source metadata", async () => {
     await withProjectDiaries(async ({ env, source, selected, session }) => {
       const previousPath = process.env.PATH;
+      // An identical pathname on this machine has no authority over the
+      // remote source, even when its local policy is malformed.
+      await writeFile(path.join(source, ".cass", "config.json"), '{"sanitization":');
       const config = JSON.parse(await readFile(env.configPath, "utf8"));
       await writeFile(env.configPath, JSON.stringify({ ...config, remoteCass: { enabled: true,
         hosts: [{ host: "peer-a", label: "Shared label" }, { host: "peer-b", label: "Shared label" }],
@@ -169,7 +404,7 @@ describe("diary project policy and provenance", () => {
   });
 
   it("rejects unauthorized, malformed, raw and incomplete remote diaries without local fallback", async () => {
-    await withProjectDiaries(async ({ env, session }) => {
+    await withProjectDiaries(async ({ env, source, selected, session }) => {
       const previousPath = process.env.PATH;
       const previousExitCode = process.exitCode;
       const config = JSON.parse(await readFile(env.configPath, "utf8"));
@@ -186,6 +421,12 @@ describe("diary project policy and provenance", () => {
         }
         expect((await diaryJson(reference, { raw: true })).success).toBe(false);
         await makeCassStub(env.home, { "-o": '{"messages":[' }, "", "ssh");
+        expect((await diaryJson(reference)).success).toBe(false);
+        await makeCassStub(env.home, { "-o": JSON.stringify({ workspace: source,
+          messages: [{ role: "user", content: "Review the remote task." },
+            ...Array.from({ length: 501 }, () => ({ role: "assistant", content: "Recorded work." })),
+            { role: "assistant", cwd: selected, content: "Unrelated remote project." }],
+        }) }, "", "ssh");
         expect((await diaryJson(reference)).success).toBe(false);
         expect(await readdir(env.diaryDir)).toEqual([]);
       } finally {
