@@ -576,7 +576,9 @@ export async function reflectCommand(
   }
 
   const statsAfter = await getUsageStats(config);
-  const operationCost = statsAfter.today - statsBefore.today;
+  const operationCost = statsAfter.accounting.status === "settled" && statsBefore.accounting.status === "settled"
+    && statsAfter.today !== null && statsBefore.today !== null
+    ? statsAfter.today - statsBefore.today : 0;
   if (operationCost > 0) {
     console.log(chalk.dim(formatCostSummary(operationCost, statsAfter)));
   }

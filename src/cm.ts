@@ -594,10 +594,16 @@ export function createProgram(argv: string[] = process.argv): Command {
   // --- Usage ---
   program
     .command("usage")
-    .description("Show LLM cost and usage statistics")
+    .description("Show LLM usage and recover interrupted accounting")
+    .option("--recover", "Complete recoverable usage transactions without estimating unknown charges")
+    .option("--reconcile <usd>", "Record verified additional unrecorded USD for one unresolved request")
+    .option("--pending-id <id>", "Exact unresolved ID from usage --json (required with --reconcile)")
     .option("-j, --json", "Output JSON")
     .addHelpText("after", () =>
-      formatCommandExamples(["usage", "usage --json", "usage --json > usage.json"]),
+      formatCommandExamples([
+        "usage", "usage --json", "usage --recover --json",
+        "usage --reconcile 0.025 --pending-id <id-from-usage-json> --json",
+      ]),
     )
     .action(async (opts: any) => await usageCommand(opts));
 

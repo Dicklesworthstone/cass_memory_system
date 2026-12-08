@@ -1564,7 +1564,8 @@ cm project --format claude.md --section --output CLAUDE.md
 
 # Show LLM cost and usage under the shared ledger's daily and monthly calendar
 cm usage
-cm usage --json               # Includes the ledger's IANA time zone
+cm usage --json               # Includes the ledger's time zone and accounting status
+cm usage --recover --json     # Finish known interrupted charges without charging twice
 
 # Run MCP HTTP server for agent integration (default: 127.0.0.1:8765)
 cm serve
@@ -2294,6 +2295,31 @@ for the current day or month is rebuilt from the usage logs. The thresholds are 
 before each request; one admitted response can cross a threshold because CM does
 not reserve its maximum possible cost in advance. CLI providers do not report
 priced API usage and remain outside this monetary accounting.
+
+Interrupted usage writes retain a durable charge journal. `cm usage --recover`
+finishes a known partial log append or totals update exactly once, and clears
+requests whose completed accounting was durably recorded. Recovery waits for
+the same locks as live requests. A request that stopped before recording its
+completion remains unresolved; one recorded charge alone cannot prove that
+the request finished.
+
+Use `cm usage --json` to inspect `accounting.status` and `accounting.pending`.
+An unreadable ledger reports unavailable totals as `null`, rather than zero.
+For an unresolved request or legacy marker, verify the additional cost that
+has not already been booked, then reconcile that exact pending ID:
+
+```bash
+cm usage --recover --json
+cm usage --json
+cm usage --reconcile 0.025 --pending-id <id-from-usage-json> --json
+```
+
+The explicit amount is additional USD and is booked in the ledger's current
+day and month. An explicit `0` is valid when no further charge remains.
+Repeating the same ID and amount does not charge again; changing the amount
+or supplying an unknown ID is rejected. Unknown work is never cleared solely
+because its process stopped. Damaged or conflicting accounting files must
+be repaired before recovery can proceed.
 
 | Option | Default | Description |
 |--------|---------|-------------|
@@ -3854,6 +3880,7 @@ function formatForNotion(playbook: Playbook): string {
 | `Playbook corrupt` | Invalid YAML in playbook | Run `cm doctor --fix` |
 | `Rate limited` | Too many LLM requests | Wait for retry (exponential backoff is automatic) |
 | `Budget exceeded` | Daily/monthly limit hit | Check `cm usage`, adjust limits in config |
+| `Unsettled usage accounting` | A request or usage write was interrupted | Inspect `cm usage --json`; run `cm usage --recover`, then explicitly reconcile any remaining unknown cost |
 | `Config invalid` | Malformed config file | Validate JSON syntax, check schema |
 | `Session not found` | Path doesn't exist | Verify path with `cass sessions` |
 | `Embedding model failed` | Model download issue | Check network, try `cm doctor --fix` |

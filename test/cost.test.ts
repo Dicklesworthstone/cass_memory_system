@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { checkBudget, getUsageStats, recordCost, withBudgetAdmission } from "../src/cost.js";
+import { checkBudget, getUsageStats, recordCost, recoverUsage, withBudgetAdmission } from "../src/cost.js";
 import { withLock } from "../src/lock.js";
 import { now } from "../src/utils.js";
 import { createTestConfig } from "./helpers/index.js";
@@ -256,6 +256,11 @@ describe("Cost Tracking & Optimization", () => {
       expect(budget.allowed).toBe(false);
       expect(budget.reason).toContain("accounting-pending.json");
       expect(await fs.readFile(path.join(costDir, "accounting-pending.json"), "utf8")).toContain("startedAt");
+      expect((await getUsageStats(config)).accounting.status).toBe("recovery-required");
+      expect(await recoverUsage(config)).toEqual({ chargesRecovered: 1, admissionsRecovered: 0 });
+      expect((await getUsageStats(config)).total).toBeCloseTo(0.0025);
+      expect((await checkBudget(config)).allowed).toBe(true);
+      expect(await recoverUsage(config)).toEqual({ chargesRecovered: 0, admissionsRecovered: 0 });
     });
   });
 
@@ -285,6 +290,370 @@ describe("Cost Tracking & Optimization", () => {
     });
   });
   }
+});
+
+describe("interrupted usage recovery", () => {
+  const charge = { provider: "openai", model: "gpt-4o", tokensIn: 1000, tokensOut: 0, context: "never persist this prompt" };
+  const paths = (dir: string) => {
+    const costDir = path.join(dir, ".cass-memory", "cost");
+    return { costDir, total: path.join(costDir, "total.json"),
+      accounting: path.join(costDir, "accounting-pending.json"),
+      admission: path.join(costDir, "admission-pending.json"),
+      log: path.join(costDir, `monthly-${new Date().toISOString().slice(0, 7)}.jsonl`) };
+  };
+
+  async function seed(dir: string) {
+    const config = createTestConfig();
+    await recordCost(config, { ...charge, tokensIn: 0 });
+    return { config, ...paths(dir) };
+  }
+
+  async function leaveAppliedCharge(dir: string) {
+    const fixture = await seed(dir);
+    const unlink = fs.unlink.bind(fs);
+    const interrupted = spyOn(fs, "unlink").mockImplementation(async file => {
+      if (String(file) === fixture.accounting) throw new Error("interrupted journal cleanup");
+      return unlink(file);
+    });
+    try {
+      await expect(recordCost(fixture.config, charge)).rejects.toThrow("interrupted journal cleanup");
+    } finally {
+      interrupted.mockRestore();
+    }
+    return fixture;
+  }
+
+  for (const stage of ["partial append", "before total replacement", "after total replacement"] as const) {
+    it(`settles a charge exactly once after ${stage}`, async () => {
+      await withTempDir(async dir => {
+        const fixture = await seed(dir);
+        const before = await fs.readFile(fixture.total, "utf8");
+        const prefix = await fs.readFile(fixture.log);
+        const open = fs.open.bind(fs);
+        const rename = fs.rename.bind(fs);
+        const unlink = fs.unlink.bind(fs);
+        let interrupted = false;
+        const openSpy = spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+          const file = await open(...args);
+          if (stage === "partial append" && String(args[0]) === fixture.log && args[1] === "a+") {
+            const writeFile = file.writeFile.bind(file);
+            file.writeFile = async (data, options) => {
+              interrupted = true;
+              const bytes = Buffer.from(data as Uint8Array);
+              await writeFile(bytes.subarray(0, Math.floor(bytes.length / 2)), options);
+              throw new Error("interrupted partial append");
+            };
+          }
+          return file;
+        });
+        const renameSpy = spyOn(fs, "rename").mockImplementation(async (from, to) => {
+          if (stage === "before total replacement" && String(to) === fixture.total) {
+            interrupted = true;
+            throw new Error("interrupted total replacement");
+          }
+          return rename(from, to);
+        });
+        const unlinkSpy = spyOn(fs, "unlink").mockImplementation(async file => {
+          if (stage === "after total replacement" && String(file) === fixture.accounting) {
+            interrupted = true;
+            throw new Error("interrupted journal cleanup");
+          }
+          return unlink(file);
+        });
+        try {
+          await expect(recordCost(fixture.config, charge)).rejects.toThrow("interrupted");
+        } finally {
+          openSpy.mockRestore();
+          renameSpy.mockRestore();
+          unlinkSpy.mockRestore();
+        }
+        expect(interrupted).toBe(true);
+        expect((await checkBudget(fixture.config)).allowed).toBe(false);
+        const pending = await fs.readFile(fixture.accounting, "utf8");
+        expect(pending).not.toContain(charge.context);
+        const stats = await getUsageStats(fixture.config);
+        expect(stats.accounting.status).toBe("recovery-required");
+        expect(stats.total).toBe(stage === "after total replacement" ? 0.0025 : 0);
+        if (stage !== "after total replacement") expect(await fs.readFile(fixture.total, "utf8")).toBe(before);
+
+        expect((await recoverUsage(fixture.config)).chargesRecovered).toBe(1);
+        expect((await recoverUsage(fixture.config)).chargesRecovered).toBe(0);
+        const recovered = await fs.readFile(fixture.log);
+        expect(recovered.subarray(0, prefix.length).equals(prefix)).toBe(true);
+        const rows = recovered.toString().trim().split("\n").map(row => JSON.parse(row));
+        expect(rows).toHaveLength(2);
+        expect(rows.filter(row => row.cost > 0)).toHaveLength(1);
+        expect(new Set(rows.map(row => row.chargeId)).size).toBe(2);
+        expect(recovered.toString()).not.toContain(charge.context);
+        expect(await getUsageStats(fixture.config)).toMatchObject({ today: 0.0025, month: 0.0025, total: 0.0025,
+          accounting: { status: "settled", pending: [] } });
+      });
+    });
+  }
+
+  for (const damage of ["totals", "log prefix", "log suffix", "missing boundary", "noncanonical timestamp"] as const) {
+    it(`keeps a pending charge closed when its ${damage} changed`, async () => {
+      await withTempDir(async dir => {
+        const fixture = await leaveAppliedCharge(dir);
+        if (damage === "totals") {
+          const total = JSON.parse(await fs.readFile(fixture.total, "utf8"));
+          total.allTime += 1;
+          await fs.writeFile(fixture.total, JSON.stringify(total));
+        } else if (damage === "log prefix") {
+          const log = await fs.readFile(fixture.log);
+          log[1] = log[1] === 32 ? 33 : 32;
+          await fs.writeFile(fixture.log, log);
+        } else if (damage === "log suffix") {
+          await fs.appendFile(fixture.log, '{"unrelated":true}\n');
+        } else {
+          const journal = JSON.parse(await fs.readFile(fixture.accounting, "utf8"));
+          if (damage === "missing boundary") delete journal.log;
+          else journal.entry.timestamp = "2026/12/07";
+          await fs.writeFile(fixture.accounting, JSON.stringify(journal, null, 2));
+        }
+        const totalBefore = await fs.readFile(fixture.total);
+        const logBefore = await fs.readFile(fixture.log);
+        const pendingBefore = await fs.readFile(fixture.accounting);
+        await expect(recoverUsage(fixture.config)).rejects.toThrow();
+        expect(await fs.readFile(fixture.total)).toEqual(totalBefore);
+        expect(await fs.readFile(fixture.log)).toEqual(logBefore);
+        expect(await fs.readFile(fixture.accounting)).toEqual(pendingBefore);
+        expect((await checkBudget(fixture.config)).allowed).toBe(false);
+      });
+    });
+  }
+
+  it("does not infer admission completion from multiple already recorded charges", async () => {
+    await withTempDir(async dir => {
+      const config = createTestConfig();
+      await expect(withBudgetAdmission(config, async () => {
+        await recordCost(config, charge);
+        await recordCost(config, charge);
+        throw new Error("interrupted before another provider request settled");
+      })).rejects.toThrow("interrupted");
+      expect(await recoverUsage(config)).toEqual({ chargesRecovered: 0, admissionsRecovered: 0 });
+      const stats = await getUsageStats(config);
+      expect(stats).toMatchObject({ total: 0.005, accounting: { status: "reconciliation-required" } });
+      expect(stats.accounting.pending).toHaveLength(1);
+      const pendingId = stats.accounting.pending[0].id;
+      expect((await checkBudget(config)).allowed).toBe(false);
+      for (const reconcile of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+        await expect(recoverUsage(config, { reconcile, pendingId })).rejects.toThrow("finite non-negative");
+      }
+      await expect(recoverUsage(config, { reconcile: 0 })).rejects.toThrow("exact --pending-id");
+      await expect(recoverUsage(config, { reconcile: 0, pendingId: "0".repeat(64) })).rejects.toThrow("no longer matches");
+      expect((await getUsageStats(config)).total).toBe(0.005);
+      const resolved = await recoverUsage(config, { reconcile: 0, pendingId });
+      expect(resolved.reconciliation).toEqual({ pendingId, cost: 0, alreadyRecorded: false });
+      expect((await recoverUsage(config, { reconcile: 0, pendingId })).reconciliation?.alreadyRecorded).toBe(true);
+      expect((await getUsageStats(config)).total).toBe(0.005);
+      expect((await checkBudget(config)).allowed).toBe(true);
+      const rows = (await fs.readFile(paths(dir).log, "utf8")).trim().split("\n").map(row => JSON.parse(row));
+      expect(rows).toHaveLength(3);
+      expect(rows[2]).toMatchObject({ provider: "reconciliation", model: "manual", cost: 0 });
+    });
+  });
+
+  it.each(["explicit retry", "plain recovery"] as const)(
+    "replays a confirmed reconciliation once via %s after admission cleanup failed", async mode => {
+    await withTempDir(async dir => {
+      const fixture = await seed(dir);
+      await expect(withBudgetAdmission(fixture.config, async () => { throw new Error("abandoned"); }))
+        .rejects.toThrow("abandoned");
+      const pendingId = (await getUsageStats(fixture.config)).accounting.pending[0].id;
+      const unlink = fs.unlink.bind(fs);
+      const interrupted = spyOn(fs, "unlink").mockImplementation(async file => {
+        if (String(file) === fixture.admission) throw new Error("interrupted admission cleanup");
+        return unlink(file);
+      });
+      try {
+        await expect(recoverUsage(fixture.config, { reconcile: 0.25, pendingId })).rejects.toThrow("interrupted");
+      } finally {
+        interrupted.mockRestore();
+      }
+      expect((await getUsageStats(fixture.config)).total).toBe(0.25);
+      await expect(recoverUsage(fixture.config, { reconcile: 0.5, pendingId })).rejects.toThrow("different reconciliation amount");
+      const resumed = mode === "explicit retry"
+        ? await recoverUsage(fixture.config, { reconcile: 0.25, pendingId })
+        : await recoverUsage(fixture.config);
+      expect(resumed.chargesRecovered).toBe(1);
+      if (mode === "explicit retry") expect(resumed.reconciliation?.alreadyRecorded).toBe(true);
+      else expect(resumed.reconciliation).toBeUndefined();
+      await expect(recoverUsage(fixture.config, { reconcile: 0.5, pendingId })).rejects.toThrow("different amount");
+      expect((await recoverUsage(fixture.config, { reconcile: 0.25, pendingId })).reconciliation?.alreadyRecorded).toBe(true);
+      expect((await getUsageStats(fixture.config)).total).toBe(0.25);
+      expect((await fs.readFile(fixture.log, "utf8")).trim().split("\n")).toHaveLength(2);
+
+      await expect(withBudgetAdmission(fixture.config, async () => { throw new Error("new operation"); }))
+        .rejects.toThrow("new operation");
+      const newer = await fs.readFile(fixture.admission, "utf8");
+      expect((await recoverUsage(fixture.config, { reconcile: 0.25, pendingId })).reconciliation?.alreadyRecorded).toBe(true);
+      expect(await fs.readFile(fixture.admission, "utf8")).toBe(newer);
+      expect((await checkBudget(fixture.config)).allowed).toBe(false);
+    });
+  });
+
+  it("distinguishes identical legacy marker bytes by pending kind", async () => {
+    await withTempDir(async dir => {
+      const fixture = await seed(dir);
+      const raw = JSON.stringify({ startedAt: now(), pid: process.pid });
+      await fs.writeFile(fixture.accounting, raw);
+      await fs.writeFile(fixture.admission, raw);
+      const stats = await getUsageStats(fixture.config);
+      const accountingId = stats.accounting.pending.find(item => item.kind === "accounting")!.id;
+      const admissionId = stats.accounting.pending.find(item => item.kind === "admission")!.id;
+      expect(accountingId).not.toBe(admissionId);
+      expect(await recoverUsage(fixture.config)).toEqual({ chargesRecovered: 0, admissionsRecovered: 0 });
+      await expect(recoverUsage(fixture.config, { reconcile: 0, pendingId: admissionId }))
+        .rejects.toThrow("Resolve the pending accounting record");
+      await recoverUsage(fixture.config, { reconcile: 0.25, pendingId: accountingId });
+      expect(await fs.readFile(fixture.admission, "utf8")).toBe(raw);
+      expect((await recoverUsage(fixture.config, { reconcile: 0.25, pendingId: accountingId })).reconciliation?.alreadyRecorded).toBe(true);
+      expect((await getUsageStats(fixture.config)).accounting.pending[0].id).toBe(admissionId);
+      await recoverUsage(fixture.config, { reconcile: 0.5, pendingId: admissionId });
+      expect((await getUsageStats(fixture.config)).total).toBe(0.75);
+      expect((await recoverUsage(fixture.config, { reconcile: 0.5, pendingId: admissionId })).reconciliation?.alreadyRecorded).toBe(true);
+      const totals = JSON.parse(await fs.readFile(fixture.total, "utf8"));
+      expect(Object.keys(totals.reconciliations)).toHaveLength(2);
+      expect(totals.reconciliations[accountingId].kind).toBe("accounting");
+      expect(totals.reconciliations[admissionId].kind).toBe("admission");
+    });
+  });
+
+  it("recovers completed admission cleanup without an extra charge", async () => {
+    await withTempDir(async dir => {
+      const config = createTestConfig();
+      const fixture = paths(dir);
+      const unlink = fs.unlink.bind(fs);
+      const interrupted = spyOn(fs, "unlink").mockImplementation(async file => {
+        if (String(file) === fixture.admission) throw new Error("interrupted completion cleanup");
+        return unlink(file);
+      });
+      try {
+        await expect(withBudgetAdmission(config, async () => { await recordCost(config, charge); }))
+          .rejects.toThrow("Failed to settle LLM budget admission");
+      } finally {
+        interrupted.mockRestore();
+      }
+      expect((await getUsageStats(config)).accounting.status).toBe("recovery-required");
+      expect(JSON.parse(await fs.readFile(fixture.admission, "utf8")).phase).toBe("completed");
+      expect(await recoverUsage(config)).toEqual({ chargesRecovered: 0, admissionsRecovered: 1 });
+      expect((await getUsageStats(config)).total).toBe(0.0025);
+      expect((await checkBudget(config)).allowed).toBe(true);
+    });
+  });
+
+  for (const damage of ["missing", "malformed"] as const) {
+    it(`reports unavailable usage and retains completed evidence when totals are ${damage}`, async () => {
+      await withTempDir(async dir => {
+        const config = createTestConfig();
+        await withBudgetAdmission(config, async () => undefined);
+        const fixture = paths(dir);
+        const marker = JSON.stringify({ version: 1, type: "admission", id: "bb9ea268-aed8-4546-9a54-08dc54cb946c",
+          startedAt: now(), pid: process.pid, phase: "completed" });
+        await fs.writeFile(fixture.admission, marker);
+        if (damage === "missing") await fs.rename(fixture.total, `${fixture.total}.saved`);
+        else await fs.writeFile(fixture.total, "{broken");
+        const stats = await getUsageStats(config);
+        expect(stats).toMatchObject({ today: null, month: null, total: null, accounting: { status: "unavailable" } });
+        await expect(recoverUsage(config)).rejects.toThrow();
+        expect(await fs.readFile(fixture.admission, "utf8")).toBe(marker);
+        expect((await checkBudget(config)).allowed).toBe(false);
+        if (damage === "missing") await expect(fs.lstat(fixture.total)).rejects.toMatchObject({ code: "ENOENT" });
+      });
+    });
+  }
+
+  it("will not reconcile an unknown marker over a missing ledger even with an explicit zero", async () => {
+    await withTempDir(async dir => {
+      const fixture = paths(dir);
+      await fs.mkdir(fixture.costDir, { recursive: true });
+      const marker = JSON.stringify({ startedAt: now(), pid: process.pid });
+      await fs.writeFile(fixture.admission, marker);
+      const stats = await getUsageStats(createTestConfig());
+      expect(stats.total).toBeNull();
+      const pendingId = stats.accounting.pending[0].id;
+      await expect(recoverUsage(createTestConfig(), { reconcile: 0, pendingId })).rejects.toThrow("totals are missing");
+      expect(await fs.readFile(fixture.admission, "utf8")).toBe(marker);
+      await expect(fs.lstat(fixture.total)).rejects.toMatchObject({ code: "ENOENT" });
+    });
+  });
+
+  it("waits for a live admission before acquiring the total lock", async () => {
+    await withTempDir(async () => {
+      const config = createTestConfig();
+      let enter!: () => void;
+      let release!: () => void;
+      const entered = new Promise<void>(resolve => { enter = resolve; });
+      const hold = new Promise<void>(resolve => { release = resolve; });
+      const request = withBudgetAdmission(config, async () => {
+        enter();
+        await hold;
+        await recordCost(config, charge);
+      });
+      await entered;
+      let recovered = false;
+      const recovery = recoverUsage(config).then(result => { recovered = true; return result; });
+      try {
+        await new Promise(resolve => setTimeout(resolve, 30));
+        expect(recovered).toBe(false);
+      } finally {
+        release();
+      }
+      await request;
+      expect(await recovery).toEqual({ chargesRecovered: 0, admissionsRecovered: 0 });
+      expect((await getUsageStats(config)).total).toBe(0.0025);
+    });
+  });
+
+  it("recovers after a real killed writer without replaying its charge or guessing callback completion", async () => {
+    await withTempDir(async dir => {
+      const cwd = path.resolve(import.meta.dir, "..");
+      const killed = Bun.spawnSync([process.execPath, "-e", `
+        import fs from "node:fs/promises";
+        import { recordCost, withBudgetAdmission } from "./src/cost.ts";
+        const unlink = fs.unlink.bind(fs);
+        fs.unlink = async file => {
+          if (String(file).endsWith("/accounting-pending.json")) process.kill(process.pid, "SIGKILL");
+          return unlink(file);
+        };
+        await withBudgetAdmission({}, () => recordCost({}, ${JSON.stringify(charge)}));
+      `], { cwd, env: process.env, stdout: "pipe", stderr: "pipe" });
+      expect(killed.exitCode).not.toBe(0);
+      const fixture = paths(dir);
+      const journal = JSON.parse(await fs.readFile(fixture.accounting, "utf8"));
+      expect(journal.log).toBeDefined();
+      expect(await fs.readFile(fixture.total, "utf8")).toBe(journal.afterTotal);
+      expect(JSON.parse(await fs.readFile(fixture.admission, "utf8")).phase).toBe("started");
+      const restart = () => {
+        const processResult = Bun.spawnSync([process.execPath, "-e", `
+          import { recoverUsage, getUsageStats, checkBudget } from "./src/cost.ts";
+          const recovered = await recoverUsage({});
+          const pending = await getUsageStats({});
+          const pendingId = pending.accounting.pending[0]?.id;
+          const blocked = !(await checkBudget({})).allowed;
+          let resolution;
+          if (pendingId) {
+            await recoverUsage({}, { reconcile: 0, pendingId });
+            resolution = await recoverUsage({}, { reconcile: 0, pendingId });
+          }
+          console.log(JSON.stringify({ recovered, blocked, pending, resolution, final: await getUsageStats({}) }));
+        `], { cwd, env: process.env, stdout: "pipe", stderr: "pipe" });
+        if (processResult.exitCode !== 0) throw new Error(processResult.stderr.toString());
+        return JSON.parse(processResult.stdout.toString());
+      };
+      const first = restart();
+      expect(first.recovered.chargesRecovered).toBe(1);
+      expect(first.blocked).toBe(true);
+      expect(first.pending.accounting.status).toBe("reconciliation-required");
+      expect(first.resolution.reconciliation.alreadyRecorded).toBe(true);
+      expect(first.final).toMatchObject({ total: 0.0025, accounting: { status: "settled", pending: [] } });
+      expect(restart().recovered.chargesRecovered).toBe(0);
+      const rows = (await fs.readFile(fixture.log, "utf8")).trim().split("\n").map(row => JSON.parse(row));
+      expect(rows).toHaveLength(2);
+      expect(rows.filter(row => row.cost > 0)).toHaveLength(1);
+    });
+  });
 });
 
 // cm releases up to December 2025 wrote total.json with only allTime and

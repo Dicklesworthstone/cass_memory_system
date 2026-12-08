@@ -7,7 +7,7 @@
  * - Human-readable and JSON output formats
  */
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -104,6 +104,67 @@ async function setupTestEnvironment(
   await writeFile(path.join(costDir, "total.json"), JSON.stringify(totalData));
 
   return { dir, home, cassMemoryDir, costDir };
+}
+
+type UsageFixture = Awaited<ReturnType<typeof setupTestEnvironment>>;
+
+async function runUsageProcess(fixture: UsageFixture, args: readonly string[]) {
+  const child = Bun.spawn([process.execPath, ...args], {
+    cwd: fixture.dir,
+    env: {
+      ...process.env,
+      HOME: fixture.home,
+      USERPROFILE: fixture.home,
+      CASS_MEMORY_HOME: fixture.cassMemoryDir,
+      CASS_MEMORY_LLM: "none",
+      TZ: process.env.TZ ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+      NO_COLOR: "1",
+    },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [exitCode, stdout, stderr] = await Promise.all([
+    child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+  ]);
+  return { exitCode, stdout, stderr };
+}
+
+function runUsageCli(fixture: UsageFixture, args: readonly string[]) {
+  return runUsageProcess(fixture, [path.resolve(import.meta.dir, "../src/cm.ts"), "usage", ...args]);
+}
+
+async function usageJson(fixture: UsageFixture, args: readonly string[] = []) {
+  const result = await runUsageCli(fixture, [...args, "--json"]);
+  const payload = JSON.parse(result.stdout);
+  expect({ exitCode: result.exitCode, payload }).toMatchObject({
+    exitCode: 0, payload: { success: true, command: "usage" },
+  });
+  return payload.data;
+}
+
+function runCostFixture(fixture: UsageFixture, operation: string) {
+  const source = [
+    'import fs from "node:fs/promises";',
+    'import path from "node:path";',
+    "const { recordCost, withBudgetAdmission } = await import(" +
+      JSON.stringify(new URL("../src/cost.ts", import.meta.url).href) + ");",
+    "const { loadConfig } = await import(" +
+      JSON.stringify(new URL("../src/config.ts", import.meta.url).href) + ");",
+    "const config = await loadConfig();",
+    operation,
+  ].join("\n");
+  return runUsageProcess(fixture, ["-e", source]);
+}
+
+async function usageRows(costDir: string): Promise<Array<Record<string, unknown>>> {
+  const rows: Array<Record<string, unknown>> = [];
+  for (const name of await readdir(costDir)) {
+    if (!/^monthly-\d{4}-\d{2}\.jsonl$/.test(name)) continue;
+    const contents = await readFile(path.join(costDir, name), "utf8");
+    rows.push(...contents.split("\n").filter(Boolean).map(line => JSON.parse(line)));
+  }
+  return rows;
 }
 
 // --- Test Suites ---
@@ -611,6 +672,168 @@ describe("E2E: CLI usage command", () => {
       } finally {
         process.env.HOME = originalHome;
       }
+    });
+  });
+
+  describe("Registered CLI recovery", () => {
+    it("advertises recovery and explicit reconciliation on the real usage command", async () => {
+      const fixture = await setupTestEnvironment();
+      const help = await runUsageCli(fixture, ["--help"]);
+      expect(help.exitCode).toBe(0);
+      expect(help.stdout).toContain("--recover");
+      expect(help.stdout).toContain("--reconcile <usd>");
+      expect(help.stdout).toContain("--pending-id <id>");
+    });
+
+    it.each([
+      ["incompatible actions", ["--recover", "--reconcile", "0", "--pending-id", "a".repeat(64)], "either --recover or --reconcile"],
+      ["missing pending ID", ["--reconcile", "0"], "supplied together"],
+      ["missing amount", ["--pending-id", "a".repeat(64)], "supplied together"],
+      ["non-finite amount", ["--reconcile", "Infinity", "--pending-id", "a".repeat(64)], "finite"],
+      ["negative amount", ["--reconcile=-0.25", "--pending-id", "a".repeat(64)], "non-negative"],
+      ["invalid pending ID", ["--reconcile", "0.25", "--pending-id", "not-a-pending-id"], "complete ID"],
+    ] as const)("rejects %s before loading configuration or touching pending costs", async (_label, args, message) => {
+      const fixture = await setupTestEnvironment({ allTimeCost: 0.5 });
+      const totalPath = path.join(fixture.costDir, "total.json");
+      const totalBefore = await readFile(totalPath, "utf8");
+      const pendingPath = path.join(fixture.costDir, "admission-pending.json");
+      const pendingBefore = JSON.stringify({ startedAt: new Date().toISOString(), pid: process.pid });
+      await writeFile(pendingPath, pendingBefore);
+      await writeFile(path.join(fixture.cassMemoryDir, "config.json"), JSON.stringify({
+        schema_version: 1, budget: { dailyLimit: "invalid-config-must-not-be-loaded" },
+      }));
+
+      const result = await runUsageCli(fixture, [...args, "--json"]);
+      expect(result.exitCode).not.toBe(0);
+      const payload = JSON.parse(result.stdout);
+      expect(payload).toMatchObject({ success: false, command: "usage", error: { code: "INVALID_INPUT" } });
+      expect(payload.error.message).toContain(message);
+      expect(result.stderr).not.toContain("Invalid configuration detected");
+      expect(await readFile(totalPath, "utf8")).toBe(totalBefore);
+      expect(await readFile(pendingPath, "utf8")).toBe(pendingBefore);
+    });
+
+    it("keeps a killed admission blocked until a verified CLI reconciliation and books a retried command once", async () => {
+      const fixture = await setupTestEnvironment();
+      const crashed = await runCostFixture(fixture,
+        'await withBudgetAdmission(config, async () => { process.kill(process.pid, "SIGKILL"); await new Promise(() => {}); });');
+      expect(crashed.exitCode).not.toBe(0);
+      // A thrown callback would unwind this lock. SIGKILL leaves it for the
+      // next process to reclaim, so this covers an actual process restart.
+      expect(await readdir(fixture.costDir)).toContain("admission.lock.d");
+      const pendingPath = path.join(fixture.costDir, "admission-pending.json");
+      const pendingBefore = await readFile(pendingPath, "utf8");
+      const initial = await usageJson(fixture);
+      expect(initial).toMatchObject({ today: 0, month: 0, total: 0,
+        accounting: { status: "reconciliation-required", pending: [{
+          kind: "admission", recoverable: false,
+        }] } });
+      const pendingId = initial.accounting.pending[0].id;
+      expect(pendingId).toMatch(/^[a-f0-9]{64}$/);
+      const recovered = await usageJson(fixture, ["--recover"]);
+      expect(recovered.recovery).toMatchObject({ chargesRecovered: 0, admissionsRecovered: 0 });
+      expect(recovered.accounting.status).toBe("reconciliation-required");
+      expect(await readFile(pendingPath, "utf8")).toBe(pendingBefore);
+
+      const wrongId = await runUsageCli(fixture, ["--reconcile", "0.025", "--pending-id", "f".repeat(64), "--json"]);
+      expect(wrongId.exitCode).not.toBe(0);
+      expect(JSON.parse(wrongId.stdout).success).toBe(false);
+      expect(await readFile(pendingPath, "utf8")).toBe(pendingBefore);
+      expect(await usageRows(fixture.costDir)).toEqual([]);
+
+      const resolved = await usageJson(fixture, ["--reconcile", "0.025", "--pending-id", pendingId]);
+      expect(resolved.total).toBeCloseTo(0.025, 8);
+      expect(resolved.accounting).toMatchObject({ status: "settled", pending: [] });
+      expect(resolved.recovery.reconciliation).toEqual({ pendingId, cost: 0.025, alreadyRecorded: false });
+      const replay = await usageJson(fixture, ["--reconcile", "0.025", "--pending-id", pendingId]);
+      expect(replay.total).toBeCloseTo(0.025, 8);
+      expect(replay.recovery.reconciliation).toEqual({ pendingId, cost: 0.025, alreadyRecorded: true });
+      const rows = await usageRows(fixture.costDir);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ provider: "reconciliation", cost: 0.025 });
+    });
+
+    it("retains a different pending admission when an earlier explicit zero resolution is retried", async () => {
+      const fixture = await setupTestEnvironment();
+      const pendingPath = path.join(fixture.costDir, "admission-pending.json");
+      await writeFile(pendingPath, JSON.stringify({ startedAt: "2026-12-01T12:00:00.000Z", pid: 12345 }));
+      const firstId = (await usageJson(fixture)).accounting.pending[0].id;
+      const first = await usageJson(fixture, ["--reconcile", "0", "--pending-id", firstId]);
+      expect(first.recovery.reconciliation).toEqual({ pendingId: firstId, cost: 0, alreadyRecorded: false });
+
+      const nextPending = JSON.stringify({ startedAt: "2026-12-01T12:00:01.000Z", pid: 12345 });
+      await writeFile(pendingPath, nextPending);
+      const secondId = (await usageJson(fixture)).accounting.pending[0].id;
+      expect(secondId).not.toBe(firstId);
+      const replay = await usageJson(fixture, ["--reconcile", "0", "--pending-id", firstId]);
+      expect(replay.total).toBe(0);
+      expect(replay.recovery.reconciliation).toEqual({ pendingId: firstId, cost: 0, alreadyRecorded: true });
+      expect(replay.accounting).toMatchObject({ status: "reconciliation-required", pending: [{ id: secondId }] });
+      expect(await readFile(pendingPath, "utf8")).toBe(nextPending);
+
+      const changedAmount = await runUsageCli(fixture, ["--reconcile", "1", "--pending-id", firstId, "--json"]);
+      expect(changedAmount.exitCode).not.toBe(0);
+      expect(JSON.parse(changedAmount.stdout).error.message).toContain("different amount");
+      expect(await readFile(pendingPath, "utf8")).toBe(nextPending);
+      expect((await usageRows(fixture.costDir)).map(row => row.cost)).toEqual([0]);
+    });
+
+    it("reports known pending usage and completes --recover without charging it again", async () => {
+      const fixture = await setupTestEnvironment();
+      const staged = await runCostFixture(fixture, [
+        'const pendingPath = path.join(process.env.CASS_MEMORY_HOME, "cost", "accounting-pending.json");',
+        "const originalUnlink = fs.unlink.bind(fs);",
+        'fs.unlink = async target => { if (String(target) === pendingPath) throw new Error("usage-cli-cleanup-interruption"); return originalUnlink(target); };',
+        "let interrupted = false;",
+        "try { await recordCost(config, { provider: 'openai', model: 'gpt-4o-mini', tokensIn: 1000000, tokensOut: 0, context: 'NEVER_PERSIST_THIS_PROMPT' }); }",
+        'catch (error) { if (!String(error).includes("usage-cli-cleanup-interruption")) throw error; interrupted = true; }',
+        'if (!interrupted) throw new Error("The fixture did not interrupt accounting cleanup");',
+      ].join("\n"));
+      expect({ exitCode: staged.exitCode, stderr: staged.stderr }).toMatchObject({ exitCode: 0 });
+      const pendingPath = path.join(fixture.costDir, "accounting-pending.json");
+      const pendingBefore = await readFile(pendingPath, "utf8");
+      expect(pendingBefore).not.toContain("NEVER_PERSIST_THIS_PROMPT");
+      const before = await usageJson(fixture);
+      expect(before.total).toBeCloseTo(0.15, 8);
+      expect(before.accounting).toMatchObject({ status: "recovery-required", pending: [{
+        kind: "accounting", recoverable: true, cost: 0.15,
+      }] });
+      expect(before.recovery).toBeUndefined();
+      expect(await readFile(pendingPath, "utf8")).toBe(pendingBefore);
+
+      const recovered = await usageJson(fixture, ["--recover"]);
+      expect(recovered.total).toBeCloseTo(0.15, 8);
+      expect(recovered.accounting).toMatchObject({ status: "settled", pending: [] });
+      expect(recovered.recovery).toMatchObject({ chargesRecovered: 1, admissionsRecovered: 0 });
+      const again = await usageJson(fixture, ["--recover"]);
+      expect(again.recovery).toMatchObject({ chargesRecovered: 0, admissionsRecovered: 0 });
+      expect(again.total).toBeCloseTo(0.15, 8);
+      const rows = await usageRows(fixture.costDir);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ provider: "openai", cost: 0.15 });
+      expect(JSON.stringify(rows)).not.toContain("NEVER_PERSIST_THIS_PROMPT");
+    });
+
+    it.each(["corrupt", "missing with existing logs"])("reports %s totals as unavailable without inventing zero spending", async mode => {
+      const fixture = await setupTestEnvironment({ allTimeCost: 0.75 });
+      const totalPath = path.join(fixture.costDir, "total.json");
+      if (mode === "corrupt") await writeFile(totalPath, "{ invalid accounting totals }");
+      else {
+        await rename(totalPath, path.join(fixture.costDir, "total-before-loss.json"));
+        await writeFile(path.join(fixture.costDir, "monthly-2026-12.jsonl"),
+          JSON.stringify({ timestamp: "2026-12-01T00:00:00.000Z", cost: 0.75 }) + "\n");
+      }
+      const stats = await usageJson(fixture);
+      expect(stats).toMatchObject({ today: null, month: null, total: null, accounting: { status: "unavailable" } });
+      expect(stats.accounting.message).toBeTruthy();
+      const human = await runUsageCli(fixture, []);
+      expect(human.exitCode).toBe(0);
+      expect(human.stdout).toContain("Accounting: unavailable");
+      expect(human.stdout).toContain("Today:    unavailable");
+      expect(human.stdout).toContain("All-time: unavailable");
+      expect(human.stdout).not.toContain("$0.0000");
+      if (mode === "corrupt") expect(await readFile(totalPath, "utf8")).toBe("{ invalid accounting totals }");
+      else expect(await readdir(fixture.costDir)).not.toContain("total.json");
     });
   });
 
