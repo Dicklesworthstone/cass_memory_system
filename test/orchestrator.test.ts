@@ -3339,24 +3339,118 @@ describe("orchestrateReflection durable whole-record windows", () => {
     });
   });
 
-  test.each(["boundary changed", "pending tail removed"])("preserves unfinished progress when %s", async change => {
+  test.each(["boundary changed", "earlier record changed", "code case changed", "literal whitespace changed", "pending tail removed"])("preserves unfinished progress when %s", async change => {
     await withRecordBacklog(async f => {
-      await withLlmShim({ reflector: { deltas: [] } }, async io => {
+      f.records[1]!.content += '\nconst header = "X-Cache-Key"; const token = "a  b";';
+      writeJsonlSession(f.sessionPath, f.records);
+      let reflectorCalls = 0;
+      await withLlmShim({ reflector: () => { reflectorCalls++; return { deltas: [] }; } }, async io => {
         await orchestrateReflection(f.config, { session: f.sessionPath, io });
         const saved = (await f.entry())!;
+        const beforePlaybook = readFileSync(f.env.playbookPath, "utf8");
+        const callsBeforeRewrite = reflectorCalls;
         const changed = change === "pending tail removed" ? f.records.slice(0, 2)
-          : f.records.map((record, index) => index === 1 ? { ...record, content: "The transcript was replaced with different evidence." } : record);
+          : f.records.map((record, index) => {
+            if (change === "earlier record changed" && index === 0) return { ...record, content: "The beginning of this session now describes a different investigation." };
+            if (index !== 1) return record;
+            if (change === "code case changed") return { ...record, content: record.content.replace("X-Cache-Key", "x-cache-key") };
+            if (change === "literal whitespace changed") return { ...record, content: record.content.replace('"a  b"', '"a b"') };
+            return change === "boundary changed" ? { ...record, content: "The transcript was replaced with different evidence." } : record;
+          });
         writeJsonlSession(f.sessionPath, changed);
         const failed = await orchestrateReflection(f.config, { session: f.sessionPath, io });
         expect(failed.errors[0]).toContain("Unfinished transcript was rewritten");
+        expect(failed.sessionsProcessed).toBe(0);
+        expect(reflectorCalls).toBe(callsBeforeRewrite);
+        expect(readFileSync(f.env.playbookPath, "utf8")).toBe(beforePlaybook);
+        expect(saved.recordPrefixHash).toMatch(/^[a-f0-9]{64}$/);
         expect(await f.entry()).toMatchObject({
           status: "failed", recordCount: 2, totalRecordCount: 4, lastRecordHash: saved.lastRecordHash,
+          recordPrefixHash: saved.recordPrefixHash,
         });
         expect(f.counts()).toEqual([1, 0]);
         writeJsonlSession(f.sessionPath, f.records);
         expect((await orchestrateReflection(f.config, { session: f.sessionPath, io })).errors).toEqual([]);
         expect((await f.entry())?.recordCount).toBe(4);
         expect(f.counts()).toEqual([1, 1]);
+        const callsAfterResume = reflectorCalls;
+        expect((await orchestrateReflection(f.config, { session: f.sessionPath, io })).sessionsProcessed).toBe(0);
+        expect(reflectorCalls).toBe(callsAfterResume);
+        expect(f.counts()).toEqual([1, 1]);
+      });
+    });
+  });
+
+  test("resumes the same source after JSON keys are reordered without inventing new feedback", async () => {
+    await withRecordBacklog(async f => {
+      const prompts: string[] = [];
+      await withLlmShim({ reflector: prompt => { prompts.push(prompt); return { deltas: [] }; } }, async io => {
+        const first = await orchestrateReflection(f.config, { session: f.sessionPath, io });
+        expect(first.errors).toEqual([]);
+        expect((await f.entry())?.recordCount).toBe(2);
+        expect(f.counts()).toEqual([1, 0]);
+        writeJsonlSession(f.sessionPath, f.records.map(record => ({ content: record.content, role: record.role })));
+        prompts.length = 0;
+        const resumed = await orchestrateReflection(f.config, { session: f.sessionPath, io });
+        expect(resumed.errors).toEqual([]);
+        expect(resumed.sessionsProcessed).toBe(1);
+        expect((await f.entry())?.recordCount).toBe(4);
+        expect(prompts.join("\n")).toContain("SECOND_WINDOW");
+        expect(prompts.join("\n")).not.toContain("FIRST_WINDOW");
+        expect(f.counts()).toEqual([1, 1]);
+        writeJsonlSession(f.sessionPath, f.records);
+        prompts.length = 0;
+        const replay = await orchestrateReflection(f.config, { session: f.sessionPath, io });
+        expect(replay.errors).toEqual([]);
+        expect(replay.sessionsProcessed).toBe(0);
+        expect(prompts).toEqual([]);
+        expect(f.counts()).toEqual([1, 1]);
+      });
+    });
+  });
+
+  test("upgrades an unchanged legacy watermark without replay, then protects its full prefix", async () => {
+    await withRecordBacklog(async f => {
+      f.config.reflectSessionMaxChars = 20_000;
+      let reflectorCalls = 0;
+      await withLlmShim({ reflector: () => { reflectorCalls++; return { deltas: [] }; } }, async io => {
+        const first = await orchestrateReflection(f.config, { session: f.sessionPath, io });
+        expect(first.errors).toEqual([]);
+        expect((await f.entry())?.recordCount).toBe(4);
+        expect(f.counts()).toEqual([1, 1]);
+        const saved = (await f.entry())!;
+        const legacy = new ProcessedLog(expandPath(getProcessedLogPath()));
+        await legacy.append({ ...saved, recordPrefixHash: undefined });
+        expect((await f.entry())?.recordPrefixHash).toBeUndefined();
+        const beforePlaybook = readFileSync(f.env.playbookPath, "utf8");
+        const callsBeforeUpgrade = reflectorCalls;
+        const unchanged = await orchestrateReflection(f.config, { session: f.sessionPath, io });
+        expect(unchanged.errors).toEqual([]);
+        expect(unchanged.sessionsProcessed).toBe(0);
+        expect(reflectorCalls).toBe(callsBeforeUpgrade);
+        expect(readFileSync(f.env.playbookPath, "utf8")).toBe(beforePlaybook);
+        expect((await f.entry())?.recordPrefixHash).toMatch(/^[a-f0-9]{64}$/);
+
+        const changed = f.records.map((record, index) => index === 0
+          ? { ...record, content: record.content.replace("FIRST_WINDOW", "first_window") } : record);
+        changed.push({ role: "assistant", content: "// [cass: helpful b-window111] - The parser diagnostic check was mentioned again after rewriting earlier source records." });
+        writeJsonlSession(f.sessionPath, changed);
+        const rewritten = await orchestrateReflection(f.config, { session: f.sessionPath, io });
+        expect(rewritten.errors).toEqual([]);
+        expect(rewritten.sessionsProcessed).toBe(0);
+        expect(reflectorCalls).toBe(callsBeforeUpgrade);
+        expect((await f.entry())?.recordCount).toBe(5);
+        expect(readFileSync(f.env.playbookPath, "utf8")).toBe(beforePlaybook);
+        expect(f.counts()).toEqual([1, 1]);
+
+        appendJsonl(f.sessionPath, [{ role: "assistant", content: "// [cass: helpful b-window222] - A newly appended transport verification found a different frame length defect." }]);
+        const next = await orchestrateReflection(f.config, { session: f.sessionPath, io });
+        expect(next.errors).toEqual([]);
+        expect(next.sessionsProcessed).toBe(1);
+        expect((await f.entry())?.recordCount).toBe(6);
+        expect(f.counts()).toEqual([1, 2]);
+        expect((await orchestrateReflection(f.config, { session: f.sessionPath, io })).sessionsProcessed).toBe(0);
+        expect(f.counts()).toEqual([1, 2]);
       });
     });
   });
@@ -3904,8 +3998,8 @@ describe("orchestrateReflection incremental sessions (#85)", () => {
           const beforePlaybook = readFileSync(env.playbookPath, "utf-8");
           writeJsonlSession(sessionPath, [
             { role: "user", content: "Completely different history after a compaction rewrite." },
-            // Rewrite the saved boundary itself: the ledger verifies the
-            // last reflected record, not every earlier record in the prefix.
+            // Rewrite both an earlier record and the saved boundary; the
+            // complete consumed prefix must keep these observations from replaying.
             { role: "assistant", content: "// [cass: helpful b-old1] - rewritten summary of the earlier observation" },
             // A long suffix ensures only the rewrite guard can skip this
             // pass; the complete-short-session noise filter cannot mask it.
@@ -3979,6 +4073,73 @@ describe("orchestrateReflection incremental sessions (#85)", () => {
             expect(evidence).not.toContain("Continuation of a session reflected earlier");
           },
         );
+      });
+    });
+  });
+
+  test.each([false, true])("forced extraction keeps new rules without rewarding old duplicate proposals (rewritten prefix: %s)", async rewrittenPrefix => {
+    await withIsolatedHome(async env => {
+      const oldInstruction = "Check parser diagnostics before modifying token precedence.";
+      const learned = "Verify deployment archive signatures before extracting files.";
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createBullet({ id: "b-prior555", content: oldInstruction, category: "testing", scope: "global", helpfulCount: 0, feedbackEvents: [] }),
+        createBullet({ id: "b-tail555", content: "Compare declared frame lengths with received payload bytes before decoding.", scope: "global", helpfulCount: 0, feedbackEvents: [] }),
+      ])));
+      const sessionPath = path.join(env.home, "sessions", "forced-proposals.jsonl");
+      const records = [
+        { role: "user", content: 'Inspect parser diagnostics and preserve the literal header value "X-Cache-Key" while investigating the request format.' },
+        { role: "assistant", content: "The initial inspection records the request format and does not supply feedback about any memory instruction." },
+      ];
+      writeJsonlSession(sessionPath, records);
+      const config = createTestConfig({
+        playbookPath: env.playbookPath, diaryDir: env.diaryDir, cassPath: "/__missing__/cass",
+        validationEnabled: false, semanticSearchEnabled: false, embeddingModel: "none", maxReflectorIterations: 1,
+      });
+      const bullets = () => readPlaybook(env.playbookPath).bullets as PlaybookBullet[];
+      await withEnv({ CASS_MEMORY_LLM: "none" }, async () => {
+        await withLlmShim({ reflector: { deltas: [] } }, async io => {
+          expect((await orchestrateReflection(config, { session: sessionPath, io })).errors).toEqual([]);
+        });
+        expect(bullets().find(bullet => bullet.id === "b-prior555")!.feedbackEvents).toEqual([]);
+        if (rewrittenPrefix) records[0]!.content = records[0]!.content.replace("X-Cache-Key", "x-cache-key");
+        // The last previously reflected record stays unchanged in both cases.
+        writeJsonlSession(sessionPath, [...records, {
+          role: "assistant",
+          content: "// [cass: helpful b-tail555] - The frame length check uncovered a newly received truncated response.",
+        }]);
+        await withLlmShim({ reflector: { deltas: [
+          { type: "add", bullet: { content: oldInstruction, category: "testing", scope: "global" } },
+          { type: "add", bullet: { content: learned, category: "testing", scope: "global" } },
+          { type: "helpful", bulletId: "b-prior555" },
+        ] } }, async io => {
+          const forced = await orchestrateReflection(config, { session: sessionPath, force: true, io });
+          expect(forced.errors).toEqual([]);
+          expect(forced.sessionsProcessed).toBe(1);
+          expect(bullets().filter(bullet => bullet.content === learned)).toHaveLength(1);
+          expect(bullets().find(bullet => bullet.id === "b-prior555")!).toMatchObject({ helpfulCount: 0, harmfulCount: 0, feedbackEvents: [] });
+          expect(bullets().find(bullet => bullet.id === "b-tail555")!).toMatchObject({ helpfulCount: rewrittenPrefix ? 0 : 1, harmfulCount: 0 });
+          const learnedFeedback = bullets().find(bullet => bullet.content === learned)!.feedbackEvents;
+
+          const replay = await orchestrateReflection(config, { session: sessionPath, force: true, io });
+          expect(replay.errors).toEqual([]);
+          expect(replay.sessionsProcessed).toBe(1);
+          expect(bullets().filter(bullet => bullet.content === learned)).toHaveLength(1);
+          expect(bullets().find(bullet => bullet.content === learned)!.feedbackEvents).toEqual(learnedFeedback);
+          expect(bullets().find(bullet => bullet.id === "b-prior555")!.helpfulCount).toBe(0);
+          expect(bullets().find(bullet => bullet.id === "b-tail555")!.helpfulCount).toBe(rewrittenPrefix ? 0 : 1);
+        });
+
+        appendJsonl(sessionPath, [{ role: "assistant",
+          content: "// [cass: helpful b-tail555] - A subsequent network capture revealed another truncated response after a fresh frame check." }]);
+        await withLlmShim({ reflector: { deltas: [] } }, async io => {
+          const next = await orchestrateReflection(config, { session: sessionPath, io });
+          expect(next.errors).toEqual([]);
+          expect(next.sessionsProcessed).toBe(1);
+          expect(bullets().find(bullet => bullet.id === "b-prior555")!.helpfulCount).toBe(0);
+          expect(bullets().find(bullet => bullet.id === "b-tail555")!.helpfulCount).toBe(rewrittenPrefix ? 1 : 2);
+          expect((await orchestrateReflection(config, { session: sessionPath, io })).sessionsProcessed).toBe(0);
+          expect(bullets().find(bullet => bullet.id === "b-tail555")!.helpfulCount).toBe(rewrittenPrefix ? 1 : 2);
+        });
       });
     });
   });

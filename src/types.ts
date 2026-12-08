@@ -1140,8 +1140,10 @@ export const ProcessedEntrySchema = z.object({
   sourceAgent: z.string().optional(),
   sourceWorkspace: z.string().optional(),
   remoteReflection: RemoteReflectionBindingSchema.optional(),
-  // Hash of the last reflected record; a mismatch means the file was
-  // rewritten, so the watermark cannot be trusted.
+  // Exact consumed-prefix identity, independent of JSON object-key order.
+  // Legacy entries without this field retain their last-record boundary.
+  recordPrefixHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  // Legacy hash of the last reflected record; retained for persisted ledgers.
   lastRecordHash: z.string().optional(),
   // Only explicit disabled-extraction runs set this marker. Historical
   // zero-delta completions retain their meaning and are never guessed at.

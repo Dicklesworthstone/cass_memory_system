@@ -23,6 +23,51 @@ describe("getProcessedLogPath", () => {
 });
 
 describe("ProcessedLog", () => {
+  it.each(["ordinary", "committed"])("preserves the exact consumed prefix through %s reload, failure, and compaction", async (kind) => {
+    const dir = await createTmpDir();
+    const logPath = path.join(dir, "prefix.processed.log");
+    const sessionPath = path.join(dir, "prefix.jsonl");
+    const owner = path.join(dir, "playbook.yaml");
+    const recordPrefixHash = "a".repeat(64);
+    const entry = {
+      sessionPath, processedAt: "2026-12-02T00:00:00Z", deltasGenerated: 1,
+      recordCount: 2, totalRecordCount: 4, lastRecordHash: "b".repeat(16), recordPrefixHash,
+    };
+    const log = new ProcessedLog(logPath);
+    if (kind === "committed") await log.appendCommittedBatch(owner, "prefix-commit", [entry]);
+    else await log.append(entry);
+
+    const loaded = new ProcessedLog(logPath);
+    await loaded.load();
+    expect(loaded.get(sessionPath)?.recordPrefixHash).toBe(recordPrefixHash);
+    await loaded.append({
+      ...loaded.get(sessionPath)!, status: "failed", failures: 1,
+      lastError: "Unfinished transcript was rewritten",
+    });
+    const failed = new ProcessedLog(logPath);
+    await failed.load();
+    expect(failed.get(sessionPath)?.recordPrefixHash).toBe(recordPrefixHash);
+    expect(failed.get(sessionPath)?.recordCount).toBe(2);
+
+    await failed.save();
+    const compacted = new ProcessedLog(logPath);
+    await compacted.load();
+    expect(compacted.get(sessionPath)).toEqual({
+      ...entry, status: "failed", failures: 1, lastError: "Unfinished transcript was rewritten",
+    });
+    if (kind === "committed") expect(compacted.hasCommittedBatch(owner, "prefix-commit")).toBe(true);
+  });
+
+  it.each(["", "not-a-hash", "a".repeat(63), null, 17])("fails closed on an invalid consumed-prefix hash: %s", async (recordPrefixHash) => {
+    const dir = await createTmpDir();
+    const logPath = path.join(dir, "invalid-prefix.processed.log");
+    await fs.writeFile(logPath, JSON.stringify({
+      sessionPath: path.join(dir, "session.jsonl"), processedAt: "2026-12-02T00:00:00Z",
+      deltasGenerated: 1, recordCount: 2, totalRecordCount: 4, recordPrefixHash,
+    }) + "\n");
+    await expect(new ProcessedLog(logPath).load()).rejects.toThrow("invalid transcript prefix boundary");
+  });
+
   it("preserves deferred feedback through append, compaction, and model availability changes", async () => {
     const dir = await createTmpDir();
     const logPath = path.join(dir, "deferred.processed.log");

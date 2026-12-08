@@ -325,10 +325,27 @@ function hashRecord(record: unknown): string {
 function watermarkFor(
   records: unknown[],
   endRecord = records.length,
-): Pick<ProcessedEntry, "recordCount" | "totalRecordCount" | "lastRecordHash"> {
-  return endRecord > 0
-    ? { recordCount: endRecord, totalRecordCount: records.length, lastRecordHash: hashRecord(records[endRecord - 1]) }
-    : { recordCount: 0, totalRecordCount: records.length };
+): Pick<ProcessedEntry, "recordCount" | "totalRecordCount" | "lastRecordHash" | "recordPrefixHash"> {
+  return {
+    recordCount: endRecord,
+    totalRecordCount: records.length,
+    recordPrefixHash: recordPrefixHash(records, endRecord),
+    ...(endRecord > 0 ? { lastRecordHash: hashRecord(records[endRecord - 1]) } : {}),
+  };
+}
+
+/** Bind consumed source exactly, while ignoring JSON object-key presentation. */
+function recordPrefixHash(records: readonly unknown[], count: number): string {
+  const hash = createHash("sha256");
+  for (let index = 0; index < count; index++) {
+    const serialized = JSON.stringify(records[index], (_key, value) => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+      return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+    });
+    if (serialized === undefined) throw new Error("Reflection progress requires JSON source records");
+    hash.update(serialized).update("\n");
+  }
+  return hash.digest("hex");
 }
 
 function feedbackPrefixHash(records: readonly unknown[], count: number): string {
@@ -1178,9 +1195,9 @@ async function reflectBatch(
           sourceWorkspace,
           ...(remoteReflection ? { remoteReflection } : {}),
         });
-        // The old end-record hash remains the legacy extraction contract.
-        // Newly deferred feedback also pins its entire prefix: a rewrite in
-        // the middle must not turn previously graded evidence into new use.
+        // Extraction pins its entire consumed prefix. Deferred feedback has
+        // its own prefix because grading can advance ahead of extraction;
+        // neither boundary may turn rewritten evidence into fresh use.
         let deferredSourceChanged = false;
         if (deferred?.feedbackRecordCount !== undefined && records) {
           const count = deferred.feedbackRecordCount;
@@ -1191,8 +1208,10 @@ async function reflectBatch(
           throw new Error("Deferred transcript was rewritten before extraction could resume; restore the original transcript or use --force to deliberately learn its current contents without regrading old feedback");
         }
         const extractionBoundaryIntact = !records || watermark === undefined ||
-          (records.length >= watermark && (watermark === 0 || prior?.lastRecordHash === undefined ||
-            hashRecord(records[watermark - 1]) === prior.lastRecordHash));
+          (records.length >= watermark && (prior?.recordPrefixHash !== undefined
+            ? recordPrefixHash(records, watermark) === prior.recordPrefixHash
+            : watermark === 0 || prior?.lastRecordHash === undefined ||
+              hashRecord(records[watermark - 1]) === prior.lastRecordHash));
         if (incremental) {
           if (records === null) {
             throw new Error(`Failed to export session: ${sessionPath}`);
@@ -1222,7 +1241,10 @@ async function reflectBatch(
                 : deferred && reflectionDisabled ? "No new feedback; extraction awaits an enabled LLM"
                   : "No new messages since the last reflection",
             });
-            if (!options.session || !priorDone || rewritten) {
+            // Enrich a legacy boundary only under its existing canonical key.
+            // An unchanged explicit replay of a historical alias stays a no-op.
+            const upgradeLegacyPrefix = prior?.recordPrefixHash === undefined && prior?.sessionPath === sessionPath;
+            if (!options.session || !priorDone || rewritten || upgradeLegacyPrefix) {
               pendingRefreshEntries.push({
                 sessionPath,
                 processedAt: prior?.processedAt ?? now(),
@@ -1280,7 +1302,7 @@ async function reflectBatch(
           }
         }
         const progressFields = (extractionSkipped: boolean): Pick<ProcessedEntry,
-          "recordCount" | "totalRecordCount" | "lastRecordHash" | "deferredReflection"> => {
+          "recordCount" | "totalRecordCount" | "lastRecordHash" | "recordPrefixHash" | "deferredReflection"> => {
           if (extractionSkipped) {
             if (!records) return { deferredReflection: { reason: "llm-disabled", feedbackTextHash: feedbackTextHash(content) } };
             const retained = forceFull ? 0 : (watermark ?? 0);
@@ -1506,10 +1528,11 @@ async function reflectBatch(
         let sessionEvidence: Map<string, string[]> | undefined;
         const sessionDeltaEvidence = new Map<PlaybookDelta, string[]>();
         const sessionOutcomes: Array<{ input: OutcomeInput; context: ReflectionContext }> = [];
-        if (deferred && (gradingStartRecord > startRecord || deferred.feedbackTextHash)) {
+        if ((forceFull && previouslyGraded) ||
+            (deferred && (gradingStartRecord > startRecord || deferred.feedbackTextHash))) {
           // Additions can reinforce an existing instruction during curation.
-          // A catch-up proposal cannot claim fresh confidence from already
-          // consumed feedback, even when its delta is phrased as a rule add.
+          // A full replay or catch-up proposal cannot establish new use from
+          // already consumed evidence, even when phrased as a rule addition.
           for (const delta of validatedDeltas) sessionDeltaEvidence.set(delta, []);
         }
 

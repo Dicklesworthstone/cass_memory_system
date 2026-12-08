@@ -1012,6 +1012,13 @@ function pickIncrementalFields(raw: Record<string, unknown>): Partial<ProcessedE
     out.remoteReflection = binding.data;
   }
   if (str(raw.lastRecordHash)) out.lastRecordHash = raw.lastRecordHash;
+  if (raw.recordPrefixHash !== undefined) {
+    const prefix = ProcessedEntrySchema.shape.recordPrefixHash.unwrap().safeParse(raw.recordPrefixHash);
+    if (!prefix.success) {
+      throw new ReflectionCommitRecoveryError("Processed log contains an invalid transcript prefix boundary; repair it before resuming learning");
+    }
+    out.recordPrefixHash = prefix.data;
+  }
   if (raw.deferredReflection !== undefined) {
     const deferred = ProcessedEntrySchema.shape.deferredReflection.unwrap().safeParse(raw.deferredReflection);
     if (!deferred.success) {
