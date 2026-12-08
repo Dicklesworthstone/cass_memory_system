@@ -1465,6 +1465,18 @@ are excluded from semantic comparisons because masking can make distinct advice
 look identical. If forget decisions change during a reflection, the unpublished
 draft remains retryable against the new decisions.
 
+The same semantic protection suppresses existing paraphrases from `cm context`,
+`cm similar`, MCP playbook search/resources, onboarding templates, and generated
+agent instructions. Only applicable rules and comparable forget receipts
+participate. Filtering is a read-only view: stored rules, feedback, and structured
+playbook exports remain intact. Re-adding equivalent advice does not bypass the
+ban; `cm undo` of the original forget decision restores eligibility. With semantic
+search disabled, retrieval keeps exact and word-overlap protection without
+starting an embedding backend; prompt hooks also stay offline. Provider failures
+or incomplete embeddings return available rules with a warning, and filtering
+shares the retrieval operation's embedding deadline. Onboarding holds one rule
+snapshot for source privacy, semantic filtering, and the resulting examples.
+
 Session audits preserve each rule's applicability and whether it is an instruction
 or a pitfall to avoid. A `followed` or `violated` verdict must quote text that is
 present in the sanitized session excerpt supplied to the model. Missing verdicts,

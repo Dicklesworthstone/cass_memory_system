@@ -1,10 +1,11 @@
 import chalk from "chalk";
 import { loadConfig } from "../config.js";
 import { formatRule, formatTipPrefix, getOutputStyle, wrapText } from "../output.js";
-import { getActiveBullets, isAntiPattern, loadMergedPlaybookWithSources } from "../playbook.js";
+import { getActiveBullets, isAntiPattern, loadMergedPlaybookWithSources, type MergedPlaybookWithSources } from "../playbook.js";
 import { getEffectiveScore } from "../scoring.js";
 import { createRuleRedactor, RulePrivacyError } from "../rule-privacy.js";
 import {
+  createEmbeddingDeadline,
   findSimilarBulletsSemantic,
   formatSemanticModeMessage,
   resolveSemanticEnabled,
@@ -61,11 +62,7 @@ export interface SimilarResult {
   query: string;
   mode: "semantic" | "keyword" | "hybrid";
   results: SimilarResultItem[];
-}
-
-function filterBulletsByScope(bullets: PlaybookBullet[], scope: SimilarScope): PlaybookBullet[] {
-  if (scope === "all") return bullets;
-  return bullets.filter((b) => b.scope === scope);
+  warnings?: string[];
 }
 
 function isValidScope(value: string): value is SimilarScope {
@@ -131,10 +128,13 @@ export async function generateSimilarResults(
   // Match the context command's project ownership rules before scoring. In
   // particular, a repo's portable rules belong to that repo, while a global
   // playbook can also contain workspace rules learned in unrelated projects.
-  const sources = await loadMergedPlaybookWithSources(config, { cwd: workspace });
-  const applicable = filterBulletsByScope(getActiveBullets(sources.playbook), scope).filter((b) =>
-    bulletAppliesToWorkspace(b, workspace, sources) && bulletAppliesToNamedScopes(b, namedScopes),
-  );
+  const applies = (bullet: PlaybookBullet, sources: MergedPlaybookWithSources) =>
+    (scope === "all" || bullet.scope === scope) && bulletAppliesToWorkspace(bullet, workspace, sources)
+      && bulletAppliesToNamedScopes(bullet, namedScopes);
+  const embeddingSignal = createEmbeddingDeadline(config);
+  const sources = await loadMergedPlaybookWithSources(config, { cwd: workspace,
+    semanticBlocks: { applies, signal: embeddingSignal } });
+  const applicable = getActiveBullets(sources.playbook).filter(bullet => applies(bullet, sources));
   const bullets = Array.from(new Map(applicable.map((bullet) => [bullet.id, bullet])).values());
 
   let keywordCandidates = bullets;
@@ -155,6 +155,7 @@ export async function generateSimilarResults(
         threshold,
         model: embeddingModel,
         config,
+        signal: embeddingSignal,
         workspace,
         repoRoot: sources.repoRoot,
       });
@@ -214,7 +215,8 @@ export async function generateSimilarResults(
     };
   });
 
-  return { query: redact(query).trim(), mode, results };
+  return { query: redact(query).trim(), mode, results,
+    ...(sources.blockWarnings.length > 0 ? { warnings: sources.blockWarnings.map(redact) } : {}) };
 }
 
 export async function similarCommand(query: string, flags: SimilarFlags): Promise<void> {

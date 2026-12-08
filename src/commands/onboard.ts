@@ -54,7 +54,7 @@ import { getActiveBullets, isAntiPattern, loadMergedPlaybookWithSources, ruleWor
 import { createProgress, type ProgressReporter } from "../progress.js";
 import { resolveRuleSanitization, RulePrivacyError } from "../rule-privacy.js";
 import { compileExtraPatterns, sanitize } from "../sanitize.js";
-import { findSimilarBulletsSemantic, resolveSemanticEnabled } from "../semantic.js";
+import { createEmbeddingDeadline, findSimilarBulletsSemantic, resolveSemanticEnabled } from "../semantic.js";
 import { containsCmSubprocessPayload, isCmSubprocessTranscriptPath } from "../subprocess-tag.js";
 import { getProcessedLogPath, getRemoteProcessedLogPath, ProcessedLog, PROCESSED_LOG_RECOVERY_MAX_BYTES } from "../tracking.js";
 import { type CassHitOrigin, type CassTimelineGroup, type Config, DegradedCassSchema, ErrorCode, type Playbook, type PlaybookBullet } from "../types.js";
@@ -233,6 +233,8 @@ async function loadOnboardContext(options: { workspace?: string; read?: string; 
   config: Config;
   playbook: Playbook;
   ruleSources: OnboardRuleSources;
+  blockWarnings: string[];
+  embeddingSignal?: AbortSignal;
   workspace: string;
   sourceWorkspace?: string;
   readSession?: CassTimelineGroup["sessions"][number];
@@ -343,20 +345,28 @@ async function loadOnboardContext(options: { workspace?: string; read?: string; 
       ])],
     },
   };
-  const sources = await loadMergedPlaybookWithSources(config, { cwd: workspace });
+  const template = options.read && options.template;
+  const embeddingSignal = template ? createEmbeddingDeadline(config) : undefined;
+  const sources = await loadMergedPlaybookWithSources(config, { cwd: workspace,
+    ...(template ? { semanticBlocks: {
+      applies: (bullet, loaded) => bulletAppliesToWorkspace(bullet, workspace, loaded),
+      signal: embeddingSignal,
+      prepareSourcePolicy: async (candidates, loaded) => {
+        // Keep one rule snapshot for privacy, suppression and final examples.
+        // Even a rule later suppressed can protect text in this transcript.
+        // Resolve that complete union before any embedding or session export.
+        const sanitization = await resolveRuleSanitization(candidates, config, {
+          workspace, repoRoot: loaded.repoRoot,
+        });
+        config = { ...config, sanitization };
+        return sanitization;
+      },
+    } } : {}),
+  });
   const playbook = {
     ...sources.playbook,
     bullets: sources.playbook.bullets.filter((bullet) => bulletAppliesToWorkspace(bullet, workspace, sources)),
   };
-  if (options.read && options.template) {
-    // Resolve every candidate's policy before exporting the transcript or
-    // contacting an embedder. A rule learned in a third project can protect
-    // text in this session too; sanitize that complete export before slicing
-    // it into the query used for related-rule retrieval.
-    config = { ...config, sanitization: await resolveRuleSanitization(getActiveBullets(playbook), config, {
-      workspace, repoRoot: sources.repoRoot,
-    }) };
-  }
   const inventoryWorkspace = options.workspace ?? sourceWorkspace;
   for (const group of inventory?.groups ?? []) {
     for (const session of group.sessions) {
@@ -394,7 +404,8 @@ async function loadOnboardContext(options: { workspace?: string; read?: string; 
     recommendation,
     ...(degraded ? { degraded } : {}),
   };
-  return { status, inventory, config, playbook, ruleSources: sources, workspace, sourceWorkspace, readSession };
+  return { status, inventory, config, playbook, ruleSources: sources,
+    blockWarnings: sources.blockWarnings, embeddingSignal, workspace, sourceWorkspace, readSession };
 }
 
 interface SampleOptions {
@@ -1007,7 +1018,8 @@ export async function onboardCommand(
     }
   }
 
-  const { status, inventory, config, playbook, ruleSources, workspace, sourceWorkspace, readSession } = await loadOnboardContext({
+  const { status, inventory, config, playbook, ruleSources, blockWarnings, embeddingSignal,
+    workspace, sourceWorkspace, readSession } = await loadOnboardContext({
     workspace: selectedWorkspace,
     read: readPath,
     template: options.template,
@@ -1364,6 +1376,7 @@ export async function onboardCommand(
             config,
             workspace,
             repoRoot: ruleSources.repoRoot,
+            signal: embeddingSignal,
           });
           relatedMatches = matches
             .filter((m) => m.similarity >= 0.3)
@@ -1423,6 +1436,7 @@ export async function onboardCommand(
           relatedRulesMode,
           relatedRules,
           withheldRelatedRules,
+          ...(blockWarnings.length > 0 ? { warnings: blockWarnings.map(warning => sanitize(warning, policy)) } : {}),
           playbookGaps: {
             critical: gapAnalysis.gaps.critical,
             underrepresented: gapAnalysis.gaps.underrepresented,

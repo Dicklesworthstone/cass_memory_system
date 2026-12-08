@@ -19,7 +19,7 @@ import {
 } from "./input-limits.js";
 import { withLock } from "./lock.js";
 import type { RuleSourceProvenance } from "./rule-privacy.js";
-import { isAntiPattern, normalizeWorkspacePath, resolveProjectRoot, sameRuleScope } from "./workspace.js";
+import { isAntiPattern, normalizeWorkspacePath, resolveProjectRoot, ruleInterpretationKey, sameRuleScope } from "./workspace.js";
 import { formatMaturityIcon, iconPrefix } from "./output.js";
 import { calculateMaturityState, FEEDBACK_DEPRECATION_REASON, getDecayedCounts, getEffectiveScore, isStale, SCORE_FEEDBACK_DEPRECATION_REASON, updateFeedbackMaturity } from "./scoring.js";
 import {
@@ -1306,9 +1306,31 @@ export function appendValidationHistory(bullet: PlaybookBullet, records: readonl
 
 export async function loadMergedPlaybook(
   config: Config,
-  options: { cwd?: string } = {},
+  options: MergedPlaybookOptions = {},
 ): Promise<Playbook> {
   return (await loadMergedPlaybookWithSources(config, options)).playbook;
+}
+
+export interface MergedPlaybookOptions {
+  cwd?: string;
+  globalOnly?: boolean;
+  /**
+   * Agent-facing hydration can additionally suppress existing paraphrases of
+   * forgotten instructions. Select only rules applicable to this request,
+   * before their source policies or embeddings are consulted. Persistence,
+   * explicit editing and structured transfers keep the stored definitions.
+   */
+  semanticBlocks?: {
+    applies: (bullet: PlaybookBullet, sources: MergedPlaybookWithSources) => boolean;
+    /**
+     * Prepare privacy for this complete applicable snapshot before optional
+     * semantic suppression or provider work. Runs even when semantic search
+     * is disabled or no comparable forget receipts exist.
+     */
+    prepareSourcePolicy?: (candidates: readonly PlaybookBullet[], sources: MergedPlaybookWithSources) => Promise<Config["sanitization"]>;
+    /** Shared with subsequent ranking so filtering cannot restart its budget. */
+    signal?: AbortSignal;
+  };
 }
 
 /**
@@ -1342,8 +1364,8 @@ export async function resolveRepoPlaybookPath(
  */
 export async function loadMergedPlaybookWithSources(
   config: Config,
-  options: { cwd?: string; globalOnly?: boolean } = {},
-): Promise<MergedPlaybookWithSources & { blockedBulletIds: Set<string> }> {
+  options: MergedPlaybookOptions = {},
+): Promise<MergedPlaybookWithSources & { blockedBulletIds: Set<string>; blockWarnings: string[] }> {
   const globalPlaybook = await loadPlaybook(config.playbookPath);
 
   let repoPlaybook: Playbook | null = null;
@@ -1358,8 +1380,46 @@ export async function loadMergedPlaybookWithSources(
   const repoBulletIds = new Set(repoPlaybook ? repoPlaybook.bullets.map((b) => b.id) : []);
 
   const merged = mergePlaybooks(globalPlaybook, repoPlaybook);
-
-  const isBlocked = await loadRuleBlockFilter(repoDir);
+  const sources = { playbook: merged, repoRoot, repoBulletIds };
+  const decisions = await loadRuleBlockDecisions(repoDir);
+  const deterministicBlock = createRuleBlockFilter(decisions);
+  let isBlocked = deterministicBlock;
+  const blockWarnings: string[] = [];
+  const semanticBlocks = options.semanticBlocks;
+  const candidates = semanticBlocks ? getActiveBullets(merged).filter(bullet =>
+    !deterministicBlock(bullet, repoBulletIds.has(bullet.id)) && semanticBlocks.applies(bullet, sources)) : [];
+  const semanticConfig = semanticBlocks?.prepareSourcePolicy
+    ? { ...config, sanitization: await semanticBlocks.prepareSourcePolicy(candidates, sources) }
+    : config;
+  if (semanticBlocks && decisions.length > 0 && semanticConfig.semanticSearchEnabled !== false
+    && semanticConfig.embeddingModel?.trim() !== "none") {
+    if (candidates.length > 0) {
+      const { buildSemanticDedupIndex, semanticRuleBlockMatcher, semanticRuleBlockSources } = await import("./semantic.js");
+      // A repo shadow must not become the source of an older global receipt.
+      const retained = [
+        ...globalPlaybook.bullets.map(bullet => ({ bullet, repo: false })),
+        ...(repoPlaybook?.bullets ?? []).map(bullet => ({ bullet, repo: true })),
+      ];
+      const forgotten = semanticRuleBlockSources(decisions, retained);
+      const candidateMeanings = new Set(candidates.map(ruleInterpretationKey));
+      const relevantBlocks = new Map([...forgotten.interpretations].filter(([, meanings]) =>
+        [...meanings].some(meaning => candidateMeanings.has(meaning))));
+      const interpretations = new Set([...relevantBlocks.values()].flatMap(values => [...values]));
+      const comparable = candidates.filter(bullet => interpretations.has(ruleInterpretationKey(bullet)));
+      const blockSources = forgotten.bullets.filter(bullet => relevantBlocks.has(bullet.content));
+      // Unknown legacy provenance and corrective pitfalls cannot authorize an
+      // embedding request merely because a block log happens to be present.
+      if (blockSources.length > 0 && comparable.length > 0) {
+        const index = await buildSemanticDedupIndex([...comparable, ...blockSources],
+          [...relevantBlocks.keys()], semanticConfig, {
+            workspace: options.cwd, repoRoot, signal: semanticBlocks.signal,
+            fallbackMessage: "Forgotten-rule paraphrase filtering unavailable; using exact and word-overlap protection.",
+            onFallback: warning => blockWarnings.push(warning),
+          });
+        isBlocked = createRuleBlockFilter(decisions, semanticRuleBlockMatcher(index, relevantBlocks));
+      }
+    }
+  }
   const blockedBulletIds = new Set<string>();
   for (const bullet of merged.bullets) {
     if (!isBlocked(bullet, repoBulletIds.has(bullet.id))) continue;
@@ -1367,7 +1427,7 @@ export async function loadMergedPlaybookWithSources(
     // A legacy file may contain two occurrences with the same ID.
     if (!bullet.deprecated) retireBullet(bullet, "BLOCKED_CONTENT");
   }
-  return { playbook: merged, repoRoot, repoBulletIds, blockedBulletIds };
+  return { ...sources, blockedBulletIds, blockWarnings };
 }
 
 export type BlockCandidate = Pick<PlaybookBullet, "content"> & Partial<Pick<PlaybookBullet, "kind" | "type" | "id" | "isNegative">>;

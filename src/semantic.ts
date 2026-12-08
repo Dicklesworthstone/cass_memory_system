@@ -54,6 +54,17 @@ export interface EmbeddingOptions {
   repoRoot?: string | null;
 }
 
+/** Share the provider deadline across every embedding phase of one retrieval. */
+export function createEmbeddingDeadline(
+  config: Pick<SemanticConfigInput, "embeddingBackend" | "embeddingModel" | "semanticSearchEnabled">,
+  signal?: AbortSignal,
+): AbortSignal | undefined {
+  if (config.embeddingBackend !== "ollama" || config.semanticSearchEnabled === false
+    || config.embeddingModel?.trim() === "none") return signal;
+  const deadline = AbortSignal.timeout(OLLAMA_EMBED_TIMEOUT_MS);
+  return signal ? AbortSignal.any([signal, deadline]) : deadline;
+}
+
 interface EmbeddingRuntime {
   readonly backend: EmbeddingBackend;
   readonly model: string;
@@ -167,11 +178,7 @@ function resolveEmbeddingRuntime(options: EmbeddingOptions = {}): EmbeddingRunti
 /** The query, every corpus chunk and any individual retries share one deadline. */
 function startEmbeddingRuntime(options: EmbeddingOptions): EmbeddingRuntime {
   const runtime = resolveEmbeddingRuntime(options);
-  let signal = options.signal;
-  if (runtime.backend === "ollama") {
-    const deadline = AbortSignal.timeout(OLLAMA_EMBED_TIMEOUT_MS);
-    signal = signal ? AbortSignal.any([signal, deadline]) : deadline;
-  }
+  const signal = createEmbeddingDeadline({ embeddingBackend: runtime.backend }, options.signal);
   return { ...runtime, signal };
 }
 
@@ -1544,10 +1551,13 @@ export async function buildSemanticDedupIndex(
   existing: PlaybookBullet[],
   newContents: string[],
   config: SemanticConfigInput & { embeddingModel?: string; semanticDedupThreshold?: number },
-  options: Pick<EmbeddingOptions, "workspace" | "repoRoot"> = {},
+  options: Pick<EmbeddingOptions, "workspace" | "repoRoot" | "signal"> & {
+    fallbackMessage?: string;
+    onFallback?: (message: string) => void;
+  } = {},
 ): Promise<SemanticDedupIndex | undefined> {
   if (newContents.length === 0) return undefined;
-  const initialRuntime = startEmbeddingRuntime({ config });
+  const initialRuntime = startEmbeddingRuntime({ config, signal: options.signal });
   const status = await resolveSemanticEnabled(config);
   if (!status.enabled) return undefined;
   const threshold =
@@ -1589,11 +1599,21 @@ export async function buildSemanticDedupIndex(
       embeddings.set(hashContent(content), vector);
       exactEmbeddings.set(content, vector);
     });
+    // Partial hydration is useful, but missing vectors only receive the
+    // deterministic block checks. Agent-facing retrieval must expose that
+    // reduced protection even when the remaining index is still usable.
+    if (options.onFallback && clones.some(bullet => !exactEmbeddings.has(bullet.content))) {
+      const message = embeddingDiagnostic(`${options.fallbackMessage ??
+        "Semantic matching incomplete; using word overlap for unindexed rules."} Some rules have no usable embeddings.`, runtime);
+      warn(message);
+      options.onFallback(message);
+    }
     return embeddings.size > 0 ? { embeddings, exactEmbeddings, threshold } : undefined;
   } catch (err: any) {
-    warn(
-      embeddingDiagnostic(`[curate] Semantic dedup unavailable; using word overlap only. ${err?.message ?? String(err)}`, runtime),
-    );
+    const message = embeddingDiagnostic(`${options.fallbackMessage ??
+      "[curate] Semantic dedup unavailable; using word overlap only."} ${err?.message ?? String(err)}`, runtime);
+    warn(message);
+    options.onFallback?.(message);
     return undefined;
   }
 }

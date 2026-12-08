@@ -13,9 +13,11 @@ import {
   getActiveBullets,
   isAntiPattern,
   loadMergedPlaybookWithSources,
+  type MergedPlaybookWithSources,
 } from "../playbook.js";
 import { createRuleRedactor, redactConflictForDisplay, redactPlaybookForDisplay, resolveRuleSanitization } from "../rule-privacy.js";
 import { analyzeScoreDistribution, getEffectiveScore, isStale } from "../scoring.js";
+import { createEmbeddingDeadline } from "../semantic.js";
 import { compileExtraPatterns, sanitize, type SanitizationConfig } from "../sanitize.js";
 import { CassSearchHitSchema, type CassSearchHit, type Config, type ContextResult, type CurationResult, ErrorCode, MAX_HISTORY_POLICY_WORKSPACES, type PlaybookBullet } from "../types.js";
 import {
@@ -800,7 +802,8 @@ export { computePlaybookStats };
 /** Search only the eligible corpus so another project's vocabulary cannot affect ranking. */
 async function searchPlaybookRules(
   bullets: PlaybookBullet[], query: string, limit: number, config: Config,
-  options: { workspace?: string; repoRoot?: string | null; originalQuery?: string; policyWorkspaces?: Map<string, string> } = {},
+  options: { workspace?: string; repoRoot?: string | null; originalQuery?: string;
+    policyWorkspaces?: Map<string, string>; signal?: AbortSignal } = {},
 ) {
   const q = query.toLowerCase();
   const documents = bullets.map((b) => ({
@@ -1132,21 +1135,26 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       const namedScopes = parseNamedScopeFilters(args);
       const config = await loadConfig({}, { cwd: effectiveWorkspace });
 
-      const result: { playbook?: any[]; cass?: any[]; degraded?: ContextResult["degraded"] } & Partial<ScoreBulletsMeta> = {};
+      const result: { playbook?: any[]; cass?: any[]; degraded?: ContextResult["degraded"]; warnings?: string[] } & Partial<ScoreBulletsMeta> = {};
       let policy: Config["sanitization"] | undefined;
       const policyWorkspaces = new Map<string, string>([[process.cwd(), process.cwd()]]);
       if (effectiveWorkspace) policyWorkspaces.set(effectiveWorkspace, effectiveWorkspace);
 
       if (scope === "playbook" || scope === "both") {
         const t0 = performance.now();
-        const sources = await loadMergedPlaybookWithSources(config, { cwd: effectiveWorkspace });
-        const bullets = getActiveBullets(sources.playbook).filter((b) =>
-          bulletAppliesToWorkspace(b, effectiveWorkspace, sources) && bulletAppliesToNamedScopes(b, namedScopes),
-        );
+        const applies = (bullet: PlaybookBullet, sources: MergedPlaybookWithSources) =>
+          bulletAppliesToWorkspace(bullet, effectiveWorkspace, sources) && bulletAppliesToNamedScopes(bullet, namedScopes);
+        const embeddingSignal = createEmbeddingDeadline(config);
+        const sources = await loadMergedPlaybookWithSources(config, {
+          cwd: effectiveWorkspace, semanticBlocks: { applies, signal: embeddingSignal },
+        });
+        const bullets = getActiveBullets(sources.playbook).filter(bullet => applies(bullet, sources));
         const { policy: selectedPolicy, ...found } = await searchPlaybookRules(bullets, queryCheck.value, limit, config, {
           workspace: effectiveWorkspace, repoRoot: sources.repoRoot, originalQuery: args.query, policyWorkspaces,
+          signal: embeddingSignal,
         });
         Object.assign(result, found);
+        if (sources.blockWarnings.length > 0) result.warnings = sources.blockWarnings;
         policy = selectedPolicy;
         maybeProfile("memory_search playbook scan", t0);
       }
@@ -1529,7 +1537,8 @@ async function handleResourceRead(uri: string): Promise<{ uri: string; mimeType:
   switch (uri) {
     case "cm://playbook": {
       const workspace = resolveWorkspaceFilter();
-      const sources = await loadMergedPlaybookWithSources(config, { cwd: workspace });
+      const sources = await loadMergedPlaybookWithSources(config, { cwd: workspace,
+        semanticBlocks: { applies: (bullet, loaded) => bulletAppliesToWorkspace(bullet, workspace, loaded) } });
       // Resource hydration is another retrieval path: blocked and retired
       // instructions must stay excluded, and portable repo rules must use the
       // same ownership checks as context and memory_search. Keep the stored
@@ -1543,7 +1552,10 @@ async function handleResourceRead(uri: string): Promise<{ uri: string; mimeType:
       const redact = await createRuleRedactor(playbook.bullets, config, {
         workspace, repoRoot: sources.repoRoot,
       });
-      return { uri, mimeType: "application/json", data: redactPlaybookForDisplay(playbook, redact) };
+      return { uri, mimeType: "application/json", data: {
+        ...redactPlaybookForDisplay(playbook, redact),
+        ...(sources.blockWarnings.length > 0 ? { warnings: sources.blockWarnings.map(redact) } : {}),
+      } };
     }
     case "cm://diary": {
       return { uri, mimeType: "application/json", data: await readDiaryResource(config) };

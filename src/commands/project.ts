@@ -205,9 +205,14 @@ export async function projectCommand(flags: NamedScopeFilters & {
   try {
     const workspace = resolveWorkspaceFilter(selectedWorkspace.value);
     const config = await loadConfig({}, { cwd: workspace });
-    const sources = await loadMergedPlaybookWithSources(config, { cwd: workspace });
     const format = formatCheck.value;
     const rawFormat = format === "raw" || format === "json" || format === "yaml";
+    const sources = await loadMergedPlaybookWithSources(config, { cwd: workspace,
+      ...(!rawFormat ? { semanticBlocks: {
+        applies: (bullet, loaded) => bulletAppliesToWorkspace(bullet, workspace, loaded)
+          && bulletAppliesToNamedScopes(bullet, namedScopes),
+      } } : {}),
+    });
     // Unfiltered raw exports preserve the complete rule inventory. Private
     // validation excerpts remain available through source-aware why output.
     const filterWorkspace = !rawFormat || selectedWorkspace.value !== undefined;
@@ -294,6 +299,7 @@ export async function projectCommand(flags: NamedScopeFilters & {
             outputPath,
             format: format ?? "agents.md",
             bytesWritten,
+            ...(sources.blockWarnings.length > 0 ? { warnings: sources.blockWarnings } : {}),
           },
           { startedAtMs },
         );
@@ -304,7 +310,9 @@ export async function projectCommand(flags: NamedScopeFilters & {
     }
 
     if (flags.json) {
-      printJsonResult(command, { format: format ?? "agents.md", content: output }, { startedAtMs });
+      printJsonResult(command, { format: format ?? "agents.md", content: output,
+        ...(sources.blockWarnings.length > 0 ? { warnings: sources.blockWarnings } : {}),
+      }, { startedAtMs });
     } else {
       console.log(output);
     }

@@ -22,6 +22,7 @@ import { sanitize, sanitizeWithBoundaries } from "../sanitize.js";
 import { getEffectiveScore, getFeedbackMultiplier } from "../scoring.js";
 import {
   cosineSimilarity,
+  createEmbeddingDeadline,
   isValidEmbedding,
   prepareQueryEmbeddings,
   resolveSemanticEnabled,
@@ -505,6 +506,7 @@ export async function scoreBulletsEnhanced(
     json?: boolean;
     workspace?: string;
     repoRoot?: string | null;
+    signal?: AbortSignal;
     queryEmbedding?: number[];
     skipEmbeddingLoad?: boolean;
     onSemanticProgress?: (event: {
@@ -551,7 +553,7 @@ export async function scoreBulletsEnhanced(
       queryEmbedding = await prepareQueryEmbeddings(task, bullets, {
         model: embeddingModel, config, queryEmbedding: options.queryEmbedding,
         ensureEmbeddings: !options.skipEmbeddingLoad, onProgress: options.onSemanticProgress,
-        workspace: options.workspace, repoRoot: options.repoRoot,
+        workspace: options.workspace, repoRoot: options.repoRoot, signal: options.signal,
       });
       comparableEmbeddings = bullets.filter((bullet) =>
         isValidEmbedding(bullet.embedding, queryEmbedding!.length),
@@ -732,6 +734,8 @@ export async function generateContextResult(
     originalWorkspace?: string;
     /** Prompt hooks must finish locally without probing or invoking an embedding backend. */
     promptHook?: boolean;
+    /** Cancel embedding work without losing deterministic rules or local history. */
+    signal?: AbortSignal;
     onProgress?: (event: ContextProgressEvent) => void;
     onTraumaWarning?: (warning: NonNullable<ContextResult["traumaWarning"]>) => void;
   } = {},
@@ -751,17 +755,24 @@ export async function generateContextResult(
 
   // The repo playbook comes from the workspace being asked about, not from
   // wherever this process happens to run (matters for `cm serve`, #81).
+  const applies = (bullet: PlaybookBullet, sources: MergedPlaybookWithSources) =>
+    bulletAppliesToWorkspace(bullet, effectiveWorkspace, sources) && bulletAppliesToNamedScopes(bullet, filters);
+  // Prompt hooks have a deliberately local, lexical-only retrieval budget.
+  const retrievalConfig = options.promptHook ? { ...config, semanticSearchEnabled: false } : config;
+  const embeddingSignal = createEmbeddingDeadline(retrievalConfig, options.signal);
   const sources = await loadMergedPlaybookWithSources(
-    config,
-    effectiveWorkspace ? { cwd: effectiveWorkspace } : {},
+    retrievalConfig,
+    { cwd: effectiveWorkspace,
+      ...((flags.limit ?? flags.top ?? config.maxBulletsInContext) > 0
+        ? { semanticBlocks: { applies, signal: embeddingSignal } } : {}),
+    },
   );
+  warnings.push(...sources.blockWarnings);
   const playbook = sources.playbook;
 
   const keywords = extractKeywords(task, Infinity);
 
-  const activeBullets = getActiveBullets(playbook).filter((b) =>
-    bulletAppliesToWorkspace(b, effectiveWorkspace, sources) && bulletAppliesToNamedScopes(b, filters),
-  );
+  const activeBullets = getActiveBullets(playbook).filter(bullet => applies(bullet, sources));
 
   const selectionOptions = contextSelectionOptions(config, flags);
   if (options.promptHook) selectionOptions.maxBullets = Math.max(0, Math.min(selectionOptions.maxBullets, 5));
@@ -773,6 +784,7 @@ export async function generateContextResult(
     workspace: effectiveWorkspace,
     repoRoot: sources.repoRoot,
     meta: scoringMeta,
+    signal: embeddingSignal,
     onSemanticProgress: options.onProgress
       ? (event) =>
           options.onProgress?.({
@@ -1013,16 +1025,16 @@ export async function contextWithoutCass(
   try {
     // Mirror generateContextResult: default workspace to cwd and canonicalize
     // so workspace-scoped rules surface in the cass-unavailable fallback too.
-    const sources = await loadMergedPlaybookWithSources(
-      config,
-      effectiveWorkspace ? { cwd: effectiveWorkspace } : {},
-    );
+    const applies = (bullet: PlaybookBullet, sources: MergedPlaybookWithSources) =>
+      bulletAppliesToWorkspace(bullet, effectiveWorkspace, sources) && bulletAppliesToNamedScopes(bullet, filters);
+    const sources = await loadMergedPlaybookWithSources(config, { cwd: effectiveWorkspace,
+      ...((maxBullets ?? config.maxBulletsInContext) > 0 ? { semanticBlocks: { applies } } : {}),
+    });
+    warnings.push(...sources.blockWarnings);
     const playbook = sources.playbook;
     const keywords = extractKeywords(task, Infinity);
 
-    const activeBullets = getActiveBullets(playbook).filter((b) =>
-      bulletAppliesToWorkspace(b, effectiveWorkspace, sources) && bulletAppliesToNamedScopes(b, filters),
-    );
+    const activeBullets = getActiveBullets(playbook).filter(bullet => applies(bullet, sources));
 
     const scoredBullets = scoreBulletsKeyword(activeBullets, keywords, config);
     const { selected: topBullets, stats: selectionStats } = selectContextBullets(
