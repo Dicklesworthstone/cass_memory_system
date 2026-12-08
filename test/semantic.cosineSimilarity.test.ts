@@ -190,6 +190,11 @@ describe("semantic: provider output and request ownership", () => {
         import { spyOn } from "bun:test";
         import * as transformers from "@huggingface/transformers";
         const { embedText, batchEmbed, warmupEmbeddings } = await import("./src/semantic.ts");
+        const { localEmbeddingTransport, getLocalEmbedder } = await import("./src/semantic-local.ts");
+        localEmbeddingTransport.request = async request => {
+          const embedder = await getLocalEmbedder(request.model, { localOnly: request.localOnly });
+          return request.operation === "load" ? true : embedder(request.texts, { pooling: "mean", normalize: true });
+        };
         const config = { embeddingBackend: "xenova", embeddingModel: "tensor-contract-fixture" };
         let tensor = { data: new Float32Array([1, 0]), dims: [1, 2] };
         let downloads = 0;

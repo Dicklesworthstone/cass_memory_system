@@ -20,17 +20,20 @@ import {
   resolveGlobalDir,
   warn,
 } from "./utils.js";
-import { ensureOnnxWasmRuntime, getTransformersCacheDir, isColdTransformersStoreEmpty } from "./wasm-runtime.js";
+import { getTransformersCacheDir, isColdTransformersStoreEmpty } from "./wasm-runtime.js";
 import { ruleInterpretationKey } from "./workspace.js";
+import { localEmbeddingTransport } from "./semantic-local.js";
 
 export const DEFAULT_EMBEDDING_MODEL = "Xenova/all-MiniLM-L6-v2";
 // Transformers 4 uses a newer quantized runtime; old batch vectors must be recomputed.
 export const EMBEDDING_CACHE_VERSION = "3.0";
 const OLLAMA_EMBEDDING_CACHE_VERSION = "2.0";
 const OLLAMA_EMBED_TIMEOUT_MS = 30_000;
+const LOCAL_EMBED_TIMEOUT_MS = 30_000;
+const LOCAL_MODEL_PROBE_TIMEOUT_MS = 3_000;
+const LOCAL_MODEL_WARMUP_TIMEOUT_MS = 600_000;
 const OLLAMA_BATCH_SIZE = 64;
 
-let embedderCache: { model: string; promise: Promise<any>; ready: boolean } | null = null;
 const modelCacheProbes = new Map<string, Promise<boolean>>();
 
 // ============================================================================
@@ -58,10 +61,12 @@ export interface EmbeddingOptions {
 export function createEmbeddingDeadline(
   config: Pick<SemanticConfigInput, "embeddingBackend" | "embeddingModel" | "semanticSearchEnabled">,
   signal?: AbortSignal,
+  localTimeoutMs = LOCAL_EMBED_TIMEOUT_MS,
 ): AbortSignal | undefined {
-  if (config.embeddingBackend !== "ollama" || config.semanticSearchEnabled === false
+  if (config.semanticSearchEnabled === false
     || config.embeddingModel?.trim() === "none") return signal;
-  const deadline = AbortSignal.timeout(OLLAMA_EMBED_TIMEOUT_MS);
+  const deadline = AbortSignal.timeout(config.embeddingBackend === "ollama"
+    ? OLLAMA_EMBED_TIMEOUT_MS : localTimeoutMs);
   return signal ? AbortSignal.any([signal, deadline]) : deadline;
 }
 
@@ -71,6 +76,7 @@ interface EmbeddingRuntime {
   readonly baseUrl: string;
   readonly cacheIdentity: string;
   readonly signal?: AbortSignal;
+  readonly localOnly?: boolean;
   readonly redact?: (text: string) => string;
 }
 
@@ -176,10 +182,11 @@ function resolveEmbeddingRuntime(options: EmbeddingOptions = {}): EmbeddingRunti
 }
 
 /** The query, every corpus chunk and any individual retries share one deadline. */
-function startEmbeddingRuntime(options: EmbeddingOptions): EmbeddingRuntime {
+function startEmbeddingRuntime(options: EmbeddingOptions, localTimeoutMs = LOCAL_EMBED_TIMEOUT_MS): EmbeddingRuntime {
   const runtime = resolveEmbeddingRuntime(options);
-  const signal = createEmbeddingDeadline({ embeddingBackend: runtime.backend }, options.signal);
-  return { ...runtime, signal };
+  const signal = createEmbeddingDeadline({ embeddingBackend: runtime.backend }, options.signal, localTimeoutMs);
+  return { ...runtime, signal,
+    localOnly: options.config !== undefined && options.config.semanticSearchEnabled === undefined };
 }
 
 /** Resolve every source policy before the query or any rule reaches a provider. */
@@ -403,97 +410,39 @@ function createStderrProgressCallback(): ProgressCallback {
 
 async function loadEmbedder(
   model: string,
-  options: { showProgress?: boolean; progressCallback?: ProgressCallback } = {},
+  options: GetEmbedderOptions = {},
 ): Promise<any> {
-  // Configure after import: Transformers initializes its own runtime URLs.
-  // Our pinned source entry keeps filesystem caching and uses embedded WASM.
-  const { pipeline } = await import("@huggingface/transformers");
-  await ensureOnnxWasmRuntime();
-
   const showProgress = options.showProgress ?? shouldShowProgress();
   const progressCallback =
     options.progressCallback ?? (showProgress ? createStderrProgressCallback() : undefined);
-
-  // Lock to prevent concurrent model downloads from corrupting the cache
-  const lockPath = path.join(resolveGlobalDir(), "embeddings", "model_loading");
-
-  return withLock(
-    lockPath,
-    async () => {
-      try {
-        const result = await pipeline("feature-extraction", model, {
-          device: "wasm",
-          dtype: "q8",
-          progress_callback: progressCallback,
-        });
-
-        // Signal that model is ready
-        if (progressCallback) {
-          progressCallback({ status: "ready" });
-        }
-
-        return result;
-      } catch (error: any) {
-        // Check if this is a network error and we might have a cached model
-        const isNetworkError =
-          error?.message?.includes("fetch") ||
-          error?.message?.includes("network") ||
-          error?.message?.includes("ENOTFOUND") ||
-          error?.message?.includes("ECONNREFUSED");
-
-        if (isNetworkError) {
-          // Try loading from local cache only
-          try {
-            warn("[semantic] Network unavailable; attempting to use cached model...");
-            const result = await pipeline("feature-extraction", model, {
-              device: "wasm",
-              dtype: "q8",
-              local_files_only: true,
-              progress_callback: progressCallback,
-            });
-            if (progressCallback) {
-              progressCallback({ status: "ready" });
-            }
-            return result;
-          } catch (cacheError: any) {
-            throw new Error(
-              `Embedding model not available offline. To enable offline use:\n` +
-                `  1. Run any '${getCliName()}' command with semantic search while online to download the model\n` +
-                `  2. The model will be cached in ${getTransformersCacheDir() ?? "the transformers.js cache"}\n` +
-                `Original error: ${error.message}`,
-            );
-          }
-        }
-
-        throw error;
-      }
-    },
-    { staleLockThresholdMs: 600_000 },
-  ); // 10 minute timeout for downloads
+  const signal = options.signal ?? AbortSignal.timeout(LOCAL_EMBED_TIMEOUT_MS);
+  signal.throwIfAborted();
+  await localEmbeddingTransport.request({ operation: "load", model, localOnly: options.localOnly },
+    { signal, progress: progressCallback });
+  progressCallback?.({ status: "ready" });
+  // The proxy always addresses its original model. Another MCP request can
+  // change the worker's cached model without redirecting this caller's input.
+  return (texts: string | string[]) => localEmbeddingTransport.request({
+    operation: "embed", model, localOnly: options.localOnly, texts,
+  }, { signal, progress: progressCallback });
 }
 
 export interface GetEmbedderOptions {
   showProgress?: boolean;
   progressCallback?: ProgressCallback;
+  signal?: AbortSignal;
+  localOnly?: boolean;
 }
 
 export async function getEmbedder(
   model = DEFAULT_EMBEDDING_MODEL,
   options: GetEmbedderOptions = {},
 ): Promise<any> {
-  if (embedderCache?.model === model) return embedderCache.promise;
+  // A proxy captures its request's deadline: never reuse it for another call.
+  // Loading itself remains cheap when the isolated worker has this model.
+  options.signal?.throwIfAborted();
 
-  const entry = { model, promise: loadEmbedder(model, options), ready: false };
-  embedderCache = entry;
-  entry.promise.then(
-    () => { entry.ready = true; },
-    () => {
-      // A failed older load must not evict a newer model's in-flight cache.
-      if (embedderCache === entry) embedderCache = null;
-    },
-  );
-
-  return entry.promise;
+  return loadEmbedder(model, options);
 }
 
 export async function embedText(text: string, options: EmbeddingOptions = {}): Promise<number[]> {
@@ -511,14 +460,17 @@ async function embedTextWithRuntime(
   if (runtime.model === "none") return [];
   const cleaned = text?.trim();
   if (!cleaned) return [];
+  runtime.signal?.throwIfAborted();
 
   if (runtime.backend === "ollama") {
     const [vector] = await requestOllamaEmbeddings(cleaned, runtime);
     return requireValidEmbedding(vector, undefined, "Ollama");
   }
 
-  const embedder = await getEmbedder(runtime.model, options);
+  const embedder = await getEmbedder(runtime.model, { ...options,
+    signal: runtime.signal, localOnly: runtime.localOnly });
   const result: any = await embedder(cleaned, { pooling: "mean", normalize: true });
+  runtime.signal?.throwIfAborted();
 
   const data: any = result?.data;
   const dims: any = result?.dims;
@@ -571,13 +523,16 @@ async function batchEmbedWithRuntime(
   }
 
   if (nonEmpty.length === 0) return output;
-  const embedder = await getEmbedder(runtime.model);
+  runtime.signal?.throwIfAborted();
+  const embedder = await getEmbedder(runtime.model, { signal: runtime.signal, localOnly: runtime.localOnly });
   let dimensions: number | undefined;
   for (let start = 0; start < nonEmpty.length; start += safeBatchSize) {
+    runtime.signal?.throwIfAborted();
     const batch = nonEmpty.slice(start, start + safeBatchSize);
     const batchTexts = batch.map((b) => b.text);
 
     const result: any = await embedder(batchTexts, { pooling: "mean", normalize: true });
+    runtime.signal?.throwIfAborted();
 
     const data: any = result?.data;
     const dims: any = result?.dims;
@@ -1205,10 +1160,11 @@ function normalizeEmbeddingModel(config: SemanticConfigInput): string {
  * This is the single source of truth: every command (context, similar,
  * stats, onboard, doctor) must go through here instead of reading the flag.
  */
-export async function resolveSemanticEnabled(config: SemanticConfigInput): Promise<SemanticStatus> {
+export async function resolveSemanticEnabled(config: SemanticConfigInput, options: { signal?: AbortSignal } = {}): Promise<SemanticStatus> {
   if (config.semanticSearchEnabled !== undefined || normalizeEmbeddingModel(config) === "none") {
     return getSemanticStatus(config);
   }
+  if (options.signal?.aborted) return getSemanticStatus(config, { autoReady: false });
   const backend = config.embeddingBackend ?? "xenova";
   const model = normalizeEmbeddingModel(config);
   const key = JSON.stringify(
@@ -1241,7 +1197,17 @@ export async function resolveSemanticEnabled(config: SemanticConfigInput): Promi
     entry = created;
     semanticResolutionCache = entry;
   }
-  return getSemanticStatus(config, { autoReady: await entry.ready });
+  if (!options.signal) return getSemanticStatus(config, { autoReady: await entry.ready });
+  // An individual caller can leave a shared readiness probe without cancelling
+  // another client's work. The probe itself has its own short process deadline.
+  if (options.signal.aborted) return getSemanticStatus(config, { autoReady: false });
+  const signal = options.signal;
+  const ready = await new Promise<boolean>(resolve => {
+    const abort = () => { signal.removeEventListener("abort", abort); resolve(false); };
+    signal.addEventListener("abort", abort, { once: true });
+    entry!.ready.then(value => { signal.removeEventListener("abort", abort); resolve(value); }, abort);
+  });
+  return getSemanticStatus(config, { autoReady: ready });
 }
 
 /**
@@ -1389,7 +1355,10 @@ export function formatSemanticModeMessage(
 export async function warmupEmbeddings(
   options: EmbeddingOptions & { showProgress?: boolean } = {},
 ): Promise<WarmupResult> {
-  let runtime = startEmbeddingRuntime(options);
+  // Explicit installation may download a model. Retrieval has a much shorter
+  // deadline and automatic readiness is always offline-only.
+  let runtime = startEmbeddingRuntime(options, LOCAL_MODEL_WARMUP_TIMEOUT_MS);
+  runtime = { ...runtime, localOnly: false };
   const startTime = Date.now();
 
   try {
@@ -1420,7 +1389,7 @@ export async function isModelCached(model = DEFAULT_EMBEDDING_MODEL): Promise<bo
   if (model === "none") return false;
   // A loaded model is already ready offline. Do not allocate another ONNX
   // session every time a server's automatic-readiness memo expires.
-  if (embedderCache?.model === model && embedderCache.ready) return true;
+  if (localEmbeddingTransport.isReady(model)) return true;
 
   let pending = modelCacheProbes.get(model);
   if (!pending) {
@@ -1429,18 +1398,8 @@ export async function isModelCached(model = DEFAULT_EMBEDDING_MODEL): Promise<bo
         // Custom model IDs can be absolute or relative paths outside the
         // managed store. Only apply the cold-store proof to our known Hub ID.
         if (model === DEFAULT_EMBEDDING_MODEL && await isColdTransformersStoreEmpty()) return false;
-        // Import first: transformers' env.js otherwise clobbers wasmPaths.
-        const { pipeline } = await import("@huggingface/transformers");
-        await ensureOnnxWasmRuntime();
-        // This temporary pipeline belongs to the probe, not the inference
-        // cache, and its ONNX sessions must be disposed after the probe.
-        const candidate = await pipeline("feature-extraction", model, {
-          device: "wasm",
-          dtype: "q8",
-          local_files_only: true,
-        });
-        await candidate.dispose();
-        return true;
+        return await localEmbeddingTransport.request({ operation: "probe", model, localOnly: true },
+          { signal: AbortSignal.timeout(LOCAL_MODEL_PROBE_TIMEOUT_MS) }) === true;
       } catch {
         return false;
       }
@@ -1558,7 +1517,7 @@ export async function buildSemanticDedupIndex(
 ): Promise<SemanticDedupIndex | undefined> {
   if (newContents.length === 0) return undefined;
   const initialRuntime = startEmbeddingRuntime({ config, signal: options.signal });
-  const status = await resolveSemanticEnabled(config);
+  const status = await resolveSemanticEnabled(config, { signal: initialRuntime.signal });
   if (!status.enabled) return undefined;
   const threshold =
     typeof config.semanticDedupThreshold === "number" ? config.semanticDedupThreshold : 0.75;

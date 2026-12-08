@@ -2508,6 +2508,15 @@ otherwise the temporary probe releases its session before returning. Concurrent
 callers also wait for WASM initialization to finish, and failed initialization
 can be retried on a later request.
 
+Local model loading and inference run in an isolated process, so a stalled
+WASM operation cannot freeze the command or MCP server. Offline readiness has a
+three-second limit; ordinary retrieval shares a 30-second deadline across model
+loading, the query, corpus batches, and retries. Cancellation stops the active
+model process before releasing its loading lock, while cancelling a queued
+request leaves other callers running. Retrieval then reports its usual keyword
+fallback. Explicit model warmup has a separate ten-minute allowance. Automatic
+mode remains local-only even if cached files disappear after the readiness probe.
+
 ##### How do I tell whether semantic search actually ran?
 
 The `cm context` command emits a `semanticMode` field in JSON/TOON output

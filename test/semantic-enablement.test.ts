@@ -199,14 +199,14 @@ describe("local embedding runtime ownership", () => {
       const child = Bun.spawnSync([process.execPath, "--eval", `
         import { spyOn } from "bun:test";
         import * as transformers from "@huggingface/transformers";
-        const { getEmbedder } = await import("./src/semantic.ts");
+        const { getLocalEmbedder: getEmbedder } = await import("./src/semantic-local.ts");
         const calls = [];
         spyOn(transformers, "pipeline").mockImplementation(async (task, model, options) => {
           calls.push({ task, model, device: options.device, dtype: options.dtype, local: options.local_files_only ?? false });
           if (calls.length === 1) throw new Error("network fetch unavailable");
           return { dispose: async () => {} };
         });
-        await getEmbedder("/custom/local/text-model", { showProgress: false });
+        await getEmbedder("/custom/local/text-model");
         console.log(JSON.stringify(calls));
       `], { cwd: `${import.meta.dir}/..`, stdout: "pipe", stderr: "pipe" });
       expect(child.exitCode, child.stderr.toString()).toBe(0);
@@ -224,7 +224,8 @@ describe("local embedding runtime ownership", () => {
         import { join } from "node:path";
         import { env } from "./node_modules/@huggingface/transformers/src/env.js";
         import { getTransformersCacheDir } from "./src/wasm-runtime.ts";
-        import { isModelCached } from "./src/semantic.ts";
+        import { isLocalModelCached } from "./src/semantic-local.ts";
+        const isModelCached = () => isLocalModelCached("Xenova/all-MiniLM-L6-v2", "Xenova/all-MiniLM-L6-v2");
         env.fetch = globalThis.fetch = async () => { throw new Error("offline"); };
         const root = getTransformersCacheDir();
         const absent = await isModelCached();
@@ -248,7 +249,8 @@ describe("local embedding runtime ownership", () => {
     await withTempCassHome(async () => {
       const child = Bun.spawnSync([process.execPath, "--eval", `
         import { env } from "./node_modules/@huggingface/transformers/src/env.js";
-        import { isModelCached } from "./src/semantic.ts";
+        import { isLocalModelCached } from "./src/semantic-local.ts";
+        const isModelCached = () => isLocalModelCached("Xenova/all-MiniLM-L6-v2", "Xenova/all-MiniLM-L6-v2");
         let reads = 0;
         env.fetch = globalThis.fetch = async () => { throw new Error("offline"); };
         env.useCustomCache = true;
@@ -266,6 +268,8 @@ describe("local embedding runtime ownership", () => {
       import { spyOn } from "bun:test";
       import * as transformers from "@huggingface/transformers";
       const { isModelCached } = await import("./src/semantic.ts");
+      const { localEmbeddingTransport, isLocalModelCached } = await import("./src/semantic-local.ts");
+      localEmbeddingTransport.request = request => isLocalModelCached(request.model, "Xenova/all-MiniLM-L6-v2");
       let calls = 0, disposed = 0, downloads = 0, failures = 1;
       const localOnly = [], devices = [], dtypes = [];
       globalThis.fetch = async () => { downloads++; throw new Error("network forbidden in readiness probe"); };
@@ -303,7 +307,8 @@ describe("local embedding runtime ownership", () => {
       const child = Bun.spawnSync([process.execPath, "--eval", `
         import { spyOn } from "bun:test";
         import * as transformers from "@huggingface/transformers";
-        const { getEmbedder, isModelCached } = await import("./src/semantic.ts");
+        const { getLocalEmbedder: getEmbedder, isLocalModelCached } = await import("./src/semantic-local.ts");
+        const isModelCached = model => isLocalModelCached(model, "Xenova/all-MiniLM-L6-v2");
         let calls = 0, disposed = 0, startOlder, rejectOlder;
         const olderStarted = new Promise(resolve => { startOlder = resolve; });
         const newerPipeline = { dispose: async () => { disposed++; } };

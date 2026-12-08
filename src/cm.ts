@@ -45,6 +45,7 @@ import {
 
 // Global signal handlers for cleanup
 async function gracefulExit(signal: string) {
+  await (await import("./semantic-local.js")).localEmbeddingTransport.close();
   await releaseAllLocks();
   process.exit(128 + (signal === "SIGINT" ? 2 : 15));
 }
@@ -1554,7 +1555,11 @@ if (import.meta.main) {
   const hasExamplesFlag = args.includes("--examples");
   const hasJsonFlag = args.includes("--json") || args.includes("-j");
 
-  if (hasInfoFlag) {
+  if (args.length === 1 && args[0] === "--internal-local-embeddings" && typeof process.send === "function") {
+    // A compiled executable starts its bundled local model runtime through
+    // IPC. This mode is never exposed as an agent-facing command.
+    await (await import("./semantic-local.js")).runLocalEmbeddingWorker();
+  } else if (hasInfoFlag) {
     infoCommand({ json: hasJsonFlag })
       .then(() => process.exit(0))
       .catch((err) => {

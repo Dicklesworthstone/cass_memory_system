@@ -147,7 +147,7 @@ export async function generateSimilarResults(
       : undefined;
   // Unset `semanticSearchEnabled` means "automatic" (#75) — ask the resolver,
   // never the raw flag.
-  const semanticEnabled = (await resolveSemanticEnabled(config)).enabled;
+  const semanticEnabled = (await resolveSemanticEnabled(config, { signal: embeddingSignal })).enabled;
 
   if (semanticEnabled && bullets.length > 0) {
     try {

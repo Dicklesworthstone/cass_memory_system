@@ -537,7 +537,7 @@ export async function scoreBulletsEnhanced(
       : undefined;
   // Never read `semanticSearchEnabled` by truthiness: unset means "automatic"
   // (#75), which only the resolver can settle (it probes backend readiness).
-  const semanticStatus = await resolveSemanticEnabled(config);
+  const semanticStatus = await resolveSemanticEnabled(config, { signal: options.signal });
   const semanticEnabled = semanticStatus.enabled;
 
   const semanticWeight = clamp01(
