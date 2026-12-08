@@ -34,7 +34,7 @@ export interface DiaryExtractShimResponse {
 
 /** Configuration for reflector responses */
 export interface ReflectorShimResponse {
-  deltas?: Partial<PlaybookDelta>[];
+  deltas?: Array<Partial<PlaybookDelta> & { evidence?: string[] }>;
   reasoning?: string;
 }
 
@@ -190,6 +190,8 @@ function createMockGenerateObject(config: LlmShimConfig): LLMIO["generateObject"
             bulletIds: (d as any).bulletIds,
             mergedContent: (d as any).mergedContent,
             reason: (d as any).reason || "Generated from reflection",
+            context: (d as any).context,
+            evidence: d.evidence ?? [],
             sourceSession: (d as any).sourceSession || "/test/session.jsonl",
           })),
         },

@@ -72,13 +72,13 @@ describe("reflectOnSession", () => {
         { type: "deprecate", bulletId: omitted.id, reason: "Unverified retirement" },
         { type: "merge", bulletIds: [omitted.id, visible.id], mergedContent: "Combine the checks." },
         { type: "helpful", bulletId: ambiguous.id },
-        { type: "helpful", bulletId: visible.id },
+        { type: "helpful", bulletId: visible.id, evidence: ["Migration checks found the broken migration before deployment."] },
         { type: "add", bullet: { content: "Retain signed migration receipts.", category: "release" } },
       ] };
     } }, async io => {
       const result = await reflectOnSession(createTestDiary(), rules, createTestConfig({
         maxReflectorIterations: 1,
-      }), io, "Earlier transcripts mention b-omitted.");
+      }), io, "Earlier transcripts mention b-omitted. Migration checks found the broken migration before deployment.");
       expect(result.failure).toBeUndefined();
       expect(result.deltas).toEqual([
         expect.objectContaining({ type: "helpful", bulletId: visible.id }),
@@ -87,6 +87,7 @@ describe("reflectOnSession", () => {
       expect(result.decisionLog).toContainEqual(expect.objectContaining({
         action: "rejected", details: { rejectedDeltas: 5 },
       }));
+      expect(result.unverifiedFeedbackIds).toEqual([omitted.id, ambiguous.id]);
     });
   });
 
@@ -126,7 +127,7 @@ describe("reflectOnSession", () => {
           { type: "replace", bulletId: rules[2].id, newContent: "A different procedure" },
           { type: "harmful", bulletId: rules[3].id },
           { type: "merge", bulletIds: [rules[0].id, rules[4].id], mergedContent: "A different combined procedure" },
-          { type: "helpful", bulletId: rules[4].id },
+          { type: "helpful", bulletId: rules[4].id, evidence: ["checksum verification succeeded."] },
           { type: "add", bullet: { content: "Keep deployment rollback steps beside migration scripts.", category: "database" } },
         ] };
       } }, async io => {
@@ -547,15 +548,135 @@ describe("reflectOnSession", () => {
   test("feedback always records the actual session instead of model-supplied provenance", async () => {
     const diary = createTestDiary({ sessionPath: "/sessions/actual-beta.jsonl" });
     await withLlmShim({ reflector: { deltas: [
-      { type: "helpful", bulletId: "b-aaa111", sourceSession: "/sessions/forged-alpha.jsonl" },
-      { type: "harmful", bulletId: "b-bbb222", sourceSession: "/sessions/forged-alpha.jsonl", reason: "wrong_context" },
+      { type: "helpful", bulletId: "b-aaa111", sourceSession: "/sessions/forged-alpha.jsonl", evidence: ["Checksum verification caught the changed artifact."] },
+      { type: "harmful", bulletId: "b-bbb222", sourceSession: "/sessions/forged-alpha.jsonl", reason: "wrong_context", evidence: ["Skipping signature verification allowed the invalid release."] },
     ] } }, async io => {
-      const result = await reflectOnSession(diary, createTestPlaybook(), { ...config, maxReflectorIterations: 1 }, io);
+      const result = await reflectOnSession(diary, createTestPlaybook(), { ...config, maxReflectorIterations: 1 }, io,
+        "Checksum verification caught the changed artifact. Skipping signature verification allowed the invalid release.");
       expect(result.deltas).toHaveLength(2);
       for (const delta of result.deltas) {
         expect(delta.type === "helpful" || delta.type === "harmful").toBe(true);
         if (delta.type === "helpful" || delta.type === "harmful") expect(delta.sourceSession).toBe(diary.sessionPath);
       }
+    });
+  });
+
+  test.each([
+    ["missing", []],
+    ["invented", ["The migration ran successfully."]],
+    ["changed case", ["ran CHECK  ./schema.ts; the missing field was found."]],
+    ["changed whitespace", ["Ran CHECK ./schema.ts; the missing field was found."]],
+    ["diary-only", ["The diary claims that every check passed."]],
+    ["playbook-only", ["Validate generated schemas before deployment."]],
+    ["related history", ["An earlier session used schema validation successfully."]],
+    ["partly invented", ["Ran CHECK  ./schema.ts; the missing field was found.", "The release then succeeded."]],
+  ])("rejects %s model evidence without losing novel draft proposals", async (_label, evidence) => {
+    const bullet = createTestBullet({ id: "b-grounded123", content: "Validate generated schemas before deployment." });
+    const diary = createTestDiary({
+      keyLearnings: ["The diary claims that every check passed."],
+      relatedSessions: [{ sessionPath: "/older.jsonl", agent: "codex", relevanceScore: 1,
+        snippet: "An earlier session used schema validation successfully." }],
+    });
+    await withLlmShim({ reflector: { deltas: [
+      { type: "helpful", bulletId: bullet.id, evidence: evidence as string[] },
+      { type: "add", bullet: { content: "Retain generated schema diagnostics alongside deployment receipts.", category: "deployment" }, evidence: [] },
+    ] } }, async io => {
+      const result = await reflectOnSession(diary, createTestPlaybook([bullet]), { ...config, maxReflectorIterations: 1 }, io,
+        "Ran CHECK  ./schema.ts; the missing field was found.");
+      expect(result.failure).toBeUndefined();
+      expect(result.deltas).toHaveLength(1);
+      expect(result.deltas[0].type).toBe("add");
+      expect(result.sourceEvidence?.get(result.deltas[0])).toEqual([]);
+      expect(result.unverifiedFeedbackIds).toEqual([bullet.id]);
+      expect(result.decisionLog).toContainEqual(expect.objectContaining({ phase: "feedback", action: "rejected", bulletId: bullet.id }));
+    });
+  });
+
+  test("grounds inferred rule use without a literal rule ID and preserves exact source bytes", async () => {
+    const source = "Ran CHECK  ./schema.ts; the missing field was found. The release gate prevented an invalid deployment.";
+    const bullet = createTestBullet({ id: "b-inferred123", content: "Validate generated schemas before deployment." });
+    await withLlmShim({ reflector: { deltas: [
+      { type: "helpful", bulletId: bullet.id, evidence: [source] },
+    ] } }, async io => {
+      const result = await reflectOnSession(createTestDiary(), createTestPlaybook([bullet]),
+        { ...config, maxReflectorIterations: 1 }, io, source);
+      expect(result.failure).toBeUndefined();
+      expect(result.deltas).toHaveLength(1);
+      expect(result.sourceEvidence?.get(result.deltas[0])).toEqual([{ quote: source, sourcePart: 0 }]);
+      expect(result.unverifiedFeedbackIds).toEqual([]);
+      expect(source).not.toContain(bullet.id);
+      expect(result.deltas[0]).not.toHaveProperty("evidence");
+    });
+  });
+
+  test("a diary-only reflection can propose drafts but cannot grade an existing rule", async () => {
+    const source = "Schema checks caught the invalid field.";
+    await withLlmShim({ reflector: { deltas: [
+      { type: "helpful", bulletId: "b-diary123", evidence: [source] },
+    ] } }, async io => {
+      const result = await reflectOnSession(createTestDiary({ keyLearnings: [source] }), createTestPlaybook(),
+        { ...config, maxReflectorIterations: 1 }, io);
+      expect(result.failure).toBeUndefined();
+      expect(result.deltas).toEqual([]);
+      expect(result.unverifiedFeedbackIds).toEqual(["b-diary123"]);
+    });
+  });
+
+  test("feedback cannot cite a different source part even when its quotation exists in the transcript", async () => {
+    const first = "FIRST_PART: checking the schema caught an incompatible field.";
+    const source = `${first}\n${"Ordinary source detail. ".repeat(1000)}\nLAST_PART: the release was deferred.`;
+    let calls = 0;
+    await withLlmShim({ reflector: (prompt: string) => {
+      calls++;
+      const part = prompt.split("<session_evidence>\n")[1]!.split("\n</session_evidence>")[0]!;
+      return { deltas: part.includes("LAST_PART")
+        ? [{ type: "harmful", bulletId: "b-otherpart123", evidence: [first] }] : [] };
+    } }, async io => {
+      const result = await reflectOnSession(createTestDiary(), createTestPlaybook(),
+        { ...config, maxReflectorIterations: 1 }, io, source);
+      expect(result.failure).toBeUndefined();
+      expect(calls).toBeGreaterThan(1);
+      expect(result.deltas).toEqual([]);
+      expect(result.unverifiedFeedbackIds).toEqual(["b-otherpart123"]);
+    });
+  });
+
+  test("deduplicated model judgments retain witnesses from every covered source part", async () => {
+    const first = "FIRST_PROOF: schema validation found a missing required field.";
+    const last = "LAST_PROOF: schema validation found an incompatible enum value.";
+    const source = `${first}\n${"Ordinary source detail. ".repeat(1000)}\n${last}`;
+    await withLlmShim({ reflector: (prompt: string) => {
+      const part = prompt.split("<session_evidence>\n")[1]!.split("\n</session_evidence>")[0]!;
+      const evidence = [first, last].filter(quote => part.includes(quote));
+      return { deltas: evidence.length ? [{ type: "helpful", bulletId: "b-allparts123", evidence }] : [] };
+    } }, async io => {
+      const result = await reflectOnSession(createTestDiary(), createTestPlaybook(),
+        { ...config, maxReflectorIterations: 1 }, io, source);
+      expect(result.failure).toBeUndefined();
+      expect(result.deltas).toHaveLength(1);
+      expect(result.sourceEvidence?.get(result.deltas[0])).toEqual([
+        { quote: first, sourcePart: 0 }, { quote: last, sourcePart: result.sourceChunks!.length - 1 },
+      ]);
+    });
+  });
+
+  test("unverified feedback does not stop later passes from extracting an independent lesson", async () => {
+    const source = "Schema verification found the incompatible field and the deployment was deferred.";
+    const lesson = "Regenerate schema fixtures after changing the accepted field types.";
+    let calls = 0;
+    await withLlmShim({ reflector: () => {
+      calls++;
+      if (calls === 1) return { deltas: [{ type: "harmful", bulletId: "b-invented123", evidence: ["The check caused data loss."] }] };
+      if (calls === 2) return { deltas: [{ type: "add", bullet: { content: lesson, category: "testing" }, evidence: [] }] };
+      return { deltas: [] };
+    } }, async io => {
+      const result = await reflectOnSession(createTestDiary(), createTestPlaybook(),
+        { ...config, maxReflectorIterations: 3 }, io, source);
+      expect(result.failure).toBeUndefined();
+      expect(calls).toBe(3);
+      expect(result.deltas).toEqual([expect.objectContaining({ type: "add", bullet: expect.objectContaining({ content: lesson }) })]);
+      expect(result.unverifiedFeedbackIds).toEqual(["b-invented123"]);
+      expect(result.sourceEvidence?.get(result.deltas[0])).toEqual([]);
     });
   });
 
@@ -565,7 +686,7 @@ describe("reflectOnSession", () => {
       generateObject: async <T>(options: any) => {
         expect(options.prompt).toContain('"scopeKey": string | null');
         const response = { deltas: ["typescript", "python", null].map((scopeKey) => ({
-          type: "add", reason: "A language-specific lesson",
+          type: "add", reason: "A language-specific lesson", evidence: [],
           bullet: {
             content: "Run tests before publishing", category: "testing", kind: null,
             type: null, isNegative: null, scope: "language", scopeKey,
@@ -576,6 +697,9 @@ describe("reflectOnSession", () => {
         const missingSelector = structuredClone(response);
         delete (missingSelector.deltas[0].bullet as { scopeKey?: string | null }).scopeKey;
         expect(options.schema.safeParse(missingSelector).success).toBe(false);
+        const missingEvidence = structuredClone(response);
+        delete (missingEvidence.deltas[0] as { evidence?: string[] }).evidence;
+        expect(options.schema.safeParse(missingEvidence).success).toBe(false);
         return { object: parsed as T };
       },
     });
@@ -596,7 +720,7 @@ describe("reflectOnSession", () => {
       "Pin the CI bun version to the one declared in package.json",
     ];
     const addDelta = (content: string) => ({
-      type: "add", reason: "Learned from this session",
+      type: "add", reason: "Learned from this session", evidence: [],
       bullet: {
         content, category: "workflow", kind: null, type: null, isNegative: null, scope: null,
         scopeKey: null, workspace: null, searchPointer: null, tags: null,
@@ -646,9 +770,10 @@ describe("reflectOnSession", () => {
     let calls = 0;
     await withLlmShim({ reflector: () => {
       calls++;
-      return { deltas: [{ type: "helpful", bulletId: "b-evidence1" }] };
+      return { deltas: [{ type: "helpful", bulletId: "b-evidence1", evidence: ["Checking the schema caught the incompatible field."] }] };
     } }, async io => {
-      const result = await reflectOnSession(createTestDiary(), createTestPlaybook(), { ...config, maxReflectorIterations: 3 }, io);
+      const result = await reflectOnSession(createTestDiary(), createTestPlaybook(), { ...config, maxReflectorIterations: 3 }, io,
+        "Checking the schema caught the incompatible field.");
       expect(result.failure).toBeUndefined();
       expect(calls).toBe(3);
       expect(result.deltas).toHaveLength(1);
@@ -835,15 +960,15 @@ describe("reflection provider schema compatibility (#103)", () => {
       const response = {
         deltas: [
           {
-            type: "add", reason: "Observed in this session",
+            type: "add", reason: "Observed in this session", evidence: [],
             bullet: {
               content: "Check the installed SDK's emitted JSON Schema before sending structured output requests",
               category: "testing", kind: null, type: null, isNegative: null,
               scope: null, scopeKey: null, workspace: null, searchPointer: null, tags: null,
             },
           },
-          { type: "helpful", bulletId: "b-helpful", context: null },
-          { type: "harmful", bulletId: "b-harmful", reason: "wrong_context", context: null },
+          { type: "helpful", bulletId: "b-helpful", context: null, evidence: ["The emitted schema exposed a provider contract mismatch."] },
+          { type: "harmful", bulletId: "b-harmful", reason: "wrong_context", context: null, evidence: ["Trusting the old SDK contract caused the request to fail."] },
           { type: "replace", bulletId: "b-replace", newContent: "Use the current SDK contract", reason: null },
           { type: "deprecate", bulletId: "b-deprecate", reason: "Outdated SDK contract", replacedBy: null },
           { type: "merge", bulletIds: ["b-one", "b-two"], mergedContent: "Validate provider contracts", reason: null },
@@ -876,7 +1001,7 @@ describe("reflection provider schema compatibility (#103)", () => {
           provider: "anthropic", model, apiKey: crypto.randomUUID(),
           baseUrl: `http://127.0.0.1:${server.port}/v1`,
           maxReflectorIterations: 1,
-        }));
+        }), undefined, "The emitted schema exposed a provider contract mismatch. Trusting the old SDK contract caused the request to fail.");
         expect(result.failure).toBeUndefined();
         expect(requests).toHaveLength(1);
         expect(requests[0].model).toBe(model);
@@ -1409,6 +1534,58 @@ describe("reflectCommand input validation", () => {
 });
 
 describe("reflectCommand human output", () => {
+  test.each([false, true])("reports unverified model feedback without claiming reflection failure (json=%s)", async json => {
+    await withTempCassHome(async env => {
+      await withTempGitRepo(async repoDir => {
+        const previousCwd = process.cwd();
+        const previousLlm = process.env.CASS_MEMORY_LLM;
+        const previousStubs = process.env.CM_REFLECTOR_STUBS;
+        const session = path.join(repoDir, "PRIVATE_SESSION.jsonl");
+        await writeFile(session, JSON.stringify({ role: "assistant", cwd: repoDir,
+          content: "I investigated the generated schema and recorded the deployment diagnostics for later review." }));
+        await writeFile(env.playbookPath, JSON.stringify(createTestPlaybook([
+          createTestBullet({ id: "b-grounded123", content: "Validate generated schemas before deployment." }),
+        ])));
+        const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+          cassPath: "/__missing__/cass", validationEnabled: false, semanticSearchEnabled: false,
+          sanitization: { ...createTestConfig().sanitization, extraPatterns: ["PRIVATE_SESSION"] } });
+        await writeFile(env.configPath, JSON.stringify(config));
+        process.chdir(repoDir);
+        process.env.CASS_MEMORY_LLM = "none";
+        process.env.CM_REFLECTOR_STUBS = JSON.stringify([{ deltas: [
+          { type: "harmful", bulletId: "b-grounded123", reason: "caused_bug", evidence: ["REJECTED_QUOTE_PRIVATE"] },
+        ] }]);
+        const capture = captureConsole();
+        try {
+          await reflectCommand({ session, json });
+          const output = capture.getOutput();
+          expect(output).not.toContain("REJECTED_QUOTE_PRIVATE");
+          if (json) {
+            const response = JSON.parse(output);
+            expect(response.success).toBe(true);
+            expect(response.data.errors).toEqual([]);
+            expect(response.data.sessionsProcessed).toBe(1);
+            expect(response.data.feedbackAbstentions).toEqual([{
+              sessionPath: session.replace("PRIVATE_SESSION", "[REDACTED]"), bulletId: "b-grounded123",
+              reason: "Model feedback lacked an eligible current rule definition or an exact, unambiguous quotation from current conversational source records.",
+            }]);
+          } else {
+            expect(output).toContain("Withheld 1 model feedback judgment(s)");
+            expect(output).toContain("These judgments did not change rule confidence.");
+            expect(output).toContain("Reflection complete.");
+          }
+        } finally {
+          capture.restore();
+          process.chdir(previousCwd);
+          if (previousLlm === undefined) delete process.env.CASS_MEMORY_LLM;
+          else process.env.CASS_MEMORY_LLM = previousLlm;
+          if (previousStubs === undefined) delete process.env.CM_REFLECTOR_STUBS;
+          else process.env.CM_REFLECTOR_STUBS = previousStubs;
+        }
+      });
+    });
+  });
+
   test("shows REFLECT header and workspace info", async () => {
     await withTempCassHome(async () => {
       await withTempGitRepo(async (repoDir) => {

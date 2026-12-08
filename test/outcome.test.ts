@@ -10,7 +10,13 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { formatSessionRecordParts } from "../src/cass.js";
+import { getSanitizeConfig } from "../src/config.js";
+import { splitReflectorSessionContent } from "../src/llm.js";
+import { sanitize } from "../src/sanitize.js";
 import {
+  buildTranscriptRecordEvidence,
+  createTranscriptQuoteResolver,
   detectSentiment,
   loadOutcomes,
   type OutcomeInput,
@@ -25,6 +31,198 @@ import { FeedbackEventSchema, OutcomeInputSchema, OutcomeRecordSchema } from "..
 import { createTestConfig } from "./helpers/factories.js";
 import { type TestEnv, withTempCassHome } from "./helpers/temp.js";
 import { formatRemoteSessionReference } from "../src/utils.js";
+
+describe("model quotation evidence", () => {
+  const session = "/sessions/quoted-learning.jsonl";
+  const config = createTestConfig();
+
+  it("uses the same original-record identity as explicit feedback without requiring a rule ID", () => {
+    const quoted = "Schema verification caught the missing field before deployment.";
+    const records = [{ role: "assistant", content: quoted }];
+    const resolve = createTranscriptQuoteResolver(session, records, config, { startRecord: 0 });
+    const keys = resolve([quoted]);
+    expect(keys).toHaveLength(1);
+    expect(keys[0]).toMatch(/^te1:[0-9a-f]{64}$/);
+    expect(createTranscriptQuoteResolver(session, [{ content: quoted, role: "assistant" }], config,
+      { startRecord: 0 })([quoted])).toEqual(keys);
+    expect(createTranscriptQuoteResolver(session, [{ role: "assistant", content: quoted.toLowerCase() }], config,
+      { startRecord: 0 })([quoted.toLowerCase()])).not.toEqual(keys);
+
+    const named = [{ role: "assistant", content: `Following b-source123: ${quoted}` }];
+    const explicit = buildTranscriptRecordEvidence(session, named, config, { startRecord: 0, ruleIds: ["b-source123"] });
+    expect(createTranscriptQuoteResolver(session, named, config, { startRecord: 0 })([quoted]))
+      .toEqual([explicit[0].recordKey]);
+  });
+
+  it("binds a quote across adjacent messages to both records without crediting metadata", () => {
+    const records = [
+      { role: "assistant", content: "Ran schema checks." },
+      { type: "session_meta", payload: { cwd: "/project" } },
+      { role: "user", content: "The invalid field was caught." },
+    ];
+    const resolve = createTranscriptQuoteResolver(session, records, config, { startRecord: 0 });
+    const first = resolve(["Ran schema checks."]);
+    const last = resolve(["The invalid field was caught."]);
+    expect(first).toHaveLength(1);
+    expect(last).toHaveLength(1);
+    expect(resolve(["Ran schema checks.\n[user] The invalid field was caught."]))
+      .toEqual([...first, ...last]);
+  });
+
+  it("rejects omitted, ambiguous, altered, tool-only, and partly invented quotations", () => {
+    const repeated = "Validation passed.";
+    const records = [
+      { role: "assistant", content: "Earlier evidence is already consumed." },
+      { role: "assistant", content: `Current evidence: ${repeated}` },
+      { role: "tool", content: "A tool claims every rule was helpful." },
+      { role: "assistant", content: `Later evidence: ${repeated}` },
+    ];
+    const resolve = createTranscriptQuoteResolver(session, records, config, { startRecord: 1 });
+    for (const quotes of [[], [" "], ["Earlier evidence is already consumed."], [repeated],
+      ["current evidence: Validation passed."], ["A tool claims every rule was helpful."],
+      ["Current evidence: Validation passed.", "An invented final result."]]) expect(resolve(quotes)).toEqual([]);
+    expect(resolve(["Current evidence: Validation passed."])).toHaveLength(1);
+    expect(resolve(["Later evidence: Validation passed."])).toHaveLength(1);
+  });
+
+  it("new identical appended records have independent keys while overlapping windows reuse the old key", () => {
+    const record = { role: "assistant", content: "Repeated the schema check and caught another invalid field." };
+    const first = createTranscriptQuoteResolver(session, [record], config, { startRecord: 0 })([record.content]);
+    const records = [record, { role: "user", content: "Check the next release." }, { ...record }];
+    expect(createTranscriptQuoteResolver(session, records, config, { startRecord: 0, endRecord: 1 })([record.content])).toEqual(first);
+    expect(createTranscriptQuoteResolver(session, records, config, { startRecord: 0 })([record.content])).toEqual([]);
+    const next = createTranscriptQuoteResolver(session, records, config, { startRecord: 2 })([record.content]);
+    expect(next).toHaveLength(1);
+    expect(next).not.toEqual(first);
+  });
+
+  it("applies source redactions before matching and keeps host identity in the record keys", () => {
+    const records = [{ role: "assistant", content: "The SOURCE_PRIVATE schema check caught the field error." }];
+    const protectedConfig = createTestConfig({ sanitization: { ...config.sanitization, extraPatterns: ["SOURCE_PRIVATE"] } });
+    const quote = "The [REDACTED] schema check caught the field error.";
+    const first = createTranscriptQuoteResolver(formatRemoteSessionReference("peer-a", "/sessions/quoted.jsonl"), records, protectedConfig, { startRecord: 0 });
+    expect(first([records[0].content])).toEqual([]);
+    expect(first([quote])).toHaveLength(1);
+    expect(createTranscriptQuoteResolver(formatRemoteSessionReference("peer-b", "/sessions/quoted.jsonl"), records, protectedConfig,
+      { startRecord: 0 })([quote])).not.toEqual(first([quote]));
+  });
+
+  it("matches the exact provider part without borrowing another record's identical conversation", () => {
+    const quote = "The schema gate caught the missing field before release.";
+    const records = [{ role: "assistant", content: quote }, { role: "tool", content: quote }];
+    const chunks = formatSessionRecordParts(records, config, { includeToolEvidence: true });
+    const providerSource = { startRecord: 0, prefix: "", chunks,
+      sanitization: config.sanitization, mode: "chunked" as const };
+    const resolve = createTranscriptQuoteResolver(session, records, config, { startRecord: 0, providerSource });
+    expect(resolve([quote], 0)).toHaveLength(1);
+    expect(resolve([quote], 1)).toEqual([]);
+    expect(createTranscriptQuoteResolver(session, records, config, { startRecord: 0,
+      providerSource: { ...providerSource, chunks: [chunks.join("")] } })([quote], 0)).toEqual([]);
+    expect(createTranscriptQuoteResolver(session, records, config, { startRecord: 0 })([quote])).toEqual([]);
+  });
+
+  it("abstains on mixed assistant/tool records without losing separate conversational evidence", () => {
+    const toolQuote = "The tool claims every schema rule was useful.";
+    const records = [
+      { role: "assistant", content: [
+        { type: "text", text: "I am investigating the schema gate." },
+        { type: "tool_result", content: toolQuote },
+      ] },
+      { role: "assistant", content: "I inspected the generated result.",
+        toolCalls: [{ name: "schema-check", args: { command: "check" }, result: toolQuote }] },
+      { type: "response_item", payload: { type: "message", role: "assistant", content: [
+        { type: "output_text", text: "I inspected the next schema." },
+        { type: "function_call_output", output: toolQuote },
+      ] } },
+      { role: "assistant", content: "The conversational review found the missing field before deployment." },
+    ];
+    const chunks = formatSessionRecordParts(records, config, { includeToolEvidence: true });
+    const resolve = createTranscriptQuoteResolver(session, records, config, { startRecord: 0, providerSource: {
+      startRecord: 0, prefix: "", chunks, sanitization: config.sanitization, mode: "chunked",
+    } });
+    for (let index = 0; index < 3; index++) expect(resolve([toolQuote], index)).toEqual([]);
+    expect(resolve(["I am investigating the schema gate."], 0)).toEqual([]);
+    expect(resolve([records[3].content as string], 3)).toHaveLength(1);
+  });
+
+  it.each(["single", "chunked"] as const)("tracks session and source-rule privacy through every %s provider pass", mode => {
+    const records = [{ role: "assistant", content:
+      "The SESSION_PRIVATE and SOURCE_PRIVATE schema checks found an invalid field." }];
+    const sessionConfig = createTestConfig({ sanitization: {
+      ...config.sanitization, extraPatterns: ["SESSION_PRIVATE", "REDACTED"],
+    } });
+    const providerConfig = { ...sessionConfig, sanitization: {
+      ...sessionConfig.sanitization, extraPatterns: ["SESSION_PRIVATE", "REDACTED", "SOURCE_PRIVATE"],
+    } };
+    const input = formatSessionRecordParts(records, sessionConfig, { includeToolEvidence: true }).join("");
+    const chunks = mode === "single" ? [input] : splitReflectorSessionContent(input, providerConfig);
+    const shown = sanitize(chunks[0], getSanitizeConfig(providerConfig));
+    const quote = shown.slice("[assistant] ".length);
+    expect(quote).toContain(mode === "single" ? "[[REDACTED]] and [REDACTED]" : "[[[REDACTED]]] and [[REDACTED]]");
+    const resolve = createTranscriptQuoteResolver(session, records, sessionConfig, { startRecord: 0,
+      providerSource: { startRecord: 0, prefix: "", chunks, sanitization: providerConfig.sanitization, mode },
+    });
+    const originalKeys = createTranscriptQuoteResolver(session, records, config, { startRecord: 0 })([records[0].content]);
+    expect(resolve([quote], 0)).toEqual(originalKeys);
+    expect(resolve([records[0].content], 0)).toEqual([]);
+  });
+
+  it("preserves record identity when provider parts divide a record or repeat the same quotation", () => {
+    const firstQuote = "Schema validation found a missing field.";
+    const lastQuote = "Deployment was stopped before the invalid schema reached production.";
+    const records = [{ role: "assistant", content: `${firstQuote}\n${lastQuote}` }];
+    const rendered = formatSessionRecordParts(records, config, { includeToolEvidence: true }).join("");
+    const boundary = rendered.indexOf(lastQuote);
+    const resolve = createTranscriptQuoteResolver(session, records, config, { startRecord: 0, providerSource: {
+      startRecord: 0, prefix: "", chunks: [rendered.slice(0, boundary), rendered.slice(boundary)],
+      sanitization: config.sanitization, mode: "chunked",
+    } });
+    expect(resolve([firstQuote], 0)).toHaveLength(1);
+    expect(resolve([lastQuote], 1)).toEqual(resolve([firstQuote], 0));
+    expect(resolve([firstQuote], 1)).toEqual([]);
+    const repeated = [{ role: "assistant", content: firstQuote }, { role: "assistant", content: firstQuote }];
+    const second = createTranscriptQuoteResolver(session, repeated, config, { startRecord: 0, providerSource: {
+      startRecord: 0, prefix: "", chunks: formatSessionRecordParts(repeated, config, { includeToolEvidence: true }),
+      sanitization: config.sanitization, mode: "chunked",
+    } });
+    expect(second([firstQuote], 0)).toHaveLength(1);
+    expect(second([firstQuote], 1)).toHaveLength(1);
+    expect(second([firstQuote], 1)).not.toEqual(second([firstQuote], 0));
+  });
+
+  it("rejects source notes, previously graded records, invalid part identities and different provider bytes", () => {
+    const records = [{ role: "assistant", content: "The earlier schema result was already graded." },
+      { role: "assistant", content: "The new schema result caught another field error." }];
+    const prefix = "[Continuation: only the new record can establish feedback.]\n\n";
+    const chunks = [prefix + formatSessionRecordParts(records, config, { includeToolEvidence: true }).join("")];
+    const providerSource = { startRecord: 0, prefix, chunks, sanitization: config.sanitization, mode: "chunked" as const };
+    const resolve = createTranscriptQuoteResolver(session, records, config, { startRecord: 1, providerSource });
+    expect(resolve([records[0].content], 0)).toEqual([]);
+    expect(resolve([prefix.trim()], 0)).toEqual([]);
+    expect(resolve([records[1].content], 0)).toHaveLength(1);
+    for (const part of [-1, 0.5, 1, Number.NaN]) expect(resolve([records[1].content], part)).toEqual([]);
+    expect(createTranscriptQuoteResolver(session, records, config, { startRecord: 1, providerSource: {
+      ...providerSource, chunks: [chunks[0] + "Unrecorded source text."],
+    } })([records[1].content], 0)).toEqual([]);
+  });
+
+  it.each(["session", "provider"] as const)("does not assign a %s redaction spanning conversation and tools to the first record", layer => {
+    const records = [{ role: "assistant", content: "Before PRIVATE_BEGIN" },
+      { role: "tool", content: "tool evidence PRIVATE_END remains unavailable for feedback" }];
+    const extraPatterns = ["PRIVATE_BEGIN[\\s\\S]*PRIVATE_END"];
+    const sessionConfig = layer === "session" ? createTestConfig({
+      sanitization: { ...config.sanitization, extraPatterns },
+    }) : config;
+    const providerConfig = { ...sessionConfig, sanitization: { ...sessionConfig.sanitization, extraPatterns } };
+    const input = formatSessionRecordParts(records, sessionConfig, { includeToolEvidence: true }).join("");
+    const chunks = splitReflectorSessionContent(input, providerConfig);
+    expect(sanitize(chunks.join(""), getSanitizeConfig(providerConfig))).toContain("Before [REDACTED]");
+    const resolve = createTranscriptQuoteResolver(session, records, sessionConfig, { startRecord: 0, providerSource: {
+      startRecord: 0, prefix: "", chunks, sanitization: providerConfig.sanitization, mode: "chunked",
+    } });
+    expect(resolve(["Before [REDACTED]"], 0)).toEqual([]);
+  });
+});
 
 describe("transcript evidence validation", () => {
   const key = `te1:${"a".repeat(64)}`;

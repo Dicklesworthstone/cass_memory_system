@@ -223,12 +223,13 @@ describe("E2E: ACE Pipeline - Full Flow", () => {
       const playbook = createTestPlaybook([existingBullet]);
       const diary = createTestDiary();
       const config = createTestConfig();
+      const sessionSource = "Applied existing-rule while testing the feature; every regression test passed.";
 
       process.env.CM_REFLECTOR_STUBS = JSON.stringify([
-        { deltas: [{ type: "helpful", bulletId: "existing-rule" }] },
+        { deltas: [{ type: "helpful", bulletId: "existing-rule", evidence: [sessionSource] }] },
       ]);
 
-      const reflectResult = await reflectOnSession(diary, playbook, config);
+      const reflectResult = await reflectOnSession(diary, playbook, config, undefined, sessionSource);
       const curationResult = curatePlaybook(playbook, reflectResult.deltas, config);
 
       const updatedBullet = curationResult.playbook.bullets.find((b) => b.id === "existing-rule");
@@ -244,12 +245,13 @@ describe("E2E: ACE Pipeline - Full Flow", () => {
       const playbook = createTestPlaybook([existingBullet]);
       const diary = createTestDiary();
       const config = createTestConfig();
+      const sessionSource = "Following the outdated bad-rule instructions caused the integration test to fail.";
 
       process.env.CM_REFLECTOR_STUBS = JSON.stringify([
-        { deltas: [{ type: "harmful", bulletId: "bad-rule", reason: "outdated" }] },
+        { deltas: [{ type: "harmful", bulletId: "bad-rule", reason: "outdated", evidence: [sessionSource] }] },
       ]);
 
-      const reflectResult = await reflectOnSession(diary, playbook, config);
+      const reflectResult = await reflectOnSession(diary, playbook, config, undefined, sessionSource);
       const curationResult = curatePlaybook(playbook, reflectResult.deltas, config);
 
       const updatedBullet = curationResult.playbook.bullets.find((b) => b.id === "bad-rule");
@@ -275,12 +277,13 @@ describe("E2E: ACE Pipeline - Full Flow", () => {
       const playbook = createTestPlaybook([harmfulBullet]);
       const diary = createTestDiary();
       const config = createTestConfig();
+      const sessionSource = "Deployed directly to production without staging; the deployment caused an outage.";
 
       process.env.CM_REFLECTOR_STUBS = JSON.stringify([
-        { deltas: [{ type: "harmful", bulletId: "invert-me", reason: "dangerous" }] },
+        { deltas: [{ type: "harmful", bulletId: "invert-me", reason: "dangerous", evidence: [sessionSource] }] },
       ]);
 
-      const reflectResult = await reflectOnSession(diary, playbook, config);
+      const reflectResult = await reflectOnSession(diary, playbook, config, undefined, sessionSource);
       const curationResult = curatePlaybook(playbook, reflectResult.deltas, config);
 
       expect(curationResult.inversions.length).toBeGreaterThanOrEqual(0);
@@ -335,12 +338,13 @@ describe("E2E: ACE Pipeline - Full Flow", () => {
       const playbook = createTestPlaybook([candidateBullet]);
       const diary = createTestDiary();
       const config = createTestConfig();
+      const sessionSource = "Used the promotable coding practice during implementation; the regression suite passed.";
 
       process.env.CM_REFLECTOR_STUBS = JSON.stringify([
-        { deltas: [{ type: "helpful", bulletId: "promotable" }] },
+        { deltas: [{ type: "helpful", bulletId: "promotable", evidence: [sessionSource] }] },
       ]);
 
-      const reflectResult = await reflectOnSession(diary, playbook, config);
+      const reflectResult = await reflectOnSession(diary, playbook, config, undefined, sessionSource);
       const curationResult = curatePlaybook(playbook, reflectResult.deltas, config);
 
       const bullet = curationResult.playbook.bullets.find((b) => b.id === "promotable");
@@ -586,12 +590,13 @@ describe("E2E: ACE Pipeline - Full Flow", () => {
       const playbook = createTestPlaybook([existingBullet]);
       const diary = createTestDiary({ sessionPath: "/feedback/session.jsonl" });
       const config = createTestConfig();
+      const sessionSource = "Applied feedback-target to this change and verified that the behavior was correct.";
 
       process.env.CM_REFLECTOR_STUBS = JSON.stringify([
-        { deltas: [{ type: "helpful", bulletId: "feedback-target" }] },
+        { deltas: [{ type: "helpful", bulletId: "feedback-target", evidence: [sessionSource] }] },
       ]);
 
-      const reflectResult = await reflectOnSession(diary, playbook, config);
+      const reflectResult = await reflectOnSession(diary, playbook, config, undefined, sessionSource);
       const delta = reflectResult.deltas[0];
       expect("sourceSession" in delta ? delta.sourceSession : undefined).toBe(
         "/feedback/session.jsonl",

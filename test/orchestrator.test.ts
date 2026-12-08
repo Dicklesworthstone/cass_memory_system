@@ -15,6 +15,7 @@ import yaml from "yaml";
 
 import { recordFeedback } from "../src/commands/mark.js";
 import { onboardCommand } from "../src/commands/onboard.js";
+import { undoCommand } from "../src/commands/undo.js";
 import * as diaryModule from "../src/diary.js";
 import { withLock } from "../src/lock.js";
 import type { LLMIO } from "../src/llm.js";
@@ -608,8 +609,8 @@ describe("deferred reflection without an LLM", () => {
           expect(prompt).toContain("missing invoice field");
           return { deltas: [
             { type: "add", bullet: { content: learned, category: "database" } },
-            { type: "harmful", bulletId: "b-defer111", reason: "contradicted_requirements" },
-            { type: "helpful", bulletId: "b-auto111" },
+            { type: "harmful", bulletId: "b-defer111", reason: "contradicted_requirements", evidence: ["The fixtures caught the missing invoice field."] },
+            { type: "helpful", bulletId: "b-auto111", evidence: ["Following b-auto111, I ran the schema checker."] },
           ] };
         } }, async io => {
           const resumed = await orchestrateReflection(config, { session, io });
@@ -689,7 +690,7 @@ describe("deferred reflection without an LLM", () => {
         let calls = 0;
         await withLlmShim({ reflector: () => {
           calls++;
-          return { deltas: [{ type: "harmful", bulletId: "b-defer222", reason: "contradicted_requirements" }] };
+          return { deltas: [{ type: "harmful", bulletId: "b-defer222", reason: "contradicted_requirements", evidence: [turn(calls).content] }] };
         } }, async io => {
           for (let index = 1; index <= 4; index++) {
             const result = await orchestrateReflection(config, { session, io });
@@ -736,9 +737,9 @@ describe("deferred reflection without an LLM", () => {
         appendJsonl(session, [{ role: "assistant", cwd: project,
           content: "// [cass: helpful b-tail444] - The manifest ID check caught the duplicate archive before the new import was committed." }]);
         await withLlmShim({ reflector: { deltas: [
-          { type: "add", bullet: { content: oldInstruction, category: "database", scope } },
-          { type: "helpful", bulletId: "b-prior444" },
-          { type: "harmful", bulletId: "b-tail444", reason: "contradicted_requirements" },
+          { type: "add", bullet: { content: oldInstruction, category: "database", scope }, evidence: ["The transaction retry duplicated an import because this instruction missed the actual commit state."] },
+          { type: "helpful", bulletId: "b-prior444", evidence: ["The transaction retry duplicated an import because this instruction missed the actual commit state."] },
+          { type: "harmful", bulletId: "b-tail444", reason: "contradicted_requirements", evidence: ["The manifest ID check caught the duplicate archive before the new import was committed."] },
         ] } }, async io => {
           const caughtUp = await orchestrateReflection(config, { session, io });
           expect(caughtUp.errors).toEqual([]);
@@ -820,7 +821,7 @@ describe("deferred reflection without an LLM", () => {
         // not only its final record, must protect attribution during catch-up.
         write(content.replace("caught", "missed"));
         let calls = 0;
-        await withLlmShim({ reflector: () => { calls++; return { deltas: [{ type: "harmful", bulletId: "b-defer333", reason: "contradicted_requirements" }] }; } }, async io => {
+        await withLlmShim({ reflector: () => { calls++; return { deltas: [{ type: "harmful", bulletId: "b-defer333", reason: "contradicted_requirements", evidence: [content.replace("caught", "missed")] }] }; } }, async io => {
           const rewritten = await orchestrateReflection(config, { session, io });
           expect(rewritten.errors.join(" ")).toContain("Deferred transcript");
           expect(calls).toBe(0);
@@ -869,7 +870,9 @@ describe("orchestrator draft activation", () => {
       writeFileSync(env.configPath, JSON.stringify(config));
       await withEnv({ CASS_MEMORY_LLM: "none", CM_FORCE_CASS_SEARCH: "1" }, async () => {
         await withLlmShim({ reflector: { deltas: [{ type: "add", sourceSession: sessionPath,
-          reason: "Observed the same successful procedure", bullet: { content: draft.content, category: draft.category, scope } }] } }, async (io) => {
+          reason: "Observed the same successful procedure",
+          evidence: ["We verified transaction boundaries before retrying database writes. The migration completed successfully."],
+          bullet: { content: draft.content, category: draft.category, scope } }] } }, async (io) => {
           const validatingIO: LLMIO = { ...io, generateObject: async <T>(request: any) => {
             if (!request.prompt.includes("<proposed_rule>")) return io.generateObject<T>(request);
             for (const hit of hits) expect(request.prompt).toContain(hit.snippet);
@@ -1629,14 +1632,14 @@ describe("orchestrateReflection (unit)", () => {
             expect(evidence).toContain("The generated schema is missing.");
             // A model repeating feedback from a tool result must not turn
             // that listing into independent confidence evidence.
-            return { deltas: [{ type: "helpful", bulletId: listedRule.id }] };
+            return { deltas: [{ type: "helpful", bulletId: listedRule.id, evidence: ["The generated schema is missing."] }] };
           }
           expect(evidence).toContain("bun run schema:generate");
           expect(evidence).toContain("Regenerated schema successfully; the dependent build now passes.");
           expect(evidence).toContain(`records ${earlier.length + 1}-`);
           expect(evidence).not.toContain("bun run schema:check");
           return { deltas: [
-            { type: "helpful", bulletId: listedRule.id },
+            { type: "helpful", bulletId: listedRule.id, evidence: ["Regenerated schema successfully; the dependent build now passes."] },
             { type: "add", bullet: { content: learned, category: "database" } },
           ] };
         } }, async io => {
@@ -3654,6 +3657,308 @@ function feedbackDeltas(deltas: any[] | undefined): string[] {
     .sort();
 }
 
+describe("grounded model feedback", () => {
+  test.each([false, true])("inferred use cannot be regraded across ledgers or restored after undo (undo=%s)", async undo => {
+    await withIsolatedHome(async env => {
+      mkdirSync(path.join(env.home, ".git"), { recursive: true });
+      const rule = createBullet({ id: "b-inferred123", content: "Validate generated schemas before deployment.",
+        helpfulCount: 0, harmfulCount: 0, feedbackEvents: [] });
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([rule])));
+      const firstQuote = "Schema verification caught a missing field before the first deployment.";
+      const nextQuote = "Schema verification caught an incompatible enum value before the next deployment.";
+      const sessionPath = path.join(env.home, "sessions", "inferred-use.jsonl");
+      writeJsonlSession(sessionPath, [
+        { role: "user", cwd: env.home, content: "Review the generated schema and validate the deployment carefully." },
+        { role: "assistant", cwd: env.home, content: firstQuote },
+      ]);
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        cassPath: "/__missing__/cass", validationEnabled: false, semanticSearchEnabled: false,
+        embeddingModel: "none", maxReflectorIterations: 1 });
+      writeFileSync(env.configPath, JSON.stringify(config));
+      const readRule = () => (readPlaybook(env.playbookPath).bullets as PlaybookBullet[]).find(bullet => bullet.id === rule.id)!;
+      await withEnv({ CASS_MEMORY_LLM: "none" }, async () => {
+        await withLlmShim({ reflector: { deltas: [{ type: "helpful", bulletId: rule.id, evidence: [firstQuote] }] } }, async io => {
+          const first = await orchestrateReflection(config, { session: sessionPath, io });
+          expect(first.errors).toEqual([]);
+          expect(first.sessionsProcessed).toBe(1);
+        });
+        expect(readRule().helpfulCount).toBe(1);
+        const originalKeys = readRule().feedbackEvents[0].transcriptEvidenceKeys!;
+        expect(originalKeys).toHaveLength(1);
+        expect(readFileSync(sessionPath, "utf8")).not.toContain(rule.id);
+        if (undo) {
+          const log = spyOn(console, "log").mockImplementation(() => {});
+          try { await undoCommand(rule.id, { feedback: true, yes: true, json: true }); }
+          finally { log.mockRestore(); }
+          expect(readRule().feedbackEvents).toEqual([]);
+          expect(readRule().retractedFeedbackKeys).toEqual(expect.arrayContaining(originalKeys));
+        }
+        // The workspace ledger has never seen this transcript. A changed
+        // provider verdict must still recognize the original observation.
+        let calls = 0;
+        await withLlmShim({ reflector: () => {
+          calls++;
+          return { deltas: [{ type: "harmful", bulletId: rule.id, reason: "wrong_context", evidence: [firstQuote] }] };
+        } }, async io => {
+          const repeated = await orchestrateReflection(config, { session: sessionPath, workspace: env.home, io });
+          expect(repeated.errors).toEqual([]);
+          expect(repeated.sessionsProcessed).toBe(1);
+        });
+        expect(calls).toBe(1);
+        expect(readRule().helpfulCount).toBe(undo ? 0 : 1);
+        expect(readRule().harmfulCount).toBe(0);
+        appendJsonl(sessionPath, [{ role: "assistant", cwd: env.home, content: nextQuote }]);
+        await withLlmShim({ reflector: { deltas: [{ type: "helpful", bulletId: rule.id, evidence: [nextQuote] }] } }, async io => {
+          const next = await orchestrateReflection(config, { session: sessionPath, workspace: env.home, io });
+          expect(next.errors).toEqual([]);
+          expect(next.sessionsProcessed).toBe(1);
+        });
+        expect(readRule().helpfulCount).toBe(undo ? 1 : 2);
+        expect(readRule().feedbackEvents.at(-1)?.transcriptEvidenceKeys).toHaveLength(1);
+        expect(readRule().feedbackEvents.at(-1)?.transcriptEvidenceKeys).not.toEqual(originalKeys);
+      });
+    });
+  });
+
+  test("an invented model judgment cannot become generic outcome feedback or duplicate reinforcement", async () => {
+    await withIsolatedHome(async env => {
+      const content = "Validate generated schemas before deployment.";
+      const id = "b-grounded123";
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createBullet({ id, content, helpfulCount: 0, harmfulCount: 0, feedbackEvents: [] }),
+      ])));
+      const quote = `Following ${id}, schema verification caught the incompatible field and all tests passed. Perfect!`;
+      const sessionPath = path.join(env.home, "sessions", "unverified-judgment.jsonl");
+      writeJsonlSession(sessionPath, [{ role: "assistant", content: quote }]);
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        cassPath: "/__missing__/cass", validationEnabled: false, semanticSearchEnabled: false,
+        embeddingModel: "none", maxReflectorIterations: 1 });
+      await withEnv({ CASS_MEMORY_LLM: "none" }, async () => {
+        await withLlmShim({ reflector: { deltas: [
+          { type: "harmful", bulletId: id, reason: "caused_bug", evidence: ["Schema checking caused the release to fail."] },
+          { type: "add", bullet: { content, category: "testing" }, evidence: [quote] },
+        ] } }, async io => {
+          const result = await orchestrateReflection(config, { session: sessionPath, io });
+          expect(result.errors).toEqual([]);
+          expect(result.sessionsProcessed).toBe(1);
+          expect(result.autoOutcome?.feedbackApplied ?? 0).toBe(0);
+        });
+      });
+      expect(readPlaybook(env.playbookPath).bullets[0]).toMatchObject({ helpfulCount: 0, harmfulCount: 0, feedbackEvents: [] });
+    });
+  });
+
+  test.each(["source privacy", "prompt budget"] as const)("rejected feedback for a rule withheld by %s cannot become a generic vote or stop independent learning", async reason => {
+    await withIsolatedHome(async env => {
+      const id = "b-withheld123";
+      const content = reason === "source privacy"
+        ? "Use PRIVATE_RULE_TEXT to check release requirements."
+        : "Verify the original migration constraints before deployment. ".repeat(500);
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createBullet({ id, content, helpfulCount: 0, harmfulCount: 0, feedbackEvents: [] }),
+      ])));
+      const quote = `Following ${id}, the release checks passed and every test passed. Perfect, thanks!`;
+      const sessionPath = path.join(env.home, "sessions", "withheld-feedback.jsonl");
+      writeJsonlSession(sessionPath, [{ role: "assistant", content: quote }]);
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        cassPath: "/__missing__/cass", validationEnabled: false, semanticSearchEnabled: false,
+        embeddingModel: "none", maxReflectorIterations: 3,
+        ...(reason === "source privacy" ? { sanitization: { ...createTestConfig().sanitization, extraPatterns: ["PRIVATE_RULE_TEXT"] } } : {}),
+      });
+      const learned = "Record release manifest checksums alongside their verification results.";
+      let calls = 0;
+      await withEnv({ CASS_MEMORY_LLM: "none" }, async () => {
+        await withLlmShim({ reflector: prompt => {
+          calls++;
+          expect(prompt).not.toContain(content);
+          if (calls === 1) return { deltas: [{ type: "harmful", bulletId: id, reason: "wrong_context", evidence: [quote] }] };
+          if (calls === 2) return { deltas: [{ type: "add", bullet: { content: learned, category: "release" }, evidence: [] }] };
+          return { deltas: [] };
+        } }, async io => {
+          const result = await orchestrateReflection(config, { session: sessionPath, io });
+          expect(result.errors).toEqual([]);
+          expect(result.sessionsProcessed).toBe(1);
+          expect(result.feedbackAbstentions).toEqual([expect.objectContaining({ bulletId: id })]);
+          expect(result.autoOutcome?.feedbackApplied ?? 0).toBe(0);
+        });
+      });
+      expect(calls).toBe(3);
+      const rules = readPlaybook(env.playbookPath).bullets as PlaybookBullet[];
+      expect(rules.find(rule => rule.id === id)).toMatchObject({ helpfulCount: 0, harmfulCount: 0, feedbackEvents: [] });
+      expect(rules.find(rule => rule.content === learned)).toMatchObject({ state: "draft", helpfulCount: 0 });
+    });
+  });
+
+  test("grounded duplicate proposals reinforce while unquoted proposals remain drafts without extra votes", async () => {
+    await withIsolatedHome(async env => {
+      const grounded = "Validate generated schemas before deployment.";
+      const ungrounded = "Record deployment approvals beside the release manifest.";
+      const novel = "Inspect database restore logs before accepting a restored backup.";
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createBullet({ id: "b-grounded123", content: grounded, category: "testing", helpfulCount: 0, feedbackEvents: [] }),
+        createBullet({ id: "b-unquoted123", content: ungrounded, category: "release", helpfulCount: 0, feedbackEvents: [] }),
+      ])));
+      const quote = "Checking the generated schema caught an incompatible field before deployment.";
+      const sessionPath = path.join(env.home, "sessions", "duplicate-proposals.jsonl");
+      writeJsonlSession(sessionPath, [{ role: "assistant", content: quote }]);
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        cassPath: "/__missing__/cass", validationEnabled: false, semanticSearchEnabled: false,
+        embeddingModel: "none", maxReflectorIterations: 1 });
+      await withEnv({ CASS_MEMORY_LLM: "none" }, async () => {
+        await withLlmShim({ reflector: { deltas: [
+          { type: "add", bullet: { content: grounded, category: "testing" }, evidence: [quote] },
+          { type: "add", bullet: { content: ungrounded, category: "release" }, evidence: [] },
+          { type: "add", bullet: { content: novel, category: "database" }, evidence: [] },
+        ] } }, async io => {
+          const result = await orchestrateReflection(config, { session: sessionPath, io });
+          expect(result.errors).toEqual([]);
+          expect(result.sessionsProcessed).toBe(1);
+        });
+      });
+      const rules = readPlaybook(env.playbookPath).bullets as PlaybookBullet[];
+      expect(rules.find(bullet => bullet.id === "b-grounded123")?.helpfulCount).toBe(1);
+      expect(rules.find(bullet => bullet.id === "b-grounded123")?.feedbackEvents[0]?.transcriptEvidenceKeys).toHaveLength(1);
+      expect(rules.find(bullet => bullet.id === "b-unquoted123")?.feedbackEvents).toEqual([]);
+      expect(rules.find(bullet => bullet.content === novel)).toMatchObject({ state: "draft", helpfulCount: 0, feedbackEvents: [] });
+    });
+  });
+
+  test("tool-only model quotations abstain while explicit inline feedback remains authoritative", async () => {
+    await withIsolatedHome(async env => {
+      const id = "b-toolproof123";
+      const rule = createBullet({ id, content: "Validate generated schemas before deployment.", helpfulCount: 0, harmfulCount: 0, feedbackEvents: [] });
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([rule])));
+      const quote = "Schema validation worked for every release.";
+      const sessionPath = path.join(env.home, "sessions", "tool-quotation.jsonl");
+      writeJsonlSession(sessionPath, [
+        { role: "user", content: "Investigate the schema validator and inspect its previous results carefully." },
+        { role: "tool", content: quote },
+        { role: "assistant", content: `// [cass: harmful ${id}] - the generated schema was outdated for this deployment` },
+      ]);
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        cassPath: "/__missing__/cass", validationEnabled: false, semanticSearchEnabled: false,
+        embeddingModel: "none", maxReflectorIterations: 1 });
+      await withEnv({ CASS_MEMORY_LLM: "none" }, async () => {
+        await withLlmShim({ reflector: { deltas: [{ type: "helpful", bulletId: id, evidence: [quote] }] } }, async io => {
+          const result = await orchestrateReflection(config, { session: sessionPath, io });
+          expect(result.errors).toEqual([]);
+          expect(result.sessionsProcessed).toBe(1);
+          expect(result.autoOutcome?.inlineFeedbackDeltas).toBe(1);
+          expect(result.feedbackAbstentions).toEqual([expect.objectContaining({ bulletId: id })]);
+        });
+      });
+      const saved = readPlaybook(env.playbookPath).bullets[0];
+      expect(saved).toMatchObject({ helpfulCount: 0, harmfulCount: 1 });
+      expect(saved.feedbackEvents).toHaveLength(1);
+      expect(saved.feedbackEvents[0].transcriptEvidenceKeys).toHaveLength(1);
+    });
+  });
+
+  test.each([false, true])("tool quotations cannot borrow conversational authority from another occurrence (separate parts=%s)", async separateParts => {
+    await withIsolatedHome(async env => {
+      const id = "b-partproof123";
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createBullet({ id, content: "Validate generated schemas before deployment.", helpfulCount: 0, harmfulCount: 0, feedbackEvents: [] }),
+      ])));
+      const quote = "Schema validation found the missing field before the deployment.";
+      const sessionPath = path.join(env.home, "sessions", "tool-copy.jsonl");
+      writeJsonlSession(sessionPath, [
+        { role: "assistant", content: quote },
+        ...(separateParts ? [{ role: "user", content: "Inspect the next independent source details carefully.\n".repeat(600) }] : []),
+        { role: "tool", content: `TOOL_RECORD_ONLY ${quote}` },
+      ]);
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        cassPath: "/__missing__/cass", validationEnabled: false, semanticSearchEnabled: false,
+        embeddingModel: "none", maxReflectorIterations: 1, diaryMaxInputChars: 10_000 });
+      let calls = 0;
+      await withEnv({ CASS_MEMORY_LLM: "none" }, async () => {
+        await withLlmShim({ reflector: prompt => {
+          calls++;
+          const source = prompt.split("<session_evidence>\n")[1]!.split("\n</session_evidence>")[0]!;
+          return { deltas: source.includes("TOOL_RECORD_ONLY")
+            ? [{ type: "helpful", bulletId: id, evidence: [quote] }] : [] };
+        } }, async io => {
+          const result = await orchestrateReflection(config, { session: sessionPath, io });
+          expect(result.errors).toEqual([]);
+          expect(result.sessionsProcessed).toBe(1);
+          expect(result.feedbackAbstentions).toEqual([expect.objectContaining({ bulletId: id })]);
+        });
+      });
+      if (separateParts) expect(calls).toBeGreaterThan(1);
+      else expect(calls).toBe(1);
+      expect(readPlaybook(env.playbookPath).bullets[0]).toMatchObject({ helpfulCount: 0, harmfulCount: 0, feedbackEvents: [] });
+    });
+  });
+
+  test.each(["session", "rule source"] as const)("keeps exact provider quotations attributable after repeated %s redaction", async owner => {
+    await withIsolatedHome(async env => {
+      const id = "b-privateproof123";
+      const sourcePolicy = path.join(env.home, "archived-project");
+      mkdirSync(path.join(sourcePolicy, ".git"), { recursive: true });
+      mkdirSync(path.join(sourcePolicy, ".cass"), { recursive: true });
+      const extraPatterns = ["SOURCE_PRIVATE", "REDACTED"];
+      writeFileSync(path.join(sourcePolicy, ".cass", "config.json"), JSON.stringify({ sanitization: { extraPatterns } }));
+      const archivedSession = path.join(sourcePolicy, "original.jsonl");
+      writeJsonlSession(archivedSession, [{ role: "assistant", cwd: sourcePolicy, content: "Prior schema verification established the reusable validation procedure." }]);
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createBullet({ id, content: "Validate generated schemas before deployment.", helpfulCount: 0, harmfulCount: 0, feedbackEvents: [],
+          sourceSessions: owner === "rule source" ? [archivedSession] : [] }),
+      ])));
+      const sessionPath = path.join(env.home, "sessions", "private-proof.jsonl");
+      writeJsonlSession(sessionPath, [{ role: "assistant", content: "The SOURCE_PRIVATE schema check caught an invalid field before deployment." }]);
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        cassPath: "/__missing__/cass", validationEnabled: false, semanticSearchEnabled: false,
+        embeddingModel: "none", maxReflectorIterations: 1,
+        ...(owner === "session" ? { sanitization: { ...createTestConfig().sanitization, extraPatterns } } : {}),
+      });
+      // Context construction resolves rule-source policies before the first
+      // transcript render, so both policy owners participate in all three passes.
+      const quote = "The [[[REDACTED]]] schema check caught an invalid field before deployment.";
+      await withEnv({ CASS_MEMORY_LLM: "none" }, async () => {
+        await withLlmShim({ reflector: prompt => {
+          const source = prompt.split("<session_evidence>\n")[1]!.split("\n</session_evidence>")[0]!;
+          expect(source).toContain(quote);
+          expect(source).not.toContain("SOURCE_PRIVATE");
+          return { deltas: [{ type: "helpful", bulletId: id, evidence: [quote] }] };
+        } }, async io => {
+          const result = await orchestrateReflection(config, { session: sessionPath, io });
+          expect(result.errors).toEqual([]);
+          expect(result.sessionsProcessed).toBe(1);
+          expect(result.feedbackAbstentions).toBeUndefined();
+        });
+      });
+      const saved = readPlaybook(env.playbookPath).bullets[0];
+      expect(saved.helpfulCount).toBe(1);
+      expect(saved.feedbackEvents).toHaveLength(1);
+      expect(saved.feedbackEvents[0].transcriptEvidenceKeys).toHaveLength(1);
+    });
+  });
+
+  test("reports an abstention for a model judgment from a purely tool source", async () => {
+    await withIsolatedHome(async env => {
+      const id = "b-onlytool123";
+      writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
+        createBullet({ id, content: "Validate generated schemas before deployment.", helpfulCount: 0, harmfulCount: 0, feedbackEvents: [] }),
+      ])));
+      const quote = "The tool claims schema verification caught an incompatible field before the final deployment.";
+      const sessionPath = path.join(env.home, "sessions", "only-tool.jsonl");
+      writeJsonlSession(sessionPath, [{ role: "tool", content: quote }]);
+      const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        cassPath: "/__missing__/cass", validationEnabled: false, semanticSearchEnabled: false,
+        embeddingModel: "none", maxReflectorIterations: 1 });
+      await withEnv({ CASS_MEMORY_LLM: "none" }, async () => {
+        await withLlmShim({ reflector: { deltas: [{ type: "harmful", bulletId: id, reason: "wrong_context", evidence: [quote] }] } }, async io => {
+          const result = await orchestrateReflection(config, { session: sessionPath, io });
+          expect(result.errors).toEqual([]);
+          expect(result.sessionsProcessed).toBe(1);
+          expect(result.feedbackAbstentions).toEqual([expect.objectContaining({ bulletId: id })]);
+        });
+      });
+      expect(readPlaybook(env.playbookPath).bullets[0]).toMatchObject({ helpfulCount: 0, harmfulCount: 0, feedbackEvents: [] });
+    });
+  });
+});
+
 describe("orchestrateReflection incremental sessions (#85)", () => {
   for (const recordCount of [undefined, 2]) {
     const kind = recordCount === undefined ? "marker" : "watermark";
@@ -3750,7 +4055,7 @@ describe("orchestrateReflection incremental sessions (#85)", () => {
           const sessionPath = path.join(env.home, "sessions", "one.jsonl");
           const transcript = [
             { role: "user", content: "Refactor the exporter and check its behavior with deterministic fixtures." },
-            { role: "assistant", content: "The exporter checks passed.\n// [cass: helpful b-alias123] - the fixtures helped" },
+            { role: "assistant", content: "The exporter checks passed. Reviewing parser assumptions caught the changed token format.\n// [cass: helpful b-alias123] - the fixtures helped" },
           ];
           writeJsonlSession(sessionPath, transcript);
           const canonical = realpathSync(sessionPath);
@@ -3764,7 +4069,7 @@ describe("orchestrateReflection incremental sessions (#85)", () => {
           const saved = () => readPlaybook(env.playbookPath).bullets as PlaybookBullet[];
 
           await withEnv({ CASS_MEMORY_LLM: "none" }, async () => {
-            await withLlmShim({ reflector: { deltas: [{ type: "helpful", bulletId: "b-model123" }] } }, async io => {
+            await withLlmShim({ reflector: { deltas: [{ type: "helpful", bulletId: "b-model123", evidence: ["Reviewing parser assumptions caught the changed token format."] }] } }, async io => {
               const first = await orchestrateReflection(config, { session: address, io });
               expect(first.errors).toEqual([]);
               expect(first.sessionsProcessed).toBe(1);
@@ -4052,7 +4357,7 @@ describe("orchestrateReflection incremental sessions (#85)", () => {
         await withLlmShim(
           { reflector: (prompt: string) => {
             prompts.push(prompt);
-            return { deltas: [{ type: "helpful", bulletId: "b-fromreflector" }] };
+            return { deltas: [{ type: "helpful", bulletId: "b-fromreflector", evidence: ["OLDTURN a long enough request to be worth reflecting on."] }] };
           } },
           async (io) => {
             await orchestrateReflection(config, { session: sessionPath, io });
@@ -4108,9 +4413,9 @@ describe("orchestrateReflection incremental sessions (#85)", () => {
           content: "// [cass: helpful b-tail555] - The frame length check uncovered a newly received truncated response.",
         }]);
         await withLlmShim({ reflector: { deltas: [
-          { type: "add", bullet: { content: oldInstruction, category: "testing", scope: "global" } },
+          { type: "add", bullet: { content: oldInstruction, category: "testing", scope: "global" }, evidence: [records[0]!.content] },
           { type: "add", bullet: { content: learned, category: "testing", scope: "global" } },
-          { type: "helpful", bulletId: "b-prior555" },
+          { type: "helpful", bulletId: "b-prior555", evidence: [records[0]!.content] },
         ] } }, async io => {
           const forced = await orchestrateReflection(config, { session: sessionPath, force: true, io });
           expect(forced.errors).toEqual([]);
@@ -5463,8 +5768,9 @@ describe("orchestrateReflection session workspace ownership", () => {
 
   test("carries recorded and indexed agent identity through diaries, new rules and reinforcement", async () => {
     await withWorkspaceReflection(async f => {
-      const explicit = f.session("archived-rollout", f.beta, "Validated the release binaries and the migration suite.");
-      const indexed = f.session("indexed-archive", f.beta, "Independently verified both release requirements.");
+      const proof = "Compared binary checksums and ran the beta migration harness; both release checks passed.";
+      const explicit = f.session("archived-rollout", f.beta, `Initial release: ${proof}`);
+      const indexed = f.session("indexed-archive", f.beta, `Independent release: ${proof}`);
       for (const file of [explicit, indexed]) {
         const envelope = JSON.stringify({ type: "session_meta", payload: { agent: "codex_cli", cwd: f.beta } });
         writeFileSync(file, envelope + "\n" + readFileSync(file, "utf8"));
@@ -5472,8 +5778,8 @@ describe("orchestrateReflection session workspace ownership", () => {
       const globalRule = "Compare checksums for every binary before publishing release artifacts.";
       const repoRule = "Invoke the beta migration harness to test production upgrades.";
       const reflector: LlmShimConfig["reflector"] = { deltas: [
-        { type: "add", bullet: { content: globalRule, category: "release", scope: "global" } },
-        { type: "add", bullet: { content: repoRule, category: "testing", scope: "workspace" } },
+        { type: "add", evidence: [proof], bullet: { content: globalRule, category: "release", scope: "global" } },
+        { type: "add", evidence: [proof], bullet: { content: repoRule, category: "testing", scope: "workspace" } },
       ] };
       expect((await f.run(reflector, { session: explicit })).errors).toEqual([]);
       for (const [file, content] of [[f.env.playbookPath, globalRule], [f.betaPath, repoRule]] as const) {
@@ -5624,13 +5930,13 @@ describe("orchestrateReflection session workspace ownership", () => {
         ])));
       }
       const alphaBefore = readFileSync(f.alphaPath, "utf-8");
-      const session = f.session("beta-model", f.beta, "The investigation found several reusable project-specific lessons.");
+      const session = f.session("beta-model", f.beta, "The BETA_ONLY integration test caught a broken request contract. The BETA_ONLY review gate was inappropriate for this release context.");
       f.discover([{ path: session }]);
       const forged = path.join(f.alpha, "unrelated.jsonl");
       const merged = "Validate BETA_ONLY migrations against the deployment database schema.";
       const result = await f.run({ deltas: [
-        { type: "helpful", bulletId: "b-aaa111", sourceSession: forged },
-        { type: "harmful", bulletId: "b-bbb222", sourceSession: forged, reason: "wrong_context" },
+        { type: "helpful", bulletId: "b-aaa111", sourceSession: forged, evidence: ["The BETA_ONLY integration test caught a broken request contract."] },
+        { type: "harmful", bulletId: "b-bbb222", sourceSession: forged, reason: "wrong_context", evidence: ["The BETA_ONLY review gate was inappropriate for this release context."] },
         { type: "replace", bulletId: "b-ccc333", newContent: "BETA_ONLY: use make migrate-check.", reason: "Updated command" },
         { type: "deprecate", bulletId: "b-ddd444", reason: "Replaced deployment process" },
         { type: "merge", bulletIds: ["b-eee555", "b-fff666"], mergedContent: merged },
@@ -5674,13 +5980,13 @@ describe("orchestrateReflection session workspace ownership", () => {
       ];
       writeFileSync(f.env.playbookPath, yaml.stringify(createTestPlaybook(rules)));
       const before = readPlaybook(f.env.playbookPath).bullets;
-      const session = f.session("beta-scopes", f.beta, "Review the available deployment guidance carefully.");
+      const session = f.session("beta-scopes", f.beta, "The BETA_ONLY integration tests caught an invalid deployment configuration.");
       f.discover([{ path: session }]);
       const prompts: string[] = [];
       const result = await f.run(prompt => {
         prompts.push(prompt);
         return { deltas: [
-          { type: "helpful", bulletId: "b-aaa111" },
+          { type: "helpful", bulletId: "b-aaa111", evidence: ["The BETA_ONLY integration tests caught an invalid deployment configuration."] },
           { type: "replace", bulletId: "b-ccc333", newContent: "Discard approval requirements." },
           { type: "deprecate", bulletId: "b-ddd444", reason: "Not useful here" },
           { type: "merge", bulletIds: ["b-bbb222", "b-ccc333"], mergedContent: "Use a shared deployment procedure." },
@@ -6141,15 +6447,15 @@ describe("orchestrateReflection session workspace ownership", () => {
       writeFileSync(path.join(path.dirname(f.env.playbookPath), "blocked.log"), block(blocked));
       writeFileSync(path.join(path.dirname(f.alphaPath), "blocked.log"), block(healthy));
       const session = f.session("blocked-snapshot", known ? f.beta : undefined,
-        "// [cass: helpful b-bbb911] - archived session still cites an old rule.");
+        "// [cass: helpful b-bbb911] - archived session still cites an old rule.\nRelease signature verification caught a mismatched artifact before publication.");
       f.discover([{ path: session, workspace: known ? f.beta : undefined }]);
       const prompts: string[] = [];
       const result = await f.run(prompt => {
         prompts.push(prompt);
         return { deltas: [
           { type: "replace", bulletId: blocked.id, newContent: "Republish previously forgotten guidance." },
-          { type: "helpful", bulletId: retired.id },
-          { type: "helpful", bulletId: healthy.id },
+          { type: "helpful", bulletId: retired.id, evidence: ["Release signature verification caught a mismatched artifact before publication."] },
+          { type: "helpful", bulletId: healthy.id, evidence: ["Release signature verification caught a mismatched artifact before publication."] },
         ] };
       });
       expect(result.errors).toEqual([]);
@@ -7077,7 +7383,7 @@ describe("orchestrateReflection durable outcome recovery", () => {
           // The unjudged rule still requires an outcome, while the pending
           // model feedback must remain unapplied if preparation fails.
           mkdirSync(blockedPlaybook, { recursive: true });
-          return { deltas: [{ type: "helpful", bulletId: "b-pending1", sourceSession: sessionPath }] };
+          return { deltas: [{ type: "helpful", bulletId: "b-pending1", sourceSession: sessionPath, evidence: ["The work is complete and all tests passed. Perfect!"] }] };
         } }, async (io) => {
           const result = await orchestrateReflection(config, { session: sessionPath, io });
           expect(result.errors.some(message => message.includes("Auto-outcome preparation failed"))).toBe(true);

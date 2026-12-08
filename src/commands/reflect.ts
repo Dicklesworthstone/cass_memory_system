@@ -328,6 +328,7 @@ export async function reflectCommand(
     ...(result.pendingSessions ? { pendingSessions: result.pendingSessions } : {}),
     ...(result.deferredSessions ? { deferredSessions: result.deferredSessions } : {}),
     ...(result.failedSessions ? { failedSessions: result.failedSessions } : {}),
+    ...(result.feedbackAbstentions ? { feedbackAbstentions: result.feedbackAbstentions } : {}),
     ...(result.recoveredCommits ? { recoveredCommits: result.recoveredCommits } : {}),
   };
   const learningBlocked = result.deferredSessions?.some(session => session.blocked) ?? false;
@@ -344,6 +345,13 @@ export async function reflectCommand(
       printJsonResult(command, data, { startedAtMs });
     }
   };
+
+  if (result.feedbackAbstentions?.length && !normalizedOptions.json) {
+    console.log(chalk.yellow(
+      `Withheld ${result.feedbackAbstentions.length} model feedback judgment(s) without verifiable source quotations. `
+      + "These judgments did not change rule confidence. Use --json to inspect feedbackAbstentions.",
+    ));
+  }
 
   if (result.errors.length > 0 && !normalizedOptions.json) {
     console.error(chalk.yellow.bold(`${iconPrefix("warning")}Errors (${result.errors.length})`));

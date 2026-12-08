@@ -347,8 +347,9 @@ describe("buildTranscriptEvidence", () => {
 
 describe("persisted automatic evidence across reflection boundaries", () => {
   type RecordLine = { role: string; content: string; cwd?: string };
+  type ModelDelta = PlaybookDelta & { evidence?: string[] };
   const prefix: RecordLine[] = [
-    { role: "user", content: "Follow b-evidence1 to implement the exporter and verify its exact output with deterministic fixtures." },
+    { role: "user", content: "The b-evidence1 deterministic exporter fixtures caught an escaping defect. Finish implementation and verify its exact output." },
     { role: "assistant", content: "The exporter is complete and all tests passed. Perfect, thanks!" },
   ];
   const appended = (ruleId: string): RecordLine[] => [
@@ -360,7 +361,7 @@ describe("persisted automatic evidence across reflection boundaries", () => {
     workspace: string;
     playbookPath: string;
     beforeReflector: (callback: () => void) => void;
-    propose: (deltas: PlaybookDelta[]) => void;
+    propose: (deltas: ModelDelta[]) => void;
     write: (records: RecordLine[]) => Promise<void>;
     reflect: (options?: { workspace?: string; force?: boolean }) => Promise<ReflectionOutcome>;
     read: () => ReturnType<typeof loadPlaybook>;
@@ -390,7 +391,7 @@ describe("persisted automatic evidence across reflection boundaries", () => {
         ).join("\n") + "\n");
         await write(prefix);
         let beforeReflector: (() => void) | undefined;
-        let proposedDeltas: PlaybookDelta[] = [];
+        let proposedDeltas: ModelDelta[] = [];
         await withLlmShim({ reflector: () => { beforeReflector?.(); return { deltas: proposedDeltas }; } }, async io => {
           await run({
             workspace, playbookPath: config.playbookPath, write,
@@ -418,8 +419,8 @@ describe("persisted automatic evidence across reflection boundaries", () => {
         prefix[1],
       ]);
       propose([type === "helpful"
-        ? { type, bulletId: "b-evidence1", context: "This rule helped the exporter." }
-        : { type, bulletId: "b-evidence1", reason: "wrong_context", context: "This rule was wrong for this exporter." }]);
+        ? { type, bulletId: "b-evidence1", context: "This rule helped the exporter.", evidence: [prefix[0].content] }
+        : { type, bulletId: "b-evidence1", reason: "wrong_context", context: "This rule was wrong for this exporter.", evidence: [prefix[0].content] }]);
 
       const result = await reflect();
       expect(result.errors).toEqual([]);
@@ -449,8 +450,8 @@ describe("persisted automatic evidence across reflection boundaries", () => {
         { ...prefix[1], content: `${prefix[1].content}\n// [cass: ${type} b-evidence1] - direct assessment from the session` },
       ]);
       propose([type === "helpful"
-        ? { type: "harmful", bulletId: "b-evidence1", reason: "wrong_context" }
-        : { type: "helpful", bulletId: "b-evidence1" }]);
+        ? { type: "harmful", bulletId: "b-evidence1", reason: "wrong_context", evidence: [prefix[0].content] }
+        : { type: "helpful", bulletId: "b-evidence1", evidence: [prefix[0].content] }]);
 
       const result = await reflect();
       expect(result.errors).toEqual([]);
@@ -470,9 +471,9 @@ describe("persisted automatic evidence across reflection boundaries", () => {
     ["helpful", "outcome first"], ["harmful", "outcome first"],
   ] as const)("shares %s feedback evidence across ledgers (%s)", async (type, order) => {
     await withReflection(async ({ workspace, propose, reflect, read }) => {
-      const judgement: PlaybookDelta = type === "harmful"
-        ? { type, bulletId: "b-evidence1", reason: "wrong_context" }
-        : { type, bulletId: "b-evidence1" };
+      const judgement: ModelDelta = type === "harmful"
+        ? { type, bulletId: "b-evidence1", reason: "wrong_context", evidence: [prefix[0].content] }
+        : { type, bulletId: "b-evidence1", evidence: [prefix[0].content] };
       if (order === "reflector first") propose([judgement]);
       expect((await reflect()).errors).toEqual([]);
       const original = (await read()).bullets[0].feedbackEvents;
@@ -493,7 +494,7 @@ describe("persisted automatic evidence across reflection boundaries", () => {
 
   it("credits truly repeated transcript occurrences once across direct and automatic grading", async () => {
     await withReflection(async ({ workspace, propose, write, reflect, read }) => {
-      propose([{ type: "helpful", bulletId: "b-evidence1" }]);
+      propose([{ type: "helpful", bulletId: "b-evidence1", evidence: [prefix[0].content] }]);
       expect((await reflect()).errors).toEqual([]);
       await write([...prefix, ...prefix]);
       expect((await reflect()).errors).toEqual([]);
@@ -516,6 +517,7 @@ describe("persisted automatic evidence across reflection boundaries", () => {
     await withReflection(async ({ workspace, propose, reflect, read }) => {
       propose([{
         type: "add", sourceSession: "model-supplied-path", reason: "Learned the same guidance",
+        evidence: [prefix[0].content],
         bullet: { content: "Verify exporter output using deterministic fixtures.", category: "testing" },
       }]);
       const first = await reflect();
@@ -537,8 +539,9 @@ describe("persisted automatic evidence across reflection boundaries", () => {
 
   it.each(["inline", "reflector"] as const)("preserves %s harmful feedback ahead of a duplicate-add reinforcement", async source => {
     await withReflection(async ({ workspace, propose, write, reflect, read }) => {
-      const addition: PlaybookDelta = {
+      const addition: ModelDelta = {
         type: "add", sourceSession: "model-supplied-path", reason: "Learned the same guidance",
+        evidence: [prefix[0].content],
         bullet: { content: "Verify exporter output using deterministic fixtures.", category: "testing" },
       };
       if (source === "inline") await write([
@@ -546,7 +549,7 @@ describe("persisted automatic evidence across reflection boundaries", () => {
         { ...prefix[1], content: `${prefix[1].content}\n// [cass: harmful b-evidence1] - this rule missed the real bug` },
       ]);
       propose(source === "inline" ? [addition] : [
-        addition, { type: "harmful", bulletId: "b-evidence1", reason: "wrong_context" },
+        addition, { type: "harmful", bulletId: "b-evidence1", reason: "wrong_context", evidence: [prefix[0].content] },
       ]);
       expect((await reflect()).errors).toEqual([]);
       const original = (await read()).bullets[0];
@@ -588,7 +591,7 @@ describe("persisted automatic evidence across reflection boundaries", () => {
 
   it("keeps undone reflector feedback retracted across ledgers without blocking new use", async () => {
     await withReflection(async ({ workspace, propose, write, reflect, read }) => {
-      propose([{ type: "helpful", bulletId: "b-evidence1" }]);
+      propose([{ type: "helpful", bulletId: "b-evidence1", evidence: [prefix[0].content] }]);
       expect((await reflect()).errors).toEqual([]);
       const originalKeys = (await read()).bullets[0].feedbackEvents[0].transcriptEvidenceKeys!;
       expect(originalKeys).toHaveLength(1);
@@ -602,7 +605,7 @@ describe("persisted automatic evidence across reflection boundaries", () => {
       expect(replay.autoOutcome?.feedbackApplied).toBe(0);
       expect((await read()).bullets[0].helpfulCount).toBe(0);
       await write([...prefix, ...prefix]);
-      propose([{ type: "helpful", bulletId: "b-evidence1" }]);
+      propose([{ type: "helpful", bulletId: "b-evidence1", evidence: [prefix[0].content] }]);
       expect((await reflect({ workspace })).errors).toEqual([]);
       const bullet = (await read()).bullets[0];
       expect(bullet.helpfulCount).toBe(1);
@@ -740,9 +743,9 @@ describe("persisted automatic evidence across reflection boundaries", () => {
     ["inline", "helpful", "retracted"], ["inline", "harmful", "retracted"],
   ] as const)("commits independent learning beside %s %s feedback whose evidence is %s after an instruction edit", async (source, type, disposition) => {
     await withReflection(async ({ workspace, playbookPath, beforeReflector, propose, write, reflect, read, outcomes }) => {
-      const judgement: PlaybookDelta = type === "helpful"
-        ? { type, bulletId: "b-evidence1", context: "The original assessment" }
-        : { type, bulletId: "b-evidence1", reason: "wrong_context", context: "The original assessment" };
+      const judgement: ModelDelta = type === "helpful"
+        ? { type, bulletId: "b-evidence1", context: "The original assessment", evidence: [prefix[0].content] }
+        : { type, bulletId: "b-evidence1", reason: "wrong_context", context: "The original assessment", evidence: [prefix[0].content] };
       propose(source === "inline" ? [] : [judgement]);
       if (source === "inline") await write([
         prefix[0], { ...prefix[1], content: `${prefix[1].content}\n// [cass: ${type} b-evidence1] - the original assessment` },
@@ -757,7 +760,7 @@ describe("persisted automatic evidence across reflection boundaries", () => {
           content: "Preserve compression checksums across independent transfer boundaries.", category: "validation",
         } };
       // A new model explanation or reason cannot turn the same source evidence into a new observation.
-      const repeated: PlaybookDelta = type === "helpful"
+      const repeated: ModelDelta = type === "helpful"
         ? { ...judgement, context: "A revised model explanation" }
         : { ...judgement, type, reason: "caused_bug", context: "A revised model explanation" };
       propose(source === "inline" ? [addition] : [addition, repeated]);
@@ -791,9 +794,9 @@ describe("persisted automatic evidence across reflection boundaries", () => {
         reason: "A separate learning from this session", bullet: {
           content: "Preserve compression checksums across independent transfer boundaries.", category: "validation",
         } };
-      const judgement: PlaybookDelta = type === "helpful"
-        ? { type, bulletId: originalRule.id }
-        : { type, bulletId: originalRule.id, reason: "wrong_context" };
+      const judgement: ModelDelta = type === "helpful"
+        ? { type, bulletId: originalRule.id, evidence: [prefix[0].content] }
+        : { type, bulletId: originalRule.id, reason: "wrong_context", evidence: [prefix[0].content] };
       propose(source === "inline" ? [addition] : [addition, judgement]);
       if (source === "inline") await write([
         prefix[0], { ...prefix[1], content: `${prefix[1].content}\n// [cass: ${type} ${originalRule.id}] - observed original instruction` },

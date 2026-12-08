@@ -24,6 +24,7 @@ import {
   applyOutcomeFeedback,
   buildTranscriptRecordEvidence,
   classifySessionOutcome,
+  createTranscriptQuoteResolver,
   extractRuleIdsFromTranscript,
   type OutcomeInput,
   prepareOutcome,
@@ -246,6 +247,8 @@ export interface ReflectionOutcome {
   projectResults?: Array<{ playbookPath: string; result: CurationResult }>;
   dryRunDeltas?: PlaybookDelta[];
   errors: string[];
+  /** Model judgments withheld without preventing other completed learning. */
+  feedbackAbstentions?: Array<{ sessionPath: string; bulletId: string; reason: string }>;
   /** Durable source backlogs; rerunning reflection continues at processedRecords. */
   pendingSessions?: Array<{
     sessionPath: string;
@@ -496,6 +499,7 @@ function combineReflectionOutcomes(results: ReflectionOutcome[], errors: string[
     if (result.pendingSessions) (combined.pendingSessions ??= []).push(...result.pendingSessions);
     if (result.deferredSessions) (combined.deferredSessions ??= []).push(...result.deferredSessions);
     if (result.failedSessions) (combined.failedSessions ??= []).push(...result.failedSessions);
+    if (result.feedbackAbstentions) (combined.feedbackAbstentions ??= []).push(...result.feedbackAbstentions);
     if (result.recoveredCommits) (combined.recoveredCommits ??= []).push(...result.recoveredCommits);
     if (result.dryRunDeltas) (combined.dryRunDeltas ??= []).push(...result.dryRunDeltas);
     for (const project of result.projectResults ?? []) {
@@ -784,6 +788,8 @@ async function reflectBatch(
     };
     const errors: string[] = [];
     const failedSessions: NonNullable<ReflectionOutcome["failedSessions"]> = [];
+    const feedbackAbstentions: NonNullable<ReflectionOutcome["feedbackAbstentions"]> = [];
+    const feedbackDiagnostics = () => feedbackAbstentions.length ? { feedbackAbstentions } : {};
     let autoOutcome: ReflectionOutcome["autoOutcome"] | undefined;
     const outcomeSummary = () => autoOutcome ??= {
       outcomesRecorded: 0,
@@ -882,7 +888,8 @@ async function reflectBatch(
       // Report recovery separately from newly reflected sessions. Returning
       // here also prevents a retry launched in another workspace from running
       // the frozen sessions again through that workspace's separate ledger.
-      return { sessionsProcessed: 0, deltasGenerated: 0, errors, autoOutcome, recoveredCommits, ...backlogSummary() };
+      return { sessionsProcessed: 0, deltasGenerated: 0, errors, autoOutcome, recoveredCommits,
+        ...feedbackDiagnostics(), ...backlogSummary() };
     }
 
     // 2. Discovery Phase. Each session gets its own applicable snapshot after
@@ -1437,14 +1444,9 @@ async function reflectBatch(
           throw new Error(`Reflector failed: ${reflectResult.failure}`);
         }
 
-        // A forced full pass over an already-reflected transcript cannot tell
-        // which turns a reflector helpful/harmful judgement came from, so it
-        // contributes rule changes only (#85). Tool-only evidence can teach
-        // new procedures, but cannot grade rules returned by those tools.
-        const reflectedDeltas =
-          (forceFull && previouslyGraded) || gradingStartRecord > startRecord || !gradingSource.trim()
-            ? reflectResult.deltas.filter((d) => d.type !== "helpful" && d.type !== "harmful")
-            : reflectResult.deltas;
+        // Keep ungradable model judgments until the evidence gate below so
+        // their abstentions remain visible and reserve the affected rule IDs.
+        const reflectedDeltas = reflectResult.deltas;
 
         // Validation
         const validatedDeltas: PlaybookDelta[] = [];
@@ -1527,14 +1529,34 @@ async function reflectBatch(
         let sessionInlineFeedbackCount = 0;
         let sessionEvidence: Map<string, string[]> | undefined;
         const sessionDeltaEvidence = new Map<PlaybookDelta, string[]>();
+        const unverifiedFeedbackIds = new Set(reflectResult.unverifiedFeedbackIds ?? []);
         const sessionOutcomes: Array<{ input: OutcomeInput; context: ReflectionContext }> = [];
-        if ((forceFull && previouslyGraded) ||
-            (deferred && (gradingStartRecord > startRecord || deferred.feedbackTextHash))) {
-          // Additions can reinforce an existing instruction during curation.
-          // A full replay or catch-up proposal cannot establish new use from
-          // already consumed evidence, even when phrased as a rule addition.
-          for (const delta of validatedDeltas) sessionDeltaEvidence.set(delta, []);
+        const canGradeModelEvidence = !(forceFull && previouslyGraded) &&
+          gradingStartRecord === startRecord && gradingSource.trim().length > 0 && !deferred?.feedbackTextHash;
+        const resolveModelQuotes = records && canGradeModelEvidence
+          ? createTranscriptQuoteResolver(sessionPath, records, sessionConfig, {
+            startRecord: gradingStartRecord, endRecord,
+            providerSource: {
+              startRecord, prefix: sliceNote, chunks: reflectResult.sourceChunks ?? [],
+              sanitization: reflectResult.sourceSanitization ?? sessionConfig.sanitization,
+              mode: reflectResult.sourceMode ?? "chunked",
+            },
+          }) : () => [];
+        for (const delta of validatedDeltas) {
+          if (delta.type !== "add" && delta.type !== "helpful" && delta.type !== "harmful") continue;
+          const witnesses = reflectResult.sourceEvidence?.get(delta) ?? [];
+          const perQuoteKeys = witnesses.map(witness => resolveModelQuotes([witness.quote], witness.sourcePart));
+          const keys = perQuoteKeys.length > 0 && perQuoteKeys.every(keys => keys.length > 0)
+            ? [...new Set(perQuoteKeys.flat())] : [];
+          // Empty attribution is an abstention, never a fallback to inferred
+          // session-level votes. This also covers text-only exporters, tool
+          // output, ambiguous quotations, forced replays, and catch-up passes.
+          sessionDeltaEvidence.set(delta, keys);
+          if (delta.type !== "add" && keys.length === 0) unverifiedFeedbackIds.add(delta.bulletId);
         }
+        sessionDeltas = sessionDeltas.filter(delta =>
+          (delta.type !== "helpful" && delta.type !== "harmful") ||
+          (sessionDeltaEvidence.get(delta)?.length ?? 0) > 0);
 
         // 4b. Auto-outcome: extract rule IDs, inline feedback, and classify session
         //
@@ -1606,8 +1628,9 @@ async function reflectBatch(
           // Either inline or reflector feedback is already a rule-specific
           // judgement. The generic session verdict must not credit it again
           // or countermand it merely because the whole session succeeded.
-          const judgedRuleIds = new Set(sessionDeltas.flatMap(delta =>
-            delta.type === "helpful" || delta.type === "harmful" ? [delta.bulletId.toLowerCase()] : []));
+          const judgedRuleIds = new Set([
+            ...unverifiedFeedbackIds].map(id => id.toLowerCase()).concat(sessionDeltas.flatMap(delta =>
+              delta.type === "helpful" || delta.type === "harmful" ? [delta.bulletId.toLowerCase()] : [])));
           const ruleIds = extractRuleIdsFromTranscript(gradableContent).filter(
             (id) => !judgedRuleIds.has(id) && context.outcomeOwners.has(id)
               && (context.ruleOwners.has(id) || !!sessionEvidence?.get(id)?.length),
@@ -1639,6 +1662,15 @@ async function reflectBatch(
           }
         }
 
+        const feedbackPrivacy = getSanitizeConfig({ ...sessionConfig,
+          ...(reflectResult.sourceSanitization ? { sanitization: reflectResult.sourceSanitization } : {}),
+        });
+        const sessionFeedbackAbstentions = [...unverifiedFeedbackIds].map(bulletId => ({
+          sessionPath: sanitize(sessionPath, feedbackPrivacy),
+          bulletId: sanitize(bulletId, feedbackPrivacy),
+          reason: "Model feedback lacked an eligible current rule definition or an exact, unambiguous quotation from current conversational source records.",
+        }));
+
         // Defer marking as processed until merge succeeds to prevent data loss
         const processedEntry: ProcessedEntry = {
           sessionPath,
@@ -1667,8 +1699,9 @@ async function reflectBatch(
         sessionInlineFeedbackCounts.set(sessionPath, sessionInlineFeedbackCount);
         if (sessionEvidence) feedbackEvidence.set(sessionPath, sessionEvidence);
         for (const [delta, keys] of sessionDeltaEvidence) feedbackByDelta.set(delta, keys);
-        judgedRulesBySession.set(sessionPath, new Set(sessionDeltas.flatMap(delta =>
-          delta.type === "helpful" || delta.type === "harmful" ? [delta.bulletId] : [])));
+        judgedRulesBySession.set(sessionPath, new Set([...unverifiedFeedbackIds, ...sessionDeltas.flatMap(delta =>
+          delta.type === "helpful" || delta.type === "harmful" ? [delta.bulletId] : [])]));
+        feedbackAbstentions.push(...sessionFeedbackAbstentions);
         allDeltas.push(...sessionDeltas);
         inlineFeedbackDeltaCount += sessionInlineFeedbackCount;
         if (sessionOutcomes.length > 0) pendingOutcomes.set(sessionPath, sessionOutcomes);
@@ -1687,6 +1720,7 @@ async function reflectBatch(
         deltasGenerated: allDeltas.length,
         dryRunDeltas: allDeltas,
         errors,
+        ...feedbackDiagnostics(),
         ...backlogSummary(pendingProcessedEntries),
         ...(failedSessions.length > 0 ? { failedSessions } : {}),
       };
@@ -1719,6 +1753,7 @@ async function reflectBatch(
         errors.push(`Auto-outcome preparation failed for ${entry.sessionPath}: ${err?.message || String(err)}`);
         return {
           sessionsProcessed: 0, deltasGenerated: 0, errors, autoOutcome,
+          ...feedbackDiagnostics(),
           ...backlogSummary(),
           ...(failedSessions.length > 0 ? { failedSessions } : {}),
         };
@@ -1732,6 +1767,7 @@ async function reflectBatch(
       await processedLog.appendBatch([...pendingRefreshEntries, ...pendingFailureEntries]);
       return {
         sessionsProcessed, deltasGenerated: 0, errors, autoOutcome,
+        ...feedbackDiagnostics(),
         ...backlogSummary(),
         ...(failedSessions.length > 0 ? { failedSessions } : {}),
       };
@@ -2258,6 +2294,7 @@ async function reflectBatch(
     if (draftRejected) {
       return {
         sessionsProcessed: 0, deltasGenerated: 0, errors, autoOutcome,
+        ...feedbackDiagnostics(),
         ...backlogSummary(),
         ...(failedSessions.length > 0 ? { failedSessions } : {}),
       };
@@ -2269,7 +2306,8 @@ async function reflectBatch(
     await processedLog.load({ budget: { remainingBytes: PENDING_OUTCOME_LIMITS.maxReadBytes } });
     if (recoveredCommits.length > 0) {
       await drainRecoveredOutcomes();
-      return { sessionsProcessed: 0, deltasGenerated: 0, errors, autoOutcome, recoveredCommits, ...backlogSummary() };
+      return { sessionsProcessed: 0, deltasGenerated: 0, errors, autoOutcome, recoveredCommits,
+        ...feedbackDiagnostics(), ...backlogSummary() };
     }
 
     // 6. Persist and apply outcomes from their durable queue. Completion is
@@ -2288,6 +2326,7 @@ async function reflectBatch(
       ...(projectResults.length > 0 ? { projectResults } : {}),
       errors,
       autoOutcome,
+      ...feedbackDiagnostics(),
       ...backlogSummary(),
       ...(failedSessions.length > 0 ? { failedSessions } : {}),
     };

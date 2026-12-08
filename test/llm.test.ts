@@ -1596,12 +1596,14 @@ describe("runtime provider failover", () => {
   });
 
   it("switches reflection to prompt-only schema while retaining authoritative provenance", async () => {
-    const output = { deltas: [{ type: "helpful", bulletId: "b-helpful", context: null, sourceSession: "/forged.jsonl" }] };
+    const source = "Following b-helpful, the migration check caught a defect before deployment.";
+    const output = { deltas: [{ type: "helpful", bulletId: "b-helpful", context: null,
+      evidence: [source], sourceSession: "/forged.jsonl" }] };
     await withTransport(request => request.url.startsWith("https://api.anthropic.com/")
       ? unavailable() : openAIResponse(output), async calls => {
       const config = createTestConfig({ provider: "anthropic", disableStructuredOutputs: true, maxReflectorIterations: 1, cassPath: "cass-runtime-test-unavailable" });
       const diary = createTestDiary({ sessionPath: "/sessions/authoritative.jsonl" });
-      const result = await reflectOnSession(diary, createTestPlaybook(), config);
+      const result = await reflectOnSession(diary, createTestPlaybook(), config, undefined, source);
       expect(result.failure).toBeUndefined();
       expect(result.deltas).toEqual([{ type: "helpful", bulletId: "b-helpful", sourceSession: diary.sessionPath }]);
       expect(calls).toHaveLength(2);
@@ -2157,19 +2159,26 @@ describe("CLI reflection provenance (#104)", () => {
     else process.env.CM_REFLECTOR_STUBS = previousReflectorStubs;
   });
 
+  const sourceQuotes = {
+    add: "We validated database migrations against a copy before applying them.",
+    helpful: "Following b-helpful, the migration check caught a defect before deployment.",
+    harmful: "Following b-harmful in this project bypassed validation and caused the migration to fail.",
+  };
+  const sessionSource = Object.values(sourceQuotes).join("\n");
+
   function responseDeltas(sourceSession?: string | null) {
     const provenance = sourceSession === undefined ? {} : { sourceSession };
     return [
       {
-        type: "add", reason: "Observed in the session", ...provenance,
+        type: "add", reason: "Observed in the session", evidence: [sourceQuotes.add], ...provenance,
         bullet: {
           content: "Validate database migrations against a copy before applying them",
           category: "database", kind: null, type: null, isNegative: null,
           scope: null, scopeKey: null, workspace: null, searchPointer: null, tags: null,
         },
       },
-      { type: "helpful", bulletId: "b-helpful", context: "The check caught a defect", ...provenance },
-      { type: "harmful", bulletId: "b-harmful", reason: "wrong_context", context: null, ...provenance },
+      { type: "helpful", bulletId: "b-helpful", context: "The check caught a defect", evidence: [sourceQuotes.helpful], ...provenance },
+      { type: "harmful", bulletId: "b-harmful", reason: "wrong_context", context: null, evidence: [sourceQuotes.harmful], ...provenance },
     ];
   }
 
@@ -2200,7 +2209,7 @@ console.log(JSON.stringify(replies[Math.min(call, replies.length - 1)]));
       await withTempDir("cli-reflect-provenance", async dir => {
         const cli = await makeReflectorCli(dir, [{ deltas: responseDeltas(sourceSession) }]);
         const diary = createTestDiary({ sessionPath: "/sessions/actual.jsonl" });
-        const result = await reflectOnSession(diary, createTestPlaybook(), cli.config);
+        const result = await reflectOnSession(diary, createTestPlaybook(), cli.config, undefined, sessionSource);
 
         expect(result.failure).toBeUndefined();
         expect(result.deltas.map(delta => delta.type)).toEqual(["add", "helpful", "harmful"]);
@@ -2223,7 +2232,7 @@ console.log(JSON.stringify(replies[Math.min(call, replies.length - 1)]));
       const diary = createTestDiary();
       const result = await reflectOnSession(diary, createTestPlaybook(), {
         ...cli.config, maxReflectorIterations: 3,
-      });
+      }, undefined, sessionSource);
 
       expect(result.failure).toBeUndefined();
       expect(result.deltas.map(delta => delta.type)).toEqual(["add", "helpful", "harmful"]);
@@ -2239,7 +2248,7 @@ console.log(JSON.stringify(replies[Math.min(call, replies.length - 1)]));
       const diary = createTestDiary();
       const result = await reflectOnSession(diary, createTestPlaybook(), {
         ...cli.config, provider: "anthropic", model: "api-only-model",
-      });
+      }, undefined, sessionSource);
 
       expect(result.failure).toBeUndefined();
       expect(result.deltas).toHaveLength(3);
@@ -2264,7 +2273,7 @@ console.log(JSON.stringify(replies[Math.min(call, replies.length - 1)]));
           // monitoredGenerateObject validates this raw JSON-mode result.
           return { object: { deltas: responseDeltas(sourceSession) } as T };
         },
-      });
+      }, sessionSource);
 
       expect(result.failure).toBeUndefined();
       expect(result.deltas).toHaveLength(3);
@@ -2279,14 +2288,16 @@ console.log(JSON.stringify(replies[Math.min(call, replies.length - 1)]));
     await withTempDir("cli-reflector-retry-path", async dir => {
       const validDeltas = Array.from({ length: 8 }, (_, index) => ({
         type: "helpful", bulletId: `b-${index}`, context: null,
+        evidence: [`Following b-${index}, the regression check identified the defect before deployment.`],
       }));
       const cli = await makeReflectorCli(dir, [
-        { deltas: [...validDeltas.slice(0, 7), { type: "helpful", context: null }] },
-        { deltas: [...validDeltas.slice(0, 7), { type: "helpful", bulletId: "b-7" }] },
+        { deltas: [...validDeltas.slice(0, 7), { type: "helpful", context: null, evidence: validDeltas[7].evidence }] },
+        { deltas: [...validDeltas.slice(0, 7), { type: "helpful", bulletId: "b-7", evidence: validDeltas[7].evidence }] },
         { deltas: validDeltas },
       ]);
       const diary = createTestDiary();
-      const result = await reflectOnSession(diary, createTestPlaybook(), cli.config);
+      const result = await reflectOnSession(diary, createTestPlaybook(), cli.config, undefined,
+        validDeltas.flatMap(delta => delta.evidence).join("\n"));
       expect(result.failure).toBeUndefined();
       expect(result.deltas).toEqual(validDeltas.map(delta => ({
         type: "helpful", bulletId: delta.bulletId, sourceSession: diary.sessionPath,
@@ -2336,7 +2347,7 @@ console.log(JSON.stringify(replies[Math.min(call, replies.length - 1)]));
   it("still rejects a reply missing semantic fields instead of silently applying its valid siblings", async () => {
     await withTempDir("cli-reflect-invalid-delta", async dir => {
       const cli = await makeReflectorCli(dir, [{
-        deltas: [responseDeltas()[0], { type: "helpful", context: null }],
+        deltas: [responseDeltas()[0], { type: "helpful", context: null, evidence: [sourceQuotes.helpful] }],
       }]);
       const result = await reflectOnSession(createTestDiary(), createTestPlaybook(), cli.config);
 

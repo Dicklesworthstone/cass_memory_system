@@ -82,6 +82,7 @@ describe("Pipeline integration: diary -> reflect -> curate (stubbed LLM)", () =>
   test.serial("harmful deltas trigger inversion to anti-pattern", async () => {
     const diaryRaw = JSON.parse(fs.readFileSync(diaryFixturePath, "utf-8"));
     const diary = DiaryEntrySchema.parse(diaryRaw);
+    const source = "Deploying without checks allowed an incompatible database schema into production.";
 
     const existingBullet = createTestBullet({
       id: "b-invert",
@@ -111,6 +112,7 @@ describe("Pipeline integration: diary -> reflect -> curate (stubbed LLM)", () =>
             type: "harmful" as const,
             bulletId: "b-invert",
             reason: "caused_bug" as const,
+            evidence: [source],
             sourceSession: diary.sessionPath,
           },
         ],
@@ -123,7 +125,7 @@ describe("Pipeline integration: diary -> reflect -> curate (stubbed LLM)", () =>
         reflector: () => responses[callCount++] || { deltas: [] },
       },
       async (io) => {
-        const reflectionResult = await reflectOnSession(diary, playbook, config, io);
+        const reflectionResult = await reflectOnSession(diary, playbook, config, io, source);
         const deltas = reflectionResult.deltas;
         const curation = curatePlaybook(playbook, deltas, config);
 

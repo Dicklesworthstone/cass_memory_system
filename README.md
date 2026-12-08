@@ -1046,6 +1046,20 @@ advancing its processing watermark. Other sessions can still commit. Retry the
 affected session against the current rules; concurrent feedback and confidence
 updates are retained and do not by themselves invalidate a proposal.
 
+Model-proposed helpful or harmful feedback must quote the source part the model
+actually read. cm requires an unambiguous match to eligible conversational
+records before changing rule confidence; a tool result, another source part,
+or a fabricated quotation cannot supply that authority. The original record
+identities also prevent replayed evidence from earning another vote. Explicit
+inline feedback takes precedence over model judgments. New lessons still go
+through normal validation, and an ungrounded duplicate cannot reinforce an
+existing rule. Withheld judgments appear in `feedbackAbstentions` in JSON and
+MCP results, while independent lesson extraction continues.
+Records mixing conversational text and tool blocks remain available for lesson
+extraction, but currently abstain from model feedback because their internal
+provenance is not tracked separately. Explicit inline feedback keeps its normal
+authority.
+
 Reflection also recovers interrupted storage commits. Before replacing any
 playbook, it persists the exact prepared changes and their session watermarks.
 If the process stops between playbook writes or before the processing ledger is

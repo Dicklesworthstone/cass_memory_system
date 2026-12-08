@@ -230,7 +230,7 @@ function coerceContent(raw: any, options: SessionRenderOptions = {}, depth = 0):
   return null;
 }
 
-function formatSessionEntry(entry: any, options: SessionRenderOptions): string | null {
+export function formatSessionEntry(entry: any, options: SessionRenderOptions): string | null {
   if (entry?.thought === true || NON_TEXT_CONTENT_TYPES.has(entry?.type)) return null;
   if (!options.includeToolEvidence && (TOOL_CONTENT_TYPES.has(entry?.type) || entry?.role === "tool"
       || entry?.role === "function" || entry?.message?.role === "tool" || entry?.functionCall || entry?.functionResponse)) return null;

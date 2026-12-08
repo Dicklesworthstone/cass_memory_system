@@ -932,6 +932,17 @@ Delta types:
 - deprecate: Existing bullet is outdated
 - merge: Two or more existing bullets should be combined (reference by IDs)
 
+For add, helpful, and harmful deltas, include an "evidence" array of exact,
+distinctive quotations from the session_evidence section in this source part. Copy the
+original text after decoding &amp;, &lt;, and &gt;; preserve case, whitespace,
+punctuation, and command arguments. Include enough context to identify one
+occurrence and show the actual use and result. A rule need not be named by ID
+in the transcript when the quoted behavior demonstrates that instruction.
+Do not cite the playbook, diary, related history, another source part, or a tool
+listing as proof of use. A helpful/harmful judgment without a verifiable source
+quotation is ignored. An addition may use [] when no direct quotation is
+available; it can create a draft lesson but cannot reinforce an existing rule.
+
 Maximum 20 deltas per reflection. Focus on quality over quantity.
 
 Respond with JSON of the form { "deltas": [ ...delta objects... ] }, where each
@@ -952,16 +963,17 @@ add:
     "searchPointer": string | null,
     "tags": string[] | null
   },
-  "reason": string
+  "reason": string,
+  "evidence": string[]
 }
 
 helpful:
-{ "type": "helpful", "bulletId": string, "context": string | null }
+{ "type": "helpful", "bulletId": string, "context": string | null, "evidence": string[] }
 
 harmful:
 { "type": "harmful", "bulletId": string,
   "reason": "caused_bug" | "wasted_time" | "contradicted_requirements" | "wrong_context" | "outdated" | "other" | null,
-  "context": string | null }
+  "context": string | null, "evidence": string[] }
 
 replace:
 { "type": "replace", "bulletId": string, "newContent": string, "reason": string | null }

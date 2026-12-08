@@ -390,6 +390,7 @@ describe("E2E: reflect failure status (#99)", () => {
         const cliCallsPath = path.join(env.home, "reflection-cli-calls.jsonl");
         const proposal = {
           type: "add",
+          evidence: ["Check both the structured result and the process exit status for failures."],
           bullet: {
             content: rule, category: "testing", kind: null, type: null, isNegative: null,
             scope: null, scopeKey: null, workspace: null, searchPointer: null, tags: null,
@@ -634,6 +635,11 @@ else console.log("[]");
     await withTempCassHome(async env => {
       await setup(env);
       const sessionPath = await writeSession(env, "missing-reflection-provenance");
+      const helpfulProof = "The migration constraint check caught an invalid foreign key before commit.";
+      const harmfulProof = "Reusing the cached frontend snapshot hid the stylesheet regression.";
+      await writeFile(sessionPath, (await readFile(sessionPath, "utf8")) + JSON.stringify({
+        role: "assistant", content: `${helpfulProof}\n${harmfulProof}`,
+      }) + "\n");
       const helpful = createTestBullet({
         id: "b-helpful104", content: "Check database migration constraints before committing a schema change.",
       });
@@ -644,15 +650,15 @@ else console.log("[]");
       const cliPath = path.join(env.home, "claude");
       const cliCallsPath = path.join(env.home, "reflection-cli-calls.jsonl");
       const proposal = {
-        type: "add", reason: "The session exposed false success in a reflection job.",
+        type: "add", reason: "The session exposed false success in a reflection job.", evidence: [],
         bullet: {
           content: rule, category: "testing", kind: null, type: null, isNegative: null,
           scope: null, scopeKey: null, workspace: null, searchPointer: null, tags: null,
         },
       };
       const feedback = [
-        { type: "helpful", bulletId: helpful.id, context: "The constraint check caught a regression." },
-        { type: "harmful", bulletId: harmful.id, reason: "wrong_context", context: null },
+        { type: "helpful", bulletId: helpful.id, context: "The constraint check caught a regression.", evidence: [helpfulProof] },
+        { type: "harmful", bulletId: harmful.id, reason: "wrong_context", context: null, evidence: [harmfulProof] },
       ];
       // Exercise the actual diary and iterative reflection subprocess path,
       // including the later pass whose omitted provenance used to drop the session.

@@ -360,11 +360,12 @@ describe("E2E: Multi-Session Learning (Scenario 7)", () => {
 
       // Session A: Helpful feedback
       const diaryA = createTestDiary({ sessionPath: "/sessions/feedback-a.jsonl" });
+      const sessionSourceA = "Wrote the first configuration atomically; the crash recovery check preserved the complete file.";
       process.env.CM_REFLECTOR_STUBS = JSON.stringify([
-        { deltas: [{ type: "helpful", bulletId: "existing-rule" }] },
+        { deltas: [{ type: "helpful", bulletId: "existing-rule", evidence: [sessionSourceA] }] },
       ]);
 
-      const resultA = await reflectOnSession(diaryA, playbook, config);
+      const resultA = await reflectOnSession(diaryA, playbook, config, undefined, sessionSourceA);
       const curationA = curatePlaybook(playbook, resultA.deltas, config);
       const bulletAfterA = curationA.playbook.bullets.find((b) => b.id === "existing-rule");
 
@@ -376,11 +377,12 @@ describe("E2E: Multi-Session Learning (Scenario 7)", () => {
       // Session B: More helpful feedback
       __resetReflectorStubsForTest();
       const diaryB = createTestDiary({ sessionPath: "/sessions/feedback-b.jsonl" });
+      const sessionSourceB = "Saved the second configuration with atomic rename; interruption left the previous configuration intact.";
       process.env.CM_REFLECTOR_STUBS = JSON.stringify([
-        { deltas: [{ type: "helpful", bulletId: "existing-rule" }] },
+        { deltas: [{ type: "helpful", bulletId: "existing-rule", evidence: [sessionSourceB] }] },
       ]);
 
-      const resultB = await reflectOnSession(diaryB, curationA.playbook, config);
+      const resultB = await reflectOnSession(diaryB, curationA.playbook, config, undefined, sessionSourceB);
       const curationB = curatePlaybook(curationA.playbook, resultB.deltas, config);
       const bulletAfterB = curationB.playbook.bullets.find((b) => b.id === "existing-rule");
 
@@ -417,11 +419,12 @@ describe("E2E: Multi-Session Learning (Scenario 7)", () => {
       for (let i = 0; i < 2; i++) {
         __resetReflectorStubsForTest();
         const diary = createTestDiary({ sessionPath: `/sessions/harmful-${i}.jsonl` });
+        const sessionSource = `Deployment ${i} went directly to production without staging and caused a service outage.`;
         process.env.CM_REFLECTOR_STUBS = JSON.stringify([
-          { deltas: [{ type: "harmful", bulletId: "bad-rule", reason: "dangerous" }] },
+          { deltas: [{ type: "harmful", bulletId: "bad-rule", reason: "dangerous", evidence: [sessionSource] }] },
         ]);
 
-        const result = await reflectOnSession(diary, playbook, config);
+        const result = await reflectOnSession(diary, playbook, config, undefined, sessionSource);
         const curation = curatePlaybook(playbook, result.deltas, config);
         playbook = curation.playbook;
 

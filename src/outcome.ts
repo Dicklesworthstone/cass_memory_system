@@ -4,12 +4,12 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { formatSessionRecordParts, formatSessionRecords, isCmSubprocessSession, readSessionWorkspace } from "./cass.js";
+import { formatSessionEntry, formatSessionRecordParts, formatSessionRecords, isCmSubprocessSession, readSessionWorkspace } from "./cass.js";
 import { getSanitizeConfig, loadConfig, loadSourceRedactions, resolvePlaybookStoragePath } from "./config.js";
 import { assertInputLimits, InputLimitError, PLAYBOOK_INPUT_LIMITS } from "./input-limits.js";
 import { withLock } from "./lock.js";
 import { applyFeedbackInversion, createFeedbackAppender, feedbackDefinitionHash, loadPlaybook, loadRuleBlockFilter, resolveRepoPlaybookPath, savePlaybook } from "./playbook.js";
-import { compileExtraPatterns, sanitize } from "./sanitize.js";
+import { compileExtraPatterns, sanitize, sanitizeWithBoundaries } from "./sanitize.js";
 import { updateFeedbackMaturity } from "./scoring.js";
 import { containsCmSubprocessPayload } from "./subprocess-tag.js";
 import { OutcomeInputSchema, OutcomeRecordSchema, type Config, type DiaryEntry, type FeedbackEvent, type Playbook, type PlaybookBullet, type TranscriptRuleEvidence } from "./types.js";
@@ -1202,6 +1202,163 @@ export function extractRuleIdsFromTranscript(content: string): string[] {
   return [...new Set(matches.filter((m) => /\d/.test(m)).map((m) => m.toLowerCase()))];
 }
 
+function transcriptEvidenceWindow(records: readonly unknown[], startRecord: number, endRecord = records.length): number {
+  if (!Number.isSafeInteger(startRecord) || startRecord < 0 || startRecord > records.length) {
+    throw new Error("Transcript evidence start must be within the full record stream");
+  }
+  if (!Number.isSafeInteger(endRecord) || endRecord < startRecord || endRecord > records.length) {
+    throw new Error("Transcript evidence end must follow its start within the full record stream");
+  }
+  return endRecord;
+}
+
+function transcriptRecordKeys(sessionPath: string, records: readonly unknown[], endRecord: number): string[] {
+  const remote = parseRemoteSessionReference(sessionPath.trim());
+  const session = remote
+    ? formatRemoteSessionReference(remote.host, remote.sessionPath) : normalizeWorkspacePath(sessionPath);
+  const occurrences = new Map<string, number>();
+  return records.slice(0, endRecord).map(record => {
+    const serialized = JSON.stringify(record, (_key, value) => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+      return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+    });
+    if (serialized === undefined) throw new Error("Transcript evidence requires JSON source records");
+    const fingerprint = createHash("sha256").update(serialized).digest("hex");
+    const occurrence = occurrences.get(fingerprint) ?? 0;
+    occurrences.set(fingerprint, occurrence + 1);
+    return `te1:${createHash("sha256").update(JSON.stringify([session, fingerprint, occurrence])).digest("hex")}`;
+  });
+}
+
+/**
+ * Bind verified model quotations to original conversational records, including
+ * demonstrated rule use that never spells out a rule ID. A quotation must have
+ * one exact occurrence in the provider part that supplied it, including tool
+ * text when checking ambiguity. The same privacy passes preserve original
+ * record boundaries; a differently rendered transcript cannot lend authority
+ * to a quotation. Quotes crossing conversational records consume each record.
+ */
+export function createTranscriptQuoteResolver(
+  sessionPath: string,
+  records: readonly unknown[],
+  config: Config,
+  options: {
+    startRecord: number;
+    endRecord?: number;
+    providerSource?: {
+      startRecord: number;
+      prefix: string;
+      /** Exact source parts before the provider's final privacy pass. */
+      chunks: readonly string[];
+      sanitization: Config["sanitization"];
+      mode: "single" | "chunked";
+    };
+  },
+): (quotes: readonly string[], sourcePart?: number) => string[] {
+  const endRecord = transcriptEvidenceWindow(records, options.startRecord, options.endRecord);
+  const remote = parseRemoteSessionReference(sessionPath.trim());
+  if (isCmSubprocessSession(records, remote?.sessionPath ?? sessionPath, config.cliSubprocessCwd)) return () => [];
+  const keys = transcriptRecordKeys(sessionPath, records, endRecord);
+  type Span = { start: number; end: number; record?: number; eligible: boolean };
+  type Source = { text: string; spans: Span[] };
+  const transform = (source: Source, policy: ReturnType<typeof getSanitizeConfig>, mode: "display" | "learning"): Source => {
+    const offsets = new Set<number>([0, source.text.length]);
+    for (const span of source.spans) {
+      for (const boundary of [span.start, span.end]) {
+        offsets.add(boundary);
+        if (boundary < source.text.length) offsets.add(boundary + 1);
+      }
+    }
+    const boundaries = [...offsets].sort((a, b) => a - b);
+    const result = sanitizeWithBoundaries(source.text, boundaries, policy, mode);
+    const mapped = new Map(boundaries.map((boundary, index) => [boundary, result.boundaries[index]!]));
+    // A boundary inside a redaction follows its entire replacement. Abstain
+    // around that collapse instead of crediting a tool's replacement marker
+    // to the preceding conversational record. Ordinary shifts retain b+1.
+    const collapsed = (boundary: number) => boundary > 0 && boundary < source.text.length &&
+      mapped.get(boundary) === mapped.get(boundary + 1);
+    return { text: result.text, spans: source.spans.map(span => ({
+      ...span, start: mapped.get(span.start)!, end: mapped.get(span.end)!,
+      eligible: span.eligible && !collapsed(span.start) && !collapsed(span.end),
+    })) };
+  };
+  const slice = (source: Source, start: number, end: number): Source => ({
+    text: source.text.slice(start, end),
+    spans: source.spans.filter(span => span.start < end && span.end > start).map(span => ({
+      ...span, start: Math.max(span.start, start) - start, end: Math.min(span.end, end) - start,
+    })),
+  });
+
+  // Match formatSessionRecordParts exactly, including its first full-stream
+  // privacy pass before any source window is selected. Mixed text/tool records
+  // remain useful extraction evidence, but cannot establish a model vote.
+  const rendered: string[] = [];
+  const raw: Source = { text: "", spans: [] };
+  let length = 0;
+  let hasContent = false;
+  for (const [record, value] of records.entries()) {
+    const full = formatSessionEntry(value, { includeToolEvidence: true });
+    const conversation = formatSessionEntry(value, {});
+    const part = full ? (hasContent ? "\n" : "") + full : "";
+    rendered.push(part);
+    raw.spans.push({ start: length, end: length + part.length, record,
+      eligible: !!full && full === conversation && record >= options.startRecord && record < endRecord });
+    length += part.length;
+    if (full) hasContent = true;
+  }
+  raw.text = rendered.join("");
+  const learningSource = transform(raw, getSanitizeConfig(config), "learning");
+  const provider = options.providerSource;
+  const sourceStart = provider?.startRecord ?? options.startRecord;
+  transcriptEvidenceWindow(records, sourceStart, endRecord);
+  const start = learningSource.spans[sourceStart]?.start ?? learningSource.text.length;
+  const end = endRecord > 0 ? learningSource.spans[endRecord - 1]!.end : 0;
+  let selected = slice(learningSource, start, end);
+  let parts: Source[];
+  if (provider) {
+    if (provider.chunks.length === 0) return () => [];
+    if (provider.prefix) selected = {
+      text: provider.prefix + selected.text,
+      spans: [{ start: 0, end: provider.prefix.length, eligible: false }, ...selected.spans.map(span => ({
+        ...span, start: span.start + provider.prefix.length, end: span.end + provider.prefix.length,
+      }))],
+    };
+    const policy = getSanitizeConfig({ ...config, sanitization: provider.sanitization });
+    if (provider.mode === "chunked") selected = transform(selected, policy, "display");
+    // Missing or differently rendered source cannot be repaired by finding
+    // the same words elsewhere in the transcript.
+    if (selected.text !== provider.chunks.join("")) return () => [];
+    let offset = 0;
+    parts = provider.chunks.map(chunk => {
+      const part = slice(selected, offset, offset + chunk.length);
+      offset += chunk.length;
+      return transform(part, policy, "display");
+    });
+  } else parts = [selected];
+
+  return (quotes, sourcePart = 0) => {
+    if (!Number.isSafeInteger(sourcePart) || sourcePart < 0 || sourcePart >= parts.length) return [];
+    const source = parts[sourcePart]!;
+    if (quotes.length === 0) return [];
+    const matched = new Set<string>();
+    for (const quote of quotes) {
+      if (typeof quote !== "string" || !quote.trim()) return [];
+      const quoteStart = source.text.indexOf(quote);
+      if (quoteStart < 0 || source.text.indexOf(quote, quoteStart + 1) !== -1) return [];
+      const quoteEnd = quoteStart + quote.length;
+      let covered = 0;
+      for (const span of source.spans) {
+        if (span.end <= span.start || span.start >= quoteEnd || span.end <= quoteStart) continue;
+        if (!span.eligible || span.record === undefined) return [];
+        covered += Math.min(span.end, quoteEnd) - Math.max(span.start, quoteStart);
+        matched.add(keys[span.record]!);
+      }
+      if (covered !== quote.length) return [];
+    }
+    return [...matched];
+  };
+}
+
 /**
  * Identify original source records independently of reflection batching.
  *
@@ -1223,37 +1380,18 @@ export function buildTranscriptRecordEvidence(
   config: Config,
   options: { startRecord: number; endRecord?: number; ruleIds: readonly string[] },
 ): Array<{ recordKey: string; ruleIds: string[]; inlineFeedback: InlineFeedback[] }> {
-  if (!Number.isSafeInteger(options.startRecord) || options.startRecord < 0 || options.startRecord > records.length) {
-    throw new Error("Transcript evidence start must be within the full record stream");
-  }
-  const endRecord = options.endRecord ?? records.length;
-  if (!Number.isSafeInteger(endRecord) || endRecord < options.startRecord || endRecord > records.length) {
-    throw new Error("Transcript evidence end must follow its start within the full record stream");
-  }
+  const endRecord = transcriptEvidenceWindow(records, options.startRecord, options.endRecord);
   // Remote evidence belongs to its configured SSH host and literal source
   // path. Resolving that reference against a local cwd would count the same
   // record again when a continuation runs from another checkout.
   const remote = parseRemoteSessionReference(sessionPath.trim());
-  const session = remote
-    ? formatRemoteSessionReference(remote.host, remote.sessionPath)
-    : normalizeWorkspacePath(sessionPath);
   // The marker can live outside the selected window or span record boundaries.
   if (isCmSubprocessSession(records, remote?.sessionPath ?? sessionPath, config.cliSubprocessCwd)) return [];
   const requested = new Set(options.ruleIds);
   const evidence: Array<{ recordKey: string; ruleIds: string[]; inlineFeedback: InlineFeedback[] }> = [];
-  const occurrences = new Map<string, number>();
+  const keys = transcriptRecordKeys(sessionPath, records, endRecord);
   const rendered = formatSessionRecordParts(records, config);
-  for (const [index, record] of records.entries()) {
-    if (index >= endRecord) break;
-    const serialized = JSON.stringify(record, (_key, value) => {
-      if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-      return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
-    });
-    if (serialized === undefined) throw new Error("Transcript evidence requires JSON source records");
-    const fingerprint = createHash("sha256").update(serialized).digest("hex");
-    const occurrence = occurrences.get(fingerprint) ?? 0;
-    occurrences.set(fingerprint, occurrence + 1);
-    if (index < options.startRecord) continue;
+  for (let index = options.startRecord; index < endRecord; index++) {
     const content = rendered[index]!;
     // Explicit feedback can cite legitimate short/custom IDs that the loose
     // transcript scanner excludes to avoid words such as "b-tree". It is
@@ -1264,8 +1402,7 @@ export function buildTranscriptRecordEvidence(
       ...inlineFeedback.map(feedback => feedback.bulletId),
     ])].filter(id => requested.has(id));
     if (ruleIds.length === 0 && inlineFeedback.length === 0) continue;
-    const key = `te1:${createHash("sha256").update(JSON.stringify([session, fingerprint, occurrence])).digest("hex")}`;
-    evidence.push({ recordKey: key, ruleIds, inlineFeedback });
+    evidence.push({ recordKey: keys[index]!, ruleIds, inlineFeedback });
   }
   return evidence;
 }

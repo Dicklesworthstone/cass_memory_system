@@ -619,6 +619,7 @@ else console.log("[]");
         const cliPath = path.join(env.home, "fixture-llm");
         const proposal = {
           type: "add",
+          evidence: [],
           bullet: {
             content: rule, category: "testing", kind: null, type: null, isNegative: null,
             scope: null, scopeKey: null, workspace: null, searchPointer: null, tags: null,

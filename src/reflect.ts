@@ -249,6 +249,7 @@ const LLMAddDeltaSchema = z
     type: z.literal("add"),
     bullet: LLMNewBulletSchema,
     reason: z.string(),
+    evidence: z.array(z.string()),
   })
   .strict();
 
@@ -257,6 +258,7 @@ const LLMHelpfulDeltaSchema = z
     type: z.literal("helpful"),
     bulletId: z.string(),
     context: z.string().nullable(),
+    evidence: z.array(z.string()),
   })
   .strict();
 
@@ -266,6 +268,7 @@ const LLMHarmfulDeltaSchema = z
     bulletId: z.string(),
     reason: HarmfulReasonEnum.nullable(),
     context: z.string().nullable(),
+    evidence: z.array(z.string()),
   })
   .strict();
 
@@ -422,9 +425,24 @@ export function shouldExitEarly(
   return false;
 }
 
+export interface ReflectionSourceQuote {
+  quote: string;
+  /** A quotation is evidence only in the provider part where it was returned. */
+  sourcePart: number;
+}
+
 export interface ReflectionResult {
   deltas: PlaybookDelta[];
   decisionLog: DecisionLogEntry[];
+  /** Exact current-source quotations, verified by CM rather than trusted from the model. */
+  sourceEvidence?: ReadonlyMap<PlaybookDelta, readonly ReflectionSourceQuote[]>;
+  /** Contiguous source parts before the final provider privacy pass. */
+  sourceChunks?: readonly string[];
+  sourceMode?: "single" | "chunked";
+  /** Includes source-rule policies applied before the provider saw these quotations. */
+  sourceSanitization?: Config["sanitization"];
+  /** Do not replace an unverified rule-specific judgment with a generic session vote. */
+  unverifiedFeedbackIds?: readonly string[];
   /** No extraction ran; feedback may still be committed without acknowledging source learning. */
   skipped?: "llm-disabled";
   /**
@@ -433,6 +451,63 @@ export interface ReflectionResult {
    * session must not be committed or marked processed.
    */
   failure?: string;
+}
+
+function verifiedSourceQuotes(value: unknown, source: string | undefined): string[] {
+  if (!source || !Array.isArray(value) || value.length === 0 ||
+      !value.every(quote => typeof quote === "string" && quote.trim().length > 0 && source.includes(quote))) return [];
+  return [...new Set(value as string[])];
+}
+
+function retainModelEvidence(
+  delta: PlaybookDelta,
+  quotes: unknown,
+  source: string | undefined,
+  evidence: Map<PlaybookDelta, readonly ReflectionSourceQuote[]>,
+  unverified: Set<string>,
+  decisionLog: DecisionLogEntry[],
+  sourcePart: number,
+): boolean {
+  if (delta.type !== "add" && delta.type !== "helpful" && delta.type !== "harmful") return true;
+  const verified = verifiedSourceQuotes(quotes, source);
+  if (delta.type !== "add" && verified.length === 0) {
+    unverified.add(delta.bulletId);
+    decisionLog.push({
+      timestamp: now(), phase: "feedback", action: "rejected", bulletId: delta.bulletId,
+      reason: "Ignored model feedback without exact quotations from the current source part.",
+    });
+    return false;
+  }
+  // Even an empty array is authoritative: a novel draft can still be useful,
+  // but its resemblance to an old instruction is not evidence of another use.
+  evidence.set(delta, verified.map(quote => ({ quote, sourcePart })));
+  return true;
+}
+
+function deduplicateWithEvidence(
+  proposed: PlaybookDelta[],
+  existing: PlaybookDelta[],
+  evidence: Map<PlaybookDelta, readonly ReflectionSourceQuote[]>,
+): PlaybookDelta[] {
+  const byHash = new Map(existing.map(delta => [hashDelta(delta), delta]));
+  const unique: PlaybookDelta[] = [];
+  for (const delta of proposed) {
+    const hash = hashDelta(delta);
+    const previous = byHash.get(hash);
+    if (previous) {
+      const quotes = evidence.get(delta);
+      if (quotes) {
+        const uniqueQuotes = new Map([...(evidence.get(previous) ?? []), ...quotes]
+          .map(witness => [JSON.stringify([witness.sourcePart, witness.quote]), witness]));
+        evidence.set(previous, [...uniqueQuotes.values()]);
+      }
+      evidence.delete(delta);
+    } else {
+      byHash.set(hash, delta);
+      unique.push(delta);
+    }
+  }
+  return unique;
 }
 
 /** Intentional no-LLM mode, distinct from a provider that was tried and failed. */
@@ -464,23 +539,27 @@ export async function reflectOnSession(
     const stubEnv = process.env.CM_REFLECTOR_STUBS;
     if (stubEnv) {
       try {
-        const stubIterations: { deltas: PlaybookDelta[] }[] = JSON.parse(stubEnv);
+        const stubIterations: { deltas: Array<PlaybookDelta & { evidence?: unknown }> }[] = JSON.parse(stubEnv);
         const collected: PlaybookDelta[] = [];
+        const sourceEvidence = new Map<PlaybookDelta, readonly ReflectionSourceQuote[]>();
+        const unverifiedFeedbackIds = new Set<string>();
+        const decisionLog: DecisionLogEntry[] = [];
+        const source = sessionContent === undefined ? undefined : sanitize(sessionContent, getSanitizeConfig(config));
 
         for (const iteration of stubIterations) {
-          const injected = iteration.deltas.map((d) => {
-            if (d.type === "add") return { ...d, sourceSession: diary.sessionPath };
-            if (d.type === "helpful" || d.type === "harmful") {
-              return { ...d, sourceSession: diary.sessionPath };
-            }
-            return d;
-          });
-          collected.push(...injected);
+          const injected: PlaybookDelta[] = [];
+          for (const { evidence, ...raw } of iteration.deltas) {
+            const delta = raw.type === "add" || raw.type === "helpful" || raw.type === "harmful"
+              ? { ...raw, sourceSession: diary.sessionPath } : raw;
+            if (retainModelEvidence(delta, evidence, source, sourceEvidence, unverifiedFeedbackIds, decisionLog, 0)) injected.push(delta);
+          }
+          collected.push(...deduplicateWithEvidence(injected, collected, sourceEvidence));
         }
 
         return {
-          deltas: deduplicateDeltas(collected, []),
-          decisionLog: [],
+          deltas: collected, decisionLog, sourceEvidence, sourceSanitization: config.sanitization,
+          sourceChunks: sessionContent === undefined ? [] : [sessionContent], sourceMode: "single",
+          unverifiedFeedbackIds: [...unverifiedFeedbackIds],
         };
       } catch (err) {
         log(
@@ -493,6 +572,8 @@ export async function reflectOnSession(
 
   const allDeltas: PlaybookDelta[] = [];
   const decisionLog: DecisionLogEntry[] = [];
+  const sourceEvidence = new Map<PlaybookDelta, readonly ReflectionSourceQuote[]>();
+  const unverifiedFeedbackIds = new Set<string>();
 
   // LLM-free mode (CASS_MEMORY_LLM=none, mirrored from the diary fast path):
   // there is nothing to reflect with, and that is a configured choice, not a
@@ -619,21 +700,32 @@ export async function reflectOnSession(
         // fields must be collapsed to `undefined` before curation. Additions
         // and feedback get sourceSession from the diary, overriding any
         // provenance a prompt-only provider may have supplied.
-        const proposedDeltas: PlaybookDelta[] = output.deltas.map((d) =>
-          normalizeLLMDelta(d, diary.sessionPath),
-        );
+        const proposedDeltas = output.deltas.map(raw => ({ raw, delta: normalizeLLMDelta(raw, diary.sessionPath) }));
         // A transcript/model can still mention a withheld ID. Do not turn a
         // judgment made without its complete definition into a stored edit.
-        const validDeltas = proposedDeltas.filter(delta => delta.type === "add" ||
+        for (const { delta } of proposedDeltas) {
+          if ((delta.type === "helpful" || delta.type === "harmful") && protectedRuleIds.has(delta.bulletId)) {
+            unverifiedFeedbackIds.add(delta.bulletId);
+          }
+        }
+        const allowed = proposedDeltas.filter(({ delta }) => delta.type === "add" ||
           (delta.type === "merge" ? delta.bulletIds.every(id => !protectedRuleIds.has(id))
             : !protectedRuleIds.has(delta.bulletId)));
-        if (validDeltas.length !== proposedDeltas.length) decisionLog.push({
+        if (allowed.length !== proposedDeltas.length) decisionLog.push({
           timestamp: now(), phase: "add", action: "rejected",
           reason: "Ignored model changes to rules whose complete definitions were withheld from the prompt.",
-          details: { rejectedDeltas: proposedDeltas.length - validDeltas.length },
+          details: { rejectedDeltas: proposedDeltas.length - allowed.length },
         });
 
-        const uniqueDeltas = deduplicateDeltas(validDeltas, allDeltas);
+        // Match the provider's actual source rendering, including its second
+        // privacy pass. The diary, history, and earlier chunks have no authority
+        // to establish that the claimed behavior occurred in this part.
+        const source = chunk === undefined ? undefined : sanitize(chunk, getSanitizeConfig(inputConfig));
+        const validDeltas = allowed.filter(({ raw, delta }) => retainModelEvidence(
+          delta, "evidence" in raw ? raw.evidence : undefined, source,
+          sourceEvidence, unverifiedFeedbackIds, decisionLog, chunkIndex,
+        )).map(({ delta }) => delta);
+        const uniqueDeltas = deduplicateWithEvidence(validDeltas, allDeltas, sourceEvidence);
         const duplicatesRemoved = validDeltas.length - uniqueDeltas.length;
 
         decisionLog.push({
@@ -644,7 +736,7 @@ export async function reflectOnSession(
           details: {
             iteration: i + 1,
             ...(sourceWindow ? { sourcePart: chunkIndex + 1, sourceParts: chunks.length } : {}),
-            generatedCount: validDeltas.length,
+            generatedCount: proposedDeltas.length,
             uniqueCount: uniqueDeltas.length,
             duplicatesRemoved,
           },
@@ -652,12 +744,12 @@ export async function reflectOnSession(
 
         allDeltas.push(...uniqueDeltas);
 
-        // An empty response or safety limit ends this part's extra passes,
-        // never coverage of later source. Proposals are deduplicated across
-        // all parts, and every later part sees the earlier proposals.
+        // Rejected feedback is not an empty extraction response: allow the
+        // remaining bounded passes to recover independent lessons. An empty
+        // response or safety limit ends only this part's extra passes.
         const chunkDeltas = allDeltas.length - chunkStart;
-        if (shouldExitEarly(i, validDeltas.length, chunkDeltas, config)) {
-          const reason = validDeltas.length === 0 ? "no deltas"
+        if (shouldExitEarly(i, proposedDeltas.length, chunkDeltas, config)) {
+          const reason = proposedDeltas.length === 0 ? "no deltas"
             : chunkDeltas >= 50 ? `reached ${chunkDeltas} total deltas`
               : `reached ${maxIterations} iterations`;
           decisionLog.push({
@@ -691,7 +783,9 @@ export async function reflectOnSession(
     }
   }
 
-  return failure === undefined
-    ? { deltas: allDeltas, decisionLog }
-    : { deltas: allDeltas, decisionLog, failure };
+  return {
+    deltas: allDeltas, decisionLog, sourceEvidence, sourceSanitization: inputConfig.sanitization,
+    sourceChunks: chunks.filter((chunk): chunk is string => chunk !== undefined), sourceMode: "chunked",
+    unverifiedFeedbackIds: [...unverifiedFeedbackIds], ...(failure === undefined ? {} : { failure }),
+  };
 }
