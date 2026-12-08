@@ -14,7 +14,7 @@ import { CONFIG_INPUT_LIMITS, PLAYBOOK_INPUT_LIMITS } from "../src/input-limits.
 import { withFreshWorkspaceCache, workspaceMatches } from "../src/workspace.js";
 import { formatRemoteSessionReference } from "../src/utils.js";
 import { getRemoteProcessedLogPath, ProcessedLog } from "../src/tracking.js";
-import { applyFeedbackInversion, snapshotRuleDefinition } from "../src/playbook.js";
+import { applyFeedbackInversion, loadPlaybook, savePlaybook, snapshotRuleDefinition } from "../src/playbook.js";
 
 import {
   __test,
@@ -401,6 +401,12 @@ describe("routeRequest JSON-RPC routing", () => {
         expect(contextFields.sessionId.type).toBe("string");
         expect(contextFields.logContext.type).toBe("boolean");
         expect(toolNames).toContain("cm_feedback");
+        const correction = response.result.tools.find((t: any) => t.name === "cm_feedback_retract");
+        expect(correction.inputSchema.required).toEqual(["bulletId"]);
+        expect(correction.inputSchema.oneOf).toEqual([{ required: ["requestId"] }, { required: ["outcomeId"] }]);
+        expect(correction.inputSchema.additionalProperties).toBe(false);
+        expect(correction.inputSchema.properties.dryRun).toMatchObject({ type: "boolean", default: false });
+        expect(correction.inputSchema.properties).not.toHaveProperty("hard");
         expect(toolNames).toContain("cm_outcome");
         const outcomeFields = response.result.tools.find((t: any) => t.name === "cm_outcome").inputSchema.properties;
         expect(outcomeFields.apply).toMatchObject({ type: "boolean", default: true });
@@ -3637,5 +3643,149 @@ describe("cm_feedback tool additional validation", () => {
         expect(response.error.message).toBeDefined();
       }
     }, "serve-feedback-empty-session");
+  });
+});
+
+describe("MCP feedback correction lifecycle", () => {
+  const invoke = (name: string, args: Record<string, unknown>) => routeRequest({
+    jsonrpc: "2.0", id: "correction", method: "tools/call", params: { name, arguments: args },
+  });
+  async function call(name: string, args: Record<string, unknown>) {
+    const response = await invoke(name, args);
+    if (!("result" in response)) throw new Error(JSON.stringify(response.error));
+    expect(response.result.isError).toBeUndefined();
+    const payload = unwrapToolResult(response.result);
+    expect(response.result.structuredContent).toEqual(payload);
+    expect(payload.success).toBe(true);
+    return payload;
+  }
+
+  it("rejects ambiguous or invalid corrections before changing a playbook", async () => {
+    await withTempCassHome(async env => {
+      await savePlaybook(createTestPlaybook([createTestBullet({ id: "b-correct" })]), env.playbookPath);
+      const before = await readFile(env.playbookPath, "utf8");
+      const invalid: Record<string, unknown>[] = [
+        {}, { requestId: "a", outcomeId: "b" }, { requestId: "" }, { requestId: " " },
+        { requestId: 1 }, { requestId: "a".repeat(257) }, { outcomeId: "" }, { outcomeId: [] },
+        { requestId: "a", dryRun: "false" }, { requestId: "a", workspace: "" },
+        { requestId: "a", bulletId: "" }, { requestId: "a", hard: true },
+      ];
+      for (const extra of invalid) {
+        const response = await invoke("cm_feedback_retract", { bulletId: "b-correct", workspace: env.home, ...extra });
+        expect("error" in response).toBe(true);
+        expect(await readFile(env.playbookPath, "utf8")).toBe(before);
+      }
+    });
+  });
+
+  it("previews and retracts the original requested feedback despite a copied repository shadow", async () => {
+    await withTempCassHome(async env => {
+      await withTempGitRepo(async workspace => {
+        const bulletId = "b-exact-request";
+        await savePlaybook(createTestPlaybook([createTestBullet({ id: bulletId,
+          content: "Run migration checks before deployment" })]), env.playbookPath);
+        const original = { workspace, bulletId, harmful: true, requestId: "mistaken-review" };
+        await call("cm_feedback", original);
+        await call("cm_feedback", { workspace, bulletId, helpful: true, requestId: "later-review" });
+        const repoPath = path.join(workspace, ".cass/playbook.yaml");
+        await savePlaybook(await loadPlaybook(env.playbookPath), repoPath);
+        const globalBytes = await readFile(env.playbookPath, "utf8");
+        const repoBytes = await readFile(repoPath, "utf8");
+        const correction = { workspace, bulletId, requestId: original.requestId };
+        const preview = await call("cm_feedback_retract", { ...correction, dryRun: true });
+        expect(preview.effect).toBe(false);
+        expect(preview.plan.path).toBe(env.playbookPath);
+        expect(preview.plan.before.lastFeedback.type).toBe("harmful");
+        expect(await readFile(env.playbookPath, "utf8")).toBe(globalBytes);
+        const results = await Promise.all([call("cm_feedback_retract", correction), call("cm_feedback_retract", correction)]);
+        expect(results.filter(result => result.effect)).toHaveLength(1);
+        expect(results.filter(result => result.alreadyRetracted)).toHaveLength(1);
+        const corrected = (await loadPlaybook(env.playbookPath)).bullets[0];
+        expect(corrected).toMatchObject({ helpfulCount: 1, harmfulCount: 0 });
+        expect(corrected.feedbackEvents).toHaveLength(1);
+        expect(corrected.retractedFeedbackKeys).toHaveLength(1);
+        const correctedBytes = await readFile(env.playbookPath, "utf8");
+        await call("cm_feedback", original);
+        expect((await call("cm_feedback_retract", correction)).alreadyRetracted).toBe(true);
+        expect(await readFile(env.playbookPath, "utf8")).toBe(correctedBytes);
+        expect(await readFile(repoPath, "utf8")).toBe(repoBytes);
+      });
+    });
+  });
+
+  it("retracts one outcome observation and preserves the other rules on replay", async () => {
+    await withTempCassHome(async env => {
+      const ids = ["b-outcome-correct", "b-outcome-retain"];
+      await savePlaybook(createTestPlaybook(ids.map(id => createTestBullet({ id }))), env.playbookPath);
+      const outcome = await call("cm_outcome", { workspace: env.home, sessionId: "mistaken-session",
+        outcome: "failure", rulesUsed: ids });
+      expect((await loadPlaybook(env.playbookPath)).bullets.map(rule => rule.harmfulCount)).toEqual([1, 1]);
+      const correction = { workspace: env.home, bulletId: ids[0], outcomeId: outcome.id };
+      const result = await call("cm_feedback_retract", correction);
+      expect(result).toMatchObject({ effect: true, alreadyRetracted: false, after: { harmfulCount: 0 } });
+      const correctedBytes = await readFile(env.playbookPath, "utf8");
+      await call("cm_outcome_apply", { workspace: env.home, outcomeId: outcome.id });
+      expect((await call("cm_feedback_retract", correction)).alreadyRetracted).toBe(true);
+      expect(await readFile(env.playbookPath, "utf8")).toBe(correctedBytes);
+      expect((await loadPlaybook(env.playbookPath)).bullets.map(rule => rule.harmfulCount)).toEqual([0, 1]);
+    });
+  });
+
+  it.each(["request", "outcome"] as const)("does not redirect a %s correction when the original rule changed", async mode => {
+    await withTempCassHome(async env => {
+      await withTempGitRepo(async workspace => {
+        const bulletId = "b-changed-correction";
+        await savePlaybook(createTestPlaybook([createTestBullet({ id: bulletId })]), env.playbookPath);
+        const selector = mode === "request" ? { requestId: "original-request" }
+          : { outcomeId: (await call("cm_outcome", { workspace, sessionId: "original-session",
+            outcome: "failure", rulesUsed: [bulletId] })).id };
+        if (mode === "request") await call("cm_feedback", { workspace, bulletId, harmful: true, ...selector });
+        const original = await loadPlaybook(env.playbookPath);
+        const repoPath = path.join(workspace, ".cass/playbook.yaml");
+        await savePlaybook(original, repoPath);
+        original.bullets[0].content = "A different instruction now uses the same ID";
+        await savePlaybook(original, env.playbookPath);
+        const globalBytes = await readFile(env.playbookPath, "utf8");
+        const repoBytes = await readFile(repoPath, "utf8");
+        for (const dryRun of [true, false]) {
+          const response = await invoke("cm_feedback_retract", { workspace, bulletId, ...selector, dryRun });
+          expect("error" in response).toBe(true);
+          if ("error" in response) expect(response.error.message).toContain("original feedback rule changed");
+        }
+        expect(await readFile(env.playbookPath, "utf8")).toBe(globalBytes);
+        expect(await readFile(repoPath, "utf8")).toBe(repoBytes);
+      });
+    });
+  });
+
+  it("redacts the exact removed event and refuses an unreadable source policy", async () => {
+    await withTempCassHome(async env => {
+      await withTempGitRepo(async source => {
+        const bulletId = "b-private-correction";
+        const secret = "PRIVATE_CORRECTION_EVIDENCE";
+        const session = path.join(env.home, "source-session.jsonl");
+        await writeFile(session, JSON.stringify({ cwd: source, role: "user", content: secret }) + "\n");
+        await savePlaybook(createTestPlaybook([createTestBullet({ id: bulletId,
+          content: `Validate ${secret} before rollout`, sourceSessions: [session] })]), env.playbookPath);
+        await call("cm_feedback", { workspace: env.home, bulletId, harmful: true,
+          reason: secret, session, requestId: "private-review" });
+        await mkdir(path.join(source, ".cass"));
+        const policyPath = path.join(source, ".cass/config.json");
+        await writeFile(policyPath, JSON.stringify({ sanitization: { extraPatterns: [secret] } }));
+        const correction = { workspace: env.home, bulletId, requestId: "private-review" };
+        const preview = await call("cm_feedback_retract", { ...correction, dryRun: true });
+        expect(JSON.stringify(preview)).not.toContain(secret);
+        expect(preview.plan.before.lastFeedback.context).toContain("[REDACTED]");
+        const before = await readFile(env.playbookPath, "utf8");
+        await writeFile(policyPath, "{ broken policy");
+        expect("error" in await invoke("cm_feedback_retract", correction)).toBe(true);
+        expect(await readFile(env.playbookPath, "utf8")).toBe(before);
+        await writeFile(policyPath, JSON.stringify({ sanitization: { extraPatterns: [secret] } }));
+        const result = await call("cm_feedback_retract", correction);
+        expect(result.effect).toBe(true);
+        expect(JSON.stringify(result)).not.toContain(secret);
+        expect(result.before.lastFeedback.context).toContain("[REDACTED]");
+      });
+    });
   });
 });

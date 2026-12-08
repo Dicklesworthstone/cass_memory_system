@@ -22,7 +22,7 @@ import {
 import { assertPlaybookWriteAllowed } from "../reflection-commit.js";
 import { createRuleRedactor, redactPlaybookForDisplay } from "../rule-privacy.js";
 import { updateFeedbackMaturity } from "../scoring.js";
-import { type Config, ErrorCode, type FeedbackEvent, type PlaybookBullet } from "../types.js";
+import { type Config, ErrorCode, type ErrorCodeType, type FeedbackEvent, type PlaybookBullet } from "../types.js";
 import {
   confirmDangerousAction,
   ensureDurableDirectory,
@@ -76,6 +76,60 @@ interface UndoResult {
     withdrawnInverseId?: string;
   };
   message: string;
+}
+
+interface UndoPlan {
+  dryRun: true;
+  action: UndoResult["action"];
+  bulletId: string;
+  path: string;
+  location: "global" | "repo";
+  preview: string;
+  category: string;
+  before: UndoResult["before"];
+  wouldChange: string;
+  applyCommand: string;
+}
+
+type UndoOutcome =
+  | { kind: "changed"; result: UndoResult; displayed: PlaybookBullet }
+  | { kind: "preview"; plan: UndoPlan }
+  | { kind: "already-retracted"; bulletId: string };
+
+class UndoError extends Error {
+  constructor(message: string, readonly code: ErrorCodeType = ErrorCode.INVALID_INPUT,
+    readonly hint?: string, readonly details?: Record<string, unknown>) {
+    super(message);
+  }
+}
+
+export interface FeedbackRetractionOptions {
+  requestId?: string;
+  outcomeId?: string;
+  workspace?: string;
+  dryRun?: boolean;
+}
+
+/** Retract one durable observation without exposing generic rule restoration or deletion. */
+export async function retractFeedbackSubmission(bulletId: string, options: FeedbackRetractionOptions) {
+  if ((options.requestId === undefined) === (options.outcomeId === undefined)) {
+    throw new UndoError("Specify exactly one of requestId or outcomeId to retract a feedback submission");
+  }
+  if (options.dryRun !== undefined && typeof options.dryRun !== "boolean") {
+    throw new UndoError("dryRun must be a boolean");
+  }
+  const outcome = await performUndo(bulletId, {
+    feedback: true, requestId: options.requestId, outcomeId: options.outcomeId,
+    workspace: options.workspace, dryRun: options.dryRun,
+  });
+  if (outcome.kind === "already-retracted") {
+    return { bulletId, action: "undo-feedback" as const, effect: false, alreadyRetracted: true };
+  }
+  if (outcome.kind === "preview") {
+    return { bulletId, action: "undo-feedback" as const, effect: false, alreadyRetracted: false,
+      plan: outcome.plan };
+  }
+  return { ...outcome.result, effect: true, alreadyRetracted: false };
 }
 
 interface BulletLocation {
@@ -253,51 +307,64 @@ async function findSubmissionLocation(
 export async function undoCommand(bulletId: string, flags: UndoFlags = {}): Promise<void> {
   const startedAtMs = Date.now();
   const command = "undo";
-  const invalid = (message: string) => {
-    reportError(message, { code: ErrorCode.INVALID_INPUT, json: flags.json, command, startedAtMs });
-  };
+  try {
+    const outcome = await performUndo(bulletId, flags);
+    if (outcome.kind === "already-retracted") {
+      const reason = "This feedback submission was already retracted";
+      if (flags.json) printJsonResult(command, { bulletId, action: "undo-feedback", alreadyRetracted: true }, { effect: false, reason, startedAtMs });
+      else console.log(reason);
+    } else if (outcome.kind === "preview") {
+      if (flags.json) printJsonResult(command, { plan: outcome.plan }, { startedAtMs });
+      else printUndoPlan(outcome.plan);
+    } else if (flags.json) {
+      printJsonResult(command, outcome.result, { startedAtMs });
+    } else {
+      printUndoResult(outcome.result, outcome.displayed);
+    }
+  } catch (err) {
+    reportError(err instanceof Error ? err : String(err), {
+      code: err instanceof UndoError ? err.code : ErrorCode.INTERNAL_ERROR,
+      hint: err instanceof UndoError ? err.hint : undefined,
+      details: { bulletId, ...(err instanceof UndoError ? err.details : {}) },
+      json: flags.json, command, startedAtMs,
+    });
+  }
+}
+
+async function performUndo(bulletId: string, flags: UndoFlags): Promise<UndoOutcome> {
+  const idCheck = validateNonEmptyString(bulletId, "bulletId", { trim: false });
+  if (!idCheck.ok) throw new UndoError(idCheck.message);
   const workspaceCheck = validateNonEmptyString(flags.workspace, "workspace", { allowUndefined: true });
-  if (!workspaceCheck.ok) return invalid(workspaceCheck.message);
+  if (!workspaceCheck.ok) throw new UndoError(workspaceCheck.message);
   const workspace = normalizeWorkspacePath(workspaceCheck.value ?? process.cwd());
   const targeted = flags.requestId !== undefined || flags.outcomeId !== undefined;
   if (targeted && (!flags.feedback || flags.hard || (flags.requestId !== undefined && flags.outcomeId !== undefined))) {
-    return invalid("Use --feedback with exactly one of --request-id or --outcome-id to retract a submission.");
+    throw new UndoError("Use --feedback with exactly one of --request-id or --outcome-id to retract a submission.");
   }
   if (flags.requestId !== undefined && (typeof flags.requestId !== "string" || !flags.requestId.trim() || flags.requestId.length > 256)) {
-    return invalid("requestId must be a non-empty string of at most 256 characters");
+    throw new UndoError("requestId must be a non-empty string of at most 256 characters");
   }
   if (flags.outcomeId !== undefined && (typeof flags.outcomeId !== "string" || !flags.outcomeId.trim())) {
-    return invalid("outcomeId must be a non-empty string");
+    throw new UndoError("outcomeId must be a non-empty string");
   }
-  try {
-    const config = await loadConfig({}, { cwd: workspace });
-    const undo = (target?: OutcomeFeedbackTarget) => undoInWorkspace(bulletId, flags, workspace, startedAtMs, config, target);
-    // Match the writer's lock order so a pending mark cannot be redirected or
-    // published concurrently with a correction of that same request.
-    if (flags.requestId !== undefined) await withLock(feedbackRequestPath(workspace, flags.requestId), () => undo());
-    else if (flags.outcomeId !== undefined) {
-      await withOutcomeFeedbackTarget(config, workspace, flags.outcomeId, bulletId, undo);
-    }
-    else await undo();
-  } catch (err: any) {
-    reportError(err instanceof Error ? err : String(err), {
-      code: ErrorCode.INTERNAL_ERROR, details: { bulletId }, json: flags.json, command, startedAtMs,
-    });
+  const config = await loadConfig({}, { cwd: workspace });
+  const undo = (target?: OutcomeFeedbackTarget) => undoInWorkspace(bulletId, flags, workspace, config, target);
+  // Match the writer's lock order so a pending mark cannot be redirected or
+  // published concurrently with a correction of that same request.
+  if (flags.requestId !== undefined) return withLock(feedbackRequestPath(workspace, flags.requestId), () => undo());
+  if (flags.outcomeId !== undefined) {
+    return withOutcomeFeedbackTarget(config, workspace, flags.outcomeId, bulletId, undo);
   }
+  return undo();
 }
 
 async function undoInWorkspace(
   bulletId: string,
   flags: UndoFlags,
   workspace: string,
-  startedAtMs: number,
   config: Config,
   outcomeTarget?: OutcomeFeedbackTarget,
-): Promise<void> {
-  const command = "undo";
-  const invalid = (message: string) => {
-    reportError(message, { code: ErrorCode.INVALID_INPUT, json: flags.json, command, startedAtMs });
-  };
+): Promise<UndoOutcome> {
   const targeted = flags.requestId !== undefined || flags.outcomeId !== undefined;
   const submission = flags.requestId !== undefined ? { feedbackRequestId: feedbackRequestKey(workspace, flags.requestId) }
     : flags.outcomeId !== undefined ? { outcomeId: flags.outcomeId } : undefined;
@@ -321,35 +388,23 @@ async function undoInWorkspace(
     }
   } catch (err: any) {
     const message = err?.message || String(err);
-    reportError(err instanceof Error ? err : message, {
-      code: flags.requestId !== undefined ? ErrorCode.VALIDATION_FAILED : ErrorCode.PLAYBOOK_CORRUPT,
-      hint: flags.requestId !== undefined ? "Check the original feedback receipt and its recorded playbook owner." : repoPath
+    throw new UndoError(message,
+      flags.requestId !== undefined ? ErrorCode.VALIDATION_FAILED : ErrorCode.PLAYBOOK_CORRUPT,
+      flags.requestId !== undefined ? "Check the original feedback receipt and its recorded playbook owner." : repoPath
         ? `Check the repository playbook at ${repoPath} and the global playbook at ${config.playbookPath}.`
         : "Fix your playbook file and re-run.",
-      details: { bulletId },
-      json: flags.json,
-      command,
-      startedAtMs,
-    });
-    return;
+      { bulletId });
   }
 
   if (!location) {
-    reportError(`Bullet not found: ${bulletId}`, {
-      code: ErrorCode.BULLET_NOT_FOUND,
-      details: { bulletId },
-      json: flags.json,
-      command,
-      startedAtMs,
-    });
-    return;
+    throw new UndoError(`Bullet not found: ${bulletId}`, ErrorCode.BULLET_NOT_FOUND, undefined, { bulletId });
   }
 
   const { path: playbookPath, location: loc } = location;
 
   // Use withLock for consistent concurrent access safety
   try {
-    await withLock(playbookPath, async () => {
+    return await withLock<UndoOutcome>(playbookPath, async () => {
       // Reload inside lock to prevent race conditions
       if (location.originalOwner && !(await fileExists(playbookPath))) {
         throw new Error("The original feedback playbook is unavailable; restore it before retracting this submission");
@@ -357,15 +412,9 @@ async function undoInWorkspace(
       const currentPlaybook = await loadPlaybook(playbookPath, { untrusted: loc === "repo" });
       const matches = currentPlaybook.bullets.filter((candidate) => candidate.id === bulletId);
       if (matches.length > 1) {
-        reportError(`Ambiguous bullet ID ${bulletId}: ${matches.length} rules in ${playbookPath}.`, {
-          code: ErrorCode.VALIDATION_FAILED,
-          hint: "Resolve duplicate IDs before undoing a rule.",
-          details: { bulletId, path: playbookPath },
-          json: flags.json,
-          command,
-          startedAtMs,
-        });
-        return;
+        throw new UndoError(`Ambiguous bullet ID ${bulletId}: ${matches.length} rules in ${playbookPath}.`,
+          ErrorCode.VALIDATION_FAILED, "Resolve duplicate IDs before undoing a rule.",
+          { bulletId, path: playbookPath });
       }
       const bullet = matches[0];
 
@@ -386,7 +435,7 @@ async function undoInWorkspace(
         eventIndex = events.findIndex(matching);
         if (eventIndex < 0) {
           if (!wasFeedbackSubmissionRetracted(bullet, submission)) {
-            return invalid(`No matching feedback submission on bullet ${bulletId} in the selected playbook`);
+            throw new UndoError(`No matching feedback submission on bullet ${bulletId} in the selected playbook`);
           }
           // An earlier save may have stopped after rename but before its
           // directory flush. Finish durability before acknowledging a retry.
@@ -395,13 +444,10 @@ async function undoInWorkspace(
             try { await handle.sync(); } finally { await handle.close(); }
             await ensureDurableDirectory(path.dirname(playbookPath));
           }
-          const reason = "This feedback submission was already retracted";
-          if (flags.json) printJsonResult(command, { bulletId, action: "undo-feedback", alreadyRetracted: true }, { effect: false, reason, startedAtMs });
-          else console.log(reason);
-          return;
+          return { kind: "already-retracted", bulletId };
         }
         if (events.findLastIndex(matching) !== eventIndex) {
-          return invalid(`Multiple feedback events match this submission on bullet ${bulletId}; the correction is ambiguous`);
+          throw new UndoError(`Multiple feedback events match this submission on bullet ${bulletId}; the correction is ambiguous`);
         }
       }
       const eventLabel = targeted ? "selected" : "last";
@@ -422,7 +468,7 @@ async function undoInWorkspace(
       if (flags.dryRun) {
         const lastEvent = displayed.feedbackEvents[eventIndex];
 
-        let actionType: string;
+        let actionType: UndoResult["action"];
         let wouldChange: string;
         let applyCommand: string;
 
@@ -432,14 +478,8 @@ async function undoInWorkspace(
           applyCommand = `${cli} undo ${bulletId} --hard --yes`;
         } else if (flags.feedback) {
           if (!lastEvent) {
-            reportError(`No feedback events to undo for bullet ${bulletId}`, {
-              code: ErrorCode.INVALID_INPUT,
-              details: { bulletId, action: "undo-feedback" },
-              json: flags.json,
-              command,
-              startedAtMs,
-            });
-            return;
+            throw new UndoError(`No feedback events to undo for bullet ${bulletId}`, ErrorCode.INVALID_INPUT,
+              undefined, { bulletId, action: "undo-feedback" });
           }
           actionType = "undo-feedback";
           wouldChange = `Would remove ${eventLabel} ${lastEvent.type} feedback from ${lastEvent.timestamp?.slice(0, 10) || "unknown"}`;
@@ -448,15 +488,9 @@ async function undoInWorkspace(
           if (flags.outcomeId !== undefined) applyCommand += ` --outcome-id ${shellEscapeForUserCommand(flags.outcomeId)}`;
         } else {
           if (!bullet.deprecated && !restore?.alreadyRestored) {
-            reportError(`Bullet ${bulletId} is not deprecated`, {
-              code: ErrorCode.INVALID_INPUT,
-              hint: "Use --feedback to undo the last feedback event, or --hard to delete",
-              details: { bulletId, action: "un-deprecate" },
-              json: flags.json,
-              command,
-              startedAtMs,
-            });
-            return;
+            throw new UndoError(`Bullet ${bulletId} is not deprecated`, ErrorCode.INVALID_INPUT,
+              "Use --feedback to undo the last feedback event, or --hard to delete",
+              { bulletId, action: "un-deprecate" });
           }
           actionType = "un-deprecate";
           wouldChange =
@@ -470,7 +504,7 @@ async function undoInWorkspace(
         }
 
         if (flags.workspace !== undefined) applyCommand += ` --workspace ${shellEscapeForUserCommand(workspace)}`;
-        const plan = {
+        const plan: UndoPlan = {
           dryRun: true,
           action: actionType,
           bulletId,
@@ -490,32 +524,7 @@ async function undoInWorkspace(
           applyCommand,
         };
 
-        if (flags.json) {
-          printJsonResult(command, { plan }, { startedAtMs });
-        } else {
-          console.log(chalk.bold.yellow("DRY RUN - No changes will be made"));
-          console.log(chalk.gray("─".repeat(50)));
-          console.log();
-          console.log(`Action: ${chalk.bold(actionType.toUpperCase())}`);
-          console.log(`Bullet ID: ${chalk.cyan(bulletId)}`);
-          console.log(`File: ${chalk.gray(playbookPath)} (${loc})`);
-          console.log(`Preview: ${chalk.cyan(`"${preview}"`)}`);
-          console.log(`Category: ${chalk.cyan(displayed.category)}`);
-          console.log(`Feedback: ${bullet.helpfulCount || 0}+ / ${bullet.harmfulCount || 0}-`);
-          console.log(
-            `State: ${bullet.state}, Maturity: ${bullet.maturity}, Deprecated: ${bullet.deprecated}`,
-          );
-          if (flags.feedback && lastEvent) {
-            console.log(
-              `Feedback: ${chalk.yellow(lastEvent.type)} at ${lastEvent.timestamp?.slice(0, 10) || "unknown"}`,
-            );
-          }
-          console.log();
-          console.log(chalk.yellow(`Would: ${wouldChange}`));
-          console.log();
-          console.log(chalk.gray(`To apply: ${applyCommand}`));
-        }
-        return;
+        return { kind: "preview", plan };
       }
 
       let result: UndoResult;
@@ -534,15 +543,8 @@ async function undoInWorkspace(
         });
 
         if (!confirmed) {
-          reportError("Confirmation required for --hard deletion", {
-            code: ErrorCode.MISSING_REQUIRED,
-            hint: "Re-run with --yes in non-interactive mode",
-            details: { confirmPhrase: "DELETE" },
-            json: flags.json,
-            command,
-            startedAtMs,
-          });
-          return;
+          throw new UndoError("Confirmation required for --hard deletion", ErrorCode.MISSING_REQUIRED,
+            "Re-run with --yes in non-interactive mode", { confirmPhrase: "DELETE" });
         }
 
         // Hard delete - remove the bullet entirely
@@ -569,14 +571,8 @@ async function undoInWorkspace(
       } else if (flags.feedback) {
         const removedEvent = events[eventIndex];
         if (!removedEvent) {
-          reportError(`No feedback events to undo for bullet ${bulletId}`, {
-            code: ErrorCode.INVALID_INPUT,
-            details: { bulletId, action: "undo-feedback" },
-            json: flags.json,
-            command,
-            startedAtMs,
-          });
-          return;
+          throw new UndoError(`No feedback events to undo for bullet ${bulletId}`, ErrorCode.INVALID_INPUT,
+            undefined, { bulletId, action: "undo-feedback" });
         }
 
         const before = {
@@ -611,15 +607,9 @@ async function undoInWorkspace(
       } else {
         // Default: un-deprecate
         if (!bullet.deprecated && !restore?.alreadyRestored) {
-          reportError(`Bullet ${bulletId} is not deprecated`, {
-            code: ErrorCode.INVALID_INPUT,
-            hint: "Use --feedback to undo the last feedback event, or --hard to delete",
-            details: { bulletId, action: "un-deprecate" },
-            json: flags.json,
-            command,
-            startedAtMs,
-          });
-          return;
+          throw new UndoError(`Bullet ${bulletId} is not deprecated`, ErrorCode.INVALID_INPUT,
+            "Use --feedback to undo the last feedback event, or --hard to delete",
+            { bulletId, action: "un-deprecate" });
         }
 
         if (!restore) throw new Error("Missing deprecation undo plan");
@@ -668,25 +658,37 @@ async function undoInWorkspace(
         };
       }
 
-      if (flags.json) {
-        printJsonResult(command, result, { startedAtMs });
-      } else {
-        printUndoResult(result, displayed);
-      }
+      return { kind: "changed", result, displayed };
     });
   } catch (err: any) {
+    if (err instanceof UndoError) throw err;
     const message = err?.message || String(err);
     const code = message.includes("not found")
       ? ErrorCode.BULLET_NOT_FOUND
       : ErrorCode.INTERNAL_ERROR;
-    reportError(err instanceof Error ? err : message, {
-      code,
-      details: { bulletId },
-      json: flags.json,
-      command,
-      startedAtMs,
-    });
+    throw new UndoError(message, code, undefined, { bulletId });
   }
+}
+
+function printUndoPlan(plan: UndoPlan): void {
+  console.log(chalk.bold.yellow("DRY RUN - No changes will be made"));
+  console.log(chalk.gray("─".repeat(50)));
+  console.log();
+  console.log(`Action: ${chalk.bold(plan.action.toUpperCase())}`);
+  console.log(`Bullet ID: ${chalk.cyan(plan.bulletId)}`);
+  console.log(`File: ${chalk.gray(plan.path)} (${plan.location})`);
+  console.log(`Preview: ${chalk.cyan(`"${plan.preview}"`)}`);
+  console.log(`Category: ${chalk.cyan(plan.category)}`);
+  console.log(`Feedback: ${plan.before.helpfulCount || 0}+ / ${plan.before.harmfulCount || 0}-`);
+  console.log(`State: ${plan.before.state}, Maturity: ${plan.before.maturity}, Deprecated: ${plan.before.deprecated}`);
+  const lastEvent = plan.before.lastFeedback;
+  if (lastEvent) {
+    console.log(`Feedback: ${chalk.yellow(lastEvent.type)} at ${lastEvent.timestamp?.slice(0, 10) || "unknown"}`);
+  }
+  console.log();
+  console.log(chalk.yellow(`Would: ${plan.wouldChange}`));
+  console.log();
+  console.log(chalk.gray(`To apply: ${plan.applyCommand}`));
 }
 
 function printUndoResult(result: UndoResult, bullet?: PlaybookBullet): void {

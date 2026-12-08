@@ -44,6 +44,7 @@ import {
   type ScoreBulletsMeta,
 } from "./context.js";
 import { recordFeedback } from "./mark.js";
+import { retractFeedbackSubmission } from "./undo.js";
 import { buildWhyResult, lookupWhyBullet } from "./why.js";
 import { withFreshWorkspaceCache } from "../workspace.js";
 
@@ -373,6 +374,23 @@ const TOOL_DEFS = [
         workspace: { type: "string", description: "Workspace used to retrieve the rule; defaults to the server's working directory" },
       },
       required: ["bulletId"],
+    },
+  },
+  {
+    name: "cm_feedback_retract",
+    description: "Retract one mistaken feedback submission using its original requestId, or one rule's feedback from a recorded outcomeId. Repeating a correction is safe; replay cannot restore the retracted observation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bulletId: { type: "string", minLength: 1, description: "Exact rule ID whose observation should be retracted" },
+        requestId: { type: "string", minLength: 1, maxLength: 256, description: "The original cm_feedback requestId; use outcomeId for cm_outcome feedback" },
+        outcomeId: { type: "string", minLength: 1, description: "The durable event ID returned by cm_outcome; retracts this rule's observation only" },
+        workspace: { type: "string", minLength: 1, description: "The original submission workspace; defaults to the server's working directory" },
+        dryRun: { type: "boolean", default: false, description: "Preview the exact observation and original owner without changing feedback" },
+      },
+      required: ["bulletId"],
+      oneOf: [{ required: ["requestId"] }, { required: ["outcomeId"] }],
+      additionalProperties: false,
     },
   },
   {
@@ -964,6 +982,18 @@ async function handleToolCall(name: string, args: any): Promise<any> {
         reason: reason.value,
         session: session.value,
         workspace: workspace.value,
+      });
+      return { success: true, ...result };
+    }
+    case "cm_feedback_retract": {
+      assertArgs(args, { bulletId: "string" });
+      const accepted = new Set(["bulletId", "requestId", "outcomeId", "workspace", "dryRun"]);
+      if (Object.keys(args).some(key => !accepted.has(key))) {
+        throw new Error("cm_feedback_retract accepts only bulletId, requestId or outcomeId, workspace, and dryRun");
+      }
+      const result = await retractFeedbackSubmission(args.bulletId, {
+        requestId: args.requestId, outcomeId: args.outcomeId,
+        workspace: args.workspace, dryRun: args.dryRun,
       });
       return { success: true, ...result };
     }

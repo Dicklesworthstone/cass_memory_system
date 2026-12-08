@@ -2660,6 +2660,7 @@ server does not enable cross-origin browser access with CORS headers.
 |------|---------|------------|
 | `cm_context` | Get relevant rules + history for a task | `task: string, limit?: number, top?: number (deprecated), minScore?: number (0–10 relevance), history?: number, days?: number, workspace?: string, language?: string, framework?: string, taskType?: string, maxTokens?: number, sessionId?: string, logContext?: boolean` |
 | `cm_feedback` | Record helpful/harmful feedback; reuse a request ID for safe retries | `bulletId: string, helpful?: boolean, harmful?: boolean, reason?: string, session?: string, workspace?: string, requestId?: string` |
+| `cm_feedback_retract` | Correct one mistaken observation using its original submission identity | `bulletId: string, requestId?: string, outcomeId?: string` (exactly one), `workspace?: string, dryRun?: boolean` |
 | `cm_outcome` | Record a session outcome and apply implicit feedback | `sessionId: string, outcome: "success" \| "failure" \| "mixed" \| "partial", rulesUsed?: string[], workspace?: string, apply?: boolean (default true)` |
 | `cm_outcome_apply` | Replay stored outcomes without counting feedback twice | `workspace?: string, sessionId?: string, outcomeId?: string, limit?: number (1–1000, default 50), playbook?: string` |
 | `memory_search` | Search rules with configured semantic/keyword ranking and/or cass history | `query: string, scope?: "playbook" \| "cass" \| "both", limit?: number, days?: number, workspace?: string, language?: string, framework?: string, taskType?: string` |
@@ -2669,7 +2670,7 @@ server does not enable cross-origin browser access with CORS headers.
 | `cm_conflicts` | List directly opposing instructions with clause evidence for scope review | `category?: string, workspace?: string` |
 
 For a server serving several projects, pass the same `workspace` to `cm_context`,
-`memory_search`, `cm_why`, `cm_feedback`, `cm_outcome`, and `cm_outcome_apply`. These tools resolve that project's playbook
+`memory_search`, `cm_why`, `cm_feedback`, `cm_feedback_retract`, `cm_outcome`, and `cm_outcome_apply`. These tools resolve that project's playbook
 and configuration without changing the server's working directory. Feedback
 prefers the selected repository rule, then a global rule with the requested ID;
 it does not fall back to another project's rule. An unreadable repository
@@ -2840,6 +2841,35 @@ Already applied events do not count twice. The CLI equivalent remains
 changed, inspect `skippedOwners` and explicitly select the known original file
 with the MCP `playbook` argument or CLI `--playbook <path>`. Recorded paths alone
 never grant authority to modify another playbook.
+
+To correct a mistaken observation, call `cm_feedback_retract` with the same
+workspace and exact rule ID. Supply the original `cm_feedback` request ID, or
+the durable outcome ID returned by `cm_outcome`:
+
+```json
+{
+  "name": "cm_feedback_retract",
+  "arguments": {
+    "workspace": "/path/to/project",
+    "bulletId": "b-rule-id",
+    "requestId": "original-feedback-request",
+    "dryRun": true
+  }
+}
+```
+
+The preview identifies the original playbook and exact observation. Omit
+`dryRun` to apply the correction. For outcome feedback, replace `requestId`
+with `outcomeId`; this retracts that outcome's observation for the selected rule
+and preserves its feedback on other rules. A successful correction reports
+`effect: true`; repeating it returns `alreadyRetracted: true` and `effect: false`.
+Later feedback and replay remain intact, and replay cannot restore the removed
+observation. Corrections also recompute automatic retirement and withdraw a
+generated warning when its remaining evidence no longer supports it. An
+unavailable original owner, changed rule definition, or ambiguous submission
+requires repair before correction. The tool requires one exact submission
+identity; feedback recorded without a request ID can still be corrected with
+the CLI's `cm undo <id> --feedback` after inspecting the latest observation.
 
 ### Resources Exposed
 
