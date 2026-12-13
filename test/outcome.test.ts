@@ -197,6 +197,12 @@ describe("model quotation evidence", () => {
     const chunks = [prefix + formatSessionRecordParts(records, config, { includeToolEvidence: true }).join("")];
     const providerSource = { startRecord: 0, prefix, chunks, sanitization: config.sanitization, mode: "chunked" as const };
     const resolve = createTranscriptQuoteResolver(session, records, config, { startRecord: 1, providerSource });
+    const extraction = createTranscriptQuoteResolver(session, records, config, { startRecord: 0, providerSource });
+    expect(extraction([records[0].content], 0)).toHaveLength(1);
+    expect(extraction([records[0].content], 0, 1)).toEqual([]);
+    expect(extraction([records[1].content], 0, 1)).toEqual(resolve([records[1].content], 0));
+    expect(extraction([records[0].content, records[1].content], 0, 1)).toEqual([]);
+    expect(resolve([records[0].content], 0, 0)).toEqual([]);
     expect(resolve([records[0].content], 0)).toEqual([]);
     expect(resolve([prefix.trim()], 0)).toEqual([]);
     expect(resolve([records[1].content], 0)).toHaveLength(1);

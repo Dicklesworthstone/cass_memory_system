@@ -41,6 +41,7 @@ import {
   linkImportedFeedbackInversion,
   loadMergedPlaybookWithSources,
   loadPlaybook,
+  mergeFeedbackExclusions,
   mergeImportedBullet,
   normalizeImportedFeedback,
   omitPrivateValidationHistory,
@@ -975,13 +976,8 @@ export async function playbookCommand(
         const sameId = existingIds.has(bullet.id)
           ? existingPlaybook.bullets.find((b) => b.id === bullet.id)
           : undefined;
-        // A replacement keeps the rule's identity. Apply all known withdrawals
-        // before selecting independent observations from the incoming history.
-        if (flags.replace && sameId?.retractedFeedbackKeys?.length) {
-          bullet.retractedFeedbackKeys = [...new Set([
-            ...sameId.retractedFeedbackKeys, ...(bullet.retractedFeedbackKeys ?? []),
-          ])];
-        }
+        // A replacement keeps the rule's identity and its consumed records.
+        if (flags.replace && sameId) mergeFeedbackExclusions(bullet, sameId);
         normalizeImportedFeedback(bullet, config);
         if (sameId) {
           if (flags.replace) {

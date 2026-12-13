@@ -267,6 +267,9 @@ export async function projectPlaybookForExport(
   const isCanonicalDigest = (value: string, fieldPath?: FieldPath): boolean => {
     if (!fieldPath) return false;
     const [field, index, property, item] = fieldPath;
+    if (fieldPath.length === 2 && field === "creationEvidenceKeys" && typeof index === "number") {
+      return /^te1:[0-9a-f]{64}$/.test(value);
+    }
     if (fieldPath.length === 2 && field === "retractedFeedbackKeys" && typeof index === "number") {
       return /^(?:fe1|te1):[0-9a-f]{64}$/.test(value);
     }

@@ -717,6 +717,42 @@ describe("playbook import command", () => {
     });
   });
 
+  it.each(["local", "incoming", "replace"] as const)(
+    "merges %s creation evidence before counting votes even on repeated import", async mode => {
+      await withTempCassHome(async env => {
+        const original = "te1:" + "a".repeat(64);
+        const later = "te1:" + "b".repeat(64);
+        const timestamp = new Date().toISOString();
+        const rule = createTestBullet({ id: "b-origin", content: "Check release signatures before extraction." });
+        const creation = { ...rule, creationEvidenceKeys: [original] };
+        const manual = { type: "helpful" as const, timestamp };
+        const feedback = { ...rule, helpfulCount: 2, harmfulCount: 1, feedbackEvents: [
+          { type: "harmful" as const, timestamp, transcriptEvidenceKeys: [original] },
+          { type: "helpful" as const, timestamp, transcriptEvidenceKeys: [original, later] },
+          manual,
+        ] };
+        const [local, incoming] = mode === "incoming" ? [feedback, creation] : [creation, feedback];
+        await savePlaybookToPath(createTestPlaybook([local]), env.playbookPath);
+        const input = path.join(env.home, "origin.json");
+        await writeFile(input, JSON.stringify({ bullets: [incoming] }));
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const capture = captureConsole();
+          try {
+            await playbookCommand("import", [input], { json: true, replace: mode === "replace" });
+            expect(JSON.parse(capture.logs.join("\n")).success).toBe(true);
+          } finally {
+            capture.restore();
+          }
+          const [saved] = yaml.parse(await readFile(env.playbookPath, "utf8")).bullets;
+          expect(saved.creationEvidenceKeys).toEqual([original]);
+          expect(saved.feedbackEvents).toEqual([{ ...manual, transcriptEvidenceKeys: [later] }, manual]);
+          expect(saved.helpfulCount).toBe(2);
+          expect(saved.harmfulCount).toBe(0);
+        }
+      });
+    },
+  );
+
   it("keeps local and incoming withdrawals when repeatedly replacing a rule", async () => {
     await withTempCassHome(async env => {
       const key = (digit: string) => `te1:${digit.repeat(64)}`;
@@ -1414,8 +1450,10 @@ describe("portable export lifecycle identity", () => {
       const requestId = "fr1:" + "1".repeat(64);
       const transcriptKey = "te1:" + "2".repeat(64);
       const retractionKey = "fe1:" + "3".repeat(64);
+      const creationKey = "te1:" + "4".repeat(64);
       const source = createTestBullet({
         id: "b-portable-digests", content: "Share mutable state between request handlers", workspace,
+        creationEvidenceKeys: [creationKey],
         state: "active", harmfulCount: 3, retractedFeedbackKeys: [retractionKey],
         feedbackEvents: Array.from({ length: 3 }, (_, index) => ({
           type: "harmful" as const, timestamp: new Date().toISOString(), sessionPath: `digest-failure-${index}`,
@@ -1430,9 +1468,10 @@ describe("portable export lifecycle identity", () => {
       expect(projected.bullets.find(bullet => bullet.id === warningId)!.feedbackInversion).toEqual(receipt);
       expect(projected.bullets[0].feedbackEvents).toEqual(source.feedbackEvents);
       expect(projected.bullets[0].retractedFeedbackKeys).toEqual([retractionKey]);
+      expect(projected.bullets[0].creationEvidenceKeys).toEqual([creationKey]);
 
       for (const digest of [receipt.sourceDefinitionHash, receipt.warningDefinitionHash,
-        receipt.evidenceKeys[0], requestId, transcriptKey, retractionKey]) {
+        receipt.evidenceKeys[0], requestId, transcriptKey, retractionKey, creationKey]) {
         await writeFile(policyPath, JSON.stringify({ sanitization: { extraPatterns: [`^${digest}$`] } }));
         await expect(projectPlaybookForExport(memory, config, { portable: true })).rejects.toThrow("required redaction");
       }

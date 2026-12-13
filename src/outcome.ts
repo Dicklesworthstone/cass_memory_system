@@ -1080,7 +1080,7 @@ export async function applyOutcomeFeedback(
       for (const item of items) {
         const bullet = bullets.get(item.bulletId);
         if (!bullet || !item.definitionHash || item.definitionHash === feedbackDefinitionHash(bullet)) continue;
-        const wouldAppend = createFeedbackAppender([...bullet.feedbackEvents], bullet.retractedFeedbackKeys)(item.feedback);
+        const wouldAppend = createFeedbackAppender(bullet, { preview: true })(item.feedback);
         if (wouldAppend) {
           throw new Error(`Outcome feedback rule ${item.bulletId} changed since it was recorded; restore the original instruction before retrying this outcome`);
         }
@@ -1119,7 +1119,7 @@ export async function applyOutcomeFeedback(
 
         let append = appenders.get(bullet.id);
         if (!append) {
-          append = createFeedbackAppender(bullet.feedbackEvents, bullet.retractedFeedbackKeys);
+          append = createFeedbackAppender(bullet);
           appenders.set(bullet.id, append);
         }
         if (!append(item.feedback)) {
@@ -1254,7 +1254,7 @@ export function createTranscriptQuoteResolver(
       mode: "single" | "chunked";
     };
   },
-): (quotes: readonly string[], sourcePart?: number) => string[] {
+): (quotes: readonly string[], sourcePart?: number, minimumRecord?: number) => string[] {
   const endRecord = transcriptEvidenceWindow(records, options.startRecord, options.endRecord);
   const remote = parseRemoteSessionReference(sessionPath.trim());
   if (isCmSubprocessSession(records, remote?.sessionPath ?? sessionPath, config.cliSubprocessCwd)) return () => [];
@@ -1336,7 +1336,7 @@ export function createTranscriptQuoteResolver(
     });
   } else parts = [selected];
 
-  return (quotes, sourcePart = 0) => {
+  return (quotes, sourcePart = 0, minimumRecord = options.startRecord) => {
     if (!Number.isSafeInteger(sourcePart) || sourcePart < 0 || sourcePart >= parts.length) return [];
     const source = parts[sourcePart]!;
     if (quotes.length === 0) return [];
@@ -1349,7 +1349,7 @@ export function createTranscriptQuoteResolver(
       let covered = 0;
       for (const span of source.spans) {
         if (span.end <= span.start || span.start >= quoteEnd || span.end <= quoteStart) continue;
-        if (!span.eligible || span.record === undefined) return [];
+        if (!span.eligible || span.record === undefined || span.record < minimumRecord) return [];
         covered += Math.min(span.end, quoteEnd) - Math.max(span.start, quoteStart);
         matched.add(keys[span.record]!);
       }

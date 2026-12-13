@@ -122,7 +122,7 @@ export async function recordFeedback(
 
       targetBullet.feedbackEvents = targetBullet.feedbackEvents || [];
       const appended = request
-        ? createFeedbackAppender(targetBullet.feedbackEvents, targetBullet.retractedFeedbackKeys)(event)
+        ? createFeedbackAppender(targetBullet)(event)
         : (targetBullet.feedbackEvents.push(event), true);
 
       if (appended) {

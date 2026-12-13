@@ -3670,6 +3670,73 @@ function feedbackDeltas(deltas: any[] | undefined): string[] {
 }
 
 describe("grounded model feedback", () => {
+  test.each(["global", "workspace", "deferred"] as const)(
+    "a %s lesson cannot vote for itself across ledgers, but later use can reinforce it", async mode => {
+      await withIsolatedHome(async env => {
+        const project = mode === "workspace";
+        const root = path.join(env.home, "project");
+        expect(Bun.spawnSync(["git", "init", "--quiet", root]).exitCode).toBe(0);
+        const target = project ? path.join(root, ".cass", "playbook.yaml") : env.playbookPath;
+        writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([])));
+        if (project) {
+          mkdirSync(path.dirname(target), { recursive: true });
+          writeFileSync(target, yaml.stringify(createTestPlaybook([])));
+        }
+        const session = path.join(env.home, "sessions", "origin-evidence.jsonl");
+        const first = "The signature check identified a damaged release archive before extraction.";
+        const next = "Checking the signature caught a different corrupted archive on the next release.";
+        writeJsonlSession(session, [{ role: "assistant", cwd: root, content: first }]);
+        const config = createTestConfig({ playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+          cassPath: "/__missing__/cass", validationEnabled: false, semanticSearchEnabled: false,
+          embeddingModel: "none", projectRuleRouting: "repo", maxReflectorIterations: 1 });
+        writeFileSync(env.configPath, JSON.stringify(config));
+        const content = "Verify release archive signatures before extracting their contents.";
+        const scope = project ? "workspace" as const : "global" as const;
+        const proposal = (quote: string) => ({ type: "add" as const, evidence: [quote],
+          bullet: { content, scope, category: "release" } });
+        const learned = () => {
+          const rules = (readPlaybook(target).bullets as PlaybookBullet[]).filter(rule => rule.content === content);
+          expect(rules).toHaveLength(1);
+          return rules[0]!;
+        };
+        await withEnv({ CASS_MEMORY_LLM: "none", CM_REFLECTOR_STUBS: undefined }, async () => {
+          if (mode === "deferred") {
+            const initial = await orchestrateReflection(config, { session });
+            expect(initial.errors).toEqual([]);
+            expect(initial.deferredSessions).toHaveLength(1);
+          }
+          await withLlmShim({ reflector: { deltas: [proposal(first)] } }, async io => {
+            const created = await orchestrateReflection(config, { session, io });
+            expect(created.errors).toEqual([]);
+            expect(created.sessionsProcessed).toBe(1);
+            const origin = learned().creationEvidenceKeys;
+            expect(origin).toHaveLength(1);
+            expect(origin![0]).toMatch(/^te1:[0-9a-f]{64}$/);
+            expect(learned().feedbackEvents).toEqual([]);
+            const replay = await orchestrateReflection(config, { session, workspace: root, io });
+            expect(replay.errors).toEqual([]);
+            expect(replay.sessionsProcessed).toBe(1);
+            expect(learned()).toMatchObject({ creationEvidenceKeys: origin, helpfulCount: 0, harmfulCount: 0,
+              feedbackEvents: [], state: "draft" });
+          });
+          appendJsonl(session, [{ role: "assistant", cwd: root, content: next }]);
+          await withLlmShim({ reflector: { deltas: [proposal(next)] } }, async io => {
+            for (const workspace of [root, undefined]) {
+              const resumed = await orchestrateReflection(config, { session, workspace, io });
+              expect(resumed.errors).toEqual([]);
+              expect(resumed.sessionsProcessed).toBe(1);
+              const rule = learned();
+              expect(rule.helpfulCount).toBe(1);
+              expect(rule.feedbackEvents).toHaveLength(1);
+              expect(rule.feedbackEvents[0]!.transcriptEvidenceKeys).toHaveLength(1);
+              expect(rule.feedbackEvents[0]!.transcriptEvidenceKeys).not.toEqual(rule.creationEvidenceKeys);
+            }
+          });
+        });
+      });
+    },
+  );
+
   test.each([false, true])("inferred use cannot be regraded across ledgers or restored after undo (undo=%s)", async undo => {
     await withIsolatedHome(async env => {
       mkdirSync(path.join(env.home, ".git"), { recursive: true });

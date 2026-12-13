@@ -466,6 +466,8 @@ function findSemanticDuplicateFromMeta(
 export interface FeedbackAttribution {
   bySession: ReadonlyMap<string, ReadonlyMap<string, readonly string[]>>;
   byDelta?: ReadonlyMap<PlaybookDelta, readonly string[]>;
+  /** Includes already graded records when extraction resumed after feedback. */
+  creationByDelta?: ReadonlyMap<PlaybookDelta, readonly string[]>;
   /** Includes all curation phases and target playbooks for each completed session. */
   judgedRules?: ReadonlyMap<string, ReadonlySet<string>>;
 }
@@ -487,7 +489,7 @@ function feedbackAlreadyRecordedForSession(bullet: PlaybookBullet, delta: Feedba
 export function wouldAppendFeedback(bullet: PlaybookBullet, delta: FeedbackDelta, attribution?: FeedbackAttribution): boolean {
   const keys = feedbackEvidenceFor(bullet.id, delta, attribution);
   if (keys === undefined) return !feedbackAlreadyRecordedForSession(bullet, delta);
-  return createFeedbackAppender([...bullet.feedbackEvents], bullet.retractedFeedbackKeys)({
+  return createFeedbackAppender(bullet, { preview: true })({
     type: delta.type, timestamp: now(), sessionPath: delta.sourceSession,
     transcriptEvidenceKeys: [...keys],
   });
@@ -620,7 +622,7 @@ export function curatePlaybook(
       bullet.feedbackEvents.push(event);
       return true;
     }
-    return createFeedbackAppender(bullet.feedbackEvents, bullet.retractedFeedbackKeys)({
+    return createFeedbackAppender(bullet)({
       ...event, transcriptEvidenceKeys: [...keys],
     });
   };
@@ -912,6 +914,11 @@ export function curatePlaybook(
           config.scoring.decayHalfLifeDays,
           options.sourceAgentsBySession?.get(delta.sourceSession),
         );
+        // The proposing records must not earn this rule its first vote when
+        // another ledger replays the transcript or this batch repeats an add.
+        const creation = options.feedbackAttribution?.creationByDelta?.get(delta) ??
+          options.feedbackAttribution?.byDelta?.get(delta);
+        if (creation?.length) newBullet.creationEvidenceKeys = [...new Set(creation)];
         if (options.useValidatedState && delta.bullet.state === "active") {
           newBullet.state = "active";
           newBullet.lastValidatedAt = newBullet.createdAt;

@@ -2211,6 +2211,21 @@ describe("curatePlaybook source-record feedback identity", () => {
     expect(overlap.feedbackAttribution.bySession.get(session)?.get(bullet.id)).toEqual([key("1"), key("2")]);
   });
 
+  it.each(["helpful", "harmful", "add"] as const)("%s cannot regrade a rule's own source across playbook transfers", type => {
+    const bullet = createTestBullet({
+      id: "b-evidence1", content, category: "testing", sourceSessions: [], creationEvidenceKeys: [key("1")],
+    });
+    const playbook = createTestPlaybook([bullet]);
+    const config = createTestConfig();
+    expect(curatePlaybook(playbook, [delta(type)], config, undefined, options("1")).applied).toBe(0);
+    expect(bullet.feedbackEvents).toEqual([]);
+    expect([bullet.helpfulCount, bullet.harmfulCount]).toEqual([0, 0]);
+    expect(curatePlaybook(playbook, [delta(type)], config, undefined, options("1", "2")).applied).toBe(1);
+    expect(bullet.feedbackEvents).toHaveLength(1);
+    expect(bullet.feedbackEvents[0].transcriptEvidenceKeys).toEqual([key("2")]);
+    expect(bullet.creationEvidenceKeys).toEqual([key("1")]);
+  });
+
   it.each(["helpful", "harmful", "add"] as const)("%s respects retracted evidence while accepting later records", type => {
     const event = createFeedbackEvent("helpful", { sessionPath: session, transcriptEvidenceKeys: [key("1")] });
     const bullet = createTestBullet({ id: "b-evidence1", content, category: "testing" });

@@ -96,6 +96,8 @@ function storedPlaybookSchema(limits: InputLimits) {
   }).passthrough();
   const bullet = PlaybookBulletSchema.extend({
     feedbackEvents: z.array(feedback).max(limits.maxArrayLength).default([]),
+    creationEvidenceKeys: z.array(PlaybookBulletSchema.shape.creationEvidenceKeys.unwrap().element)
+      .min(1).max(limits.maxArrayLength).optional(),
     retractedFeedbackKeys: z.array(PlaybookBulletSchema.shape.retractedFeedbackKeys.unwrap().element)
       .max(limits.maxArrayLength).optional(),
     sourceSessions: z.array(z.string()).max(limits.maxArrayLength).default([]),
@@ -1796,10 +1798,15 @@ export function retractFeedbackEvent(bullet: PlaybookBullet, event: FeedbackEven
 }
 
 /** Append one independent feedback event, consuming each transcript record once per rule. */
-export function createFeedbackAppender(events: FeedbackEvent[], retractedKeys: string[] = []): (event: FeedbackEvent) => boolean {
+export function createFeedbackAppender(
+  bullet: Pick<PlaybookBullet, "feedbackEvents" | "retractedFeedbackKeys" | "creationEvidenceKeys">,
+  options: { preview?: boolean } = {},
+): (event: FeedbackEvent) => boolean {
+  const events = bullet.feedbackEvents;
   const identities = new Set(events.map(feedbackIdentity));
-  const retracted = new Set(retractedKeys);
-  const consumed = new Set([...retractedKeys, ...events.flatMap(event => event.transcriptEvidenceKeys ?? [])]);
+  const retracted = new Set(bullet.retractedFeedbackKeys);
+  const consumed = new Set([...retracted, ...(bullet.creationEvidenceKeys ?? []),
+    ...events.flatMap(event => event.transcriptEvidenceKeys ?? [])]);
   return (event) => {
     const key = feedbackIdentity(event);
     if (identities.has(key) || (retracted.size > 0 && retracted.has(retractionKey(key)))) return false;
@@ -1809,7 +1816,7 @@ export function createFeedbackAppender(events: FeedbackEvent[], retractedKeys: s
       for (const record of novel) consumed.add(record);
       event = { ...event, transcriptEvidenceKeys: novel };
     }
-    events.push(event);
+    if (!options.preview) events.push(event);
     identities.add(feedbackIdentity(event));
     return true;
   };
@@ -1841,10 +1848,18 @@ export function normalizeImportedFeedback(bullet: PlaybookBullet, config: Config
   if (previous.length === 0) return;
   const legacy = unrecordedCounts(bullet);
   bullet.feedbackEvents = [];
-  const append = createFeedbackAppender(bullet.feedbackEvents, bullet.retractedFeedbackKeys);
+  const append = createFeedbackAppender(bullet);
   for (const event of previous) append(event);
   updateImportedCounts(bullet, legacy.helpful, legacy.harmful);
   if (bullet.feedbackEvents.length !== previous.length) updateFeedbackMaturity(bullet, config, true);
+}
+
+/** Apply both files' non-scoring records before counting any imported votes. */
+export function mergeFeedbackExclusions(target: PlaybookBullet, source: PlaybookBullet): void {
+  for (const field of ["creationEvidenceKeys", "retractedFeedbackKeys"] as const) {
+    const keys = source[field];
+    if (keys?.length) target[field] = [...new Set([...(target[field] ?? []), ...keys])];
+  }
 }
 
 /** Combine provenance and distinct feedback while keeping the destination rule's identity and text. */
@@ -1855,14 +1870,12 @@ export function mergeImportedBullet(
 ): number {
   const localLegacy = unrecordedCounts(existing);
   const incomingLegacy = unrecordedCounts(incoming);
-  if (incoming.retractedFeedbackKeys?.length) {
-    existing.retractedFeedbackKeys = [...new Set([
-      ...(existing.retractedFeedbackKeys ?? []), ...incoming.retractedFeedbackKeys,
-    ])];
+  if (incoming.retractedFeedbackKeys?.length || incoming.creationEvidenceKeys?.length) {
+    mergeFeedbackExclusions(existing, incoming);
     normalizeImportedFeedback(existing, config);
   }
   const previousLength = existing.feedbackEvents.length;
-  const append = createFeedbackAppender(existing.feedbackEvents, existing.retractedFeedbackKeys);
+  const append = createFeedbackAppender(existing);
   for (const event of incoming.feedbackEvents) append(event);
   const fresh = existing.feedbackEvents.length - previousLength;
   // Counts with no source identity could be copies of the same marks.

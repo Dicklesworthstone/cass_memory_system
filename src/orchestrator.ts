@@ -956,9 +956,10 @@ async function reflectBatch(
     const sessionInlineFeedbackCounts = new Map<string, number>();
     const feedbackEvidence = new Map<string, Map<string, string[]>>();
     const feedbackByDelta = new Map<PlaybookDelta, string[]>();
+    const creationByDelta = new Map<PlaybookDelta, string[]>();
     const judgedRulesBySession = new Map<string, Set<string>>();
     const feedbackAttribution = {
-      bySession: feedbackEvidence, byDelta: feedbackByDelta, judgedRules: judgedRulesBySession,
+      bySession: feedbackEvidence, byDelta: feedbackByDelta, creationByDelta, judgedRules: judgedRulesBySession,
     };
     const pendingOutcomes = new Map<string, Array<{ input: OutcomeInput; context: ReflectionContext }>>();
     const sourceProvenance = new Map<string, Pick<ProcessedEntry, "sourceAgent" | "sourceWorkspace" | "remoteReflection">>();
@@ -1536,9 +1537,9 @@ async function reflectBatch(
         // ambiguity there), but credit only records past the verified cursor.
         // A rewritten force has no eligible suffix.
         const canGradeModelEvidence = gradingStartRecord < endRecord && gradingSource.trim().length > 0;
-        const resolveModelQuotes = records && canGradeModelEvidence
+        const resolveModelQuotes = records && reflectResult.sourceEvidence?.size
           ? createTranscriptQuoteResolver(sessionPath, records, sessionConfig, {
-            startRecord: gradingStartRecord, endRecord,
+            startRecord, endRecord,
             providerSource: {
               startRecord, prefix: sliceNote, chunks: reflectResult.sourceChunks ?? [],
               sanitization: reflectResult.sourceSanitization ?? sessionConfig.sanitization,
@@ -1548,9 +1549,18 @@ async function reflectBatch(
         for (const delta of validatedDeltas) {
           if (delta.type !== "add" && delta.type !== "helpful" && delta.type !== "harmful") continue;
           const witnesses = reflectResult.sourceEvidence?.get(delta) ?? [];
-          const perQuoteKeys = witnesses.map(witness => resolveModelQuotes([witness.quote], witness.sourcePart));
+          const perQuoteKeys = canGradeModelEvidence
+            ? witnesses.map(witness => resolveModelQuotes([witness.quote], witness.sourcePart, gradingStartRecord))
+            : [];
           const keys = perQuoteKeys.length > 0 && perQuoteKeys.every(keys => keys.length > 0)
             ? [...new Set(perQuoteKeys.flat())] : [];
+          // A new lesson can originate in a previously graded prefix. Keep
+          // those records consumed for its future replays, without allowing
+          // them to reinforce an existing rule during this pass.
+          if (delta.type === "add" && witnesses.length && !keys.length) {
+            const creation = witnesses.flatMap(witness => resolveModelQuotes([witness.quote], witness.sourcePart));
+            if (creation.length) creationByDelta.set(delta, creation);
+          }
           // Empty attribution is an abstention, never a fallback to inferred
           // session-level votes. This also covers text-only exporters, tool
           // output, ambiguous quotations, and already graded records.
@@ -2002,6 +2012,8 @@ async function reflectBatch(
             if (record) validationRecords.set(routed, record);
             const evidence = feedbackByDelta.get(delta);
             if (evidence !== undefined) feedbackByDelta.set(routed, evidence);
+            const creation = creationByDelta.get(delta);
+            if (creation) creationByDelta.set(routed, creation);
             repoDeltas.push(routed);
           } else globalDeltas.push(delta);
           continue;

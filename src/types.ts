@@ -157,6 +157,8 @@ export const PlaybookBulletSchema = z.object({
   helpfulCount: z.number().default(0),
   harmfulCount: z.number().default(0),
   feedbackEvents: z.array(FeedbackEventSchema).max(PLAYBOOK_INPUT_LIMITS.maxArrayLength).default([]),
+  // Records that originated this lesson are provenance, never independent votes.
+  creationEvidenceKeys: z.array(TranscriptEvidenceKeySchema).min(1).max(PLAYBOOK_INPUT_LIMITS.maxArrayLength).optional(),
   // Opaque identities of deliberately undone feedback and its supporting records.
   retractedFeedbackKeys: z.array(z.string().regex(/^(?:fe1|te1):[0-9a-f]{64}$/))
     .max(PLAYBOOK_INPUT_LIMITS.maxArrayLength).optional(),
