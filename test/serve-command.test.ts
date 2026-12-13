@@ -879,6 +879,32 @@ describe("serveCommand validation", () => {
 });
 
 describe("tool call validation", () => {
+  it("rejects non-boolean flags before recording votes, searching history or reflecting", async () => {
+    await withTempCassHome(async env => {
+      const bulletId = "b-invalid-flag";
+      await savePlaybook(createTestPlaybook([createTestBullet({ id: bulletId })]), env.playbookPath);
+      const original = await readFile(env.playbookPath, "utf8");
+      for (const [name, flag, value] of [
+        ["cm_feedback", "harmful", "false"],
+        ["cm_feedback", "helpful", 1],
+        ["cm_feedback", "helpful", null],
+        ["cm_feedback", "harmful", []],
+        ["cm_why", "history", "false"],
+        ["cm_why", "verbose", {}],
+        ["memory_reflect", "dryRun", 0],
+      ] as const) {
+        const response = await routeRequest({ jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name, arguments: { ...(name === "memory_reflect" ? {} : { bulletId }), [flag]: value } } });
+        expect(response).toMatchObject({ error: { message: expect.stringContaining(flag + " must be a boolean") } });
+      }
+      expect(await readFile(env.playbookPath, "utf8")).toEqual(original);
+      const accepted = await routeRequest({ jsonrpc: "2.0", id: 2, method: "tools/call",
+        params: { name: "cm_feedback", arguments: { bulletId, helpful: true, harmful: false } } });
+      expect("result" in accepted).toBe(true);
+      expect((await loadPlaybook(env.playbookPath)).bullets[0]).toMatchObject({ helpfulCount: 1, harmfulCount: 0 });
+    });
+  });
+
   it("cm_feedback requires exactly one of helpful or harmful", async () => {
     await withTempCassHome(async () => {
       // Both false

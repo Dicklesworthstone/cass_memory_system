@@ -296,6 +296,14 @@ function assertArgs(args: any, required: Record<string, string>) {
   }
 }
 
+/** JSON flags must never change an observation or start work by truthiness. */
+function booleanOption(args: Record<string, unknown> | undefined, key: string, fallback = false): boolean {
+  const value = args?.[key];
+  if (value === undefined) return fallback;
+  if (typeof value !== "boolean") throw new Error(`${key} must be a boolean`);
+  return value;
+}
+
 function maybeProfile(label: string, start: number) {
   if (process.env.MCP_PROFILING !== "1") return;
   const durMs = (performance.now() - start).toFixed(1);
@@ -925,6 +933,8 @@ async function handleToolCall(name: string, args: any): Promise<any> {
     }
     case "cm_why": {
       assertArgs(args, { bulletId: "string" });
+      const history = booleanOption(args, "history", true);
+      const verbose = booleanOption(args, "verbose");
       const id = validateNonEmptyString(args.bulletId, "bulletId", { trim: true });
       if (!id.ok) throw new Error(id.message);
       const selected = validateNonEmptyString(args.workspace, "workspace", { allowUndefined: true });
@@ -933,8 +943,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       if ("error" in resolved) {
         throw new Error(resolved.hint ? `${resolved.error}. ${resolved.hint}` : resolved.error);
       }
-      const history = args.history !== false;
-      const explain = () => buildWhyResult(resolved.bullet, config, Boolean(args.verbose), history, workspace, sources);
+      const explain = () => buildWhyResult(resolved.bullet, config, verbose, history, workspace, sources);
       return history ? withCassAdmission("cm_why", explain) : explain();
     }
     case "cm_conflicts": {
@@ -961,8 +970,8 @@ async function handleToolCall(name: string, args: any): Promise<any> {
     }
     case "cm_feedback": {
       assertArgs(args, { bulletId: "string" });
-      const helpful = Boolean(args?.helpful);
-      const harmful = Boolean(args?.harmful);
+      const helpful = booleanOption(args, "helpful");
+      const harmful = booleanOption(args, "harmful");
       if (helpful === harmful) {
         throw new Error("cm_feedback requires exactly one of helpful or harmful to be set");
       }
@@ -1303,7 +1312,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       if (!maxSessionsCheck.ok) throw new Error(maxSessionsCheck.message);
       const days = daysCheck.value ?? 7;
       const maxSessions = maxSessionsCheck.value ?? 20;
-      const dryRun = Boolean(args?.dryRun);
+      const dryRun = booleanOption(args, "dryRun");
       const workspaceCheck = validateNonEmptyString(args?.workspace, "workspace", {
         allowUndefined: true,
       });
