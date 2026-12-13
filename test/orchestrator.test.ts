@@ -722,6 +722,8 @@ describe("deferred reflection without an LLM", () => {
       writeFileSync(target, yaml.stringify(createTestPlaybook([
         createBullet({ id: "b-prior444", content: oldInstruction, category: "database", scope, helpfulCount: 0, feedbackEvents: [] }),
         createBullet({ id: "b-tail444", content: "Validate archive manifest IDs before starting an import.", scope, helpfulCount: 0, feedbackEvents: [] }),
+        createBullet({ id: "b-verify444", content: "Check archive signatures before extracting files.", scope, helpfulCount: 0, feedbackEvents: [] }),
+        createBullet({ id: "b-mixed444", content: "Verify signatures and commit state before retrying imports.", scope, helpfulCount: 0, feedbackEvents: [] }),
       ])));
       const session = path.join(env.home, "sessions", "deferred-with-tail.jsonl");
       writeJsonlSession(session, [{ role: "assistant", cwd: project,
@@ -734,12 +736,18 @@ describe("deferred reflection without an LLM", () => {
         expect((await orchestrateReflection(config, { session })).errors).toEqual([]);
         const before = (readPlaybook(target).bullets as PlaybookBullet[])[0]!;
         expect(before.harmfulCount).toBe(1);
-        appendJsonl(session, [{ role: "assistant", cwd: project,
-          content: "// [cass: helpful b-tail444] - The manifest ID check caught the duplicate archive before the new import was committed." }]);
+        const fresh = "Signature verification caught a corrupted archive before extraction.";
+        appendJsonl(session, [
+          { role: "assistant", cwd: project,
+            content: "// [cass: helpful b-tail444] - The manifest ID check caught the duplicate archive before the new import was committed." },
+          { role: "assistant", cwd: project, content: fresh },
+        ]);
         await withLlmShim({ reflector: { deltas: [
           { type: "add", bullet: { content: oldInstruction, category: "database", scope }, evidence: ["The transaction retry duplicated an import because this instruction missed the actual commit state."] },
           { type: "helpful", bulletId: "b-prior444", evidence: ["The transaction retry duplicated an import because this instruction missed the actual commit state."] },
           { type: "harmful", bulletId: "b-tail444", reason: "contradicted_requirements", evidence: ["The manifest ID check caught the duplicate archive before the new import was committed."] },
+          { type: "helpful", bulletId: "b-verify444", evidence: [fresh] },
+          { type: "helpful", bulletId: "b-mixed444", evidence: [fresh, "The transaction retry duplicated an import because this instruction missed the actual commit state."] },
         ] } }, async io => {
           const caughtUp = await orchestrateReflection(config, { session, io });
           expect(caughtUp.errors).toEqual([]);
@@ -750,6 +758,10 @@ describe("deferred reflection without an LLM", () => {
         expect(after.find(rule => rule.id === "b-prior444")!.feedbackEvents).toEqual(before.feedbackEvents);
         expect(after.find(rule => rule.id === "b-prior444")!.helpfulCount).toBe(0);
         expect(after.find(rule => rule.id === "b-tail444")!).toMatchObject({ helpfulCount: 1, harmfulCount: 0 });
+        const verified = after.find(rule => rule.id === "b-verify444")!;
+        expect(verified).toMatchObject({ helpfulCount: 1, harmfulCount: 0 });
+        expect(verified.feedbackEvents[0]!.transcriptEvidenceKeys).toHaveLength(1);
+        expect(after.find(rule => rule.id === "b-mixed444")!.feedbackEvents).toEqual([]);
       });
     });
   });
@@ -4389,6 +4401,7 @@ describe("orchestrateReflection incremental sessions (#85)", () => {
       writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([
         createBullet({ id: "b-prior555", content: oldInstruction, category: "testing", scope: "global", helpfulCount: 0, feedbackEvents: [] }),
         createBullet({ id: "b-tail555", content: "Compare declared frame lengths with received payload bytes before decoding.", scope: "global", helpfulCount: 0, feedbackEvents: [] }),
+        createBullet({ id: "b-check555", content: "Check payload checksums before parsing network frames.", scope: "global", helpfulCount: 0, feedbackEvents: [] }),
       ])));
       const sessionPath = path.join(env.home, "sessions", "forced-proposals.jsonl");
       const records = [
@@ -4408,14 +4421,16 @@ describe("orchestrateReflection incremental sessions (#85)", () => {
         expect(bullets().find(bullet => bullet.id === "b-prior555")!.feedbackEvents).toEqual([]);
         if (rewrittenPrefix) records[0]!.content = records[0]!.content.replace("X-Cache-Key", "x-cache-key");
         // The last previously reflected record stays unchanged in both cases.
+        const fresh = "The payload checksum caught a corrupted network frame before parsing.";
         writeJsonlSession(sessionPath, [...records, {
           role: "assistant",
           content: "// [cass: helpful b-tail555] - The frame length check uncovered a newly received truncated response.",
-        }]);
+        }, { role: "assistant", content: fresh }]);
         await withLlmShim({ reflector: { deltas: [
           { type: "add", bullet: { content: oldInstruction, category: "testing", scope: "global" }, evidence: [records[0]!.content] },
           { type: "add", bullet: { content: learned, category: "testing", scope: "global" } },
           { type: "helpful", bulletId: "b-prior555", evidence: [records[0]!.content] },
+          { type: "helpful", bulletId: "b-check555", evidence: [fresh] },
         ] } }, async io => {
           const forced = await orchestrateReflection(config, { session: sessionPath, force: true, io });
           expect(forced.errors).toEqual([]);
@@ -4424,12 +4439,16 @@ describe("orchestrateReflection incremental sessions (#85)", () => {
           expect(bullets().find(bullet => bullet.id === "b-prior555")!).toMatchObject({ helpfulCount: 0, harmfulCount: 0, feedbackEvents: [] });
           expect(bullets().find(bullet => bullet.id === "b-tail555")!).toMatchObject({ helpfulCount: rewrittenPrefix ? 0 : 1, harmfulCount: 0 });
           const learnedFeedback = bullets().find(bullet => bullet.content === learned)!.feedbackEvents;
+          const checks = bullets().find(bullet => bullet.id === "b-check555")!.feedbackEvents;
+          expect(checks).toHaveLength(rewrittenPrefix ? 0 : 1);
+          if (!rewrittenPrefix) expect(checks[0]!.transcriptEvidenceKeys).toHaveLength(1);
 
           const replay = await orchestrateReflection(config, { session: sessionPath, force: true, io });
           expect(replay.errors).toEqual([]);
           expect(replay.sessionsProcessed).toBe(1);
           expect(bullets().filter(bullet => bullet.content === learned)).toHaveLength(1);
           expect(bullets().find(bullet => bullet.content === learned)!.feedbackEvents).toEqual(learnedFeedback);
+          expect(bullets().find(bullet => bullet.id === "b-check555")!.feedbackEvents).toEqual(checks);
           expect(bullets().find(bullet => bullet.id === "b-prior555")!.helpfulCount).toBe(0);
           expect(bullets().find(bullet => bullet.id === "b-tail555")!.helpfulCount).toBe(rewrittenPrefix ? 0 : 1);
         });

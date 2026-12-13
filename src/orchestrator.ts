@@ -1531,8 +1531,11 @@ async function reflectBatch(
         const sessionDeltaEvidence = new Map<PlaybookDelta, string[]>();
         const unverifiedFeedbackIds = new Set(reflectResult.unverifiedFeedbackIds ?? []);
         const sessionOutcomes: Array<{ input: OutcomeInput; context: ReflectionContext }> = [];
-        const canGradeModelEvidence = !(forceFull && previouslyGraded) &&
-          gradingStartRecord === startRecord && gradingSource.trim().length > 0 && !deferred?.feedbackTextHash;
+        // A catch-up or forced extraction can show the model an already
+        // graded prefix. Resolve against the entire supplied part (including
+        // ambiguity there), but credit only records past the verified cursor.
+        // A rewritten force has no eligible suffix.
+        const canGradeModelEvidence = gradingStartRecord < endRecord && gradingSource.trim().length > 0;
         const resolveModelQuotes = records && canGradeModelEvidence
           ? createTranscriptQuoteResolver(sessionPath, records, sessionConfig, {
             startRecord: gradingStartRecord, endRecord,
@@ -1550,7 +1553,7 @@ async function reflectBatch(
             ? [...new Set(perQuoteKeys.flat())] : [];
           // Empty attribution is an abstention, never a fallback to inferred
           // session-level votes. This also covers text-only exporters, tool
-          // output, ambiguous quotations, forced replays, and catch-up passes.
+          // output, ambiguous quotations, and already graded records.
           sessionDeltaEvidence.set(delta, keys);
           if (delta.type !== "add" && keys.length === 0) unverifiedFeedbackIds.add(delta.bulletId);
         }
