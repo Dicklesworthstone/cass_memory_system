@@ -17,7 +17,13 @@ import {
   icon,
   wrapText,
 } from "../output.js";
-import { loadMergedPlaybookWithSources, type MergedPlaybookWithSources, validationMatchesRule } from "../playbook.js";
+import {
+  isAntiPattern,
+  loadMergedPlaybookWithSources,
+  type MergedPlaybookWithSources,
+  ruleWorkspace,
+  validationMatchesRule,
+} from "../playbook.js";
 import { getEffectiveScore } from "../scoring.js";
 import { compileExtraPatterns, sanitize } from "../sanitize.js";
 import {
@@ -27,6 +33,7 @@ import {
   ErrorCode,
   type ErrorCodeType,
   type PlaybookBullet,
+  type RuleDefinition,
   type RuleValidationRecord,
 } from "../types.js";
 import { safeCassSearchWithDegraded } from "../cass.js";
@@ -69,10 +76,13 @@ interface WhyHistory {
 }
 
 interface WhyResult {
-  bullet: {
+  bullet: RuleDefinition & {
     id: string;
-    content: string;
     category: string;
+    state: PlaybookBullet["state"];
+    deprecated: boolean;
+    deprecationReason?: string;
+    replacedBy?: string;
     maturity: string;
     score: number;
     createdAt: string;
@@ -121,9 +131,10 @@ async function explanationSanitization(
   config: Config,
   diaries: Iterable<DiaryEntry>,
   workspace?: string,
+  repoRoot?: string | null,
 ) {
   try {
-    return await resolveRuleSanitization([bullet], config, { diaries, workspace });
+    return await resolveRuleSanitization([bullet], config, { diaries, workspace, repoRoot });
   } catch {
     throw new WhyPolicyError();
   }
@@ -302,7 +313,9 @@ export async function buildWhyResult(
   // Resolve all provenance before applying the display limit: a hidden source
   // can still have contributed private text to the rule or its reasoning.
   const sourceDiaries = await loadRuleSourceDiaries([bullet], config);
-  const sanitization = await explanationSanitization(bullet, config, sourceDiaries.values(), workspace);
+  const sanitization = await explanationSanitization(
+    bullet, config, sourceDiaries.values(), workspace, sources?.repoRoot,
+  );
   const policy = { ...sanitization, extraPatterns: compileExtraPatterns(sanitization.extraPatterns) };
   const redact = (text: string) => sanitize(text, policy);
   const sessionDetails: WhyResult["sourceSessions"] = [];
@@ -348,22 +361,35 @@ export async function buildWhyResult(
     : undefined;
   const savedValidation = [...(bullet.validationHistory ?? [])]
     .sort((a, b) => b.validatedAt.localeCompare(a.validatedAt));
+  // Historical definitions keep the exact markers used for matching, even
+  // when two variants both describe a pitfall. Only project known fields.
+  const displayDefinition = (rule: RuleDefinition): RuleDefinition => ({
+    content: redact(rule.content),
+    scope: rule.scope,
+    ...(rule.scopeKey !== undefined ? { scopeKey: redact(rule.scopeKey) } : {}),
+    ...(rule.workspace !== undefined ? { workspace: redact(rule.workspace) } : {}),
+    kind: rule.kind,
+    type: rule.type,
+    isNegative: rule.isNegative,
+  });
   const records = savedValidation.slice(0, verbose ? 20 : 10).map(record => ({
     ...record,
     // Compute against the actual instruction before two different secrets can both become [REDACTED].
     matchesCurrentRule: validationMatchesRule(record, bullet, sources),
-    rule: { ...record.rule, content: redact(record.rule.content),
-      ...(record.rule.scopeKey !== undefined ? { scopeKey: redact(record.rule.scopeKey) } : {}) },
+    rule: displayDefinition(record.rule),
     ...(record.replacedRules ? { replacedRules: record.replacedRules.map(replaced => ({
       ...replaced,
-      rule: { ...replaced.rule, content: redact(replaced.rule.content),
-        ...(replaced.rule.scopeKey !== undefined ? { scopeKey: redact(replaced.rule.scopeKey) } : {}) },
+      rule: displayDefinition(replaced.rule),
     })) } : {}),
     reason: redact(record.reason),
     evidence: record.evidence.map(evidence => ({ ...evidence, snippet: redact(evidence.snippet) })),
     ...(record.historyIssues ? { historyIssues: record.historyIssues.map(redact) } : {}),
   }));
 
+  // Match context retrieval, including legacy records with only one
+  // pitfall or retirement marker set.
+  const negative = isAntiPattern(bullet);
+  const retired = bullet.deprecated || bullet.maturity === "deprecated" || bullet.state === "retired";
   return {
     ...(history ? { history } : {}),
     ...(savedValidation.length > 0 ? { validationHistory: {
@@ -371,7 +397,13 @@ export async function buildWhyResult(
     } } : {}),
     bullet: {
       id: bullet.id,
-      content: redact(bullet.content),
+      ...displayDefinition({ ...bullet, workspace: ruleWorkspace(bullet, sources) }),
+      type: negative ? "anti-pattern" : "rule",
+      isNegative: negative,
+      state: retired ? "retired" : bullet.state,
+      deprecated: retired,
+      ...(retired && bullet.deprecationReason ? { deprecationReason: redact(bullet.deprecationReason) } : {}),
+      ...(retired && bullet.replacedBy ? { replacedBy: bullet.replacedBy } : {}),
       category: redact(bullet.category || "uncategorized"),
       maturity: bullet.maturity || "candidate",
       score: Number(score.toFixed(2)),
@@ -389,6 +421,13 @@ export async function buildWhyResult(
       effectiveness: getEffectiveness(score, bullet.helpfulCount || 0),
     },
   };
+}
+
+function definitionLabel(rule: RuleDefinition): string {
+  const role = isAntiPattern(rule) ? "Pitfall to avoid" : "Rule";
+  const selector = rule.scope === "workspace" ? rule.workspace : rule.scopeKey;
+  const scope = rule.scope === "global" ? "global" : `${rule.scope}: ${selector?.trim() || "unspecified"}`;
+  return `${role} (${scope})`;
 }
 
 function printWhyResult(result: WhyResult, verbose?: boolean): void {
@@ -432,8 +471,14 @@ function printWhyResult(result: WhyResult, verbose?: boolean): void {
   );
   console.log("");
 
-  console.log(chalk.bold("Rule"));
+  const { bullet } = result;
+  console.log(chalk.bold(`${definitionLabel(bullet)} • ${bullet.state}`));
   console.log(divider);
+  if (bullet.deprecated) {
+    console.log(chalk.yellow("  Historical entry only. This guidance has been retired."));
+    if (bullet.deprecationReason) console.log(`  Reason: ${bullet.deprecationReason}`);
+    if (bullet.replacedBy) console.log(`  Replaced by: ${bullet.replacedBy}`);
+  }
   for (const line of wrapText(result.bullet.content, wrapWidth)) {
     console.log(`  ${line}`);
   }
@@ -509,7 +554,7 @@ function printWhyResult(result: WhyResult, verbose?: boolean): void {
       const definition = record.matchesCurrentRule ? "Current instruction" : "Earlier or different instruction";
       const confidence = record.confidence === undefined ? "" : ` • confidence ${Math.round(record.confidence * 100)}%`;
       console.log(chalk.cyan(`  ${record.validatedAt} • ${verdict} • ${record.method}${confidence}`));
-      console.log(chalk.dim(`    ${definition} • suggested ${record.suggestedState}`));
+      console.log(chalk.dim(`    ${definition} • ${definitionLabel(record.rule)} • suggested ${record.suggestedState}`));
       if (!record.matchesCurrentRule || verbose) {
         for (const line of wrapText(truncate(record.rule.content, verbose ? 600 : 240), wrapWidth - 2)) {
           console.log(chalk.gray(`    Evaluated: ${line}`));
@@ -585,7 +630,8 @@ function printWhyResult(result: WhyResult, verbose?: boolean): void {
 
   console.log(
     chalk.gray(
-      `${formatTipPrefix()}Next: '${cli} playbook get ${result.bullet.id}' or '${cli} mark ${result.bullet.id} --helpful|--harmful --reason "..."'`,
+      `${formatTipPrefix()}Next: '${cli} playbook get ${bullet.id}'` +
+        (bullet.deprecated ? "" : ` or '${cli} mark ${bullet.id} --helpful|--harmful --reason "..."'`),
     ),
   );
 }

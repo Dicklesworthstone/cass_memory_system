@@ -9,7 +9,7 @@
  * - Edge cases (no evidence, no feedback, deprecated bullets)
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import yaml from "yaml";
 import { buildWhyResult, whyCommand } from "../src/commands/why.js";
@@ -478,6 +478,7 @@ describe("why command - Unit Tests", () => {
         expect(process.exitCode).toBe(0);
         const output = parseJsonSuccessData(capture.logs.join(""));
         expect(output.bullet.id).toBe("b-deprecated123");
+        expect(output.bullet).toMatchObject({ state: "retired", deprecated: true });
       });
     });
 
@@ -503,6 +504,7 @@ describe("why command - Unit Tests", () => {
         expect(process.exitCode).toBe(0);
         const output = parseJsonSuccessData(capture.logs.join(""));
         expect(output.bullet.content).toContain("AVOID:");
+        expect(output.bullet).toMatchObject({ type: "anti-pattern", isNegative: true, state: "active" });
       });
     });
 
@@ -958,6 +960,73 @@ describe("why stored validation history", () => {
     return file;
   }
 
+  test("CLI and MCP distinguish a scoped pitfall from the earlier instruction with identical text", async () => {
+    await withTempCassHome(async env => {
+      const source = policyWorkspace(env, "origin", ["PRIVATE_SELECTOR"]);
+      const bullet: PlaybookBullet = {
+        ...createTestBullet({ content: "Retry the failed transaction automatically" }),
+        scope: "framework", scopeKey: "PRIVATE_SELECTOR", kind: "anti_pattern", state: "draft",
+        sourceSessions: [sourceSession(env, "proposal", source)],
+      };
+      bullet.validationHistory = [createTestValidationRecord({
+        rule: snapshotRuleDefinition({ ...bullet, scope: "language", scopeKey: "Python", kind: "workflow_rule" }),
+      })];
+      await setupTestEnv(env, [bullet]);
+      const stored = readFileSync(env.playbookPath, "utf8");
+      const capture = captureConsole();
+      let data: any;
+      try {
+        await whyCommand(bullet.id, { json: true, history: false });
+        data = parseJsonSuccessData(capture.logs.join(""));
+        capture.logs.length = 0;
+        await whyCommand(bullet.id, { history: false });
+        const output = capture.logs.join("\n");
+        expect(output).toContain("Pitfall to avoid (framework: [REDACTED]) • draft");
+        expect(output).toContain("Earlier or different instruction • Rule (language: Python)");
+        expect(output).not.toContain("PRIVATE_SELECTOR");
+      } finally {
+        capture.restore();
+      }
+      expect(data.bullet).toMatchObject({ scope: "framework", scopeKey: "[REDACTED]", kind: "anti_pattern",
+        state: "draft", deprecated: false, type: "anti-pattern", isNegative: true });
+      expect(data.validationHistory.records[0]).toMatchObject({ matchesCurrentRule: false,
+        rule: { type: "rule", isNegative: false, scope: "language", scopeKey: "Python" } });
+      const response = await serveTest.routeRequest({ jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "cm_why", arguments: { bulletId: bullet.id, history: false } } });
+      if (!("result" in response)) throw new Error("Expected an MCP explanation");
+      const mcp = JSON.parse((response.result as { content: Array<{ text: string }> }).content[0].text);
+      expect(mcp.bullet).toEqual(data.bullet);
+      expect(mcp.validationHistory).toEqual(data.validationHistory);
+      expect(JSON.stringify(mcp)).not.toContain("PRIVATE_SELECTOR");
+      expect(readFileSync(env.playbookPath, "utf8")).toBe(stored);
+    });
+  });
+
+  test("blocked advice remains inspectable as history without suggesting feedback", async () => {
+    await withTempCassHome(async env => {
+      const bullet: PlaybookBullet = { ...createTestBullet(), type: "anti-pattern", scope: "task", scopeKey: "deploy" };
+      await setupTestEnv(env, [bullet]);
+      writeFileSync(join(env.cassMemoryDir, "blocked.log"), JSON.stringify({
+        id: "b-forgotten", content: bullet.content, reason: "superseded",
+      }) + "\n");
+      const capture = captureConsole();
+      try {
+        await whyCommand(bullet.id, { json: true, history: false });
+        const data = parseJsonSuccessData(capture.logs.join(""));
+        expect(data.bullet).toMatchObject({ type: "anti-pattern", isNegative: true,
+          state: "retired", deprecated: true, deprecationReason: "BLOCKED_CONTENT" });
+        capture.logs.length = 0;
+        await whyCommand(bullet.id, { history: false });
+        const output = capture.logs.join("\n");
+        expect(output).toContain("Pitfall to avoid (task: deploy) • retired");
+        expect(output).toContain("Historical entry only");
+        expect(output).not.toContain(`mark ${bullet.id}`);
+      } finally {
+        capture.restore();
+      }
+    });
+  });
+
   test("CLI and MCP expose saved validation for a portable repository rule with exact remote coordinates", async () => {
     await withTempCassHome(async env => {
       await withTempGitRepo(async workspace => {
@@ -991,6 +1060,7 @@ describe("why stored validation history", () => {
           capture.restore();
         }
         expect(data.bullet.content).toBe(bullet.content);
+        expect(data.bullet).toMatchObject({ scope: "workspace", workspace: realpathSync(workspace), type: "rule", isNegative: false });
         expect(data.history).toBeUndefined();
         expect(data.validationHistory).toEqual({ total: 1, omitted: 0, records: [{ ...record, matchesCurrentRule: true }] });
         const response = await serveTest.routeRequest({ jsonrpc: "2.0", id: 1, method: "tools/call",
