@@ -8,6 +8,7 @@
 import path from "node:path";
 import chalk from "chalk";
 import { loadConfig } from "../config.js";
+import { captureHistoryPolicyWorkspaces } from "../history-evidence.js";
 import { isRemoteValidationEvidence, loadRuleSourceDiaries, resolveRuleSanitization } from "../rule-privacy.js";
 import {
   formatKv,
@@ -29,6 +30,7 @@ import { compileExtraPatterns, sanitize } from "../sanitize.js";
 import {
   type Config,
   type CassHitOrigin,
+  type CassSearchHit,
   type DiaryEntry,
   ErrorCode,
   type ErrorCodeType,
@@ -63,6 +65,10 @@ interface WhyHistory {
   hits: Array<{
     sessionPath: string;
     line: number;
+    /** Archive coordinates accepted by memory_read, alongside why's display fields. */
+    path: string;
+    lineNumber: number;
+    historyPolicyWorkspaces: ReturnType<typeof captureHistoryPolicyWorkspaces>;
     agent: string;
     timestamp?: string;
     snippet: string;
@@ -130,11 +136,12 @@ async function explanationSanitization(
   bullet: PlaybookBullet,
   config: Config,
   diaries: Iterable<DiaryEntry>,
+  policyWorkspaces: Map<string, string>,
   workspace?: string,
   repoRoot?: string | null,
 ) {
   try {
-    return await resolveRuleSanitization([bullet], config, { diaries, workspace, repoRoot });
+    return await resolveRuleSanitization([bullet], config, { diaries, workspace, repoRoot, policyWorkspaces });
   } catch {
     throw new WhyPolicyError();
   }
@@ -151,6 +158,7 @@ async function searchHistoryEvidence(
   limit: number,
   workspace: string | undefined,
   redact: (text: string) => string,
+  policyWorkspaces: ReadonlyMap<string, string>,
 ): Promise<WhyHistory | undefined> {
   const pointer = redact(normalizeSearchPointer(redact(bullet.searchPointer ?? "")));
   const source: WhyHistory["source"] = pointer ? "searchPointer" : "content";
@@ -158,27 +166,42 @@ async function searchHistoryEvidence(
   const cassQuery = buildCassHistoryQuery(query);
   if (!cassQuery) return undefined;
   const days = config.validationLookbackDays;
+  // A path can occur in multiple conversations and SSH archives. Bind policy
+  // to the exact hit before ranking and preserve it if the source later moves.
+  const hitPolicies = new Map<CassSearchHit, { addresses: Map<string, string>; protect: (value: string) => string }>();
   const result = await safeCassSearchWithDegraded(
     cassQuery,
-    { limit, days, workspace, timeout: config.cassHistoryTimeoutSeconds },
+    {
+      limit, days, workspace, timeout: config.cassHistoryTimeoutSeconds,
+      onHitPolicy: (hit, addresses, protect) => hitPolicies.set(hit, { addresses, protect }),
+    },
     config.cassPath,
     config,
   );
   return {
     query,
     source,
-    command: cassSearchCommand(cassQuery, days, workspace),
-    hits: result.hits.slice(0, limit).map((h) => ({
-      sessionPath: h.source_path,
-      line: h.line_number,
-      agent: h.agent,
-      ...(h.timestamp ? { timestamp: h.timestamp } : {}),
-      ...(h.origin ? { origin: h.origin } : {}),
-      ...(h.source_id != null ? { sourceId: h.source_id } : {}),
-      ...(h.conversation_id != null ? { conversationId: h.conversation_id } : {}),
-      ...(h.workspace ? { workspace: h.workspace } : {}),
-      snippet: truncate(redact(h.snippet).replace(/\s+/g, " ").trim(), 240),
-    })),
+    command: cassSearchCommand(cassQuery, days, workspace && redact(workspace)),
+    hits: result.hits.slice(0, limit).map((h) => {
+      const policy = hitPolicies.get(h);
+      return {
+        sessionPath: h.source_path,
+        line: h.line_number,
+        path: h.source_path,
+        lineNumber: h.line_number,
+        historyPolicyWorkspaces: policy
+          ? captureHistoryPolicyWorkspaces([...policyWorkspaces, ...policy.addresses], policy.protect)
+          : null,
+        agent: h.agent,
+        ...(h.timestamp ? { timestamp: h.timestamp } : {}),
+        ...(h.origin ? { origin: h.origin } : {}),
+        ...(h.source_id != null ? { sourceId: h.source_id } : {}),
+        ...(h.conversation_id != null ? { conversationId: h.conversation_id } : {}),
+        // Protected local directories are already bound by digest above.
+        ...(h.workspace && policy?.protect(h.workspace) === h.workspace ? { workspace: h.workspace } : {}),
+        snippet: truncate(redact(h.snippet).replace(/\s+/g, " ").trim(), 240),
+      };
+    }),
     ...(result.degraded
       ? { unavailable: redact(result.degraded.message || result.degraded.reason) }
       : {}),
@@ -313,8 +336,10 @@ export async function buildWhyResult(
   // Resolve all provenance before applying the display limit: a hidden source
   // can still have contributed private text to the rule or its reasoning.
   const sourceDiaries = await loadRuleSourceDiaries([bullet], config);
+  const policyWorkspaces = new Map<string, string>([[process.cwd(), process.cwd()]]);
+  if (workspace) policyWorkspaces.set(workspace, workspace);
   const sanitization = await explanationSanitization(
-    bullet, config, sourceDiaries.values(), workspace, sources?.repoRoot,
+    bullet, config, sourceDiaries.values(), policyWorkspaces, workspace, sources?.repoRoot,
   );
   const policy = { ...sanitization, extraPatterns: compileExtraPatterns(sanitization.extraPatterns) };
   const redact = (text: string) => sanitize(text, policy);
@@ -357,7 +382,7 @@ export async function buildWhyResult(
   }
 
   const history = includeHistory
-    ? await searchHistoryEvidence(bullet, { ...config, sanitization }, verbose ? 10 : 5, workspace, redact)
+    ? await searchHistoryEvidence(bullet, { ...config, sanitization }, verbose ? 10 : 5, workspace, redact, policyWorkspaces)
     : undefined;
   const savedValidation = [...(bullet.validationHistory ?? [])]
     .sort((a, b) => b.validatedAt.localeCompare(a.validatedAt));

@@ -730,6 +730,14 @@ describe("whyCommand history evidence (search pointers)", () => {
       expect(out.data.history.source).toBe("searchPointer");
       expect(out.data.history.query).toBe("jwt expiry");
       expect(out.data.history.hits[0]).toMatchObject({ sessionPath: "/s/auth.jsonl", line: 7 });
+      const hit = out.data.history.hits[0];
+      expect(hit).not.toHaveProperty("sourceId");
+      expect(hit).not.toHaveProperty("conversationId");
+      const read = await serveTest.routeRequest({ jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "memory_read", arguments: { hit } } });
+      expect(read).toMatchObject({ result: { isError: true, structuredContent: {
+        success: false, degraded: { reason: "INVALID_INPUT" },
+      } } });
     });
   });
 
@@ -898,6 +906,82 @@ describe("why read-time privacy", () => {
       } finally {
         if (oldCassPath === undefined) delete process.env.CASS_PATH;
         else process.env.CASS_PATH = oldCassPath;
+      }
+    });
+  });
+
+  test("memory_read reopens CLI and MCP why hits under every original policy after the source moves", async () => {
+    await withTempCassHome(async env => {
+      const caller = sourceWorkspace(env, "caller", ["CALLER_ONLY"]);
+      const project = sourceWorkspace(env, "project", ["PROJECT_ONLY"]);
+      const ruleSource = sourceWorkspace(env, "rule-origin", ["RULE_ONLY"]);
+      const indexed = sourceWorkspace(env, "hidden-index", ["hidden-index", "INDEX_ONLY"]);
+      const recorded = sourceWorkspace(env, "recorded", ["RECORDED_ONLY"]);
+      const reader = sourceWorkspace(env, "reader", ["READER_ONLY"]);
+      const sessionPath = recordedSession(env, "archived", recorded);
+      const bullet = createTestBullet({
+        content: "Inspect failed migrations", sourceSessions: [recordedSession(env, "lesson", ruleSource)],
+      });
+      await setupTestEnv(env, [bullet]);
+      const secrets = ["CALLER_ONLY", "PROJECT_ONLY", "RULE_ONLY", "INDEX_ONLY", "RECORDED_ONLY", "NEW_ONLY", "READER_ONLY"];
+      const cassPath = await makeCassStub(env.home, {
+        search: JSON.stringify([{
+          source_path: sessionPath, line_number: 9, source_id: "local", conversation_id: 62, workspace: indexed,
+          agent: "codex", snippet: "Migration RULE_ONLY INDEX_ONLY RECORDED_ONLY", score: 1,
+        }]),
+        expand: JSON.stringify([{
+          line: 9, message_index: 9, coordinate_space: "message_index", content_source: "archive",
+          message_id: 405, conversation_id: 62, source_id: "local", role: "user",
+          content: `Migration ${secrets.join(" ")} confirmed`, is_target: true, highlighted: true,
+        }]),
+      });
+      const call = async (name: string, args: Record<string, unknown>) => {
+        const response = await serveTest.routeRequest({ jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name, arguments: args } });
+        if (!("result" in response)) throw new Error("Expected an MCP tool result");
+        const data = JSON.parse(response.result.content[0].text);
+        expect(response.result.structuredContent).toEqual(data);
+        return data;
+      };
+      const previous = process.env.CASS_PATH;
+      const cwd = process.cwd();
+      try {
+        process.env.CASS_PATH = cassPath;
+        process.chdir(caller);
+        const capture = captureConsole();
+        let cliHit: any;
+        try {
+          await whyCommand(bullet.id, { json: true, workspace: project });
+          cliHit = parseJsonSuccessData(capture.logs.join("")).history.hits[0];
+        } finally {
+          capture.restore();
+        }
+        const mcp = await call("cm_why", { bulletId: bullet.id, workspace: project });
+        const hit = mcp.history.hits[0];
+        expect(hit).toEqual(cliHit);
+        expect(hit).toMatchObject({ path: sessionPath, lineNumber: 9, sourceId: "local",
+          conversationId: 62, origin: { kind: "local" } });
+        expect(JSON.stringify(hit)).not.toContain("hidden-index");
+        expect(hit.snippet).toBe("Migration [REDACTED] [REDACTED] [REDACTED]");
+
+        // The local transcript no longer points to the recorded project.
+        writeFileSync(sessionPath, JSON.stringify({ type: "session_meta", payload: { cwd: reader } }) + "\n");
+        writeFileSync(join(ruleSource, ".cass", "config.json"), JSON.stringify({
+          sanitization: { extraPatterns: ["RULE_ONLY", "NEW_ONLY"] },
+        }));
+        process.chdir(reader);
+        expect(await call("memory_read", { hit })).toMatchObject({
+          success: false, degraded: { reason: "SOURCE_POLICY_UNAVAILABLE" },
+        });
+        const read = await call("memory_read", { hit: cliHit, policyWorkspaces: [indexed], contextLines: 0 });
+        expect(read).toMatchObject({ success: true, lineNumber: 9, conversationId: 62,
+          messages: [{ messageId: 405, isTarget: true }] });
+        expect(read.messages[0].content).toContain("confirmed");
+        for (const secret of secrets) expect(JSON.stringify(read)).not.toContain(secret);
+      } finally {
+        process.chdir(cwd);
+        if (previous === undefined) delete process.env.CASS_PATH;
+        else process.env.CASS_PATH = previous;
       }
     });
   });
@@ -1240,6 +1324,7 @@ describe("why stored validation history", () => {
       try {
         const result = await buildWhyResult(bullet, config, false, true);
         expect(result.history?.hits).toEqual(hits.map(hit => ({ sessionPath: hit.source_path, line: hit.line_number,
+          path: hit.source_path, lineNumber: hit.line_number, historyPolicyWorkspaces: [realpathSync(process.cwd())],
           agent: hit.agent, snippet: hit.snippet, origin: hit.origin, sourceId: hit.source_id,
           conversationId: hit.conversation_id, workspace: hit.workspace })));
       } finally {

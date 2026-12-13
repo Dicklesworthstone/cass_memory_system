@@ -447,13 +447,13 @@ const TOOL_DEFS = [
   },
   {
     name: "memory_read",
-    description: "Read an archived message from a local or enabled SSH source. Pass a complete cm_context historySnippets entry or memory_search cass entry as hit to reapply every original source privacy policy, including when reading saved results elsewhere. Protected policy directories can be supplied through policyWorkspaces. Direct reads accept path, lineNumber and archive identity fields. Complete messages are sanitized before truncation.",
+    description: "Read an archived message from a local or enabled SSH source. Pass a complete cm_context historySnippets entry, cm_why history.hits entry or memory_search cass entry as hit to reapply every original source privacy policy, including when reading saved results elsewhere. Protected policy directories can be supplied through policyWorkspaces. Direct reads accept path, lineNumber and archive identity fields. Complete messages are sanitized before truncation.",
     inputSchema: {
       type: "object",
       properties: {
         hit: {
           type: "object",
-          description: "Complete unmodified cm_context historySnippets entry or memory_search cass entry, including archive identity and historyPolicyWorkspaces. Use one coordinate spelling throughout.",
+          description: "Complete unmodified cm_context historySnippets entry, cm_why history.hits entry or memory_search cass entry, including archive identity and historyPolicyWorkspaces. Use one coordinate spelling throughout.",
           required: ["origin", "historyPolicyWorkspaces"],
           oneOf: [
             { required: ["path", "lineNumber", "sourceId", "conversationId"] },
