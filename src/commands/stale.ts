@@ -8,7 +8,7 @@
 import chalk from "chalk";
 import { loadConfig } from "../config.js";
 import { formatRule, formatTipPrefix, getOutputStyle, wrapText } from "../output.js";
-import { getActiveBullets, loadMergedPlaybookWithSources } from "../playbook.js";
+import { formatRuleScope, getActiveBullets, loadMergedPlaybookWithSources, ruleDisplayMetadata } from "../playbook.js";
 import { createRuleRedactor } from "../rule-privacy.js";
 import { getEffectiveScore } from "../scoring.js";
 import { ErrorCode, type PlaybookBullet } from "../types.js";
@@ -26,12 +26,11 @@ export interface StaleFlags {
   json?: boolean;
 }
 
-interface StaleBullet {
+interface StaleBullet extends ReturnType<typeof ruleDisplayMetadata> {
   id: string;
   daysSinceLastFeedback: number;
   content: string;
   category: string;
-  scope: string;
   score: number;
   maturity: string;
   lastFeedback: {
@@ -161,46 +160,32 @@ export async function staleCommand(flags: StaleFlags = {}): Promise<void> {
   }
 
   // Calculate staleness for each bullet
-  const staleBullets: StaleBullet[] = [];
-
-  for (const bullet of bullets) {
-    const staleness = calculateStaleness(bullet);
-
-    if (staleness.days >= threshold) {
-      const score = getEffectiveScore(bullet, config);
-      staleBullets.push({
-        id: bullet.id,
-        daysSinceLastFeedback: staleness.days,
-        content: bullet.content,
-        category: bullet.category || "uncategorized",
-        scope: bullet.scope || "global",
-        score: Number(score.toFixed(2)),
-        maturity: bullet.maturity || "candidate",
-        lastFeedback: {
-          action: staleness.lastAction,
-          timestamp: staleness.lastTimestamp,
-        },
-        recommendation: getRecommendation(
-          bullet.id,
-          staleness.days,
-          score,
-          bullet.maturity || "candidate",
-          cli,
-        ),
-      });
-    }
-  }
-
-  // Sort by days descending (most stale first)
-  staleBullets.sort((a, b) => b.daysSinceLastFeedback - a.daysSinceLastFeedback);
-  const displayedIds = new Set(staleBullets.map(bullet => bullet.id));
+  const selected = bullets.map(bullet => ({ bullet, staleness: calculateStaleness(bullet) }))
+    .filter(({ staleness }) => staleness.days >= threshold);
+  const displayedIds = new Set(selected.map(({ bullet }) => bullet.id));
   const redact = await createRuleRedactor(bullets.filter(bullet => displayedIds.has(bullet.id)), config, {
     repoRoot: sources.repoRoot,
   });
-  for (const bullet of staleBullets) {
-    bullet.content = redact(bullet.content);
-    bullet.category = redact(bullet.category);
-  }
+  const staleBullets: StaleBullet[] = selected.map(({ bullet, staleness }) => {
+    const score = getEffectiveScore(bullet, config);
+    return {
+      id: bullet.id,
+      daysSinceLastFeedback: staleness.days,
+      content: redact(bullet.content),
+      category: redact(bullet.category || "uncategorized"),
+      ...ruleDisplayMetadata(bullet, redact, sources),
+      score: Number(score.toFixed(2)),
+      maturity: bullet.maturity || "candidate",
+      lastFeedback: {
+        action: staleness.lastAction,
+        timestamp: staleness.lastTimestamp,
+      },
+      recommendation: getRecommendation(bullet.id, staleness.days, score, bullet.maturity || "candidate", cli),
+    };
+  });
+
+  // Sort by days descending (most stale first)
+  staleBullets.sort((a, b) => b.daysSinceLastFeedback - a.daysSinceLastFeedback);
 
   if (flags.json) {
     printJsonResult(
@@ -264,8 +249,8 @@ function printStaleBullets(
 
     console.log(
       `${daysLabel} ${chalk.bold(`[${b.id}]`)}${chalk.dim(
-        ` ${b.category}/${b.scope} • ${b.maturity} • score ${scoreLabel}`,
-      )}`,
+        ` ${b.category}/${formatRuleScope(b)} • ${b.maturity} • score ${scoreLabel} • ${b.state}`,
+      )}${b.isNegative ? chalk.yellow(" • pitfall to avoid") : ""}`,
     );
 
     for (const line of wrapText(b.content.trim().replace(/\s+/g, " "), wrapWidth)) {

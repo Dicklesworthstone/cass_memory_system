@@ -79,6 +79,7 @@ describe("staleCommand", () => {
 
           const oldFeedback = createTestBullet({
             id: "b-old-feedback",
+            type: "anti-pattern",
             content: "Has older feedback; should use most recent feedback timestamp.",
             createdAt: isoDaysAgo(250),
             updatedAt: isoDaysAgo(1),
@@ -86,7 +87,7 @@ describe("staleCommand", () => {
               createTestFeedbackEvent("helpful", { timestamp: isoDaysAgo(120) }),
               createTestFeedbackEvent("harmful", { timestamp: isoDaysAgo(100) }),
             ],
-            scope: "global",
+            scope: "task", scopeKey: "deployment",
             maturity: "established",
           });
 
@@ -119,6 +120,10 @@ describe("staleCommand", () => {
           expect(ids).toEqual(["b-no-feedback", "b-old-feedback"]);
 
           const old = parsed.data.bullets.find((b: any) => b.id === "b-old-feedback");
+          expect(old).toMatchObject({ type: "anti-pattern", isNegative: true, scope: "task", scopeKey: "deployment" });
+          const human = await captureStdout(() => staleCommand({ days: 90, scope: "all" }));
+          expect(human).toContain("task: deployment");
+          expect(human).toContain("pitfall to avoid");
           expect(old.lastFeedback.action).toBe("harmful");
           expect(old.lastFeedback.timestamp).toBe(isoDaysAgo(100));
           expect(old.daysSinceLastFeedback).toBeGreaterThanOrEqual(100);

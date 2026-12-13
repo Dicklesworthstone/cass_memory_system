@@ -1,7 +1,7 @@
 import chalk from "chalk";
 import { loadConfig } from "../config.js";
 import { formatRule, formatTipPrefix, getOutputStyle, wrapText } from "../output.js";
-import { getActiveBullets, isAntiPattern, loadMergedPlaybookWithSources, type MergedPlaybookWithSources } from "../playbook.js";
+import { formatRuleScope, getActiveBullets, loadMergedPlaybookWithSources, ruleDisplayMetadata, type MergedPlaybookWithSources } from "../playbook.js";
 import { getEffectiveScore } from "../scoring.js";
 import { createRuleRedactor, RulePrivacyError } from "../rule-privacy.js";
 import {
@@ -44,16 +44,11 @@ export interface SimilarFlags extends NamedScopeFilters {
   stats?: boolean;
 }
 
-export interface SimilarResultItem {
+export interface SimilarResultItem extends ReturnType<typeof ruleDisplayMetadata> {
   id: string;
   similarity: number;
   content: string;
   category: string;
-  scope: string;
-  scopeKey?: string;
-  workspace?: string;
-  type: "rule" | "anti-pattern";
-  isNegative: boolean;
   effectiveScore: number;
   preview: string;
 }
@@ -205,11 +200,9 @@ export async function generateSimilarResults(
       similarity,
       content,
       category: redact(bullet.category),
-      scope: bullet.scope,
-      ...(bullet.scopeKey ? { scopeKey: redact(bullet.scopeKey) } : {}),
-      ...(bullet.workspace ? { workspace: redact(bullet.workspace) } : {}),
-      type: isAntiPattern(bullet) ? "anti-pattern" : "rule",
-      isNegative: isAntiPattern(bullet),
+      ...ruleDisplayMetadata(bullet, redact, sources),
+      // Named rules may carry a source workspace as well as their selector.
+      ...(bullet.scope !== "workspace" && bullet.workspace ? { workspace: redact(bullet.workspace) } : {}),
       effectiveScore,
       preview: truncate(content.trim().replace(/\s+/g, " "), 120),
     };
@@ -292,7 +285,7 @@ export async function similarCommand(query: string, flags: SimilarFlags): Promis
       const score = r.effectiveScore.toFixed(1);
       console.log(
         chalk.bold(`${i + 1}. [${r.id}]`) +
-          chalk.dim(` • sim ${sim} • score ${score} • ${r.category}/${r.scope}`) +
+          chalk.dim(` • sim ${sim} • score ${score} • ${r.category}/${formatRuleScope(r)} • ${r.state}`) +
           (r.isNegative ? chalk.yellow(" • pitfall to avoid") : ""),
       );
 

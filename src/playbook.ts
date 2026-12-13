@@ -1262,6 +1262,32 @@ export function ruleWorkspace(
   return sources?.repoBulletIds.has(bullet.id) ? sources.repoRoot ?? undefined : undefined;
 }
 
+/** Keep the meaning and applicability of a rule when projecting a short list. */
+export function ruleDisplayMetadata(
+  bullet: PlaybookBullet,
+  redact: (text: string) => string,
+  sources?: Pick<MergedPlaybookWithSources, "repoRoot" | "repoBulletIds">,
+) {
+  const negative = isAntiPattern(bullet);
+  const workspace = ruleWorkspace(bullet, sources);
+  return {
+    scope: bullet.scope,
+    ...(bullet.scopeKey ? { scopeKey: redact(bullet.scopeKey) } : {}),
+    ...(workspace ? { workspace: redact(workspace) } : {}),
+    kind: bullet.kind,
+    type: negative ? "anti-pattern" as const : "rule" as const,
+    isNegative: negative,
+    state: bullet.state,
+  };
+}
+
+/** Only format projected, already redacted selectors. */
+export function formatRuleScope(rule: { scope: string; scopeKey?: string; workspace?: string }): string {
+  if (rule.scope === "global") return "global";
+  const selector = rule.scope === "workspace" ? rule.workspace : rule.scopeKey;
+  return `${rule.scope}: ${selector?.trim() || "unspecified"}`;
+}
+
 /** Freeze the instruction that was actually evaluated, before any refinement. */
 export function snapshotRuleDefinition(data: NewBulletData): RuleValidationRecord["rule"] {
   return {

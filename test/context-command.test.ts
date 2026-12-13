@@ -1984,6 +1984,19 @@ describe("context applicability", () => {
       expect(open.result.relevantBullets).toHaveLength(8);
       expect(open.result.relevantBullets.find((b) => b.id === "typescript")?.scopeKey).toBe("typescript");
       expect(open.result.antiPatterns).toHaveLength(2);
+      for (const format of ["markdown", undefined] as const) {
+        const capture = captureConsole();
+        try {
+          await contextCommand(content, { ...filters, history: 0, format });
+          const rendered = capture.getOutput();
+          expect(rendered.match(/language: python/g)).toHaveLength(2);
+          expect(rendered).toContain("framework: react");
+          expect(rendered).toContain("task: review");
+          expect(rendered).not.toContain("language: typescript");
+        } finally {
+          capture.restore();
+        }
+      }
     });
   });
 
@@ -2016,6 +2029,7 @@ describe("context applicability", () => {
             });
             expect(result.relevantBullets).toHaveLength(1);
             expect(result.retrieval?.candidates).toBe(2);
+            expect(result.relevantBullets[0].workspace).toBe(realpathSync(requestedRepo));
             const log = readFileSync(path.join(requestedRepo, ".cass/context-log.jsonl"), "utf8");
             expect(log).not.toContain("PROJECT_SECRET_123");
             expect(JSON.parse(log).ruleIds).toEqual(result.relevantBullets.map((b) => b.id));

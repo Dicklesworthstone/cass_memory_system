@@ -63,6 +63,29 @@ type JsonEnvelope<T> = {
 };
 
 describe("top command - Unit Tests", () => {
+  test("shows applicability and pitfall direction even for a highly ranked legacy warning", async () => {
+    await withTempCassHome(async env => {
+      await withCwd(env.home, async () => {
+        const warning = createTestBullet({
+          kind: "anti_pattern", content: "Retry failed migrations blindly",
+          scope: "framework", scopeKey: "PRIVATE_FRAMEWORK", state: "active",
+          helpfulCount: 1, feedbackEvents: [createTestFeedbackEvent("helpful", 0)],
+        });
+        writeFileSync(env.configPath, JSON.stringify({ sanitization: { extraPatterns: ["PRIVATE_FRAMEWORK"] } }));
+        writeFileSync(env.playbookPath, yaml.stringify(createTestPlaybook([warning])));
+        const json = await captureConsoleLog(() => topCommand(1, { json: true }));
+        expect(JSON.parse(json.output).data.bullets[0]).toMatchObject({
+          content: warning.content, type: "anti-pattern", isNegative: true, kind: "anti_pattern",
+          scope: "framework", scopeKey: "[REDACTED]", state: "active",
+        });
+        const human = await captureConsoleLog(() => topCommand(1, {}));
+        expect(human.output).toContain("pitfall to avoid");
+        expect(human.output).toContain("framework: [REDACTED]");
+        expect(human.output).not.toContain("PRIVATE_FRAMEWORK");
+      });
+    });
+  });
+
   test("returns top-ranked bullets in score order and respects count limit", async () => {
     await withTempCassHome(async (env) => {
       await withCwd(env.home, async () => {

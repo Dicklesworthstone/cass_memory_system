@@ -14,7 +14,7 @@ import {
   getOutputStyle,
   wrapText,
 } from "../output.js";
-import { getActiveBullets, loadMergedPlaybookWithSources } from "../playbook.js";
+import { formatRuleScope, getActiveBullets, loadMergedPlaybookWithSources, ruleDisplayMetadata } from "../playbook.js";
 import { createRuleRedactor } from "../rule-privacy.js";
 import { getEffectiveScore } from "../scoring.js";
 import { ErrorCode } from "../types.js";
@@ -34,13 +34,12 @@ export interface TopFlags {
   json?: boolean;
 }
 
-interface RankedBullet {
+interface RankedBullet extends ReturnType<typeof ruleDisplayMetadata> {
   rank: number;
   id: string;
   score: number;
   content: string;
   category: string;
-  scope: string;
   maturity: string;
   feedback: { helpful: number; harmful: number };
   lastUsed: string;
@@ -137,7 +136,7 @@ export async function topCommand(count: number = 10, flags: TopFlags = {}): Prom
     score: Number(s.score.toFixed(2)),
     content: redact(s.bullet.content),
     category: redact(s.bullet.category || "uncategorized"),
-    scope: s.bullet.scope || "global",
+    ...ruleDisplayMetadata(s.bullet, redact, sources),
     maturity: s.bullet.maturity || "candidate",
     feedback: {
       helpful: s.bullet.helpfulCount || 0,
@@ -210,8 +209,8 @@ function printTopBullets(bullets: RankedBullet[], flags: TopFlags): void {
 
     console.log(
       `${chalk.bold(`${b.rank}. [${b.id}]`)}${chalk.dim(
-        ` • score ${scoreColor(b.score.toFixed(1))} • ${maturityPrefix}${b.maturity} • ${b.category}/${b.scope}`,
-      )}`,
+        ` • score ${scoreColor(b.score.toFixed(1))} • ${maturityPrefix}${b.maturity} • ${b.category}/${formatRuleScope(b)} • ${b.state}`,
+      )}${b.isNegative ? chalk.yellow(" • pitfall to avoid") : ""}`,
     );
 
     for (const line of wrapText(b.content.trim().replace(/\s+/g, " "), wrapWidth)) {

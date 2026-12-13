@@ -13,6 +13,7 @@ import {
   getActiveBullets,
   isAntiPattern,
   loadMergedPlaybookWithSources,
+  ruleDisplayMetadata,
   type MergedPlaybookWithSources,
 } from "../playbook.js";
 import { createRuleRedactor, redactConflictForDisplay, redactPlaybookForDisplay, resolveRuleSanitization } from "../rule-privacy.js";
@@ -780,7 +781,12 @@ function countBy<T>(items: T[], keyFn: (item: T) => string): Record<string, numb
   }, {});
 }
 
-function computePlaybookStats(playbook: any, config: any, redact: (text: string) => string = text => text) {
+function computePlaybookStats(
+  playbook: any,
+  config: any,
+  redact: (text: string) => string = text => text,
+  sources?: Pick<MergedPlaybookWithSources, "repoRoot" | "repoBulletIds">,
+) {
   const bullets: PlaybookBullet[] = playbook?.bullets || [];
   const active = getActiveBullets(playbook);
 
@@ -803,6 +809,7 @@ function computePlaybookStats(playbook: any, config: any, redact: (text: string)
     .map(({ bullet, score }) => ({
       id: bullet.id,
       content: redact(bullet.content),
+      ...ruleDisplayMetadata(bullet, redact, sources),
       score,
       helpfulCount: bullet.helpfulCount || 0,
     }));
@@ -1609,7 +1616,7 @@ async function handleResourceRead(uri: string): Promise<{ uri: string; mimeType:
       const redact = await createRuleRedactor(getActiveBullets(sources.playbook), config, {
         repoRoot: sources.repoRoot,
       });
-      const stats = computePlaybookStats(sources.playbook, config, redact);
+      const stats = computePlaybookStats(sources.playbook, config, redact, sources);
       return { uri, mimeType: "application/json", data: stats };
     }
     case "cm://serve":

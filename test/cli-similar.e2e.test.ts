@@ -299,6 +299,9 @@ describe("E2E: CLI similar command", () => {
         capture.restore();
       }
       expect(capture.logs.join("\n")).toContain("pitfall");
+      expect(capture.logs.join("\n")).toContain("framework: django");
+      expect(capture.logs.join("\n")).toContain("language: python");
+      expect(capture.logs.join("\n")).toContain("task: review");
     });
   });
 

@@ -16,7 +16,7 @@ import {
   iconPrefix,
   wrapText,
 } from "../output.js";
-import { feedbackDefinitionHash, getActiveBullets, groupRulesAndPitfalls, isAntiPattern, loadMergedPlaybookWithSources, type MergedPlaybookWithSources, ruleWorkspace } from "../playbook.js";
+import { feedbackDefinitionHash, formatRuleScope, getActiveBullets, groupRulesAndPitfalls, isAntiPattern, loadMergedPlaybookWithSources, type MergedPlaybookWithSources, ruleWorkspace } from "../playbook.js";
 import { createProgress, type ProgressReporter } from "../progress.js";
 import { sanitize, sanitizeWithBoundaries } from "../sanitize.js";
 import { getEffectiveScore, getFeedbackMultiplier } from "../scoring.js";
@@ -197,13 +197,15 @@ function safeDeprecatedPatternMatcher(pattern: string): (text: string) => boolea
 export function toContextBullet(
   b: ScoredBullet,
   redact: (text: string) => string = text => text,
+  sources?: Pick<MergedPlaybookWithSources, "repoRoot" | "repoBulletIds">,
 ): ContextBullet {
   const negative = isAntiPattern(b);
+  const workspace = ruleWorkspace(b, sources) ?? b.workspace;
   return {
     id: b.id,
     scope: b.scope,
     ...(b.scopeKey ? { scopeKey: redact(b.scopeKey) } : {}),
-    ...(b.workspace ? { workspace: redact(b.workspace) } : {}),
+    ...(workspace ? { workspace: redact(workspace) } : {}),
     category: redact(b.category),
     content: redact(b.content),
     type: negative ? "anti-pattern" : "rule",
@@ -298,6 +300,7 @@ export interface ContextSelectionStats {
 export function selectContextBullets(
   scored: ScoredBullet[],
   options: ContextSelectionOptions,
+  sources?: Pick<MergedPlaybookWithSources, "repoRoot" | "repoBulletIds">,
 ): { selected: ScoredBullet[]; stats: ContextSelectionStats } {
   const maxBullets =
     Number.isFinite(options.maxBullets) && options.maxBullets >= 0 ? options.maxBullets : 10;
@@ -319,7 +322,7 @@ export function selectContextBullets(
   let estimatedTokens = 0;
   let droppedByTokenBudget = 0;
   for (const b of capped) {
-    const cost = estimateTokensOf(toContextBullet(b));
+    const cost = estimateTokensOf(toContextBullet(b, undefined, sources));
     if (tokenBudget > 0 && selected.length > 0 && estimatedTokens + cost > tokenBudget) {
       droppedByTokenBudget = capped.length - selected.length;
       break;
@@ -374,6 +377,7 @@ export function buildContextResult(
   suggestedQueries: string[],
   limits: { maxBullets: number; maxHistory: number },
   redact: (text: string) => string = text => text,
+  sources?: Pick<MergedPlaybookWithSources, "repoRoot" | "repoBulletIds">,
 ): ContextResult {
   // Apply size limits
   const maxBullets =
@@ -381,8 +385,8 @@ export function buildContextResult(
   const maxHistory =
     Number.isFinite(limits.maxHistory) && limits.maxHistory >= 0 ? limits.maxHistory : 10;
 
-  const relevantBullets = rules.slice(0, maxBullets).map(bullet => toContextBullet(bullet, redact));
-  const transformedAntiPatterns = antiPatterns.slice(0, maxBullets).map(bullet => toContextBullet(bullet, redact));
+  const relevantBullets = rules.slice(0, maxBullets).map(bullet => toContextBullet(bullet, redact, sources));
+  const transformedAntiPatterns = antiPatterns.slice(0, maxBullets).map(bullet => toContextBullet(bullet, redact, sources));
 
   // Transform history snippets - simplify structure, truncate long snippets
   const historySnippets = history.slice(0, maxHistory).map((h) => ({
@@ -803,6 +807,7 @@ export async function generateContextResult(
   const { selected: topBullets, stats: selectionStats } = selectContextBullets(
     scoredBullets,
     selectionOptions,
+    sources,
   );
   if (selectionOptions.maxBullets === 0) {
     selectionStats.candidates = activeBullets.length;
@@ -901,6 +906,7 @@ export async function generateContextResult(
       maxHistory: historyLimit,
     },
     redact,
+    sources,
   );
   if (degraded) {
     result.degraded = degraded;
@@ -1040,6 +1046,7 @@ export async function contextWithoutCass(
     const { selected: topBullets, stats: selectionStats } = selectContextBullets(
       scoredBullets,
       contextSelectionOptions(config, { limit: maxBullets, minScore: filters.minScore }),
+      sources,
     );
 
     const { rules, antiPatterns } = groupRulesAndPitfalls(topBullets);
@@ -1064,8 +1071,8 @@ export async function contextWithoutCass(
 
     return redactContextResult({
       task,
-      relevantBullets: rules.map(bullet => toContextBullet(bullet, redact)),
-      antiPatterns: antiPatterns.map(bullet => toContextBullet(bullet, redact)),
+      relevantBullets: rules.map(bullet => toContextBullet(bullet, redact, sources)),
+      antiPatterns: antiPatterns.map(bullet => toContextBullet(bullet, redact, sources)),
       historySnippets: [],
       deprecatedWarnings: warnings,
       suggestedCassQueries: [],
@@ -1381,7 +1388,7 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
             ? b.effectiveScore.toFixed(1)
             : "n/a";
           console.log(
-            `- **${b.id}** (${b.category}/${b.kind}, relevance ${relevance}, confidence ${confidence}): ${b.content.trim()}`,
+            `- **${b.id}** (${b.category}/${b.kind}, ${formatRuleScope(b)}, ${b.state}, relevance ${relevance}, confidence ${confidence}): ${b.content.trim()}`,
           );
         }
         console.log("");
@@ -1392,7 +1399,7 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
         console.log(`(No pitfalls detected)\n`);
       } else {
         for (const b of antiPatterns) {
-          console.log(`- **${b.id}** (${b.category}/${b.kind}): ${b.content.trim()}`);
+          console.log(`- **${b.id}** (${b.category}/${b.kind}, ${formatRuleScope(b)}, ${b.state}): ${b.content.trim()}`);
         }
         console.log("");
       }
@@ -1489,7 +1496,7 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
         console.log(
           chalk.bold(`[${b.id}]`) +
             chalk.dim(
-              ` ${b.category}/${b.kind} • relevance ${relevance} • confidence ${confidence}${maturity}`,
+              ` ${b.category}/${b.kind} • ${formatRuleScope(b)} • ${b.state} • relevance ${relevance} • confidence ${confidence}${maturity}`,
             ),
         );
         for (const line of wrapText(b.content, contentWidth)) {
@@ -1517,7 +1524,7 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
       console.log(divider);
       const contentWidth = Math.max(24, maxWidth - 4);
       for (const b of antiPatterns) {
-        console.log(chalk.yellow(`- [${b.id}]`));
+        console.log(chalk.yellow(`- [${b.id}] • ${formatRuleScope(b)} • ${b.state}`));
         for (const line of wrapText(b.content, contentWidth)) {
           console.log(chalk.yellow(`  ${line}`));
         }

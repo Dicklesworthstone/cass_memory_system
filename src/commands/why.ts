@@ -20,6 +20,7 @@ import {
 } from "../output.js";
 import {
   isAntiPattern,
+  formatRuleScope,
   loadMergedPlaybookWithSources,
   type MergedPlaybookWithSources,
   ruleWorkspace,
@@ -450,9 +451,7 @@ export async function buildWhyResult(
 
 function definitionLabel(rule: RuleDefinition): string {
   const role = isAntiPattern(rule) ? "Pitfall to avoid" : "Rule";
-  const selector = rule.scope === "workspace" ? rule.workspace : rule.scopeKey;
-  const scope = rule.scope === "global" ? "global" : `${rule.scope}: ${selector?.trim() || "unspecified"}`;
-  return `${role} (${scope})`;
+  return `${role} (${formatRuleScope(rule)})`;
 }
 
 function printWhyResult(result: WhyResult, verbose?: boolean): void {

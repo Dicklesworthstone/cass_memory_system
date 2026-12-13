@@ -38,6 +38,15 @@ function parseToolResult<T>(result: unknown): T {
 describe("serve module stats (unit)", () => {
   const config = createTestConfig();
 
+  test("top performers retain scope, lifecycle and legacy pitfall meaning under redaction", () => {
+    const warning = createTestBullet({ content: "Skip type checking", isNegative: true,
+      scope: "language", scopeKey: "sensitive", state: "draft" });
+    const stats = computePlaybookStats(createTestPlaybook([warning]), config,
+      text => text.replace("sensitive", "[REDACTED]"));
+    expect(stats.topPerformers[0]).toMatchObject({ content: warning.content, state: "draft",
+      type: "anti-pattern", isNegative: true, scope: "language", scopeKey: "[REDACTED]" });
+  });
+
   test("computePlaybookStats returns counts, distribution, top performers, and staleness", async () => {
     const helpfulBullet = createTestBullet({
       maturity: "established",
