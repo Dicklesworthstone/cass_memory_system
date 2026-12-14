@@ -1,11 +1,13 @@
-import { randomUUID } from "node:crypto";
-import { copyFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { copyFile, open, stat } from "node:fs/promises";
 import path from "node:path";
 import chalk from "chalk";
 import yaml from "yaml";
 import { z } from "zod";
-import { loadConfig, resolveTrustedPlaybookPolicy } from "../config.js";
+import { loadConfig, resolvePlaybookStoragePath, resolveTrustedPlaybookPolicy } from "../config.js";
 import {
+  assertInputLimits,
+  assertTextSize,
   formatValidationIssues,
   parseJsonInput,
   parseYamlInput,
@@ -34,13 +36,17 @@ import {
   addBullet,
   applyFeedbackInversion,
   archiveRetiredPlaybook,
+  createEmptyPlaybook,
+  createRuleBlockFilter,
   deprecateBullet,
   feedbackDefinitionHash,
   findBullet,
   getActiveBullets,
+  isAntiPattern,
   linkImportedFeedbackInversion,
   loadMergedPlaybookWithSources,
   loadPlaybook,
+  loadRuleBlockDecisions,
   mergeFeedbackExclusions,
   mergeImportedBullet,
   normalizeImportedFeedback,
@@ -49,8 +55,10 @@ import {
   recoverTrustedPlaybookLimits,
   repairPlaybookEmbeddings,
   resolveRepoPlaybookPath,
+  ruleBlockDecisionKey,
   type ScrubResult,
   savePlaybook,
+  snapshotRuleDefinition,
   scrubFeedbackFromSessions,
   sessionPathMatcher,
 } from "../playbook.js";
@@ -74,6 +82,7 @@ import {
 } from "../types.js";
 import {
   confirmDangerousAction,
+  ensureDurableDirectory,
   expandPath,
   fileExists,
   getCliName,
@@ -83,6 +92,7 @@ import {
   tokenize,
   isToonOutput,
   now,
+  parseRemoteSessionReference,
   printJsonResult,
   printStructuredResult,
   readStdinText,
@@ -91,7 +101,7 @@ import {
   truncate,
   validateOneOf,
 } from "../utils.js";
-import { ruleScopeKey, sameRuleInterpretation, sameRuleScope, type RuleScope } from "../workspace.js";
+import { normalizeWorkspacePath, ruleScopeKey, sameRuleInterpretation, sameRuleScope, withFreshWorkspaceCache, type RuleScope } from "../workspace.js";
 
 /** Very short rules ("Use Node 18" / "Use Node 20") only merge on exact text. */
 const MIN_TOKENS_FOR_SIMILAR_MERGE = 4;
@@ -285,7 +295,7 @@ function detectFormat(content: string, filePath?: string): "yaml" | "json" {
 /**
  * Schema for batch add input
  */
-const BatchRuleSchema = z.object({
+const BatchRuleFields = {
   content: z.string().min(1),
   category: z.string().optional(),
   antiPattern: z.boolean().optional(),
@@ -294,7 +304,9 @@ const BatchRuleSchema = z.object({
   // Workspace ownership comes from the destination repository, not an
   // untrusted path in a batch. Use --repo for workspace-scoped extractions.
   workspace: z.never().optional(),
-}).superRefine((rule, context) => {
+};
+
+function checkManualRuleScope(rule: { scope?: PlaybookBullet["scope"]; scopeKey?: string }, context: z.RefinementCtx): void {
   const named = rule.scope === "language" || rule.scope === "framework" || rule.scope === "task";
   if (named && rule.scopeKey === undefined) {
     context.addIssue({ code: z.ZodIssueCode.custom, path: ["scopeKey"],
@@ -303,7 +315,9 @@ const BatchRuleSchema = z.object({
     context.addIssue({ code: z.ZodIssueCode.custom, path: ["scopeKey"],
       message: "scopeKey requires a language, framework, or task scope" });
   }
-});
+}
+
+const BatchRuleSchema = z.object(BatchRuleFields).superRefine(checkManualRuleScope);
 
 type BatchRule = z.infer<typeof BatchRuleSchema>;
 
@@ -350,6 +364,295 @@ function indexSessionExtractions(
 function validationPeers(playbook: Playbook, proposal: RuleScope & ReturnType<typeof manualRuleKind>): Playbook {
   return { ...playbook, bullets: playbook.bullets.filter(bullet =>
     sameRuleScope(bullet, proposal, { allowImplicitWorkspace: true }) && sameRuleInterpretation(bullet, proposal)) };
+}
+
+export const LEARN_RULES_LIMITS = Object.freeze({
+  maxLessons: 100,
+  maxBytes: 256 * 1024,
+  maxContentChars: 20_000,
+  maxCategoryChars: 128,
+  maxTags: 32,
+  maxTagChars: 128,
+});
+
+const MANUAL_LESSON_REASON = "Agent-authored manual lesson; historical validation was not requested";
+
+const LearnRuleSchema = z.object({
+  ...BatchRuleFields,
+  content: z.string().min(1).max(LEARN_RULES_LIMITS.maxContentChars)
+    .refine(value => value.trim().length > 0, "content must not be blank"),
+  category: z.string().min(1).max(LEARN_RULES_LIMITS.maxCategoryChars)
+    .refine(value => value.trim().length > 0, "category must not be blank").optional(),
+  tags: z.array(z.string().min(1).max(LEARN_RULES_LIMITS.maxTagChars)
+    .refine(value => value.trim().length > 0, "tags must not be blank"))
+    .max(LEARN_RULES_LIMITS.maxTags).optional(),
+  scopeKey: z.string().min(1).max(VALIDATOR_SCOPE_KEY_CHARS)
+    .refine(value => value.trim().length > 0, "scopeKey must not be blank").optional(),
+}).strict().superRefine(checkManualRuleScope);
+
+const LearnLocalPathSchema = z.string().min(1).max(4096)
+  .refine(value => value.trim().length > 0 && !value.includes("\0"), "Expected a non-empty local path");
+const LearnRulesOptionsSchema = z.object({
+  workspace: LearnLocalPathSchema.optional(),
+  target: z.enum(["repo", "global"]).default("repo"),
+  session: LearnLocalPathSchema.optional(),
+  strict: z.boolean().default(false),
+  dryRun: z.boolean().default(false),
+}).strict();
+
+export interface LearnRulesOptions {
+  workspace?: string;
+  target?: "repo" | "global";
+  session?: string;
+  strict?: boolean;
+  dryRun?: boolean;
+}
+
+export interface LearnedRuleResult {
+  index: number;
+  id: string;
+  content: string;
+  category: string;
+  tags: string[];
+  antiPattern: boolean;
+  scope: PlaybookBullet["scope"];
+  scopeKey?: string;
+  workspace?: string;
+  retired?: boolean;
+  validation?: ValidationResult;
+}
+
+export interface LearnRulesResult {
+  success: boolean;
+  target: "repo" | "global";
+  targetPath: string;
+  dryRun: boolean;
+  added: LearnedRuleResult[];
+  existing: LearnedRuleResult[];
+  failed: Array<{ index: number; error: string; validation?: ValidationResult }>;
+  summary: { total: number; added: number; existing: number; failed: number };
+}
+
+/**
+ * Store lessons already extracted by an agent, without another model call.
+ * This uses the CLI's rule schema, quality checks and locked playbook writes,
+ * while repeated submissions are observations of the same stored instruction,
+ * never additional helpful votes. The input cannot set IDs, trust or evidence.
+ */
+export async function learnRules(lessons: unknown[], options: LearnRulesOptions = {}): Promise<LearnRulesResult> {
+  if (!Array.isArray(lessons) || lessons.length === 0 || lessons.length > LEARN_RULES_LIMITS.maxLessons) {
+    throw new Error(`lessons must contain 1 to ${LEARN_RULES_LIMITS.maxLessons} rules`);
+  }
+  assertInputLimits(lessons, {
+    maxBytes: LEARN_RULES_LIMITS.maxBytes, maxArrayLength: LEARN_RULES_LIMITS.maxLessons,
+    maxObjectKeys: 32, maxDepth: 5, maxNodes: 5000,
+  }, "lessons");
+  assertTextSize(JSON.stringify(lessons), LEARN_RULES_LIMITS.maxBytes, "lessons");
+  const checkedOptions = LearnRulesOptionsSchema.safeParse(options);
+  if (!checkedOptions.success) throw new Error("Invalid lesson options: expected workspace, target, session, strict and dryRun");
+  const flags = checkedOptions.data;
+  // Validate every entry before touching storage. Per-item failures permit
+  // unrelated valid lessons to be saved, without echoing unknown field names.
+  const checked = lessons.map(lesson => LearnRuleSchema.safeParse(lesson));
+  const invalid = checked.flatMap((entry, index) => entry.success ? [] : [{ index,
+    error: entry.error.issues.some(issue => issue.code === "unrecognized_keys")
+      ? "Unrecognized lesson field; use content, category, tags, antiPattern, scope and scopeKey"
+      : formatValidationIssues(entry.error),
+  }]);
+
+  return withFreshWorkspaceCache(async () => {
+    if (flags.workspace && parseRemoteSessionReference(flags.workspace.trim())) {
+      throw new Error("workspace must be an existing local directory");
+    }
+    const workspace = normalizeWorkspacePath(flags.workspace ?? process.cwd());
+    try {
+      if (!(await stat(workspace)).isDirectory()) throw new Error("not a directory");
+    } catch {
+      throw new Error("workspace must be an existing local directory");
+    }
+    if (flags.session && parseRemoteSessionReference(flags.session.trim())) {
+      throw new Error("Remote source sessions require memory_reflect with destinationWorkspace so their source policy can be verified");
+    }
+    const sourceSession = flags.session
+      ? normalizeSessionPath(path.resolve(workspace, expandPath(flags.session.trim()))) : "manual-agent";
+    const config = await loadConfig({}, { cwd: workspace });
+    const selectedRepoPath = await resolveRepoPlaybookPath({ cwd: workspace });
+    if (flags.target === "repo" && !selectedRepoPath) {
+      throw new Error("Repository lessons require a Git workspace; select target global for a portable rule");
+    }
+    const globalPath = await resolvePlaybookStoragePath(config.playbookPath);
+    const repoPath = selectedRepoPath ? await resolvePlaybookStoragePath(selectedRepoPath) : null;
+    if (repoPath === globalPath) throw new Error("Global and repository playbook paths must differ");
+    const targetPath = flags.target === "repo" ? repoPath! : globalPath;
+    const repoRoot = repoPath ? path.dirname(path.dirname(repoPath)) : null;
+    const repoDir = repoPath ? path.dirname(repoPath) : null;
+    const privacyProbe = addBullet(createEmptyPlaybook(), {
+      content: "Manual lesson provenance", category: "general", source: "manual",
+    }, sourceSession, config.scoring.decayHalfLifeDays);
+    const policyWorkspaces = new Map<string, string>();
+    const redactInput = await createRuleRedactor([privacyProbe], config, { workspace, repoRoot, policyWorkspaces });
+    const sourceWorkspaces = [...new Set([workspace, ...policyWorkspaces.values()])];
+    // Check both operator spelling and resolved identity. Normalization must
+    // not erase a protected segment or a boundary-sensitive source pattern.
+    const sourceSelectors = [flags.workspace, workspace, flags.session, flags.session ? sourceSession : undefined];
+    if (sourceSelectors
+      .some(value => value !== undefined && redactInput(value) !== value)) {
+      throw new Error("Lesson workspace or session is protected by source privacy; use an unprotected local selector");
+    }
+    const privacyInputs = [...sourceSelectors, ...checked.flatMap(entry => entry.success ? [
+      entry.data.content, entry.data.category ?? "general", ...(entry.data.tags ?? []),
+      entry.data.scopeKey, entry.data.scopeKey?.trim(),
+    ] : [])].filter((value): value is string => value !== undefined);
+
+    const perform = async (): Promise<LearnRulesResult> => {
+      const result: LearnRulesResult = {
+        success: false, target: flags.target, targetPath: redactInput(targetPath), dryRun: flags.dryRun,
+        added: [], existing: [], failed: invalid.map(failure => ({ ...failure, error: redactInput(failure.error) })),
+        summary: { total: lessons.length, added: 0, existing: 0, failed: 0 },
+      };
+      const playbook = await loadPlaybook(targetPath, { untrusted: flags.target === "repo" });
+      const decisions = await loadRuleBlockDecisions(repoDir);
+      const isBlocked = createRuleBlockFilter(decisions);
+      const displayBullets: PlaybookBullet[] = [privacyProbe];
+      const scopeOf = (rule: RuleScope): RuleScope => rule.scope === "workspace" && flags.target === "repo"
+        ? { ...rule, workspace: rule.workspace?.trim() || repoRoot! } : rule;
+      const describe = (bullet: PlaybookBullet, index: number): LearnedRuleResult => ({
+        index, id: bullet.id, content: bullet.content, category: bullet.category,
+        tags: [...bullet.tags], antiPattern: isAntiPattern(bullet), scope: bullet.scope,
+        ...(bullet.scopeKey ? { scopeKey: bullet.scopeKey } : {}),
+        ...(bullet.scope === "workspace" ? { workspace: scopeOf(bullet).workspace } : {}),
+      });
+
+      for (let index = 0; index < checked.length; index++) {
+        const entry = checked[index];
+        if (!entry.success) continue;
+        const lesson = entry.data;
+        const scope = lesson.scope ?? (flags.target === "repo" ? "workspace" : "global");
+        if (scope === "workspace" && flags.target !== "repo") {
+          result.failed.push({ index, error: "Workspace scope requires target repo" });
+          continue;
+        }
+        const scopeKey = lesson.scopeKey?.trim();
+        if (lesson.scopeKey && (redactInput(lesson.scopeKey) !== lesson.scopeKey || redactInput(scopeKey!) !== scopeKey)) {
+          result.failed.push({ index, error: "The scope selector is protected by source privacy; use a non-sensitive exact selector" });
+          continue;
+        }
+        const sanitizeText = (value: string) => redactInput(redactInput(value).trim());
+        const proposal = {
+          content: sanitizeText(lesson.content), category: sanitizeText(lesson.category ?? "general"),
+          tags: [...new Set((lesson.tags ?? []).map(sanitizeText))],
+          scope, ...(scopeKey ? { scopeKey } : {}),
+          ...manualRuleKind(lesson.antiPattern ?? false), source: "manual" as const,
+        };
+        if (isBlocked({ ...proposal, content: lesson.content }, flags.target === "repo") ||
+            isBlocked(proposal, flags.target === "repo")) {
+          result.failed.push({ index, error: "This instruction is blocked by a prior forget decision" });
+          continue;
+        }
+        const plannedId = "b-manual-" + createHash("sha256").update(JSON.stringify([
+          targetPath, ruleScopeKey(scopeOf(proposal)), proposal.isNegative, lesson.content.trim(),
+        ])).digest("hex");
+        const identityMatches = playbook.bullets.filter(bullet => bullet.id === plannedId);
+        if (identityMatches.length && !identityMatches.every(bullet =>
+          bullet.source === "manual" && bullet.validationHistory?.some(record =>
+            record.method === "skipped" && record.reason === MANUAL_LESSON_REASON &&
+            JSON.stringify(record.rule) === JSON.stringify(snapshotRuleDefinition(bullet))))) {
+          result.failed.push({ index, error: "This lesson's stored instruction changed; review the existing rule instead of replaying it" });
+          continue;
+        }
+        const matches = identityMatches.length ? identityMatches : playbook.bullets.filter(bullet =>
+          sameRuleScope(scopeOf(bullet), scopeOf(proposal)) &&
+          isAntiPattern(bullet) === proposal.isNegative &&
+          (bullet.content === lesson.content.trim() || bullet.content === proposal.content));
+        if (matches.length > 0) {
+          const retired = (bullet: PlaybookBullet) => bullet.deprecated || bullet.state === "retired" || bullet.maturity === "deprecated";
+          matches.sort((a, b) => Number(retired(a)) - Number(retired(b)) || a.id.localeCompare(b.id));
+          const previous = matches[0];
+          if (playbook.bullets.filter(bullet => bullet.id === previous.id).length !== 1) {
+            result.failed.push({ index, error: "The matching rule has an ambiguous ID; repair duplicate IDs before learning it" });
+            continue;
+          }
+          result.existing.push({ ...describe(previous, index), retired: retired(previous) });
+          displayBullets.push(...matches);
+          continue;
+        }
+        const validation = await validateRule(proposal.content, proposal.category, validationPeers(playbook, proposal), {
+          skipSimilarity: true,
+        });
+        if (flags.strict && hasIssues(validation)) {
+          result.failed.push({ index, error: "Lesson quality validation failed in strict mode", validation });
+          continue;
+        }
+        const bullet = addBullet(playbook, { ...proposal, id: plannedId }, sourceSession, config.scoring.decayHalfLifeDays);
+        // This is explicit agent-authored advice, not historical validation.
+        // Retain the source policy even without a transcript, so later reads
+        // from another project cannot drop the submitting project's privacy.
+        bullet.validationHistory = sourceWorkspaces.map(sourceWorkspace => ({
+          validatedAt: bullet.createdAt, sourceSession, sourceDiaryId: "", sourceWorkspace,
+          rule: snapshotRuleDefinition(bullet), method: "skipped", suggestedState: "draft",
+          reason: MANUAL_LESSON_REASON, evidence: [],
+        }));
+        result.added.push({ ...describe(bullet, index), validation });
+        displayBullets.push(bullet);
+      }
+
+      // A writer may wait on the lock while a source tightens its privacy.
+      // Recheck complete input before persisting, including boundary-sensitive
+      // patterns that would disappear after trimming. Keep the selected owner
+      // fixed and refresh only privacy; retrying can safely prepare new text.
+      const refreshedConfig = { ...config, sanitization: (await loadConfig({}, { cwd: workspace })).sanitization };
+      const refreshedPolicyWorkspaces = new Map<string, string>();
+      const refreshedInput = await createRuleRedactor([privacyProbe], refreshedConfig, {
+        workspace, repoRoot, policyWorkspaces: refreshedPolicyWorkspaces,
+      });
+      const refreshedSources = new Set([workspace, ...refreshedPolicyWorkspaces.values()]);
+      if (sourceWorkspaces.length !== refreshedSources.size || sourceWorkspaces.some(source => !refreshedSources.has(source)) ||
+        privacyInputs.some(value => refreshedInput(value) !== redactInput(value) ||
+        refreshedInput(redactInput(value).trim()) !== redactInput(redactInput(value).trim()))) {
+        throw new Error("Source privacy changed while preparing these lessons; retry before saving");
+      }
+
+      // Resolve policies for every returned pre-existing rule before writing.
+      // An unavailable original policy cannot turn a duplicate acknowledgement
+      // into a disclosure or leave an unacknowledged partially saved batch.
+      const redact = await createRuleRedactor(displayBullets, refreshedConfig, { workspace, repoRoot });
+      result.targetPath = redact(targetPath);
+      const protectValidation = (validation: ValidationResult): ValidationResult => ({
+        ...validation, warnings: validation.warnings.map(warning => ({ ...warning, message: redact(warning.message) })),
+      });
+      for (const row of [...result.added, ...result.existing]) {
+        row.content = redact(row.content);
+        row.category = redact(row.category);
+        row.tags = row.tags.map(redact);
+        if (row.scopeKey) row.scopeKey = redact(row.scopeKey);
+        if (row.workspace) row.workspace = redact(row.workspace);
+        if (row.validation) row.validation = protectValidation(row.validation);
+      }
+      result.failed = result.failed.map(failure => ({ ...failure, error: redact(failure.error),
+        ...(failure.validation ? { validation: protectValidation(failure.validation) } : {}),
+      }));
+      if (!flags.dryRun && result.added.length > 0) {
+        if (ruleBlockDecisionKey(decisions) !== ruleBlockDecisionKey(await loadRuleBlockDecisions(repoDir))) {
+          throw new Error("Forget decisions changed while preparing these lessons; retry before saving");
+        }
+        await savePlaybook(playbook, targetPath, { untrusted: flags.target === "repo" });
+      } else if (!flags.dryRun && result.existing.length > 0) {
+        // A previous atomic rename may have succeeded before its directory
+        // flush failed. A retry acknowledges durability without rewriting or
+        // reinforcing the instruction.
+        const handle = await open(targetPath, "r+");
+        try { await handle.sync(); } finally { await handle.close(); }
+        await ensureDurableDirectory(path.dirname(targetPath));
+      }
+      result.failed.sort((a, b) => a.index - b.index);
+      result.summary = { total: lessons.length, added: result.added.length,
+        existing: result.existing.length, failed: result.failed.length };
+      result.success = result.failed.length === 0;
+      return result;
+    };
+    // Previews must not create a playbook, its directory, or a lock directory.
+    return flags.dryRun || invalid.length === lessons.length ? perform() : withLock(targetPath, perform);
+  });
 }
 
 async function handleBatchAdd(

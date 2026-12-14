@@ -882,6 +882,7 @@ export async function generateContextResult(
       if (!effectiveWorkspace) throw new Error("Missing local workspace");
       diary = await searchDiaries(privacyTask, { ...config, sanitization: policy }, {
         workspace: effectiveWorkspace, limit: historyLimit, days: flags.days ?? config.historyLookbackDays,
+        policyWorkspaces,
       });
       if (diary.partial) warnings.push("Diary search covered only part of the local session summaries.");
     } catch {

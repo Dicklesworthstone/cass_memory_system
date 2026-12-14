@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { mkdir, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, symlink, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DEFAULT_CONFIG } from "../src/config.js";
-import { findDiariesBySessions, findDiaryBySession, loadAllDiaries, loadDiary } from "../src/diary.js";
+import { findDiariesBySessions, findDiaryBySession, loadAllDiaries, loadDiary, readDiaryEntry, searchDiaries } from "../src/diary.js";
 import { getProcessedLogPath } from "../src/tracking.js";
 import type { DiaryEntry } from "../src/types.js";
 import { formatRemoteSessionReference } from "../src/utils.js";
@@ -24,6 +25,377 @@ const makeDiary = (overrides: Partial<DiaryEntry>): DiaryEntry => ({
   relatedSessions: overrides.relatedSessions ?? [],
   tags: overrides.tags ?? [],
   searchAnchors: overrides.searchAnchors ?? [],
+});
+
+describe("saved diary reads", () => {
+  async function writePolicy(directory: string, extraPatterns: string[]) {
+    await mkdir(path.join(directory, ".git"), { recursive: true });
+    await mkdir(path.join(directory, ".cass"), { recursive: true });
+    await writeFile(path.join(directory, ".cass", "config.json"), JSON.stringify({ sanitization: { extraPatterns } }));
+  }
+
+  test("opens an old search result by exact ID with every working-memory section", async () => {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "project");
+      await writePolicy(workspace, []);
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir };
+      const entry = makeDiary({
+        id: "diary-old", timestamp: "2000-01-01T00:00:00Z", workspace,
+        accomplishments: ["Completed the migration"], decisions: ["Keep both schema versions during rollout"],
+        challenges: ["Old workers still read the earlier format"], preferences: ["Deploy the compatibility reader first"],
+        keyLearnings: ["Quorum migration needs staggered readers. " + "Retain historical details. ".repeat(40)],
+        tags: ["migration"], searchAnchors: ["quorum rollout"],
+      });
+      const saved = path.join(env.diaryDir, "2000-01-01-historical-summary.json");
+      await writeFile(saved, JSON.stringify(entry));
+      await utimes(saved, new Date(entry.timestamp), new Date(entry.timestamp));
+      for (let i = 0; i < 105; i++) {
+        const newer = makeDiary({ id: `new-${i}`, workspace, sessionPath: `/sessions/new-${i}.jsonl` });
+        await writeFile(path.join(env.diaryDir, newer.id + ".json"), JSON.stringify(newer));
+      }
+      expect((await loadAllDiaries(env.diaryDir)).some(diary => diary.id === entry.id)).toBe(false);
+      const found = await searchDiaries("quorum migration", config, { workspace, limit: 1 });
+      expect(found.hits).toHaveLength(1);
+      expect(found.hits[0].kind).toBe("diary");
+      expect(found.hits[0].snippet.length).toBeLessThan(entry.keyLearnings[0].length);
+      const result = await readDiaryEntry(found.hits[0].diaryId, config, {
+        workspace, timestamp: found.hits[0].timestamp, storageKey: found.hits[0].storageKey,
+        policyBindings: found.hits[0].diaryPolicyWorkspaces,
+      });
+      expect(result).toMatchObject({ success: true, kind: "diary_summary", diary: entry, truncated: false });
+      if (!result.success) throw new Error("Expected an available diary");
+      expect(result.truncation.returnedChars).toBe(result.truncation.totalChars);
+      expect(result.truncation.omittedItems).toBe(0);
+      expect(result.diary.keyLearnings[0]).toBe(entry.keyLearnings[0]);
+    });
+  });
+
+  test("rejects path lookups, malformed limits and coerced selectors before reading", async () => {
+    const config = { ...DEFAULT_CONFIG, diaryDir: "/unavailable/diaries" };
+    const options = { workspace: process.cwd() };
+    for (const id of ["", "../secret", "/secret", "diary.json", "a\\b", " padded ", "a\0b", 12, null]) {
+      expect(await readDiaryEntry(id as any, config, options)).toMatchObject({ success: false, degraded: { reason: "INVALID_INPUT" } });
+    }
+    for (const maxChars of [0, -1, 50001, 1.5, NaN, Infinity, "12", null]) {
+      expect(await readDiaryEntry("safe", config, { ...options, maxChars: maxChars as any }))
+        .toMatchObject({ success: false, degraded: { reason: "INVALID_INPUT" } });
+    }
+    for (const invalid of [
+      { workspace: "" }, { workspace: 3 }, { workspace: null }, { workspace: "cass-remote://peer/%2Fproject" },
+      { workspace: "https://example.com/project" }, { storageKey: "../secret" }, { storageKey: 42 },
+      { timestamp: "not-a-date" }, { timestamp: 123 }, { sessionPath: {} }, { sessionPath: "a\0b" },
+    ]) {
+      expect(await readDiaryEntry("safe", config, { ...options, ...invalid } as any))
+        .toMatchObject({ success: false, degraded: { reason: "INVALID_INPUT" } });
+    }
+  });
+
+  test("does not redirect mismatched files, stale timestamps, or conflicting session identities", async () => {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "project");
+      await writePolicy(workspace, []);
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir };
+      const diary = makeDiary({ id: "exact", workspace, keyLearnings: ["Quorum migration"] });
+      await writeFile(path.join(env.diaryDir, "exact.json"), JSON.stringify(diary));
+      await writeFile(path.join(env.diaryDir, "alias.json"), JSON.stringify(diary));
+      for (const [id, extra] of [
+        ["alias", {}], ["exact", { timestamp: "2000-01-01T00:00:00Z" }],
+        ["exact", { sessionPath: "/sessions/different.jsonl" }],
+      ] as const) {
+        expect(await readDiaryEntry(id, config, { workspace, ...extra }))
+          .toMatchObject({ success: false, degraded: { reason: "IDENTITY_MISMATCH" } });
+      }
+      expect(await readDiaryEntry("missing", config, { workspace }))
+        .toMatchObject({ success: false, degraded: { reason: "NOT_FOUND" } });
+      const found = await searchDiaries("quorum", config, { workspace, limit: 10 });
+      expect(found.partial).toBe(false);
+      expect(found.hits.map(hit => hit.diaryId)).toEqual(["exact"]);
+    });
+  });
+
+  test("keeps an alias hit bound to its file and resolves legacy ID ambiguity explicitly", async () => {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "project");
+      await writePolicy(workspace, []);
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir };
+      const canonical = makeDiary({ id: "shared", workspace, keyLearnings: ["Canonical entry"] });
+      const imported = makeDiary({ id: "shared", workspace, sessionPath: "/sessions/earlier.jsonl", keyLearnings: ["Quorum migration alias"] });
+      await writeFile(path.join(env.diaryDir, "shared.json"), JSON.stringify(canonical));
+      await writeFile(path.join(env.diaryDir, "2020-import.json"), JSON.stringify(imported));
+      const found = await searchDiaries("quorum migration alias", config, { workspace, limit: 1 });
+      const hit = found.hits[0];
+      expect(hit.diaryId).toBe("shared");
+      const selected = await readDiaryEntry(hit.diaryId, config, { workspace, storageKey: hit.storageKey, timestamp: hit.timestamp });
+      expect(selected).toMatchObject({ success: true, diary: { keyLearnings: imported.keyLearnings, sessionPath: imported.sessionPath } });
+      expect(await readDiaryEntry("shared", config, { workspace }))
+        .toMatchObject({ success: true, diary: { keyLearnings: canonical.keyLearnings } });
+
+      await writeFile(path.join(env.diaryDir, "first-legacy.json"), JSON.stringify(makeDiary({ id: "legacy", workspace })));
+      expect(await readDiaryEntry("legacy", config, { workspace })).toMatchObject({ success: true, diary: { id: "legacy" } });
+      await writeFile(path.join(env.diaryDir, "second-legacy.json"), JSON.stringify(makeDiary({ id: "legacy", workspace })));
+      expect(await readDiaryEntry("legacy", config, { workspace }))
+        .toMatchObject({ success: false, degraded: { reason: "AMBIGUOUS_ID" } });
+
+      // A selected old hit and canonical direct reads do not depend on the
+      // fallback's content-scan cap or unrelated invalid files.
+      for (let i = 0; i < 520; i++) await writeFile(path.join(env.diaryDir, `unrelated-${i}.json`), "{ invalid");
+      expect(await readDiaryEntry(hit.diaryId, config, { workspace, storageKey: hit.storageKey, timestamp: hit.timestamp }))
+        .toMatchObject({ success: true, diary: { keyLearnings: imported.keyLearnings } });
+      expect(await readDiaryEntry("shared", config, { workspace })).toMatchObject({ success: true });
+    });
+  });
+
+  test("requires one unambiguous local checkout owner", async () => {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "project");
+      const other = path.join(env.home, "other");
+      await writePolicy(workspace, []);
+      await writePolicy(other, []);
+      const moved = path.join(env.home, "moved.jsonl");
+      await writeFile(moved, JSON.stringify({ cwd: other }));
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir };
+      const entries = [
+        makeDiary({ id: "other", workspace: other }),
+        makeDiary({ id: "unknown" }),
+        makeDiary({ id: "moved", workspace, sessionPath: moved }),
+        makeDiary({ id: "remote", workspace, sessionPath: formatRemoteSessionReference("peer", "/session.jsonl") }),
+      ];
+      for (const diary of entries) {
+        await writeFile(path.join(env.diaryDir, diary.id + ".json"), JSON.stringify(diary));
+        const result = await readDiaryEntry(diary.id, config, { workspace });
+        expect(result).toMatchObject({ success: false, degraded: { reason: "WORKSPACE_MISMATCH" } });
+        expect(JSON.stringify(result)).not.toContain(env.home);
+      }
+    });
+  });
+
+  test("refuses invalid, oversized and linked storage without leaking parse contents", async () => {
+    await withTempCassHome(async env => {
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir };
+      const source = path.join(env.home, "external.json");
+      await writeFile(source, JSON.stringify(makeDiary({ id: "linked", workspace: env.home })));
+      await symlink(source, path.join(env.diaryDir, "linked.json"));
+      await writeFile(path.join(env.diaryDir, "broken.json"), "{SECRET_UNPARSED");
+      await writeFile(path.join(env.diaryDir, "oversized.json"), JSON.stringify(makeDiary({ id: "oversized", keyLearnings: ["x".repeat(513 * 1024)] })));
+      for (const id of ["linked", "broken", "oversized"]) {
+        const result = await readDiaryEntry(id, config, { workspace: env.home });
+        expect(result).toMatchObject({ success: false, degraded: { reason: "READ_FAILED" } });
+        expect(JSON.stringify(result)).not.toContain("SECRET_UNPARSED");
+        expect(JSON.stringify(result)).not.toContain(env.home);
+      }
+    });
+  });
+
+  test("reapplies current and related source policies to complete fields before truncating", async () => {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "project");
+      const relatedWorkspace = path.join(env.home, "related");
+      await writePolicy(workspace, ["PROJECT_SECRET", "^spanning-secret[\\s\\S]*secret-end$"]);
+      await writePolicy(relatedWorkspace, ["RELATED_SECRET"]);
+      const relatedPath = path.join(env.home, "related.jsonl");
+      await writeFile(relatedPath, JSON.stringify({ cwd: relatedWorkspace }));
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir,
+        sanitization: { ...DEFAULT_CONFIG.sanitization, extraPatterns: ["CALLER_SECRET"] } };
+      const diary = makeDiary({ id: "private", workspace, agent: "CALLER_SECRET",
+        sessionPath: "/sessions/PROJECT_SECRET.jsonl",
+        keyLearnings: ["spanning-secret " + "x".repeat(1000) + " secret-end"],
+        decisions: ["PROJECT_SECRET"], accomplishments: ["RELATED_SECRET"], tags: ["CALLER_SECRET"],
+        searchAnchors: ["RELATED_SECRET"], preferences: ["PROJECT_SECRET"], challenges: ["CALLER_SECRET"],
+        relatedSessions: [{ sessionPath: relatedPath, agent: "RELATED_SECRET", relevanceScore: 1, snippet: "CALLER_SECRET PROJECT_SECRET RELATED_SECRET" }],
+      });
+      await writeFile(path.join(env.diaryDir, "private.json"), JSON.stringify(diary));
+      const small = await readDiaryEntry("private", config, { workspace, maxChars: 10 });
+      expect(small).toMatchObject({ success: true, diary: { keyLearnings: ["[REDACTED]"] }, truncated: true,
+        truncation: { returnedChars: 10 } });
+      const full = await readDiaryEntry("private", config, { workspace });
+      expect(full.success).toBe(true);
+      const rendered = JSON.stringify(full);
+      for (const secret of ["PROJECT_SECRET", "RELATED_SECRET", "CALLER_SECRET", "spanning-secret", "secret-end"]) {
+        expect(rendered).not.toContain(secret);
+      }
+      await writePolicy(relatedWorkspace, ["RELATED_SECRET", "spanning-secret[\\s\\S]*secret-end"]);
+      expect((await readDiaryEntry("private", config, { workspace })).success).toBe(true);
+      await writeFile(path.join(relatedWorkspace, ".cass", "config.json"), "{");
+      expect(await readDiaryEntry("private", config, { workspace, maxChars: 1 }))
+        .toMatchObject({ success: false, degraded: { reason: "SOURCE_POLICY_UNAVAILABLE" } });
+    });
+  });
+
+  test("retains the search caller and rule-source policies when reopening from another checkout", async () => {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "project");
+      const caller = path.join(env.home, "search-caller");
+      const ruleSource = path.join(env.home, "rule-source");
+      const nextCaller = path.join(env.home, "later-caller");
+      await writePolicy(workspace, []);
+      await writePolicy(caller, ["CALLER_SECRET"]);
+      await writePolicy(ruleSource, ["RULE_SECRET"]);
+      await writePolicy(nextCaller, []);
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir };
+      const searchConfig = { ...config, sanitization: { ...config.sanitization, extraPatterns: ["RULE_SECRET"] } };
+      for (const id of ["continuity", "cached-policy"]) {
+        const diary = makeDiary({ id, workspace, sessionPath: `/sessions/${id}.jsonl`,
+          keyLearnings: ["Quorum CALLER_SECRET RULE_SECRET FUTURE_SECRET"] });
+        await writeFile(path.join(env.diaryDir, id + ".json"), JSON.stringify(diary));
+      }
+      const originalCwd = process.cwd();
+      try {
+        process.chdir(caller);
+        const found = await searchDiaries("quorum", searchConfig, {
+          workspace, limit: 2, policyWorkspaces: new Map([[ruleSource, ruleSource]]),
+        });
+        expect(found.hits).toHaveLength(2);
+        for (const hit of found.hits) {
+          expect(hit.diaryPolicyWorkspaces).toContainEqual({ sha256: createHash("sha256").update(caller).digest("hex") });
+          expect(hit.diaryPolicyWorkspaces).toContainEqual({ sha256: createHash("sha256").update(ruleSource).digest("hex") });
+          expect(JSON.stringify(hit)).not.toContain(env.home);
+          expect(hit.snippet).not.toContain("CALLER_SECRET");
+          expect(hit.snippet).not.toContain("RULE_SECRET");
+        }
+        const hit = found.hits.find(value => value.diaryId === "continuity")!;
+        process.chdir(nextCaller);
+        const saved = { workspace, storageKey: hit.storageKey, timestamp: hit.timestamp,
+          policyBindings: hit.diaryPolicyWorkspaces };
+        expect(await readDiaryEntry(hit.diaryId, config, saved))
+          .toMatchObject({ success: false, degraded: { reason: "SOURCE_POLICY_UNAVAILABLE" } });
+        const options = { ...saved, policyWorkspaces: [caller, ruleSource] };
+        const reopened = await readDiaryEntry(hit.diaryId, config, options);
+        expect(reopened).toMatchObject({ success: true, diary: {
+          keyLearnings: ["Quorum [REDACTED] [REDACTED] FUTURE_SECRET"],
+        } });
+        await writePolicy(ruleSource, ["RULE_SECRET", "FUTURE_SECRET"]);
+        const refreshed = await readDiaryEntry(hit.diaryId, config, options);
+        expect(refreshed).toMatchObject({ success: true, diary: {
+          keyLearnings: ["Quorum [REDACTED] [REDACTED] [REDACTED]"],
+        } });
+        await writeFile(path.join(caller, ".cass", "config.json"), "{PRIVATE_INVALID_POLICY");
+        const unavailable = await readDiaryEntry(hit.diaryId, config, { ...options, maxChars: 1 });
+        expect(unavailable).toMatchObject({ success: false, degraded: { reason: "SOURCE_POLICY_UNAVAILABLE" } });
+        expect(JSON.stringify(unavailable)).not.toContain(caller);
+        expect(JSON.stringify(unavailable)).not.toContain("PRIVATE_INVALID_POLICY");
+      } finally {
+        process.chdir(originalCwd);
+      }
+    });
+  });
+
+  test("keeps protected source directories opaque and requires their exact policy binding on reopen", async () => {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "project");
+      const caller = path.join(env.home, "private-caller");
+      const nextCaller = path.join(env.home, "later-caller");
+      const primaryWorkspace = path.join(workspace, "src");
+      const relatedWorkspace = path.join(env.home, "related-source");
+      const primaryPath = path.join(env.home, "primary.jsonl");
+      const relatedPath = path.join(env.home, "related.jsonl");
+      await writePolicy(workspace, []);
+      await writePolicy(caller, ["private-caller", "CALLER_SECRET"]);
+      await writePolicy(nextCaller, []);
+      await writePolicy(relatedWorkspace, ["RELATED_SECRET"]);
+      await mkdir(primaryWorkspace, { recursive: true });
+      await writeFile(primaryPath, JSON.stringify({ cwd: primaryWorkspace }));
+      await writeFile(relatedPath, JSON.stringify({ cwd: relatedWorkspace }));
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir };
+      const diary = makeDiary({ id: "opaque", workspace, sessionPath: primaryPath,
+        keyLearnings: ["Quorum CALLER_SECRET RELATED_SECRET"],
+        relatedSessions: [{ sessionPath: relatedPath, agent: "cursor", relevanceScore: 1, snippet: "Related lesson RELATED_SECRET" }],
+      });
+      await writeFile(path.join(env.diaryDir, "opaque.json"), JSON.stringify(diary));
+      const originalCwd = process.cwd();
+      try {
+        process.chdir(caller);
+        const found = await searchDiaries("quorum", config, { workspace, limit: 1 });
+        expect(found.hits).toHaveLength(1);
+        const hit = found.hits[0];
+        expect(hit.diaryPolicyWorkspaces).toContainEqual({ sha256: createHash("sha256").update(process.cwd()).digest("hex") });
+        expect(hit.diaryPolicyWorkspaces).toContainEqual({ sha256: createHash("sha256").update(primaryWorkspace).digest("hex") });
+        expect(hit.diaryPolicyWorkspaces).toContainEqual({ sha256: createHash("sha256").update(relatedWorkspace).digest("hex") });
+        expect(JSON.stringify(hit)).not.toContain(env.home);
+        expect(JSON.stringify(hit)).not.toContain(caller);
+        expect(JSON.stringify(hit)).not.toContain("private-caller");
+        const options = { workspace, storageKey: hit.storageKey, timestamp: hit.timestamp,
+          policyBindings: hit.diaryPolicyWorkspaces };
+        expect(await readDiaryEntry(hit.diaryId, config, options))
+          .toMatchObject({ success: true, diary: { keyLearnings: ["Quorum [REDACTED] [REDACTED]"] } });
+        process.chdir(nextCaller);
+        expect(await readDiaryEntry(hit.diaryId, config, options))
+          .toMatchObject({ success: false, degraded: { reason: "SOURCE_POLICY_UNAVAILABLE" } });
+        expect(await readDiaryEntry(hit.diaryId, config, { ...options, policyWorkspaces: [workspace] }))
+          .toMatchObject({ success: false, degraded: { reason: "SOURCE_POLICY_UNAVAILABLE" } });
+        const reopened = await readDiaryEntry(hit.diaryId, config, { ...options, policyWorkspaces: [caller] });
+        expect(reopened).toMatchObject({ success: true, diary: { keyLearnings: ["Quorum [REDACTED] [REDACTED]"] } });
+        expect(JSON.stringify(reopened)).not.toContain(caller);
+      } finally {
+        process.chdir(originalCwd);
+      }
+    });
+  });
+
+  test("bounds source-policy provenance and refuses incomplete or malformed saved-hit bindings", async () => {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "project");
+      await writePolicy(workspace, []);
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir };
+      const diary = makeDiary({ id: "many-policies", workspace, keyLearnings: ["Quorum policy check"] });
+      await writeFile(path.join(env.diaryDir, diary.id + ".json"), JSON.stringify(diary));
+      const policyWorkspaces = new Map(Array.from({ length: 129 }, (_, index) => {
+        const source = path.join(env.home, `source-${index}`);
+        return [source, source] as const;
+      }));
+      const found = await searchDiaries("quorum", config, { workspace, limit: 1, policyWorkspaces });
+      expect(found.hits).toHaveLength(1);
+      expect(found.hits[0].diaryPolicyWorkspaces).toBeNull();
+      for (const policyBindings of [undefined, null, [], {}, ["relative"], ["/bad\0path"], ["/" + "x".repeat(4096)],
+        [{ sha256: "0".repeat(64) }], [{ sha256: "a".repeat(64), extra: true }], Array(129).fill(workspace)]) {
+        expect(await readDiaryEntry(diary.id, config, { workspace, policyBindings }))
+          .toMatchObject({ success: false, degraded: { reason: "SOURCE_POLICY_UNAVAILABLE" } });
+      }
+      for (const supplied of [null, {}, [1], [""], ["bad\0path"], ["x".repeat(4097)],
+        ["ssh://host/project"], Array(129).fill(workspace)]) {
+        expect(await readDiaryEntry(diary.id, config, {
+          workspace, policyBindings: [workspace], policyWorkspaces: supplied as any,
+        })).toMatchObject({ success: false, degraded: { reason: "INVALID_INPUT" } });
+      }
+      expect(await readDiaryEntry(diary.id, config, { workspace, policyWorkspaces: [] }))
+        .toMatchObject({ success: false, degraded: { reason: "INVALID_INPUT" } });
+    });
+  });
+
+  test("rejects selectors covered by current source policy without exposing their values", async () => {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "project");
+      await writePolicy(workspace, ["^hidden-id$", "^2000-01-01T00:00:00Z$", "^/sessions/hidden.jsonl$"]);
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir };
+      const entries = [makeDiary({ id: "hidden-id", workspace }),
+        makeDiary({ id: "visible", workspace, timestamp: "2000-01-01T00:00:00Z", sessionPath: "/sessions/hidden.jsonl" })];
+      for (const diary of entries) await writeFile(path.join(env.diaryDir, diary.id + ".json"), JSON.stringify(diary));
+      for (const [id, extra] of [["hidden-id", {}], ["visible", { timestamp: entries[1].timestamp }],
+        ["visible", { sessionPath: entries[1].sessionPath }]] as const) {
+        expect(await readDiaryEntry(id, config, { workspace, ...extra }))
+          .toMatchObject({ success: false, degraded: { reason: "SOURCE_POLICY_UNAVAILABLE" } });
+      }
+      await writePolicy(workspace, ["project$"]);
+      expect(await readDiaryEntry("visible", config, { workspace }))
+        .toMatchObject({ success: false, degraded: { reason: "SOURCE_POLICY_UNAVAILABLE" } });
+    });
+  });
+
+  test("prioritizes lessons and decisions, counts omissions, and never splits a surrogate pair", async () => {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "project");
+      await writePolicy(workspace, []);
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir };
+      const diary = makeDiary({ id: "bounded", workspace, keyLearnings: ["A😀Z"],
+        decisions: ["Decision"], accomplishments: ["Finished deployment"], tags: ["rollout"] });
+      await writeFile(path.join(env.diaryDir, "bounded.json"), JSON.stringify(diary));
+      const short = await readDiaryEntry("bounded", config, { workspace, maxChars: 2 });
+      expect(short).toMatchObject({ success: true, diary: { keyLearnings: ["A"], decisions: ["D"], accomplishments: [], tags: [] },
+        truncated: true, truncation: { returnedChars: 2, omittedItems: 2,
+          truncatedFields: ["keyLearnings", "decisions", "accomplishments", "tags"] } });
+      const enough = await readDiaryEntry("bounded", config, { workspace, maxChars: 12 });
+      expect(enough).toMatchObject({ success: true, diary: { keyLearnings: ["A😀Z"], decisions: ["Decision"], accomplishments: [] } });
+    });
+  });
 });
 
 describe("diary loading", () => {

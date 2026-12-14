@@ -7,6 +7,7 @@
  * - computePlaybookStats calculation
  */
 import { describe, expect, it } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import yaml from "yaml";
@@ -2457,12 +2458,13 @@ describe("memory_read evidence tools", () => {
     if (!("result" in response)) throw new Error(JSON.stringify(response));
     const tool = response.result.tools.find((entry: any) => entry.name === "memory_read");
     expect(tool).toBeDefined();
-    expect(tool.inputSchema.oneOf).toEqual([{ required: ["hit"] }, { required: ["path", "lineNumber"] }]);
-    expect(tool.inputSchema.properties.hit.required).toEqual(["origin", "historyPolicyWorkspaces"]);
+    expect(tool.inputSchema.oneOf).toEqual([{ required: ["hit"] }, { required: ["path", "lineNumber"] }, { required: ["diaryId"] }]);
     expect(tool.inputSchema.properties.hit.oneOf).toEqual([
-      { required: ["path", "lineNumber", "sourceId", "conversationId"] },
-      { required: ["source_path", "line_number", "source_id", "conversation_id", "agent", "snippet"] },
+      { required: ["path", "lineNumber", "sourceId", "conversationId", "origin", "historyPolicyWorkspaces"] },
+      { required: ["source_path", "line_number", "source_id", "conversation_id", "agent", "snippet", "origin", "historyPolicyWorkspaces"] },
+      { required: ["diaryId", "storageKey", "timestamp", "diaryPolicyWorkspaces"] },
     ]);
+    expect(tool.inputSchema.properties.diaryId).toMatchObject({ type: "string", minLength: 1 });
     expect(tool.inputSchema.properties.policyWorkspaces).toMatchObject({ type: "array", maxItems: 128 });
     expect(tool.inputSchema.properties.lineNumber).toMatchObject({
       type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER,
@@ -2475,6 +2477,122 @@ describe("memory_read evidence tools", () => {
     });
     expect(tool.inputSchema.properties.conversationId.type).toBe("integer");
     expect(tool.inputSchema.properties.sourceWorkspace.type).toBe("string");
+  });
+
+  it("reopens a complete saved diary from an offline search and reapplies changed privacy", async () => {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "project");
+      await mkdir(path.join(workspace, ".git"), { recursive: true });
+      await mkdir(path.join(workspace, ".cass"), { recursive: true });
+      const policyPath = path.join(workspace, ".cass", "config.json");
+      await writeFile(policyPath, JSON.stringify({ sanitization: { extraPatterns: ["PRIVATE_MARKER"] } }));
+      await writeFile(env.configPath, JSON.stringify({ embeddingModel: "none", cassPath: path.join(env.home, "no-cass") }));
+      const diary = createTestDiary({ id: "saved-quorum", workspace, timestamp: "2001-01-01T00:00:00.000Z",
+        sessionPath: path.join(env.home, "unavailable-original.jsonl"),
+        keyLearnings: ["Quorum migrations require waiting for replica acknowledgements. " + "Detailed lesson. ".repeat(60)],
+        decisions: ["Use phased rollout PRIVATE_MARKER"], preferences: ["Preserve the rollback procedure"],
+      });
+      const stored = JSON.stringify(diary);
+      const savedPath = path.join(env.diaryDir, `${diary.id}.json`);
+      await writeFile(savedPath, stored);
+      const search = await routeRequest({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+        name: "memory_search", arguments: { query: "quorum migrations", scope: "diary", workspace },
+      } });
+      const found = payload(search).data.diary[0];
+      expect(found.diaryId).toBe(diary.id);
+      expect(found.kind).toBe("diary");
+      expect(found.snippet.length).toBeLessThanOrEqual(480);
+      const opened = payload(await read({ hit: found, workspace }));
+      expect(opened.isError).not.toBe(true);
+      expect(opened.data).toMatchObject({ success: true, kind: "diary_summary", truncated: false });
+      expect(opened.data.diary.keyLearnings).toEqual(diary.keyLearnings);
+      expect(opened.data.diary.preferences).toEqual(diary.preferences);
+      expect(opened.data.diary.decisions).toEqual(["Use phased rollout [REDACTED]"]);
+      await writeFile(policyPath, JSON.stringify({ sanitization: { extraPatterns: ["PRIVATE_MARKER", "rollback"] } }));
+      const refreshed = payload(await read({ hit: found, workspace })).data;
+      expect(refreshed.diary.preferences).toEqual(["Preserve the [REDACTED] procedure"]);
+      const limited = payload(await read({ diaryId: diary.id, workspace, maxChars: 80 })).data;
+      expect(limited.truncated).toBe(true);
+      expect(limited.truncation.returnedChars).toBeLessThanOrEqual(80);
+      expect(limited.diary.keyLearnings[0]).toContain("Quorum migrations");
+      expect(await readFile(savedPath, "utf8")).toBe(stored);
+    });
+  });
+
+  it("rejects diary identity changes, cross-checkout reads and mixed archive selectors", async () => {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "one");
+      const other = path.join(env.home, "two");
+      await mkdir(path.join(workspace, ".git"), { recursive: true });
+      await mkdir(path.join(other, ".git"), { recursive: true });
+      const diary = createTestDiary({ id: "saved-identity", workspace, keyLearnings: ["PRIVATE_LESSON"] });
+      await writeFile(path.join(env.diaryDir, `${diary.id}.json`), JSON.stringify(diary));
+      const storageKey = createHash("sha256").update(`${diary.id}.json`).digest("hex");
+      for (const args of [
+        { diaryId: diary.id, workspace: other },
+        { diaryId: "../saved-identity", workspace },
+        { diaryId: diary.id, workspace, maxChars: "100" },
+        { hit: { kind: "diary", diaryId: diary.id, storageKey, timestamp: "2000-01-01T00:00:00.000Z", diaryPolicyWorkspaces: [workspace] }, workspace },
+      ]) {
+        const response = payload(await read(args));
+        expect(response.isError).toBe(true);
+        expect(response.data.success).toBe(false);
+        expect(JSON.stringify(response)).not.toContain("PRIVATE_LESSON");
+      }
+      for (const args of [
+        { diaryId: diary.id, workspace, path: diary.sessionPath },
+        { diaryId: diary.id, workspace, contextLines: 0 },
+        { diaryId: diary.id, workspace, hit: { diaryId: diary.id, timestamp: diary.timestamp } },
+        { workspace, hit: { diaryId: diary.id } },
+        { workspace, hit: { diaryId: diary.id, timestamp: diary.timestamp, origin: { kind: "local" } } },
+      ]) {
+        const response = await read(args);
+        expect("error" in response).toBe(true);
+        expect(JSON.stringify(response)).not.toContain("PRIVATE_LESSON");
+      }
+    });
+  });
+
+  it("keeps the original diary search caller policy when reopened from another directory", async () => {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "diary-owner");
+      const caller = path.join(env.home, "search-caller");
+      for (const directory of [workspace, caller]) {
+        await mkdir(path.join(directory, ".git"), { recursive: true });
+        await mkdir(path.join(directory, ".cass"), { recursive: true });
+      }
+      const callerPolicy = path.join(caller, ".cass", "config.json");
+      await writeFile(callerPolicy, JSON.stringify({ sanitization: { extraPatterns: ["CALLER_PRIVATE"] } }));
+      const diary = createTestDiary({ id: "saved-caller-policy", workspace,
+        sessionPath: path.join(env.home, "archived-original.jsonl"),
+        keyLearnings: ["Quorum migrations need a rollback checkpoint CALLER_PRIVATE"],
+      });
+      await writeFile(path.join(env.diaryDir, `${diary.id}.json`), JSON.stringify(diary));
+      const previousCwd = process.cwd();
+      try {
+        process.chdir(caller);
+        const searched = await routeRequest({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+          name: "memory_search", arguments: { query: "quorum migrations", scope: "diary", workspace },
+        } });
+        const hit = payload(searched).data.diary[0];
+        expect(hit.diaryPolicyWorkspaces).toContainEqual({ sha256: createHash("sha256").update(caller).digest("hex") });
+        expect(JSON.stringify(hit)).not.toContain(env.home);
+        process.chdir(workspace);
+        await writeFile(callerPolicy, JSON.stringify({ sanitization: { extraPatterns: ["CALLER_PRIVATE", "rollback"] } }));
+        const reopened = payload(await read({ hit, workspace, policyWorkspaces: [caller] }));
+        expect(reopened.isError).not.toBe(true);
+        expect(reopened.data.diary.keyLearnings).toEqual(["Quorum migrations need a [REDACTED] checkpoint [REDACTED]"]);
+        const missingPolicy = { ...hit };
+        delete missingPolicy.diaryPolicyWorkspaces;
+        expect("error" in await read({ hit: missingPolicy, workspace })).toBe(true);
+        await writeFile(callerPolicy, "{ invalid json");
+        const unavailable = payload(await read({ hit, workspace, policyWorkspaces: [caller] }));
+        expect(unavailable.isError).toBe(true);
+        expect(JSON.stringify(unavailable)).not.toContain("CALLER_PRIVATE");
+      } finally {
+        process.chdir(previousCwd);
+      }
+    });
   });
 
   it("memory_search preserves message identity and source workspace without fabricating legacy IDs", async () => {

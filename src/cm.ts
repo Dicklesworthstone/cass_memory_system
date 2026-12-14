@@ -2,7 +2,7 @@
 import { Command, Option } from "commander";
 import { auditCommand } from "./commands/audit.js";
 import { contextCommand } from "./commands/context.js";
-import { diaryCommand } from "./commands/diary.js";
+import { diaryCommand, diaryShowCommand } from "./commands/diary.js";
 import { doctorCommand } from "./commands/doctor.js";
 import { evidenceCommand } from "./commands/evidence.js";
 import { forgetCommand } from "./commands/forget.js";
@@ -740,9 +740,9 @@ export function createProgram(argv: string[] = process.argv): Command {
     .action(async (opts: any) => await hookCommand("session-end", opts));
 
   // --- Diary ---
-  program
+  const diary = program
     .command("diary")
-    .description("Generate a structured diary entry (working memory) from one session file")
+    .description("Generate a session diary or reopen a saved working-memory summary")
     .argument("<session>", "Path to the session file (.jsonl, .json, .md)")
     .option("--save", "Save to the diary directory instead of only printing")
     .option("--raw", "Read the file directly instead of exporting it through cass")
@@ -757,6 +757,20 @@ export function createProgram(argv: string[] = process.argv): Command {
       ]),
     )
     .action(async (session: string, opts: any) => await diaryCommand(session, opts));
+
+  diary
+    .command("show")
+    .description("Read a saved diary by exact ID without cass or a model")
+    .argument("<diaryId>", "Exact diaryId returned by context or memory_search")
+    .option("--storage-key <key>", "Opaque storageKey from a diary hit, for its exact saved file")
+    .option("--workspace <path>", "Local checkout used for the diary search (default: cwd)")
+    .option("--max-chars <n>", "Summary text budget (1–50000, default: 20000)", toInt)
+    .option("-j, --json", "Output JSON")
+    .addHelpText("after", () => formatCommandExamples([
+      "diary show diary-abc123 --workspace /path/to/project --json",
+    ]))
+    .action(async (diaryId: string, _opts: any, command: Command) =>
+      await diaryShowCommand(diaryId, command.optsWithGlobals()));
 
   // --- Reflect ---
   program

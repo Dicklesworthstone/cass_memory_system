@@ -15,6 +15,7 @@ import { diaryCommand } from "../src/commands/diary.js";
 import { PROMPT_CONTEXT_END, PROMPT_CONTEXT_START } from "../src/sanitize.js";
 import { formatRemoteSessionReference } from "../src/utils.js";
 import { createE2ELogger } from "./helpers/e2e-logger.js";
+import { createTestDiary } from "./helpers/factories.js";
 import { makeCassStub, withTempCassHome, type TestEnv } from "./helpers/temp.js";
 
 function captureConsole() {
@@ -39,6 +40,64 @@ function captureConsole() {
     },
   };
 }
+
+describe("CLI saved diary retrieval", () => {
+  const cli = path.resolve(import.meta.dirname, "../src/cm.ts");
+  async function runShow(workspace: string, args: string[]) {
+    const child = Bun.spawn([process.execPath, cli, "diary", "show", ...args, "--workspace", workspace, "--json"], {
+      cwd: workspace, env: { ...process.env, CASS_MEMORY_LLM: "none", CASS_PATH: path.join(workspace, "missing-cass") },
+      stdout: "pipe", stderr: "pipe",
+    });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+    ]);
+    return { code, data: JSON.parse(stdout), stderr };
+  }
+
+  it("opens the saved summary by exact ID without needing its original transcript", async () => {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "project");
+      await mkdir(path.join(workspace, ".git"), { recursive: true });
+      await mkdir(path.join(workspace, ".cass"), { recursive: true });
+      await writeFile(path.join(workspace, ".cass", "config.json"), JSON.stringify({
+        sanitization: { extraPatterns: ["PRIVATE_MARKER"] },
+      }));
+      const diary = createTestDiary({ id: "saved-migration", workspace,
+        sessionPath: path.join(env.home, "missing-session.jsonl"),
+        keyLearnings: ["For migrations, retain a verified rollback checkpoint. " + "Detailed explanation. ".repeat(40)],
+        decisions: ["Use transaction boundaries PRIVATE_MARKER"],
+      });
+      const file = path.join(env.diaryDir, `${diary.id}.json`);
+      const stored = JSON.stringify(diary);
+      await writeFile(file, stored);
+      const opened = await runShow(workspace, [diary.id]);
+      expect(opened.code).toBe(0);
+      expect(opened.data).toMatchObject({ success: true, command: "diary show", data: {
+        kind: "diary_summary", truncated: false, diary: { id: diary.id, keyLearnings: diary.keyLearnings },
+      } });
+      expect(JSON.stringify(opened)).not.toContain("PRIVATE_MARKER");
+      const limited = await runShow(workspace, [diary.id, "--max-chars", "70"]);
+      expect(limited.code).toBe(0);
+      expect(limited.data.data.truncated).toBe(true);
+      expect(limited.data.data.truncation.returnedChars).toBeLessThanOrEqual(70);
+      expect(await readFile(file, "utf8")).toBe(stored);
+    });
+  });
+
+  it("returns structured failures for invalid selectors and unavailable diaries", async () => {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "project");
+      await mkdir(workspace, { recursive: true });
+      for (const args of [["../private"], ["unknown"], ["unknown", "--max-chars", "0"]]) {
+        const result = await runShow(workspace, args);
+        expect(result.code).not.toBe(0);
+        expect(result.data.success).toBe(false);
+        expect(result.data.command).toBe("diary show");
+        expect(result.data.error.message).toBeTruthy();
+      }
+    });
+  });
+});
 
 const privateMarkers = ["GLOBAL_CANARY", "CALLER_CANARY", "SOURCE_CANARY", "SELECTED_CANARY"];
 

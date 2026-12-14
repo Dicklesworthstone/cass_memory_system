@@ -5,7 +5,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { safeCassSearchWithDegraded } from "../cass.js";
 import { loadConfig } from "../config.js";
-import { createDiaryPolicyResolver, loadAllDiaries, searchDiaries } from "../diary.js";
+import { createDiaryPolicyResolver, loadAllDiaries, readDiaryEntry, searchDiaries } from "../diary.js";
 import { captureHistoryPolicyWorkspaces, parseHistoryHit, readHistoryEvidence, resolveHistoryPolicyWorkspaces } from "../history-evidence.js";
 import { applyOutcomeFeedback, loadOutcomes, recordOutcome, replayOutcomeLog, scoreImplicitFeedback } from "../outcome.js";
 import { findBulletConflicts } from "../curate.js";
@@ -438,7 +438,7 @@ const TOOL_DEFS = [
   },
   {
     name: "memory_search",
-    description: "Search playbook rules and/or cass history. Pass a complete cass hit to memory_read to preserve archive identity and source policies. Use scope diary for local session summaries in this checkout, without cass or a model. Summaries are observations, not original messages. semanticMode reports the playbook mode. Partial or unavailable history is reported in degraded.cass and degraded.remoteCass.",
+    description: "Search playbook rules and/or cass history. Pass a complete cass hit to memory_read to preserve archive identity and source policies. Use scope diary for local session summaries in this checkout, without cass or a model; pass a complete diary hit to memory_read to reopen it. Summaries are observations, not original messages. semanticMode reports the playbook mode. Partial or unavailable history is reported in degraded.cass and degraded.remoteCass.",
     inputSchema: {
       type: "object",
       properties: {
@@ -457,19 +457,20 @@ const TOOL_DEFS = [
   },
   {
     name: "memory_read",
-    description: "Read an archived message from a local or enabled SSH source. Pass a complete cm_context historySnippets entry, cm_why history.hits entry or memory_search cass entry as hit to reapply every original source privacy policy, including when reading saved results elsewhere. Protected policy directories can be supplied through policyWorkspaces. Direct reads accept path, lineNumber and archive identity fields. Complete messages are sanitized before truncation.",
+    description: "Read an archived message or reopen a saved local diary summary. Pass a complete cm_context historySnippets entry, cm_why history.hits entry or memory_search cass entry as hit to reapply every original source privacy policy. Pass a cm_context diary.hits or memory_search diary entry to reopen that summary in the same workspace, without cass or a model; direct diary reads accept diaryId. Summaries return kind diary_summary. Protected archive policy directories can be supplied through policyWorkspaces. Direct archive reads accept path, lineNumber and identity fields. Complete content is sanitized before truncation.",
     inputSchema: {
       type: "object",
       properties: {
         hit: {
           type: "object",
-          description: "Complete unmodified cm_context historySnippets entry, cm_why history.hits entry or memory_search cass entry, including archive identity and historyPolicyWorkspaces. Use one coordinate spelling throughout.",
-          required: ["origin", "historyPolicyWorkspaces"],
+          description: "Complete unmodified archive hit (with identity and historyPolicyWorkspaces) or diary hit (with diaryId, storageKey, timestamp and diaryPolicyWorkspaces). Use the same workspace as the original diary search.",
           oneOf: [
-            { required: ["path", "lineNumber", "sourceId", "conversationId"] },
-            { required: ["source_path", "line_number", "source_id", "conversation_id", "agent", "snippet"] },
+            { required: ["path", "lineNumber", "sourceId", "conversationId", "origin", "historyPolicyWorkspaces"] },
+            { required: ["source_path", "line_number", "source_id", "conversation_id", "agent", "snippet", "origin", "historyPolicyWorkspaces"] },
+            { required: ["diaryId", "storageKey", "timestamp", "diaryPolicyWorkspaces"] },
           ],
         },
+        diaryId: { type: "string", minLength: 1, description: "Exact saved diary ID from a diary search in this workspace; cannot be combined with archive coordinates or hit" },
         policyWorkspaces: {
           type: "array", maxItems: MAX_HISTORY_POLICY_WORKSPACES,
           items: { type: "string", minLength: 1, maxLength: 4096 },
@@ -492,9 +493,9 @@ const TOOL_DEFS = [
         },
         workspace: { type: "string", minLength: 1, description: "Caller workspace used to load configuration and sanitization policy" },
         sourceWorkspace: { type: "string", minLength: 1, description: "Workspace recorded in the search hit; local sources add that repository's sanitization policy, while SSH source paths remain remote provenance" },
-        maxChars: { type: "integer", minimum: 1, maximum: 50000, default: 20000, description: "Total returned message content budget; the target receives priority" },
+        maxChars: { type: "integer", minimum: 1, maximum: 50000, default: 20000, description: "Returned message or summary text budget; archive target messages and diary key learnings receive priority" },
       },
-      oneOf: [{ required: ["hit"] }, { required: ["path", "lineNumber"] }],
+      oneOf: [{ required: ["hit"] }, { required: ["path", "lineNumber"] }, { required: ["diaryId"] }],
     },
   },
   {
@@ -1256,6 +1257,51 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       return result;
     }
     case "memory_read": {
+      const diaryHit = args?.hit && typeof args.hit === "object" && !Array.isArray(args.hit)
+        && (args.hit.kind === "diary" || args.hit.diaryId !== undefined);
+      if (args?.diaryId !== undefined || diaryHit) {
+        if (Object.keys(args).some(field => !["diaryId", "hit", "workspace", "maxChars", "policyWorkspaces"].includes(field))) {
+          throw new Error("Diary reads accept diaryId or hit, workspace, maxChars and hit policyWorkspaces only.");
+        }
+        const archiveFields = ["path", "lineNumber", "sourceId", "conversationId", "origin", "sourceWorkspace",
+          "source_path", "line_number", "source_id", "conversation_id", "historyPolicyWorkspaces",
+          "contextLines"];
+        if (args?.hit !== undefined && args?.diaryId !== undefined ||
+            archiveFields.some(field => args[field] !== undefined || diaryHit && args.hit[field] !== undefined)) {
+          throw new Error("Select one diaryId or diary hit, without archive coordinates or archive read options.");
+        }
+        if (diaryHit && args.hit.kind !== undefined && args.hit.kind !== "diary") {
+          throw new Error("Expected a saved diary hit.");
+        }
+        if (diaryHit && !Object.hasOwn(args.hit, "diaryPolicyWorkspaces")) {
+          throw new Error("The diary hit is missing its source policies. Repeat the search and pass the complete diary hit.");
+        }
+        if (!diaryHit && args.policyWorkspaces !== undefined) {
+          throw new Error("policyWorkspaces resolves protected policy addresses in a saved hit; use it with a complete diary hit.");
+        }
+        const diaryId = diaryHit ? args.hit.diaryId : args.diaryId;
+        const idCheck = validateNonEmptyString(diaryId, "diaryId", { trim: false });
+        if (!idCheck.ok) throw new Error(idCheck.message);
+        const timestampCheck = diaryHit
+          ? validateNonEmptyString(args.hit.timestamp, "timestamp", { trim: false })
+          : validateNonEmptyString(undefined, "timestamp", { allowUndefined: true, trim: false });
+        if (!timestampCheck.ok) throw new Error(timestampCheck.message);
+        const storageCheck = diaryHit
+          ? validateNonEmptyString(args.hit.storageKey, "storageKey", { trim: false })
+          : validateNonEmptyString(undefined, "storageKey", { allowUndefined: true, trim: false });
+        if (!storageCheck.ok) throw new Error(storageCheck.message);
+        const workspaceCheck = validateNonEmptyString(args.workspace, "workspace", { allowUndefined: true, trim: false });
+        if (!workspaceCheck.ok) throw new Error(workspaceCheck.message);
+        const workspace = workspaceCheck.value ?? process.cwd();
+        const config = await loadConfig({}, { cwd: workspace });
+        // Offline summaries never contend with archive reads or launch a model.
+        const result = await readDiaryEntry(idCheck.value!, config, {
+          workspace, maxChars: args.maxChars, timestamp: timestampCheck.value, storageKey: storageCheck.value,
+          ...(diaryHit ? { policyBindings: args.hit.diaryPolicyWorkspaces, policyWorkspaces: args.policyWorkspaces } : {}),
+        });
+        if (!result.success) throw new ToolExecutionError({ ...result });
+        return result;
+      }
       let selected = args;
       let contextPolicyWorkspaces: string[] | undefined;
       if (args?.hit !== undefined) {

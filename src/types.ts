@@ -881,6 +881,9 @@ export const ContextResultSchema = z.object({
   }))),
   diary: z.object({
     hits: z.array(z.object({
+      kind: z.literal("diary").optional(),
+      storageKey: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+      diaryPolicyWorkspaces: HistoryPolicyWorkspacesSchema.nullable().optional(),
       diaryId: z.string(), agent: z.string(), timestamp: z.string(), status: SessionStatusEnum,
       section: z.enum(["keyLearnings", "decisions", "challenges", "accomplishments", "preferences"]),
       snippet: z.string(), score: z.number(),

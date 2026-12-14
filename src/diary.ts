@@ -1,11 +1,13 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
   type CassRecordSnapshot, cassExportRecordSnapshot, cassSessionKey, extractSessionAgent,
   formatSessionRecords, parseLocalSessionSnapshot, readSessionWorkspace, safeCassSearch, sessionExportWorkspaces,
 } from "./cass.js";
 import { getSanitizeConfig, loadSourceRedactions } from "./config.js";
+import { captureHistoryPolicyWorkspaces, resolveHistoryPolicyWorkspaces } from "./history-evidence.js";
 import { readBoundedFile } from "./input-limits.js";
 import { extractDiary, generateSearchQueries } from "./llm.js";
 import { withLock } from "./lock.js";
@@ -17,6 +19,8 @@ import {
   type Config,
   type DiaryEntry,
   DiaryEntrySchema,
+  HistoryPolicyWorkspacesSchema,
+  MAX_HISTORY_POLICY_WORKSPACES,
   type RelatedSession,
   RelatedSessionSchema,
   SanitizationConfig,
@@ -995,7 +999,7 @@ export function createDiaryPolicyResolver(config: Config, workspace?: string) {
     return compiled;
   };
   const current = sanitization.enabled ? compile(sanitization.extraPatterns ?? []) : [];
-  const sourcePolicies = new Map<string, RegExp[]>();
+  const sourcePolicies = new Map<string, { patterns: RegExp[]; addresses: Map<string, string> }>();
   const sessionWorkspaces = new Map<string, string | undefined>();
   const recordedWorkspace = (session: string) => {
     if (parseRemoteSessionReference(session)) return undefined;
@@ -1004,9 +1008,13 @@ export function createDiaryPolicyResolver(config: Config, workspace?: string) {
     if (!sessionWorkspaces.has(localPath)) sessionWorkspaces.set(localPath, readSessionWorkspace(localPath));
     return sessionWorkspaces.get(localPath);
   };
-  const policyFor = async (diary: DiaryEntry): Promise<DisplayPolicy> => {
+  const policyFor = async (
+    diary: DiaryEntry,
+    addresses?: Map<string, string>,
+    contextPolicyWorkspaces: readonly string[] = [],
+  ): Promise<DisplayPolicy> => {
     if (!sanitization.enabled) return sanitization;
-    const sources = new Set([process.cwd(), workspace, diary.workspace, recordedWorkspace(diary.sessionPath)]);
+    const sources = new Set([process.cwd(), workspace, diary.workspace, recordedWorkspace(diary.sessionPath), ...contextPolicyWorkspaces]);
     for (const related of diary.relatedSessions) {
       if (related.origin?.kind !== "remote") sources.add(recordedWorkspace(related.sessionPath));
     }
@@ -1014,12 +1022,15 @@ export function createDiaryPolicyResolver(config: Config, workspace?: string) {
     for (const source of sources) {
       if (!source || parseRemoteSessionReference(source)) continue;
       try {
-        let compiled = sourcePolicies.get(source);
-        if (!compiled) {
-          compiled = compile(await loadSourceRedactions(source));
-          sourcePolicies.set(source, compiled);
+        let cached = sourcePolicies.get(source);
+        if (!cached) {
+          const sourceAddresses = new Map<string, string>();
+          const patterns = compile(await loadSourceRedactions(source, sourceAddresses));
+          cached = { patterns, addresses: sourceAddresses };
+          sourcePolicies.set(source, cached);
         }
-        patterns.push(...compiled);
+        patterns.push(...cached.patterns);
+        for (const [supplied, physical] of cached.addresses) addresses?.set(supplied, physical);
       } catch {
         throw new Error(failure);
       }
@@ -1045,7 +1056,10 @@ async function recentDiaryFiles(directory: string) {
 const DIARY_SECTIONS = ["keyLearnings", "decisions", "challenges", "accomplishments", "preferences"] as const;
 
 export interface DiaryHit {
+  kind: "diary";
   diaryId: string;
+  storageKey: string;
+  diaryPolicyWorkspaces: Array<string | { sha256: string }> | null;
   timestamp: string;
   agent: string;
   status: SessionStatus;
@@ -1054,12 +1068,295 @@ export interface DiaryHit {
   score: number;
 }
 
+export const DIARY_READ_MAX_CHARS = 50_000;
+const DIARY_READ_MAX_BYTES = 512 * 1024;
+const DIARY_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$/;
+const diaryStorageKey = (name: string) => createHash("sha256").update(name).digest("hex");
+
+type DiaryDisplayEntry = Omit<DiaryEntry, "status" | "statusSource"> & {
+  status: string;
+  statusSource?: string;
+};
+
+type DiaryReadFailure = "INVALID_INPUT" | "NOT_FOUND" | "READ_FAILED" | "IDENTITY_MISMATCH" | "AMBIGUOUS_ID"
+  | "WORKSPACE_MISMATCH" | "SOURCE_POLICY_UNAVAILABLE";
+
+export type DiaryReadResult = {
+  success: true;
+  kind: "diary_summary";
+  diary: DiaryDisplayEntry;
+  truncated: boolean;
+  truncation: {
+    maxChars: number;
+    totalChars: number;
+    returnedChars: number;
+    omittedItems: number;
+    truncatedFields: string[];
+  };
+} | {
+  success: false;
+  degraded: { reason: DiaryReadFailure; message: string; suggestedFix: string[]; retryable: false };
+};
+
+function diaryReadFailure(reason: DiaryReadFailure): DiaryReadResult {
+  const messages: Record<DiaryReadFailure, string> = {
+    INVALID_INPUT: "Use an exact diary ID, a local workspace, and maxChars from 1 to 50000.",
+    NOT_FOUND: "The requested saved diary was not found.",
+    READ_FAILED: "The saved diary could not be read safely or is not a valid bounded summary.",
+    IDENTITY_MISMATCH: "The saved diary does not match the requested observation. Repeat the diary search.",
+    AMBIGUOUS_ID: "Several saved summaries use this diary ID. Repeat the diary search and pass its complete hit.",
+    WORKSPACE_MISMATCH: "The saved diary does not belong unambiguously to the selected local checkout.",
+    SOURCE_POLICY_UNAVAILABLE: "The diary's complete source privacy policy or requested selectors could not be verified safely.",
+  };
+  return { success: false, degraded: {
+    reason, message: messages[reason], retryable: false,
+    suggestedFix: ["Repeat the diary search in its original workspace and pass the complete returned hit.",
+      "Provide the original source directories when a protected hit needs policy workspaces.",
+      "Check diary storage and source sanitization configuration if the summary remains unavailable."],
+  } };
+}
+
+/** A saved summary is local working memory, never an original archive message. */
+export async function readDiaryEntry(
+  diaryId: string,
+  config: Config,
+  options: {
+    workspace: string;
+    maxChars?: number;
+    sessionPath?: string;
+    timestamp?: string;
+    storageKey?: string;
+    /** Presence selects saved-hit reopening; missing or unresolvable provenance fails closed. */
+    policyBindings?: unknown;
+    /** Resolve opaque source-policy hashes without exposing those directories in a hit. */
+    policyWorkspaces?: readonly string[];
+  },
+): Promise<DiaryReadResult> {
+  const validSelector = (value: unknown, max = 4096): value is string =>
+    typeof value === "string" && value.trim().length > 0 && value.length <= max && !value.includes("\0");
+  if (typeof diaryId !== "string" || !DIARY_ID.test(diaryId) ||
+      !options || typeof options !== "object" || Array.isArray(options) ||
+      !validSelector(options.workspace) ||
+      (options.policyWorkspaces !== undefined && (!Array.isArray(options.policyWorkspaces) ||
+        options.policyWorkspaces.length > MAX_HISTORY_POLICY_WORKSPACES ||
+        !options.policyWorkspaces.every(value => validSelector(value) &&
+          !/^[a-z][a-z\d+.-]*:\/\//i.test(value.trim()) && !parseRemoteSessionReference(value)))) ||
+      (options.storageKey !== undefined && (typeof options.storageKey !== "string" || !/^[a-f0-9]{64}$/.test(options.storageKey))) ||
+      (options.sessionPath !== undefined && !validSelector(options.sessionPath)) ||
+      (options.timestamp !== undefined && (!validSelector(options.timestamp, 64) || !Number.isFinite(Date.parse(options.timestamp))))) {
+    return diaryReadFailure("INVALID_INPUT");
+  }
+  const maxChars = options.maxChars === undefined ? 20_000 : options.maxChars;
+  if (!Number.isSafeInteger(maxChars) || maxChars < 1 || maxChars > DIARY_READ_MAX_CHARS) {
+    return diaryReadFailure("INVALID_INPUT");
+  }
+  let workspace: string;
+  try {
+    if (/^[a-z][a-z\d+.-]*:\/\//i.test(options.workspace.trim()) ||
+        parseRemoteSessionReference(options.workspace) ||
+        (options.sessionPath !== undefined && parseRemoteSessionReference(options.sessionPath))) {
+      return diaryReadFailure("INVALID_INPUT");
+    }
+    workspace = path.resolve(expandPath(options.workspace.trim()));
+  } catch {
+    return diaryReadFailure("INVALID_INPUT");
+  }
+  let policyBindings: z.infer<typeof HistoryPolicyWorkspacesSchema> | undefined;
+  if (Object.hasOwn(options, "policyBindings")) {
+    if (!Array.isArray(options.policyBindings) || !options.policyBindings.length ||
+        options.policyBindings.length > MAX_HISTORY_POLICY_WORKSPACES) {
+      return diaryReadFailure("SOURCE_POLICY_UNAVAILABLE");
+    }
+    const parsed = HistoryPolicyWorkspacesSchema.safeParse(options.policyBindings);
+    if (!parsed.success || parsed.data.some(binding => typeof binding === "string" && !path.isAbsolute(binding))) {
+      return diaryReadFailure("SOURCE_POLICY_UNAVAILABLE");
+    }
+    policyBindings = parsed.data;
+  } else if (options.policyWorkspaces !== undefined) {
+    return diaryReadFailure("INVALID_INPUT");
+  }
+
+  let diary: DiaryEntry;
+  try {
+    const directory = expandPath(config.diaryDir);
+    let filename = `${diaryId}.json`;
+    if (options.storageKey !== undefined) {
+      // Opaque keys identify only basenames already in this configured store.
+      // An old hit can reopen in a large store without scanning every summary.
+      const matches = (await fs.readdir(directory)).filter(name => name.endsWith(".json") && diaryStorageKey(name) === options.storageKey);
+      if (!matches.length) return diaryReadFailure("NOT_FOUND");
+      if (matches.length !== 1) return diaryReadFailure("AMBIGUOUS_ID");
+      filename = matches[0];
+    }
+    let raw: string | undefined;
+    try {
+      raw = await readBoundedFile(path.join(directory, filename), DIARY_READ_MAX_BYTES, { privateFile: true });
+    } catch (error) {
+      if (options.storageKey !== undefined || (error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+    }
+    if (raw !== undefined) {
+      diary = DiaryEntrySchema.parse(JSON.parse(raw));
+    } else {
+      // Legacy imports may use timestamp filenames. Only an absent canonical
+      // file permits a bounded exact-ID scan; never pick an arbitrary duplicate.
+      const names = (await fs.readdir(directory)).filter(name => name.endsWith(".json"));
+      if (names.length > 512) return diaryReadFailure("READ_FAILED");
+      let remainingBytes = 8 * 1024 * 1024;
+      let match: DiaryEntry | undefined;
+      for (const name of names) {
+        const content = await readBoundedFile(path.join(directory, name), Math.min(remainingBytes, DIARY_READ_MAX_BYTES), { privateFile: true });
+        remainingBytes -= Buffer.byteLength(content);
+        let candidate: unknown;
+        try { candidate = JSON.parse(content); } catch { continue; }
+        if (!candidate || typeof candidate !== "object" || Array.isArray(candidate) || (candidate as { id?: unknown }).id !== diaryId) continue;
+        const parsed = DiaryEntrySchema.safeParse(candidate);
+        if (!parsed.success) return diaryReadFailure("READ_FAILED");
+        if (match) return diaryReadFailure("AMBIGUOUS_ID");
+        match = parsed.data;
+      }
+      if (!match) return diaryReadFailure("NOT_FOUND");
+      diary = match;
+    }
+  } catch (error) {
+    return diaryReadFailure((error as NodeJS.ErrnoException)?.code === "ENOENT" ? "NOT_FOUND" : "READ_FAILED");
+  }
+  if (diary.id !== diaryId || (options.sessionPath !== undefined && diary.sessionPath !== options.sessionPath) ||
+      (options.timestamp !== undefined && diary.timestamp !== options.timestamp)) {
+    return diaryReadFailure("IDENTITY_MISMATCH");
+  }
+  if (!validSelector(diary.sessionPath) || !validSelector(diary.timestamp, 64) ||
+      !Number.isFinite(Date.parse(diary.timestamp)) || !validSelector(diary.agent, 128) ||
+      (diary.workspace !== undefined && !validSelector(diary.workspace)) || diary.relatedSessions.length > 128) {
+    return diaryReadFailure("READ_FAILED");
+  }
+
+  let clean: (value: string) => string;
+  try {
+    if (parseRemoteSessionReference(diary.sessionPath)) return diaryReadFailure("WORKSPACE_MISMATCH");
+    const { recordedWorkspace, policyFor } = createDiaryPolicyResolver(config, workspace);
+    const owners = [diary.workspace, recordedWorkspace(diary.sessionPath)].filter((value): value is string => !!value);
+    const root = resolveCheckoutRoot(workspace);
+    if (!owners.length || owners.some(owner => !path.isAbsolute(owner) || resolveCheckoutRoot(owner) !== root)) {
+      return diaryReadFailure("WORKSPACE_MISMATCH");
+    }
+    let contextPolicyWorkspaces: string[] = [];
+    if (policyBindings) {
+      // The bounded saved diary supplies its own source directories without
+      // publishing them in search hits. Other original callers and rule sources
+      // still require explicit directories when their opaque bindings cannot resolve.
+      const knownSources = new Set([...(options.policyWorkspaces ?? []), ...owners]);
+      for (const related of diary.relatedSessions) {
+        if (related.origin?.kind === "remote") continue;
+        const source = recordedWorkspace(related.sessionPath);
+        if (source) knownSources.add(source);
+      }
+      contextPolicyWorkspaces = resolveHistoryPolicyWorkspaces(policyBindings, {
+        workspace, policyWorkspaces: [...knownSources],
+      });
+    }
+    const policy = await policyFor(diary, undefined, contextPolicyWorkspaces);
+    clean = value => sanitize(value, policy);
+    // Match raw identities before display redaction. A masked selector must
+    // never silently choose a different diary, source, or caller workspace.
+    const selectors = [diaryId, options.workspace, workspace, options.sessionPath, options.timestamp];
+    if (selectors.some(value => value !== undefined && clean(value) !== value)) {
+      return diaryReadFailure("SOURCE_POLICY_UNAVAILABLE");
+    }
+  } catch {
+    return diaryReadFailure("SOURCE_POLICY_UNAVAILABLE");
+  }
+
+  // Sanitize each complete field before spending the output budget: a policy
+  // may match across the point where the displayed observation is shortened.
+  const narrativeFields = [...DIARY_SECTIONS, "tags", "searchAnchors"] as const;
+  const narratives = Object.fromEntries(
+    narrativeFields.map(section => [section, diary[section].map(clean)]),
+  ) as Pick<DiaryEntry, typeof DIARY_SECTIONS[number] | "tags" | "searchAnchors">;
+  const related = diary.relatedSessions.map(entry => ({
+    ...entry, sessionPath: clean(entry.sessionPath), agent: clean(entry.agent), snippet: clean(entry.snippet),
+    ...(entry.origin ? { origin: {
+      ...entry.origin,
+      ...(entry.origin.host !== undefined ? { host: clean(entry.origin.host) } : {}),
+      ...(entry.origin.sshTarget !== undefined ? { sshTarget: clean(entry.origin.sshTarget) } : {}),
+    } } : {}),
+  }));
+  const relatedText = (entry: RelatedSession) => [entry.sessionPath, entry.agent, entry.snippet,
+    entry.origin?.host ?? "", entry.origin?.sshTarget ?? ""];
+  const totalChars = Object.values(narratives).flat().reduce((sum, value) => sum + value.length, 0)
+    + related.reduce((sum, entry) => sum + relatedText(entry).reduce((n, value) => n + value.length, 0), 0);
+  let remaining = maxChars;
+  let omittedItems = 0;
+  const truncatedFields = new Set<string>();
+  const prefix = (value: string, limit: number) => {
+    let end = Math.min(value.length, limit);
+    if (end > 0 && end < value.length && /[\uD800-\uDBFF]/.test(value[end - 1]) && /[\uDC00-\uDFFF]/.test(value[end])) end--;
+    return value.slice(0, end);
+  };
+  const take = (values: string[], field: string): string[] => {
+    const kept: string[] = [];
+    for (const value of values) {
+      if (kept.length >= 1000 || (remaining === 0 && value.length > 0)) {
+        omittedItems++;
+        truncatedFields.add(field);
+        continue;
+      }
+      const text = prefix(value, remaining);
+      if (text.length < value.length) truncatedFields.add(field);
+      remaining -= text.length;
+      kept.push(text);
+    }
+    return kept;
+  };
+  // Keep lessons and decisions before routine activity and auxiliary tags.
+  const keyLearnings = take(narratives.keyLearnings, "keyLearnings");
+  const decisions = take(narratives.decisions, "decisions");
+  const challenges = take(narratives.challenges, "challenges");
+  const preferences = take(narratives.preferences, "preferences");
+  const accomplishments = take(narratives.accomplishments, "accomplishments");
+  const tags = take(narratives.tags, "tags");
+  const searchAnchors = take(narratives.searchAnchors, "searchAnchors");
+  const relatedSessions: RelatedSession[] = [];
+  for (const entry of related) {
+    const identityChars = relatedText(entry).reduce((sum, value) => sum + value.length, 0) - entry.snippet.length;
+    if (identityChars > remaining || (identityChars === remaining && entry.snippet.length > 0)) {
+      omittedItems++;
+      truncatedFields.add("relatedSessions");
+      continue;
+    }
+    remaining -= identityChars;
+    const snippet = prefix(entry.snippet, remaining);
+    if (snippet.length < entry.snippet.length) truncatedFields.add("relatedSessions");
+    remaining -= snippet.length;
+    relatedSessions.push({ ...entry, snippet });
+  }
+  return {
+    success: true, kind: "diary_summary",
+    diary: {
+      ...diary, id: clean(diary.id), sessionPath: clean(diary.sessionPath), timestamp: clean(diary.timestamp),
+      agent: clean(diary.agent), status: clean(diary.status),
+      ...(diary.workspace !== undefined ? { workspace: clean(diary.workspace) } : {}),
+      ...(diary.statusSource !== undefined ? { statusSource: clean(diary.statusSource) } : {}),
+      keyLearnings, decisions, challenges, preferences, accomplishments, tags, searchAnchors, relatedSessions,
+    },
+    truncated: truncatedFields.size > 0,
+    truncation: { maxChars, totalChars, returnedChars: maxChars - remaining, omittedItems,
+      truncatedFields: [...truncatedFields] },
+  };
+}
+
 /** Rank saved observations, never treating them as playbook rules or original
  * archive messages. Only the requested physical checkout can supply results. */
 export async function searchDiaries(
   query: string,
   config: Config,
-  options: { workspace: string; limit: number; days?: number; agent?: string },
+  options: {
+    workspace: string;
+    limit: number;
+    days?: number;
+    agent?: string;
+    /** Source addresses already consulted when the caller assembled config.sanitization. */
+    policyWorkspaces?: ReadonlyMap<string, string>;
+  },
 ): Promise<{ hits: DiaryHit[]; partial: boolean }> {
   const keywords = extractKeywords(query, Infinity);
   const empty = { hits: [], partial: false };
@@ -1093,6 +1390,7 @@ export async function searchDiaries(
       partial = true;
       continue;
     }
+    if (!DIARY_ID.test(diary.id)) { partial = true; continue; }
     const time = Date.parse(diary.timestamp);
     if (!Number.isFinite(time) || time < cutoff || (agent && canonicalAgentName(diary.agent) !== agent)) continue;
     if (!diary.sessionPath.trim() || parseRemoteSessionReference(diary.sessionPath)) continue;
@@ -1102,9 +1400,14 @@ export async function searchDiaries(
     if (diary.relatedSessions.length > 128) { partial = true; continue; }
     // Redact complete entries before matching, ranking, and excerpting them.
     // A private term must not even influence which diary is returned.
-    const policy = await policyFor(diary);
+    const addresses = new Map<string, string>([
+      [process.cwd(), process.cwd()], [options.workspace, path.resolve(expandPath(options.workspace))],
+    ]);
+    const policy = await policyFor(diary, addresses);
     const clean = (text: string) => sanitize(text, policy);
-    const identity = { diaryId: clean(diary.id), timestamp: clean(diary.timestamp),
+    const identity = { kind: "diary" as const, diaryId: clean(diary.id), storageKey: diaryStorageKey(file.name), timestamp: clean(diary.timestamp),
+      // Diary discovery never exposes local paths, including policy addresses.
+      diaryPolicyWorkspaces: captureHistoryPolicyWorkspaces([...(options.policyWorkspaces ?? []), ...addresses], () => "[REDACTED]"),
       agent: clean(diary.agent), status: diary.status };
     const session = path.resolve(root, expandPath(diary.sessionPath));
     for (const section of DIARY_SECTIONS) {

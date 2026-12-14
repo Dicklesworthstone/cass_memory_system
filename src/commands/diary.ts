@@ -5,7 +5,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import chalk from "chalk";
 import { loadConfig } from "../config.js";
-import { generateDiaryFromContent, prepareDiarySource } from "../diary.js";
+import { generateDiaryFromContent, prepareDiarySource, readDiaryEntry } from "../diary.js";
 import { iconPrefix } from "../output.js";
 import { ErrorCode } from "../types.js";
 import { expandPath, formatRemoteSessionReference, parseRemoteSessionReference, printJsonResult, reportError } from "../utils.js";
@@ -20,6 +20,57 @@ export interface DiaryCommandOptions {
   raw?: boolean;
   /** Select project extraction settings without replacing recorded source identity */
   workspace?: string;
+}
+
+/** Reopen saved observations without re-exporting or regenerating a session. */
+export async function diaryShowCommand(
+  diaryId: string,
+  options: { workspace?: string; maxChars?: number; storageKey?: string; json?: boolean } = {},
+): Promise<void> {
+  const startedAtMs = Date.now();
+  const output = { command: "diary show", json: options.json, startedAtMs };
+  try {
+    const workspace = options.workspace ?? process.cwd();
+    const config = await loadConfig({}, { cwd: workspace });
+    const result = await readDiaryEntry(diaryId, config, {
+      workspace, maxChars: options.maxChars, storageKey: options.storageKey,
+    });
+    if (!result.success) {
+      reportError(result.degraded.message, {
+        ...output, code: result.degraded.reason, retryable: false, recovery: result.degraded.suggestedFix,
+      });
+      return;
+    }
+    if (options.json) {
+      printJsonResult(output.command, result, { startedAtMs });
+      return;
+    }
+    const diary = result.diary;
+    console.log(chalk.bold(`Saved diary summary: ${diary.id}`));
+    console.log(`${diary.agent} · ${diary.timestamp} · ${diary.status}`);
+    const sections = [
+      ["Key learnings", diary.keyLearnings], ["Decisions", diary.decisions],
+      ["Challenges", diary.challenges], ["Preferences", diary.preferences],
+      ["Accomplishments", diary.accomplishments], ["Tags", diary.tags],
+      ["Search anchors", diary.searchAnchors],
+    ] as const;
+    for (const [label, entries] of sections) {
+      if (!entries.length) continue;
+      console.log(`\n${label}:`);
+      for (const entry of entries) console.log(`  • ${entry}`);
+    }
+    if (diary.relatedSessions.length) {
+      console.log("\nRelated session summaries:");
+      for (const related of diary.relatedSessions) console.log(`  • ${related.agent}: ${related.snippet}`);
+    }
+    if (result.truncated) {
+      console.log(`\nSummary truncated to ${result.truncation.returnedChars} of ${result.truncation.totalChars} characters. Increase --max-chars to read more.`);
+    }
+  } catch {
+    reportError("Saved diary unavailable: the local configuration or source policy could not be loaded.", {
+      ...output, code: ErrorCode.CONFIG_INVALID,
+    });
+  }
 }
 
 /**

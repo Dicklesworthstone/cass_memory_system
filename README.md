@@ -377,6 +377,24 @@ the diary ID, agent, timestamp, session status and section. Review failed
 sessions as well as successes. Only original archive hits in
 `data.historySnippets` can be opened with `cm evidence`.
 
+Reopen a saved summary by its exact `diaryId`, even if the original transcript
+is no longer available:
+
+```bash
+cm diary show diary-abc123 --workspace /path/to/project --json
+cm diary show diary-abc123 --workspace /path/to/project --max-chars 4000
+```
+
+This reads the stored working memory without cass or a model. It returns
+`kind: "diary_summary"`, the diary sections and explicit truncation information.
+For an imported or renamed diary file, pass the hit's `storageKey` through
+`--storage-key` to select that exact stored entry without supplying a file path.
+The text budget defaults to 20,000 characters (maximum 50,000), prioritizing
+key learnings and decisions. Reads require the same physical checkout and
+reapply current caller, source and related-session redactions before clipping.
+Invalid identities, changed ownership and unverifiable policies return errors;
+opening a summary never regenerates or modifies it.
+
 Diary search uses local keyword ranking after applying current source
 redactions. It excludes sessions with missing or conflicting checkout
 ownership and remote sessions. It considers up to 512 recently modified
@@ -2720,7 +2738,7 @@ server does not enable cross-origin browser access with CORS headers.
 | `cm_outcome` | Record a session outcome and apply implicit feedback | `sessionId: string, outcome: "success" \| "failure" \| "mixed" \| "partial", rulesUsed?: string[], workspace?: string, apply?: boolean (default true)` |
 | `cm_outcome_apply` | Replay stored outcomes without counting feedback twice | `workspace?: string, sessionId?: string, outcomeId?: string, limit?: number (1–1000, default 50), playbook?: string` |
 | `memory_search` | Search rules and/or cass history, or query local session summaries | `query: string, scope?: "playbook" \| "cass" \| "both" \| "diary", limit?: number, days?: number, agent?: string, workspace?: string, language?: string, framework?: string, taskType?: string` |
-| `memory_read` | Open a local or enabled SSH search hit at its exact historical message | `hit?: object, policyWorkspaces?: string[], path?: string, lineNumber?: number, sourceId?: string, conversationId?: number, origin?: object, workspace?: string, sourceWorkspace?: string, contextLines?: number (0–100), maxChars?: number (1–50000)` |
+| `memory_read` | Open an exact archived message or a saved local diary summary | `hit?: object, diaryId?: string, policyWorkspaces?: string[], path?: string, lineNumber?: number, sourceId?: string, conversationId?: number, origin?: object, workspace?: string, sourceWorkspace?: string, contextLines?: number (0–100, archive only), maxChars?: number (1–50000)` |
 | `memory_reflect` | Reflect on recent sessions or an explicit mapped remote source | `days?: number, maxSessions?: number, dryRun?: boolean, workspace?: string, agent?: string, session?: string, destinationWorkspace?: string` |
 | `cm_why` | Explain a rule using its recorded sources, feedback and matching cass history | `bulletId: string, workspace?: string, history?: boolean, verbose?: boolean` |
 | `cm_conflicts` | List directly opposing instructions with clause evidence for scope review | `category?: string, workspace?: string` |
@@ -2737,6 +2755,19 @@ have the same exact-match behavior as the CLI flags.
 For local observations alone, call `memory_search` with `scope: "diary"`.
 The result contains a `diary` array and a `partial` flag. This mode never
 calls cass or a model. The default `both` still searches rules and cass.
+Pass a complete diary hit to `memory_read({ hit: result.diary[0], workspace })`
+to inspect all its sections. Context's `diary.hits` entries work the same way.
+The saved hit's timestamp must still match; if the summary was regenerated,
+repeat the search. Direct reads accept `memory_read({ diaryId, workspace })`.
+Complete hits retain `diaryPolicyWorkspaces`, so reopening also reapplies the
+original search's caller and rule-source policies without exposing directory
+names. The reader resolves digests for its current caller, selected workspace
+and stored diary sources automatically. Supply any additional original caller
+or rule-source directories in `policyWorkspaces`; an unresolved or unreadable
+policy fails closed.
+Use the original checkout, and omit archive coordinates and `contextLines` for
+diary reads. The result is explicitly a `diary_summary`, with sanitized text
+and truncation counts; it does not claim to reproduce the original messages.
 
 For rules, `memory_search` uses the same semantic configuration and relevance blend as
 context retrieval, so paraphrased rules can match even without shared words.

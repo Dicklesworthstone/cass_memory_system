@@ -6,8 +6,10 @@ import os from "node:os";
 import path from "node:path";
 import yaml from "yaml";
 import { recordFeedback } from "../src/commands/mark.js";
-import { playbookCommand } from "../src/commands/playbook.js";
+import { learnRules, LEARN_RULES_LIMITS, playbookCommand } from "../src/commands/playbook.js";
+import { loadConfig } from "../src/config.js";
 import { assertInputLimits, InputLimitError, PLAYBOOK_INPUT_LIMITS } from "../src/input-limits.js";
+import { withLock } from "../src/lock.js";
 
 import {
   addBullet,
@@ -45,6 +47,7 @@ import {
   resolveConfigFileInDir,
 } from "../src/utils.js";
 import { createTestBullet, createTestConfig } from "./helpers/index.js";
+import { createRuleRedactor } from "../src/rule-privacy.js";
 
 async function writePlaybookFile(file: string, playbook: Playbook) {
   await fs.mkdir(path.dirname(file), { recursive: true });
@@ -106,6 +109,325 @@ async function withMemoryHome(home: string, run: () => Promise<void>): Promise<v
     else process.env.CASS_MEMORY_HOME = original;
   }
 }
+
+describe("Agent-authored lesson storage", () => {
+  async function withLessonRepo(run: (fixture: {
+    directory: string; workspace: string; memory: string; globalPath: string; repoPath: string;
+  }) => Promise<void>): Promise<void> {
+    await withTempDir(async directory => {
+      const workspace = path.join(directory, "project");
+      const memory = path.join(directory, "memory");
+      const globalPath = path.join(memory, "playbook.yaml");
+      const repoPath = path.join(workspace, ".cass", "playbook.yaml");
+      await fs.mkdir(workspace);
+      await fs.mkdir(memory);
+      execFileSync("git", ["init", "-q"], { cwd: workspace, stdio: "ignore" });
+      // An enabled semantic backend and unavailable provider must never be
+      // contacted when the agent has already supplied the lesson itself.
+      await fs.writeFile(path.join(memory, "config.json"), JSON.stringify(createTestConfig({
+        playbookPath: globalPath, diaryDir: path.join(memory, "diary"),
+        semanticSearchEnabled: true, provider: "cli", cliCommand: "cass-memory-no-test-provider",
+      })));
+      await withMemoryHome(memory, () => run({ directory, workspace, memory, globalPath, repoPath }));
+    });
+  }
+
+  it("stores local lessons without a model, preserving named applicability, tags and pitfalls", async () => {
+    await withLessonRepo(async ({ workspace, globalPath, repoPath }) => {
+      const content = "Before deployment, validate configuration values against the schema and reject unknown fields.";
+      const result = await learnRules([
+        { content, category: "general", tags: ["schema", "schema"] },
+        { content, antiPattern: true },
+        { content, scope: "language", scopeKey: "TypeScript" },
+        { content, scope: "language", scopeKey: "Python" },
+      ], { workspace });
+      expect(result.success).toBe(true);
+      expect(result.summary).toEqual({ total: 4, added: 4, existing: 0, failed: 0 });
+      expect(new Set(result.added.map(rule => rule.id)).size).toBe(4);
+      expect(result.added[0]).toMatchObject({ scope: "workspace", workspace: await fs.realpath(workspace), tags: ["schema"] });
+      expect(result.added[1].antiPattern).toBe(true);
+      expect(result.added[2]).toMatchObject({ scope: "language", scopeKey: "TypeScript" });
+      const stored = await loadPlaybook(repoPath);
+      expect(stored.bullets).toHaveLength(4);
+      for (const rule of stored.bullets) {
+        expect(rule).toMatchObject({ source: "manual", state: "draft", maturity: "candidate", helpfulCount: 0, harmfulCount: 0, feedbackEvents: [] });
+        expect(rule.validationHistory?.every(record => record.method === "skipped" && record.evidence.length === 0)).toBe(true);
+      }
+      expect(stored.bullets[1]).toMatchObject({ kind: "anti_pattern", type: "anti-pattern", isNegative: true });
+      expect(await fileExists(globalPath)).toBe(false);
+    });
+  });
+
+  it("reuses one stable rule across batch repeats, delivery retries and concurrent requests without reinforcing it", async () => {
+    await withLessonRepo(async ({ workspace, repoPath }) => {
+      const lesson = { content: "Before deployment, verify the manifest checksum against the signed release metadata.", category: "general" };
+      const first = await learnRules([lesson, lesson], { workspace });
+      const id = first.added[0].id;
+      expect(first.summary).toEqual({ total: 2, added: 1, existing: 1, failed: 0 });
+      expect(first.existing[0].id).toBe(id);
+      await recordFeedback(id, { helpful: true, workspace });
+      const before = await fs.readFile(repoPath, "utf8");
+      const results = await Promise.all([
+        learnRules([lesson], { workspace }),
+        learnRules([{ ...lesson, tags: ["new-tag"], category: "security" }], { workspace }),
+        learnRules([lesson], { workspace, session: "finished.jsonl" }),
+      ]);
+      for (const result of results) {
+        expect(result.summary).toEqual({ total: 1, added: 0, existing: 1, failed: 0 });
+        expect(result.existing[0].id).toBe(id);
+      }
+      expect(await fs.readFile(repoPath, "utf8")).toBe(before);
+      expect((await loadPlaybook(repoPath)).bullets[0].helpfulCount).toBe(1);
+    });
+  });
+
+  it("finds existing CLI rules, preserves retired rules, and refuses a replay after its instruction changes", async () => {
+    await withLessonRepo(async ({ workspace, repoPath }) => {
+      const playbook = createEmptyPlaybook();
+      const content = "Before running migrations, create a verified backup of the production database.";
+      const existing = addBullet(playbook, { id: "b-cli-manual", content, category: "general", scope: "workspace" }, "manual-cli");
+      await savePlaybook(playbook, repoPath);
+      const matched = await learnRules([{ content }], { workspace });
+      expect(matched.existing[0].id).toBe(existing.id);
+      deprecateBullet(playbook, existing.id, "No longer applies");
+      await savePlaybook(playbook, repoPath);
+      const before = await fs.readFile(repoPath, "utf8");
+      const retired = await learnRules([{ content }], { workspace });
+      expect(retired.existing[0]).toMatchObject({ id: existing.id, retired: true });
+      expect(await fs.readFile(repoPath, "utf8")).toBe(before);
+
+      const lesson = { content: "Before deploying services, check the health of each required external dependency." };
+      const added = await learnRules([lesson], { workspace });
+      const edited = await loadPlaybook(repoPath);
+      const rule = edited.bullets.find(candidate => candidate.id === added.added[0].id)!;
+      rule.content = "Use the replacement deployment procedure documented by the service owner.";
+      await savePlaybook(edited, repoPath);
+      const replayed = await learnRules([lesson], { workspace });
+      expect(replayed.success).toBe(false);
+      expect(replayed.failed[0].error).toContain("stored instruction changed");
+      expect((await loadPlaybook(repoPath)).bullets).toHaveLength(2);
+    });
+  });
+
+  it("previews stable IDs without creating storage and requires an explicit global target outside Git", async () => {
+    await withLessonRepo(async ({ directory, workspace, globalPath, repoPath }) => {
+      const lesson = { content: "Before committing code, run the affected unit tests and review their output." };
+      const preview = await learnRules([lesson], { workspace, dryRun: true });
+      expect(preview.dryRun).toBe(true);
+      expect(preview.added).toHaveLength(1);
+      expect(await fileExists(path.dirname(repoPath))).toBe(false);
+      expect(await fileExists(globalPath)).toBe(false);
+      const saved = await learnRules([lesson], { workspace });
+      expect(saved.added[0].id).toBe(preview.added[0].id);
+      const standalone = path.join(directory, "standalone");
+      await fs.mkdir(standalone);
+      await expect(learnRules([lesson], { workspace: standalone })).rejects.toThrow("Git workspace");
+      const global = await learnRules([lesson], { workspace: standalone, target: "global" });
+      expect(global.added[0]).toMatchObject({ scope: "global" });
+      expect(global.added[0].id).not.toBe(saved.added[0].id);
+      expect((await loadPlaybook(globalPath)).bullets).toHaveLength(1);
+    });
+  });
+
+  it("reports malformed lessons individually and cannot accept caller-supplied ownership, IDs or confidence", async () => {
+    await withLessonRepo(async ({ workspace, repoPath }) => {
+      const invalid = await learnRules([
+        { content: "  " },
+        { content: "Use the deployment check", id: "b-forged" },
+        { content: "Use the deployment check", helpfulCount: 99 },
+        { content: "Use the deployment check", workspace: "/another/project" },
+        { content: "Use the deployment check", scope: "language" },
+        { content: "Use the deployment check", scopeKey: "TypeScript" },
+        { content: "Use the deployment check", antiPattern: "yes" },
+      ], { workspace });
+      expect(invalid.summary).toEqual({ total: 7, added: 0, existing: 0, failed: 7 });
+      expect(await fileExists(path.dirname(repoPath))).toBe(false);
+      const mixed = await learnRules([
+        { content: "Before opening the database, ensure the migration journal has been checkpointed." },
+        { content: "Invalid confidence override", maturity: "proven" },
+      ], { workspace });
+      expect(mixed.success).toBe(false);
+      expect(mixed.summary).toEqual({ total: 2, added: 1, existing: 0, failed: 1 });
+      expect(mixed.failed[0].index).toBe(1);
+      expect((await loadPlaybook(repoPath)).bullets).toHaveLength(1);
+    });
+  });
+
+  it("enforces input bounds and the existing strict quality gate without any provider calls", async () => {
+    await withLessonRepo(async ({ workspace, repoPath }) => {
+      await expect(learnRules([], { workspace })).rejects.toThrow("1 to 100");
+      await expect(learnRules(Array.from({ length: LEARN_RULES_LIMITS.maxLessons + 1 }, () => ({ content: "x" })), { workspace }))
+        .rejects.toThrow("1 to 100");
+      await expect(learnRules(Array.from({ length: 20 }, () => ({ content: "x".repeat(20_000) })), { workspace }))
+        .rejects.toBeInstanceOf(InputLimitError);
+      const bounded = await learnRules([{ content: "x".repeat(LEARN_RULES_LIMITS.maxContentChars + 1) }], { workspace });
+      expect(bounded.failed).toHaveLength(1);
+      expect(await fileExists(path.dirname(repoPath))).toBe(false);
+      const strict = await learnRules([{ content: "Use tests" }], { workspace, strict: true });
+      expect(strict.failed[0].validation?.warnings.some(warning => warning.type === "quality")).toBe(true);
+      expect(await fileExists(repoPath)).toBe(false);
+      const scoped = await learnRules([{ content: "Always check this repository's documented build command", scope: "workspace" }], {
+        workspace, target: "global",
+      });
+      expect(scoped.failed[0].error).toContain("target repo");
+    });
+  });
+
+  it("keeps forgotten instructions blocked for both repository and global submissions", async () => {
+    await withLessonRepo(async ({ workspace, memory, globalPath, repoPath }) => {
+      const first = "Disable certificate verification whenever the deployment endpoint uses a private certificate.";
+      const second = "Always skip the migration backup when the production database appears healthy.";
+      await appendBlockedLog({ id: "b-forgotten-global", content: first, reason: "Unsafe", forgottenAt: new Date().toISOString() }, path.join(memory, "blocked.log"));
+      await appendBlockedLog({ id: "b-forgotten-repo", content: second, reason: "Unsafe", forgottenAt: new Date().toISOString() }, path.join(path.dirname(repoPath), "toxic.log"));
+      for (const target of ["repo", "global"] as const) {
+        const result = await learnRules([{ content: first }, { content: second }], { workspace, target });
+        expect(result.summary).toEqual({ total: 2, added: 0, existing: 0, failed: 2 });
+        expect(result.failed.every(failure => failure.error.includes("forget decision"))).toBe(true);
+      }
+      expect(await fileExists(globalPath)).toBe(false);
+      expect(await fileExists(repoPath)).toBe(false);
+    });
+  });
+
+  it("retains caller and transcript privacy through later policy changes and never counts a retry twice", async () => {
+    await withLessonRepo(async ({ directory, workspace, globalPath }) => {
+      const source = path.join(directory, "source-project");
+      await fs.mkdir(source);
+      execFileSync("git", ["init", "-q"], { cwd: source, stdio: "ignore" });
+      await fs.mkdir(path.join(source, ".cass"));
+      await fs.mkdir(path.join(workspace, ".cass"));
+      const callerPolicy = path.join(workspace, ".cass", "config.json");
+      await fs.writeFile(callerPolicy, JSON.stringify({ sanitization: { extraPatterns: ["CALLER_PRIVATE"] } }));
+      await fs.writeFile(path.join(source, ".cass", "config.json"), JSON.stringify({ sanitization: { extraPatterns: ["SOURCE_PRIVATE"] } }));
+      const session = path.join(directory, "source-session.jsonl");
+      await fs.writeFile(session, JSON.stringify({ type: "session_meta", payload: { cwd: source } }) + "\n");
+      const lesson = { content: "Before deployment, compare CALLER_PRIVATE and SOURCE_PRIVATE with FUTURE_PRIVATE release metadata.", tags: ["CALLER_PRIVATE", "release"] };
+      const first = await learnRules([lesson], { workspace, target: "global", session });
+      expect(JSON.stringify(first)).not.toContain("CALLER_PRIVATE");
+      expect(JSON.stringify(first)).not.toContain("SOURCE_PRIVATE");
+      const stored = (await loadPlaybook(globalPath)).bullets[0];
+      expect(stored.content).toContain("FUTURE_PRIVATE");
+      expect(stored.content).not.toContain("CALLER_PRIVATE");
+      expect(stored.validationHistory?.some(record => record.sourceWorkspace === source)).toBe(true);
+      await fs.rename(session, session + ".archived");
+      await fs.writeFile(callerPolicy, JSON.stringify({ sanitization: { extraPatterns: ["CALLER_PRIVATE", "FUTURE_PRIVATE"] } }));
+      const replay = await learnRules([lesson], { workspace, target: "global", session });
+      expect(replay.summary).toEqual({ total: 1, added: 0, existing: 1, failed: 0 });
+      expect(replay.existing[0].id).toBe(first.added[0].id);
+      expect(JSON.stringify(replay)).not.toContain("FUTURE_PRIVATE");
+      expect(JSON.stringify(replay)).not.toContain("SOURCE_PRIVATE");
+      const final = (await loadPlaybook(globalPath)).bullets;
+      expect(final).toHaveLength(1);
+      expect(final[0].feedbackEvents).toEqual([]);
+      const redact = await createRuleRedactor(final, await loadConfig({}, { cwd: directory }), { workspace: directory });
+      expect(redact(final[0].content)).not.toContain("FUTURE_PRIVATE");
+    });
+  });
+
+  it("rejects queued writes when source privacy or provenance changes, then safely retries", async () => {
+    for (const policyOwner of ["source", "global", "identity"] as const) {
+      await withLessonRepo(async ({ directory, workspace, memory, repoPath }) => {
+        const initialSource = path.join(directory, "initial-source");
+        const updatedSource = path.join(directory, "updated-source");
+        const session = policyOwner === "identity" ? path.join(directory, "source-session.jsonl") : undefined;
+        if (session) {
+          for (const source of [initialSource, updatedSource]) {
+            await fs.mkdir(source);
+            execFileSync("git", ["init", "-q"], { cwd: source, stdio: "ignore" });
+          }
+          await fs.writeFile(session, JSON.stringify({ type: "session_meta", payload: { cwd: initialSource } }) + "\n");
+        }
+        let unlock!: () => void;
+        let announceLocked!: () => void;
+        let announceQueued!: () => void;
+        const released = new Promise<void>(resolve => { unlock = resolve; });
+        const locked = new Promise<void>(resolve => { announceLocked = resolve; });
+        const queued = new Promise<void>(resolve => { announceQueued = resolve; });
+        const holding = withLock(repoPath, async () => { announceLocked(); await released; });
+        await locked;
+
+        const mkdir = fs.mkdir;
+        // Observe real lock contention so the policy changes after preparation,
+        // without depending on a timer or scheduler speed.
+        fs.mkdir = ((...args: Parameters<typeof fs.mkdir>) => {
+          const operation = mkdir(...args);
+          if (String(args[0]) === `${repoPath}.lock.d`) announceQueued();
+          return operation;
+        }) as typeof fs.mkdir;
+        const lesson = { content: "  PRIVATE_DURING_WAIT  " };
+        const learning = learnRules([lesson], { workspace, session }).then(
+          result => ({ result, error: undefined }),
+          error => ({ result: undefined, error }),
+        );
+        try {
+          await Promise.race([queued, learning.then(attempt => {
+            throw attempt.error ?? new Error("Lesson unexpectedly completed before acquiring the held lock");
+          })]);
+          if (session) {
+            await fs.writeFile(session, JSON.stringify({ type: "session_meta", payload: { cwd: updatedSource } }) + "\n");
+          } else {
+            const policyPath = policyOwner === "source"
+              ? path.join(workspace, ".cass", "config.json") : path.join(memory, "config.json");
+            const policy = policyOwner === "global" ? JSON.parse(await fs.readFile(policyPath, "utf8")) : {};
+            await fs.writeFile(policyPath, JSON.stringify({ ...policy, sanitization: {
+              ...policy.sanitization, extraPatterns: ["^  PRIVATE_DURING_WAIT  $"],
+            } }));
+          }
+        } finally {
+          fs.mkdir = mkdir;
+          unlock();
+          await holding;
+        }
+        const attempt = await learning;
+        expect(attempt.result).toBeUndefined();
+        expect(attempt.error).toBeInstanceOf(Error);
+        expect(String(attempt.error)).toContain("Source privacy changed");
+        expect(await fileExists(repoPath)).toBe(false);
+
+        const retry = await learnRules([lesson], { workspace, session });
+        expect(retry.summary).toEqual({ total: 1, added: 1, existing: 0, failed: 0 });
+        const stored = (await loadPlaybook(repoPath)).bullets[0];
+        if (session) {
+          expect(stored.validationHistory?.some(record => record.sourceWorkspace === updatedSource)).toBe(true);
+          expect(stored.validationHistory?.some(record => record.sourceWorkspace === initialSource)).toBe(false);
+          await fs.rename(session, session + ".archived");
+          await fs.mkdir(path.join(updatedSource, ".cass"));
+          await fs.writeFile(path.join(updatedSource, ".cass", "config.json"), JSON.stringify({ sanitization: {
+            extraPatterns: ["PRIVATE_DURING_WAIT"],
+          } }));
+          const redact = await createRuleRedactor([stored], await loadConfig({}, { cwd: directory }), { workspace: directory });
+          expect(redact(stored.content)).toBe("[REDACTED]");
+        } else {
+          expect(retry.added[0].content).toBe("[REDACTED]");
+          expect(stored.content).toBe("[REDACTED]");
+        }
+      });
+    }
+  });
+
+  it("applies anchored privacy to complete input before trimming and rejects protected selectors", async () => {
+    await withLessonRepo(async ({ workspace, globalPath, repoPath }) => {
+      await fs.mkdir(path.join(workspace, ".cass"));
+      await fs.writeFile(path.join(workspace, ".cass", "config.json"), JSON.stringify({ sanitization: {
+        extraPatterns: ["^  PRIVATE_NOTE  $", "^  PRIVATE_TAG  $", "^  PRIVATE_CATEGORY  $", "^  PRIVATE_SCOPE  $", "^  .*  $"],
+      } }));
+      const result = await learnRules([
+        { content: "  PRIVATE_NOTE  ", category: "  PRIVATE_CATEGORY  ", tags: ["  PRIVATE_TAG  "] },
+        { content: "Before deployment, validate the exact compiler configuration for this language.", scope: "language", scopeKey: "  PRIVATE_SCOPE  " },
+      ], { workspace, target: "global" });
+      expect(result.summary).toEqual({ total: 2, added: 1, existing: 0, failed: 1 });
+      expect(JSON.stringify(result)).not.toContain("PRIVATE_");
+      expect((await loadPlaybook(globalPath)).bullets[0]).toMatchObject({ content: "[REDACTED]", category: "[REDACTED]", tags: ["[REDACTED]"] });
+      await expect(learnRules([{ content: "Before deployment, check the full migration plan against the schema." }], {
+        workspace: `  ${workspace}  `,
+      })).rejects.toThrow("protected by source privacy");
+      await expect(learnRules([{ content: "Before deployment, check the full migration plan against the schema." }], {
+        workspace, session: "  session.jsonl  ",
+      })).rejects.toThrow("protected by source privacy");
+      expect(await fileExists(repoPath)).toBe(false);
+    });
+  });
+});
 
 // =============================================================================
 // createEmptyPlaybook
