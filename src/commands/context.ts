@@ -4,6 +4,7 @@ import path from "node:path";
 import chalk from "chalk";
 import { safeCassSearchWithDegraded } from "../cass.js";
 import { findBulletConflicts } from "../curate.js";
+import { searchDiaries } from "../diary.js";
 import { getSanitizeConfig, loadConfig } from "../config.js";
 import { captureHistoryPolicyWorkspaces } from "../history-evidence.js";
 import { createRuleRedactor, redactConflictForDisplay, resolveRuleSanitization, RulePrivacyError } from "../rule-privacy.js";
@@ -447,6 +448,7 @@ export interface ContextFlags extends NamedScopeFilters {
   top?: number;
   minScore?: number;
   history?: number;
+  historySource?: "auto" | "cass" | "diary";
   days?: number;
   workspace?: string;
   format?: "json" | "markdown" | "toon";
@@ -677,12 +679,16 @@ function sortScoredBullets(scored: ScoredBullet[]): ScoredBullet[] {
   });
 }
 
-export function parseContextFilters(flags: ContextFlags): NamedScopeFilters & Pick<ContextFlags, "minScore"> {
+export function parseContextFilters(flags: ContextFlags): NamedScopeFilters & Pick<ContextFlags, "minScore" | "historySource"> {
+  const source = validateOneOf(flags.historySource, "historySource", ["auto", "cass", "diary"] as const, {
+    allowUndefined: true, caseInsensitive: true,
+  });
+  if (!source.ok) throw new Error(source.message);
   if (flags.minScore !== undefined &&
       (!Number.isFinite(flags.minScore) || flags.minScore < 0 || flags.minScore > 10)) {
     throw new Error("--min-score must be a finite number between 0 and 10.");
   }
-  return { ...parseNamedScopeFilters(flags), minScore: flags.minScore };
+  return { ...parseNamedScopeFilters(flags), minScore: flags.minScore, historySource: source.value };
 }
 
 function contextSelectionOptions(
@@ -833,7 +839,7 @@ export async function generateContextResult(
   // large archive the search dominates the runtime.
   const historyLimit = flags.history ?? config.maxHistoryInContext;
   const historySkipped = historyLimit === 0;
-  if (!historySkipped) {
+  if (!historySkipped && flags.historySource !== "diary") {
     // The same query goes to every configured archive. Apply the current
     // policies to the complete task before tokenization changes its spelling.
     const publicTask = sanitizeWithBoundaries(privacyTask, [], policy, "search").text;
@@ -866,6 +872,23 @@ export async function generateContextResult(
     }
   }
 
+  // Never substitute summaries for an empty but successful search or an
+  // incomplete privacy check. Leave original message coordinates untouched.
+  let diary: ContextResult["diary"];
+  const offline = degraded?.cass && !degraded.cass.available && cassHits.length === 0 &&
+    ["NOT_FOUND", "INDEX_MISSING", "FTS_TABLE_MISSING", "TIMEOUT"].includes(degraded.cass.reason);
+  if (!historySkipped && (flags.historySource === "diary" || (flags.historySource !== "cass" && offline))) {
+    try {
+      if (!effectiveWorkspace) throw new Error("Missing local workspace");
+      diary = await searchDiaries(privacyTask, { ...config, sanitization: policy }, {
+        workspace: effectiveWorkspace, limit: historyLimit, days: flags.days ?? config.historyLookbackDays,
+      });
+      if (diary.partial) warnings.push("Diary search covered only part of the local session summaries.");
+    } catch {
+      diary = { hits: [], partial: true, unavailable: true };
+      warnings.push("Local diary search unavailable. Check diary storage and source privacy settings.");
+    }
+  }
   const historyWarnings = checkDeprecatedPatterns(cassHits, playbook.deprecatedPatterns);
   warnings.push(...historyWarnings);
   const conflicts = conflictsAmong(topBullets, sources, redact);
@@ -911,6 +934,7 @@ export async function generateContextResult(
   if (degraded) {
     result.degraded = degraded;
   }
+  if (diary) result.diary = diary;
   for (const [index, snippet] of result.historySnippets.entries()) {
     const hitPolicy = hitPolicies.get(cassHits[index]);
     const protect = hitPolicy?.redact ?? redact;
@@ -1404,12 +1428,20 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
         console.log("");
       }
 
-      console.log(`## History (${cassHits.length})\n`);
+      if (result.diary) {
+        console.log(`## Local diary summaries (${result.diary.hits.length})\n`);
+        for (const hit of result.diary.hits) {
+          console.log(`- **${hit.agent}** (${hit.timestamp}, ${hit.status}, ${hit.section}) — ${hit.snippet.replace(/\s+/g, " ")}`);
+        }
+        console.log("");
+      } else {
+        console.log(`## History (${cassHits.length})\n`);
+      }
       if (historySkipped) {
         console.log(`(History search skipped: history limit is 0)\n`);
-      } else if (cassHits.length === 0) {
+      } else if (cassHits.length === 0 && !result.diary) {
         console.log(`(No relevant history found)\n`);
-      } else {
+      } else if (cassHits.length > 0) {
         const shown = Math.min(cassHits.length, 3);
         for (const h of cassHits.slice(0, shown)) {
           const agent = h.agent || "unknown";
@@ -1533,7 +1565,17 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
     }
 
     // History (explicit truncation)
-    if (cassHits.length > 0) {
+    if (result.diary) {
+      console.log(chalk.bold(`LOCAL DIARY SUMMARIES (${result.diary.hits.length})`));
+      console.log(divider);
+      for (const hit of result.diary.hits) {
+        console.log(chalk.bold(hit.agent) + chalk.dim(` • ${hit.timestamp} • ${hit.status} • ${hit.section}`));
+        for (const line of wrapText(hit.snippet.replace(/\s+/g, " "), Math.max(24, maxWidth - 4))) {
+          console.log(`  ${line}`);
+        }
+      }
+      console.log("");
+    } else if (cassHits.length > 0) {
       const total = cassHits.length;
       const shown = Math.min(total, 3);
       const showing = total > shown ? ` (showing ${shown} of ${total})` : "";

@@ -3,9 +3,9 @@ import http from "node:http";
 import { isIP } from "node:net";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { readSessionWorkspace, safeCassSearchWithDegraded } from "../cass.js";
-import { getSanitizeConfig, loadConfig, loadSourceRedactions } from "../config.js";
-import { loadAllDiaries } from "../diary.js";
+import { safeCassSearchWithDegraded } from "../cass.js";
+import { loadConfig } from "../config.js";
+import { createDiaryPolicyResolver, loadAllDiaries, searchDiaries } from "../diary.js";
 import { captureHistoryPolicyWorkspaces, readHistoryEvidence, resolveHistoryPolicyWorkspaces } from "../history-evidence.js";
 import { applyOutcomeFeedback, loadOutcomes, recordOutcome, replayOutcomeLog, scoreImplicitFeedback } from "../outcome.js";
 import { findBulletConflicts } from "../curate.js";
@@ -19,10 +19,9 @@ import {
 import { createRuleRedactor, redactConflictForDisplay, redactPlaybookForDisplay, resolveRuleSanitization } from "../rule-privacy.js";
 import { analyzeScoreDistribution, getEffectiveScore, isStale } from "../scoring.js";
 import { createEmbeddingDeadline } from "../semantic.js";
-import { compileExtraPatterns, sanitize, type SanitizationConfig } from "../sanitize.js";
+import { sanitize, type SanitizationConfig } from "../sanitize.js";
 import { CassSearchHitSchema, type CassSearchHit, type Config, type ContextResult, type CurationResult, ErrorCode, MAX_HISTORY_POLICY_WORKSPACES, type PlaybookBullet } from "../types.js";
 import {
-  expandPath,
   extractKeywords,
   getVersion,
   log,
@@ -358,6 +357,8 @@ const TOOL_DEFS = [
           minimum: 0,
           description: "Max history snippets; 0 returns rules only and skips the cass search",
         },
+        historySource: { type: "string", enum: ["auto", "cass", "diary"], default: "auto",
+          description: "Use diary for local summaries only. Auto falls back to summaries if the archive is unavailable." },
         days: { type: "integer", minimum: 1 },
         maxTokens: {
           type: "integer",
@@ -437,16 +438,16 @@ const TOOL_DEFS = [
   },
   {
     name: "memory_search",
-    description: "Search playbook rules with configured semantic/keyword ranking and/or cass history. Pass a complete cass hit to memory_read as hit to preserve its archive identity and source privacy policies. semanticMode reports the playbook mode; partial or unavailable history is reported in degraded.cass and degraded.remoteCass.",
+    description: "Search playbook rules and/or cass history. Pass a complete cass hit to memory_read to preserve archive identity and source policies. Use scope diary for local session summaries in this checkout, without cass or a model. Summaries are observations, not original messages. semanticMode reports the playbook mode. Partial or unavailable history is reported in degraded.cass and degraded.remoteCass.",
     inputSchema: {
       type: "object",
       properties: {
         query: { type: "string", description: "Search query text" },
-        scope: { type: "string", enum: ["playbook", "cass", "both"], default: "both" },
+        scope: { type: "string", enum: ["playbook", "cass", "both", "diary"], default: "both" },
         limit: { type: "integer", minimum: 1, maximum: 100, default: 10 },
-        days: { type: "integer", minimum: 1, description: "Limit cass search to lookback days" },
-        agent: { type: "string", description: "Filter cass search by agent" },
-        workspace: { type: "string", description: "Workspace whose repo rules and cass history to search" },
+        days: { type: "integer", minimum: 1, description: "Limit archive or diary search to lookback days" },
+        agent: { type: "string", description: "Filter archive or diary search by agent" },
+        workspace: { type: "string", description: "Workspace whose rules, archive or local diaries to search" },
         language: { type: "string", description: "Exact scopeKey for language-scoped playbook rules" },
         framework: { type: "string", description: "Exact scopeKey for framework-scoped playbook rules" },
         taskType: { type: "string", description: "Exact scopeKey for task-scoped playbook rules" },
@@ -933,7 +934,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
           json: true,
         }, { originalTask: args.task, originalWorkspace: args.workspace });
       const context =
-        history.value === 0
+        history.value === 0 || filters.historySource === "diary"
           ? await computeContext()
           : await withCassAdmission("cm_context", computeContext);
       return context.result;
@@ -1149,12 +1150,12 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       assertArgs(args, { query: "string" });
       const queryCheck = validateNonEmptyString(args?.query, "query", { trim: true });
       if (!queryCheck.ok) throw new Error(queryCheck.message);
-      const scopeCheck = validateOneOf(args.scope, "scope", ["playbook", "cass", "both"] as const, {
+      const scopeCheck = validateOneOf(args.scope, "scope", ["playbook", "cass", "both", "diary"] as const, {
         allowUndefined: true,
         caseInsensitive: true,
       });
       if (!scopeCheck.ok) throw new Error(scopeCheck.message);
-      const scope: "playbook" | "cass" | "both" = scopeCheck.value ?? "both";
+      const scope = scopeCheck.value ?? "both";
 
       const limitCheck = validatePositiveInt(args?.limit, "limit", {
         min: 1,
@@ -1180,6 +1181,13 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       const effectiveWorkspace = resolveWorkspaceFilter(workspace);
       const namedScopes = parseNamedScopeFilters(args);
       const config = await loadConfig({}, { cwd: effectiveWorkspace });
+      if (scope === "diary") {
+        if (!effectiveWorkspace) throw new Error("Diary search requires a local workspace");
+        const { hits, partial } = await searchDiaries(queryCheck.value, config, {
+          workspace: effectiveWorkspace, limit, days, agent,
+        });
+        return { diary: hits, partial };
+      }
 
       const result: { playbook?: any[]; cass?: any[]; degraded?: ContextResult["degraded"]; warnings?: string[] } & Partial<ScoreBulletsMeta> = {};
       let policy: Config["sanitization"] | undefined;
@@ -1519,61 +1527,11 @@ function sanitizeResourceStrings(value: unknown, policy: SanitizationConfig): un
 
 async function readDiaryResource(config: Config): Promise<unknown[]> {
   const diaries = (await loadAllDiaries(config.diaryDir)).slice(0, 50);
-  const sanitization = getSanitizeConfig(config);
-  if (!sanitization.enabled || diaries.length === 0) return diaries;
-
-  const policyError = "Diary resource unavailable: source sanitization policy could not be verified";
-  const compilePatterns = (raw: Array<string | RegExp>): RegExp[] => {
-    const patterns = [...new Set(raw.map(pattern => typeof pattern === "string" ? pattern.trim() : pattern))]
-      .filter(pattern => typeof pattern !== "string" || pattern.length > 0);
-    const compiled = compileExtraPatterns(patterns);
-    if (compiled.length !== patterns.length) throw new Error(policyError);
-    return compiled;
-  };
-  const currentPatterns = compilePatterns(sanitization.extraPatterns ?? []);
-  // Cache only within this read: source policies may change while the MCP
-  // server is running, including after these legacy entries were written.
-  const sourcePolicies = new Map<string, RegExp[]>();
-  const sourcePatterns = async (workspace: string): Promise<RegExp[]> => {
-    const cached = sourcePolicies.get(workspace);
-    if (cached) return cached;
-    try {
-      const patterns = compilePatterns(await loadSourceRedactions(workspace));
-      sourcePolicies.set(workspace, patterns);
-      return patterns;
-    } catch {
-      // No partial array or private paths/patterns in the protocol error.
-      throw new Error(policyError);
-    }
-  };
-  // Strictly check the current checkout too: normal configuration loading
-  // can fall back past a malformed repo config, which is unsafe for export.
-  currentPatterns.push(...await sourcePatterns(process.cwd()));
-  const sessionWorkspaces = new Map<string, string | undefined>();
-  const recordedWorkspace = (sessionPath: string): string | undefined => {
-    const localPath = expandPath(sessionPath);
-    if (!path.isAbsolute(localPath)) return undefined;
-    if (!sessionWorkspaces.has(localPath)) {
-      sessionWorkspaces.set(localPath, readSessionWorkspace(localPath));
-    }
-    return sessionWorkspaces.get(localPath);
-  };
+  if (!diaries.length) return [];
+  const { policyFor } = createDiaryPolicyResolver(config);
   const exported: unknown[] = [];
   for (const diary of diaries) {
-    const workspaces = new Set([diary.workspace, recordedWorkspace(diary.sessionPath)]);
-    for (const related of diary.relatedSessions) {
-      // Legacy entries without origin metadata are local. An absolute path
-      // on a remote host must never authorize a read on this machine.
-      if (related.origin?.kind !== "remote") workspaces.add(recordedWorkspace(related.sessionPath));
-    }
-    const patterns = [...currentPatterns];
-    for (const workspace of workspaces) {
-      // Host-qualified remote provenance is never a local policy directory.
-      if (workspace && !parseRemoteSessionReference(workspace)) patterns.push(...await sourcePatterns(workspace));
-    }
-    // All identified sources protect the complete derived diary, since its
-    // summary and learnings can mix evidence from several projects.
-    exported.push(sanitizeResourceStrings(diary, { ...sanitization, extraPatterns: patterns }));
+    exported.push(sanitizeResourceStrings(diary, await policyFor(diary)));
   }
   return exported;
 }

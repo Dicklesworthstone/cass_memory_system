@@ -3,13 +3,13 @@ import path from "node:path";
 import { z } from "zod";
 import {
   type CassRecordSnapshot, cassExportRecordSnapshot, cassSessionKey, extractSessionAgent,
-  formatSessionRecords, parseLocalSessionSnapshot, safeCassSearch, sessionExportWorkspaces,
+  formatSessionRecords, parseLocalSessionSnapshot, readSessionWorkspace, safeCassSearch, sessionExportWorkspaces,
 } from "./cass.js";
 import { getSanitizeConfig, loadSourceRedactions } from "./config.js";
 import { readBoundedFile } from "./input-limits.js";
 import { extractDiary, generateSearchQueries } from "./llm.js";
 import { withLock } from "./lock.js";
-import { compileExtraPatterns, sanitize, verifySanitization } from "./sanitize.js";
+import { compileExtraPatterns, sanitize, verifySanitization, type SanitizationConfig as DisplayPolicy } from "./sanitize.js";
 import { containsCmSubprocessPayload, isCmSubprocessTranscriptPath } from "./subprocess-tag.js";
 import { normalizeWorkspacePath, resolveCheckoutRoot } from "./workspace.js";
 import {
@@ -39,6 +39,8 @@ import {
   parseRemoteSessionReference,
   resolveGlobalDir,
   resolveRepoDir,
+  scoreLexicalRelevance,
+  truncate,
   warn,
 } from "./utils.js";
 
@@ -981,6 +983,158 @@ export async function loadDiary(idOrPath: string, config: Config): Promise<Diary
   }
 }
 
+/** Resolve all local policies once per request. A diary can combine evidence
+ * from its recorded project, a moved transcript, and related sessions. */
+export function createDiaryPolicyResolver(config: Config, workspace?: string) {
+  const sanitization = getSanitizeConfig(config);
+  const failure = "Diary resource unavailable: source sanitization policy could not be verified";
+  const compile = (raw: Array<string | RegExp>) => {
+    const patterns = [...new Set(raw.map(p => typeof p === "string" ? p.trim() : p))].filter(Boolean);
+    const compiled = compileExtraPatterns(patterns);
+    if (compiled.length !== patterns.length) throw new Error(failure);
+    return compiled;
+  };
+  const current = sanitization.enabled ? compile(sanitization.extraPatterns ?? []) : [];
+  const sourcePolicies = new Map<string, RegExp[]>();
+  const sessionWorkspaces = new Map<string, string | undefined>();
+  const recordedWorkspace = (session: string) => {
+    if (parseRemoteSessionReference(session)) return undefined;
+    const localPath = expandPath(session);
+    if (!path.isAbsolute(localPath)) return undefined;
+    if (!sessionWorkspaces.has(localPath)) sessionWorkspaces.set(localPath, readSessionWorkspace(localPath));
+    return sessionWorkspaces.get(localPath);
+  };
+  const policyFor = async (diary: DiaryEntry): Promise<DisplayPolicy> => {
+    if (!sanitization.enabled) return sanitization;
+    const sources = new Set([process.cwd(), workspace, diary.workspace, recordedWorkspace(diary.sessionPath)]);
+    for (const related of diary.relatedSessions) {
+      if (related.origin?.kind !== "remote") sources.add(recordedWorkspace(related.sessionPath));
+    }
+    const patterns = [...current];
+    for (const source of sources) {
+      if (!source || parseRemoteSessionReference(source)) continue;
+      try {
+        let compiled = sourcePolicies.get(source);
+        if (!compiled) {
+          compiled = compile(await loadSourceRedactions(source));
+          sourcePolicies.set(source, compiled);
+        }
+        patterns.push(...compiled);
+      } catch {
+        throw new Error(failure);
+      }
+    }
+    return { ...sanitization, extraPatterns: patterns };
+  };
+  return { recordedWorkspace, policyFor };
+}
+
+// Bound concurrent filesystem calls even on large, long-lived diary stores.
+async function recentDiaryFiles(directory: string) {
+  const names = (await fs.readdir(directory)).filter(name => name.endsWith(".json"));
+  const files: { name: string; mtime: number; size: number }[] = [];
+  for (let start = 0; start < names.length; start += 32) {
+    await Promise.all(names.slice(start, start + 32).map(async name => {
+      const stats = await fs.stat(path.join(directory, name)).catch(() => null);
+      if (stats?.isFile()) files.push({ name, mtime: stats.mtimeMs, size: stats.size });
+    }));
+  }
+  return files.sort((a, b) => b.mtime - a.mtime || a.name.localeCompare(b.name));
+}
+
+const DIARY_SECTIONS = ["keyLearnings", "decisions", "challenges", "accomplishments", "preferences"] as const;
+
+export interface DiaryHit {
+  diaryId: string;
+  timestamp: string;
+  agent: string;
+  status: SessionStatus;
+  section: typeof DIARY_SECTIONS[number];
+  snippet: string;
+  score: number;
+}
+
+/** Rank saved observations, never treating them as playbook rules or original
+ * archive messages. Only the requested physical checkout can supply results. */
+export async function searchDiaries(
+  query: string,
+  config: Config,
+  options: { workspace: string; limit: number; days?: number; agent?: string },
+): Promise<{ hits: DiaryHit[]; partial: boolean }> {
+  const keywords = extractKeywords(query, Infinity);
+  const empty = { hits: [], partial: false };
+  if (!keywords.length || options.limit <= 0 || !options.workspace) return empty;
+  const directory = expandPath(config.diaryDir);
+  const files = await recentDiaryFiles(directory).catch(error => {
+    if (error.code === "ENOENT") return [];
+    throw new Error("Local diary storage is unavailable");
+  });
+  if (!files.length) return empty;
+  const root = resolveCheckoutRoot(options.workspace);
+  const { recordedWorkspace, policyFor } = createDiaryPolicyResolver(config, options.workspace);
+  const cutoff = options.days === undefined ? -Infinity : Date.now() - options.days * 86400000;
+  const agent = options.agent && canonicalAgentName(options.agent);
+  const candidates: Array<{
+    id: string; content: string; session: string; time: number; hit: Omit<DiaryHit, "snippet" | "score">;
+  }> = [];
+  // Bound the working set independently of the number of results requested.
+  let remaining = 8 * 1024 * 1024;
+  let partial = files.length > 512;
+  scan: for (const file of files.slice(0, 512)) {
+    const maxBytes = Math.min(remaining, 512 * 1024);
+    if (file.size > maxBytes) { partial = true; continue; }
+    let diary: DiaryEntry;
+    try {
+      const raw = await readBoundedFile(path.join(directory, file.name), maxBytes, { privateFile: true });
+      remaining -= Buffer.byteLength(raw);
+      diary = DiaryEntrySchema.parse(JSON.parse(raw));
+    } catch {
+      // A bad file must not expose paths, parse diagnostics, or private values.
+      partial = true;
+      continue;
+    }
+    const time = Date.parse(diary.timestamp);
+    if (!Number.isFinite(time) || time < cutoff || (agent && canonicalAgentName(diary.agent) !== agent)) continue;
+    if (!diary.sessionPath.trim() || parseRemoteSessionReference(diary.sessionPath)) continue;
+    const recorded = recordedWorkspace(diary.sessionPath);
+    const owners = [diary.workspace, recorded].filter((value): value is string => !!value);
+    if (!owners.length || owners.some(owner => !path.isAbsolute(owner) || resolveCheckoutRoot(owner) !== root)) continue;
+    if (diary.relatedSessions.length > 128) { partial = true; continue; }
+    // Redact complete entries before matching, ranking, and excerpting them.
+    // A private term must not even influence which diary is returned.
+    const policy = await policyFor(diary);
+    const clean = (text: string) => sanitize(text, policy);
+    const identity = { diaryId: clean(diary.id), timestamp: clean(diary.timestamp),
+      agent: clean(diary.agent), status: diary.status };
+    const session = path.resolve(root, expandPath(diary.sessionPath));
+    for (const section of DIARY_SECTIONS) {
+      if (diary[section].length > 100) partial = true;
+      for (const line of diary[section].slice(0, 100)) {
+        if (candidates.length >= 10000) { partial = true; break scan; }
+        const content = clean(line).trim();
+        if (content) candidates.push({ id: String(candidates.length), content, time, session, hit: { ...identity, section } });
+      }
+    }
+  }
+  const scores = scoreLexicalRelevance(candidates, keywords);
+  const ranked = candidates.map(row => ({ ...row, score: scores.get(row.id) ?? 0 }))
+    .filter(row => row.score > 0)
+    .sort((a, b) => b.score - a.score || b.time - a.time);
+  const hits: DiaryHit[] = [];
+  const seen = new Set<string>();
+  for (const { hit, score, session, content } of ranked) {
+    if (seen.has(session)) continue;
+    seen.add(session);
+    const lower = content.toLowerCase();
+    const match = keywords.slice(0, 10).map(word => lower.indexOf(word)).find(index => index >= 0) ?? 0;
+    const start = Math.max(0, match - 120);
+    const snippet = truncate(start ? "…" + content.slice(start) : content, 480);
+    hits.push({ ...hit, score, snippet });
+    if (hits.length >= options.limit) break;
+  }
+  return { hits, partial };
+}
+
 /**
  * Load all diary entries from a directory.
  *
@@ -993,28 +1147,7 @@ export async function loadAllDiaries(diaryDir: string, limit = 100): Promise<Dia
   const entries: DiaryEntry[] = [];
 
   try {
-    const files = await fs.readdir(expanded);
-
-    // Sort files by mtime to get most recent first
-    const fileStats = await Promise.all(
-      files
-        .filter((f) => f.endsWith(".json"))
-        .map(async (f) => {
-          try {
-            const stats = await fs.stat(path.join(expanded, f));
-            return { name: f, mtime: stats.mtimeMs };
-          } catch {
-            return null;
-          }
-        }),
-    );
-
-    const sortedFiles = fileStats
-      .filter((f): f is { name: string; mtime: number } => f !== null)
-      .sort((a, b) => b.mtime - a.mtime)
-      .map((f) => f.name);
-
-    for (const file of sortedFiles) {
+    for (const { name: file } of await recentDiaryFiles(expanded)) {
       if (entries.length >= limit) break;
 
       try {

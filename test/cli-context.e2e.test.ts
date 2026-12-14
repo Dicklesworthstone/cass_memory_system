@@ -16,7 +16,7 @@ import {
   scoreBulletsEnhanced,
 } from "../src/commands/context.js";
 import { createE2ELogger } from "./helpers/e2e-logger.js";
-import { createTestBullet as createValidTestBullet, createTestConfig } from "./helpers/factories.js";
+import { createTestBullet as createValidTestBullet, createTestConfig, createTestDiary } from "./helpers/factories.js";
 import { makeCassStub, TestEnv, withTempCassHome } from "./helpers/temp.js";
 
 // Helper to capture console output
@@ -97,6 +97,41 @@ function createTestBullet(
 }
 
 describe("E2E: CLI context command", () => {
+  it("recalls local diary observations offline without inventing archive hits or feedback targets", async () => {
+    await withTempCassHome(async env => {
+      const cassPath = await makeCassStub(env.home, { exitCode: 3, search: "[]" });
+      await writeFile(env.configPath, JSON.stringify({ cassPath, semanticSearchEnabled: false }));
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook()));
+      const diary = createTestDiary({ workspace: env.home, status: "failure",
+        keyLearnings: ["The database migration required an exclusive lock"] });
+      await writeFile(path.join(env.diaryDir, "lesson.json"), JSON.stringify(diary));
+      const options = { workspace: env.home, history: 1, limit: 0 };
+      const { result } = await generateContextResult("database migration", options);
+      expect(result.degraded?.cass?.reason).toBe("INDEX_MISSING");
+      expect(result.historySnippets).toEqual([]);
+      expect(result.relevantBullets).toEqual([]);
+      expect(result.diary).toMatchObject({ partial: false, hits: [{
+        diaryId: diary.id, status: "failure", section: "keyLearnings", snippet: diary.keyLearnings[0],
+      }] });
+      for (const overrides of [{ historySource: "cass" }, { history: 0, historySource: "diary" }] as const) {
+        expect((await generateContextResult("migration", { ...options, ...overrides })).result.diary).toBeUndefined();
+      }
+      const run = (format: string) => Bun.spawnSync([
+        process.execPath, fileURLToPath(new URL("../src/cm.ts", import.meta.url)),
+        "context", "migration", "--history-source", "diary", "--format", format,
+      ], { cwd: env.home, env: { ...process.env, HOME: env.home, CASS_PATH: cassPath } });
+      const local = run("json");
+      expect(local.exitCode).toBe(0);
+      const data = JSON.parse(local.stdout.toString()).data;
+      expect(data.diary.hits[0].diaryId).toBe(diary.id);
+      expect(data.degraded?.cass).toBeUndefined();
+      const markdown = run("markdown").stdout.toString();
+      expect(markdown).toContain("Local diary summaries (1)");
+      expect(markdown).toContain(diary.keyLearnings[0]);
+      expect(markdown).not.toContain("evidence --hit");
+    });
+  });
+
   it("returns session history without rule scoring with a zero limit or its top alias", async () => {
     await withTempCassHome(async (env) => {
       const cassPath = await makeCassStub(env.home, { exitCode: 0 });

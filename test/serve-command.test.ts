@@ -2968,6 +2968,78 @@ describe("resource read operations", () => {
     }));
   }
 
+  it("searches local diary observations without cass, mixed ownership, or duplicate sessions", async () => {
+    await withTempCassHome(async env => {
+      const project = path.join(env.home, "project");
+      const other = path.join(env.home, "other");
+      await writeSourcePolicy(project, ["PROJECT_PRIVATE"]);
+      await writeSourcePolicy(other, ["RELATED_PRIVATE"]);
+      const related = path.join(env.home, "related.jsonl");
+      await writeFile(related, JSON.stringify({ cwd: other }));
+      const session = path.join(env.home, "observed.jsonl");
+      await writeFile(session, JSON.stringify({ cwd: project }));
+      const save = async (id: string, fields: Parameters<typeof createTestDiary>[0]) => {
+        const diary = createTestDiary({ id, workspace: project, sessionPath: path.join(env.home, id + ".jsonl"), ...fields });
+        await writeFile(path.join(env.diaryDir, id + ".json"), JSON.stringify(diary));
+      };
+      await save("best", {
+        sessionPath: session, agent: "claude_code", decisions: ["Quorum migration PROJECT_PRIVATE RELATED_PRIVATE"],
+        relatedSessions: [{ sessionPath: related, agent: "cursor", snippet: "Never show related snippets", relevanceScore: 1 }],
+      });
+      await save("same-session", { sessionPath: session, challenges: ["Revisit migration after testing older deployments"] });
+      await save("old", { timestamp: "2000-01-01T00:00:00Z", accomplishments: ["Quorum migration"] });
+      await save("agent", { agent: "codex", preferences: ["Quorum migration"] });
+      await save("other", { workspace: other, keyLearnings: ["Quorum migration"] });
+      await save("unknown", { workspace: undefined, keyLearnings: ["Quorum migration"] });
+      await save("moved", { sessionPath: related, keyLearnings: ["Quorum migration"] });
+      await save("remote", { sessionPath: formatRemoteSessionReference("remote", session), decisions: ["Quorum migration"] });
+      const search = (query: string, options = {}) => routeRequest({
+        jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "memory_search",
+          arguments: { query, scope: "diary", workspace: project, agent: "claude", days: 7, ...options } },
+      });
+      const read = async (query: string, options = {}) => {
+        const response = await search(query, options);
+        if (!("result" in response)) throw new Error(JSON.stringify(response));
+        return unwrapToolResult(response.result);
+      };
+      const result = await read("quorum migration");
+      expect(result).toMatchObject({ partial: false, diary: [{
+        diaryId: "best", section: "decisions", snippet: "Quorum migration [REDACTED] [REDACTED]",
+      }] });
+      expect(result.diary).toHaveLength(1);
+      expect(result.cass).toBeUndefined();
+      expect(result.playbook).toBeUndefined();
+      expect(JSON.stringify(result)).not.toContain(env.home);
+      expect((await read("RELATED_PRIVATE")).diary).toEqual([]);
+      expect((await read("quorum", { agent: "codex" })).diary[0].diaryId).toBe("agent");
+      expect((await read("quorum", { days: 100000 })).diary.map((hit: { diaryId: string }) => hit.diaryId).sort())
+        .toEqual(["best", "old"]);
+      expect((await read("quorum", { days: 100000, limit: 1 })).diary).toHaveLength(1);
+      const context = async () => {
+        const response = await routeRequest({ jsonrpc: "2.0", id: 2, method: "tools/call",
+          params: { name: "cm_context", arguments: {
+            task: "migration", historySource: "diary", history: 1, limit: 0, workspace: project,
+          } } });
+        if (!("result" in response)) throw new Error(JSON.stringify(response));
+        return unwrapToolResult(response.result);
+      };
+      await writeFile(path.join(env.diaryDir, "invalid.json"), "{UNPARSED_PRIVATE");
+      const local = await context();
+      expect(local.diary.partial).toBe(true);
+      expect(local.diary.hits).toHaveLength(1);
+      expect(local.historySnippets).toEqual([]);
+      expect(local.degraded?.cass).toBeUndefined();
+      expect(JSON.stringify(local)).not.toContain("UNPARSED_PRIVATE");
+      await writeSourcePolicy(other, ["RELATED_PRIVATE", "Quorum"]);
+      expect((await read("quorum")).diary).toEqual([]);
+      await writeFile(path.join(other, ".cass", "config.json"), "{");
+      const failure = await search("migration");
+      expect("error" in failure).toBe(true);
+      expect(JSON.stringify(failure)).not.toContain(env.home);
+      expect((await context()).diary).toEqual({ hits: [], partial: true, unavailable: true });
+    });
+  });
+
   it("refreshes source privacy for the complete playbook display while retaining rule and receipt identities", async () => {
     await withTempCassHome(async env => {
       const cwd = process.cwd();

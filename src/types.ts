@@ -879,6 +879,15 @@ export const ContextResultSchema = z.object({
     /** Every local policy consulted for this hit. Null means safe limits were exceeded. */
     historyPolicyWorkspaces: HistoryPolicyWorkspacesSchema.nullable().optional(),
   }))),
+  diary: z.object({
+    hits: z.array(z.object({
+      diaryId: z.string(), agent: z.string(), timestamp: z.string(), status: SessionStatusEnum,
+      section: z.enum(["keyLearnings", "decisions", "challenges", "accomplishments", "preferences"]),
+      snippet: z.string(), score: z.number(),
+    })),
+    partial: z.boolean(),
+    unavailable: z.boolean().optional(),
+  }).optional(),
   deprecatedWarnings: z.array(z.string()),
   suggestedCassQueries: z.array(z.string()),
   degraded: DegradedSummarySchema.optional(),

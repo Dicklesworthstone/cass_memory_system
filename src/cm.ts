@@ -127,6 +127,7 @@ export function createProgram(argv: string[] = process.argv): Command {
       toInt,
     )
     .addOption(new Option("--no-history", "Skip the cass history search (same as --history 0)").preset(0))
+    .option("--history-source <source>", "auto, cass, or diary. Auto falls back to local diary summaries when cass is unavailable")
     .option("--days <n>", "Lookback days for history", toInt)
     .option(
       "--max-tokens <n>",

@@ -233,7 +233,7 @@ The system works even when components are missing:
 
 | Condition | Behavior |
 |-----------|----------|
-| No cass | Playbook-only scoring, no history snippets |
+| No cass | Playbook scoring plus matching local diary summaries for this checkout |
 | No playbook | Empty playbook, commands still work |
 | No LLM | Deterministic reflection, no semantic enhancement |
 | Offline | Cached playbook + local diary |
@@ -357,8 +357,32 @@ AI agents have context limits. `cass-memory` provides controls to manage output 
 |------|--------|
 | `--limit N` | Cap number of rules returned |
 | `--min-score N` | Sets the minimum task relevance on the 0–10 scale (inclusive). Overrides `minRelevanceScore` and preserves the configured relative relevance floor. |
-| `--no-history` | Skip historical snippets (faster, smaller) |
+| `--no-history` | Skip both archive and diary lookups |
+| `--history-source auto\|cass\|diary` | Choose automatic fallback, original messages only, or local summaries only |
 | `--json` | Structured output for parsing |
+
+### Recall decisions offline
+
+```bash
+cm context "database migration" --history-source diary --history 3 --days 30 --json
+```
+
+The default `auto` mode consults saved summaries if cass is missing, lacks
+an index, or times out and no archive hits are available. A successful empty
+search stays empty. To use original messages exclusively, select
+`--history-source cass`. A history limit of zero skips both sources.
+
+`data.diary.hits` contains up to one matching observation per session, with
+the diary ID, agent, timestamp, session status and section. Review failed
+sessions as well as successes. Only original archive hits in
+`data.historySnippets` can be opened with `cm evidence`.
+
+Diary search uses local keyword ranking after applying current source
+redactions. It excludes sessions with missing or conflicting checkout
+ownership and remote sessions. It considers up to 512 recently modified
+summaries within an 8 MiB read budget. `diary.partial` flags incomplete
+coverage, including skipped unreadable files. If source policies cannot be
+verified, context keeps the playbook results and sets `diary.unavailable`.
 
 ### Inline Feedback (During Work)
 
@@ -2689,12 +2713,12 @@ server does not enable cross-origin browser access with CORS headers.
 
 | Tool | Purpose | Parameters |
 |------|---------|------------|
-| `cm_context` | Get relevant rules + history for a task | `task: string, limit?: number, top?: number (deprecated), minScore?: number (0–10 relevance), history?: number, days?: number, workspace?: string, language?: string, framework?: string, taskType?: string, maxTokens?: number, sessionId?: string, logContext?: boolean` |
+| `cm_context` | Get relevant rules + history for a task | `task: string, limit?: number, top?: number (deprecated), minScore?: number (0–10 relevance), history?: number, historySource?: "auto" \| "cass" \| "diary", days?: number, workspace?: string, language?: string, framework?: string, taskType?: string, maxTokens?: number, sessionId?: string, logContext?: boolean` |
 | `cm_feedback` | Record helpful/harmful feedback; reuse a request ID for safe retries | `bulletId: string, helpful?: boolean, harmful?: boolean, reason?: string, session?: string, workspace?: string, requestId?: string` |
 | `cm_feedback_retract` | Correct one mistaken observation using its original submission identity | `bulletId: string, requestId?: string, outcomeId?: string` (exactly one), `workspace?: string, dryRun?: boolean` |
 | `cm_outcome` | Record a session outcome and apply implicit feedback | `sessionId: string, outcome: "success" \| "failure" \| "mixed" \| "partial", rulesUsed?: string[], workspace?: string, apply?: boolean (default true)` |
 | `cm_outcome_apply` | Replay stored outcomes without counting feedback twice | `workspace?: string, sessionId?: string, outcomeId?: string, limit?: number (1–1000, default 50), playbook?: string` |
-| `memory_search` | Search rules with configured semantic/keyword ranking and/or cass history | `query: string, scope?: "playbook" \| "cass" \| "both", limit?: number, days?: number, workspace?: string, language?: string, framework?: string, taskType?: string` |
+| `memory_search` | Search rules and/or cass history, or query local session summaries | `query: string, scope?: "playbook" \| "cass" \| "both" \| "diary", limit?: number, days?: number, agent?: string, workspace?: string, language?: string, framework?: string, taskType?: string` |
 | `memory_read` | Open a local or enabled SSH search hit at its exact historical message | `hit?: object, policyWorkspaces?: string[], path?: string, lineNumber?: number, sourceId?: string, conversationId?: number, origin?: object, workspace?: string, sourceWorkspace?: string, contextLines?: number (0–100), maxChars?: number (1–50000)` |
 | `memory_reflect` | Reflect on recent sessions or an explicit mapped remote source | `days?: number, maxSessions?: number, dryRun?: boolean, workspace?: string, agent?: string, session?: string, destinationWorkspace?: string` |
 | `cm_why` | Explain a rule using its recorded sources, feedback and matching cass history | `bulletId: string, workspace?: string, history?: boolean, verbose?: boolean` |
@@ -2709,7 +2733,11 @@ playbook is an error, since silently updating a global rule could credit the
 wrong instruction. Named scope filters on `cm_context` and `memory_search`
 have the same exact-match behavior as the CLI flags.
 
-`memory_search` uses the same semantic configuration and relevance blend as
+For local observations alone, call `memory_search` with `scope: "diary"`.
+The result contains a `diary` array and a `partial` flag. This mode never
+calls cass or a model. The default `both` still searches rules and cass.
+
+For rules, `memory_search` uses the same semantic configuration and relevance blend as
 context retrieval, so paraphrased rules can match even without shared words.
 Exact rule IDs, exact fields, and literal phrases keep their lookup priority.
 The result's `semanticMode` reports whether semantic scoring ran;
