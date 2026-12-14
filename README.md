@@ -2746,6 +2746,7 @@ server does not enable cross-origin browser access with CORS headers.
 | `cm_feedback` | Record helpful/harmful feedback; reuse a request ID for safe retries | `bulletId: string, helpful?: boolean, harmful?: boolean, reason?: string, session?: string, workspace?: string, requestId?: string` |
 | `cm_feedback_retract` | Correct one mistaken observation using its original submission identity | `bulletId: string, requestId?: string, outcomeId?: string` (exactly one), `workspace?: string, dryRun?: boolean` |
 | `cm_forget` | Retire a bad instruction and block relearning; optionally preserve a scoped warning | `bulletId: string, reason: string, workspace?: string, invert?: boolean, dryRun?: boolean` |
+| `cm_retire` | Withdraw obsolete or wrongly scoped advice while preserving its evidence and allowing a new scoped lesson | `bulletId: string, reason: string, workspace?: string, dryRun?: boolean` |
 | `cm_outcome` | Record a session outcome and apply implicit feedback | `sessionId: string, outcome: "success" \| "failure" \| "mixed" \| "partial", rulesUsed?: string[], workspace?: string, apply?: boolean (default true)` |
 | `cm_outcome_apply` | Replay stored outcomes without counting feedback twice | `workspace?: string, sessionId?: string, outcomeId?: string, limit?: number (1–1000, default 50), playbook?: string` |
 | `memory_search` | Search rules and/or cass history, or query local session summaries | `query: string, scope?: "playbook" \| "cass" \| "both" \| "diary", cursor?: string (diary only), limit?: number, days?: number, agent?: string, workspace?: string, language?: string, framework?: string, taskType?: string` |
@@ -2755,7 +2756,7 @@ server does not enable cross-origin browser access with CORS headers.
 | `cm_conflicts` | List directly opposing instructions with clause evidence for scope review | `category?: string, workspace?: string` |
 
 For a server serving several projects, pass the same `workspace` to `cm_context`,
-`memory_search`, `cm_why`, `cm_learn`, `cm_feedback`, `cm_feedback_retract`, `cm_forget`, `cm_outcome`, and `cm_outcome_apply`. These tools resolve that project's playbook
+`memory_search`, `cm_why`, `cm_learn`, `cm_feedback`, `cm_feedback_retract`, `cm_forget`, `cm_retire`, `cm_outcome`, and `cm_outcome_apply`. These tools resolve that project's playbook
 and configuration without changing the server's working directory. Feedback
 prefers the selected repository rule, then a global rule with the requested ID;
 it does not fall back to another project's rule. An unreadable repository
@@ -2824,6 +2825,42 @@ fields are rejected, including caller-supplied rule IDs, confidence, and owner
 paths. Current caller and source privacy protect complete input before trimming
 and protect every returned instruction. A source policy or owner changing while
 a write is queued stops that write so the caller can retry under current policy.
+
+### Retire Obsolete or Wrongly Scoped Advice
+
+Call `cm_retire` when a rule has become obsolete, has been superseded, or was
+stored with the wrong applicability. Pass the exact rule ID and the workspace
+where it was retrieved:
+
+```json
+{
+  "name": "cm_retire",
+  "arguments": {
+    "bulletId": "b-example",
+    "workspace": "/projects/api",
+    "reason": "This database convention belongs only to this repository",
+    "dryRun": true
+  }
+}
+```
+
+The preview identifies the owning repository or global playbook and reports
+`wouldChange` without creating storage. Apply it by omitting `dryRun`. The stored
+rule becomes retired and disappears from active retrieval; its original content,
+provenance, validation, feedback and replacement links remain available. Retrying
+does not rewrite its retirement date or reason, add votes, or create a warning.
+
+For a convention saved globally by mistake, retire the global instruction and
+submit the advice through `cm_learn` with `target: "repo"` and the correct
+`workspace`. The scoped instruction starts as a fresh draft without inheriting
+the global rule's confidence. Repeating `cm_learn` in the old scope still returns
+the retired original; retirement never silently reactivates it.
+
+The operation verifies the selected owner again under its write lock and applies
+current source privacy before publication. It never removes an existing forget
+block. Use `cm_forget` below when the instruction should be blocked from learning
+again. Both tools work without cass or a model, support previews and safe retries,
+and report uncertain write completion explicitly.
 
 ### Retire Bad Instructions
 

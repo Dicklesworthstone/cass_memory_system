@@ -47,7 +47,7 @@ import {
 } from "./context.js";
 import { recordFeedback } from "./mark.js";
 import { learnRules, LEARN_RULES_LIMITS } from "./playbook.js";
-import { forgetRule, ForgetRuleError, FORGET_RULE_LIMITS } from "./forget.js";
+import { forgetRule, ForgetRuleError, FORGET_RULE_LIMITS, retireRule, RetireRuleError, RETIRE_RULE_LIMITS } from "./forget.js";
 import { retractFeedbackSubmission } from "./undo.js";
 import { buildWhyResult, lookupWhyBullet } from "./why.js";
 import { withFreshWorkspaceCache } from "../workspace.js";
@@ -463,6 +463,24 @@ const TOOL_DEFS = [
           description: "Local workspace used to retrieve the rule; defaults to the server directory" },
         invert: { type: "boolean", default: false, description: "Create one warning that retains the original rule's scope and source provenance" },
         dryRun: { type: "boolean", default: false, description: "Preview the owning store and proposed correction without changing memory" },
+      },
+      required: ["bulletId", "reason"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cm_retire",
+    description: "Retire an obsolete, superseded or wrongly scoped rule while preserving its evidence and history. Does not block learning the advice in its correct scope, create warnings or add feedback votes. Use cm_forget for advice that should be blocked from relearning. No cass or model call is needed.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bulletId: { type: "string", minLength: 1, maxLength: RETIRE_RULE_LIMITS.maxIdChars,
+          description: "Exact rule ID returned by memory retrieval in this workspace" },
+        reason: { type: "string", minLength: 1, maxLength: RETIRE_RULE_LIMITS.maxReasonChars, pattern: "\\S",
+          description: "Why the rule should be retired; saved with its history" },
+        workspace: { type: "string", minLength: 1, maxLength: RETIRE_RULE_LIMITS.maxWorkspaceChars,
+          description: "Local workspace used to retrieve the rule; defaults to the server directory" },
+        dryRun: { type: "boolean", default: false, description: "Preview the owning store and retirement without changing memory" },
       },
       required: ["bulletId", "reason"],
       additionalProperties: false,
@@ -1099,10 +1117,15 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       }
       return result;
     }
+    case "cm_retire":
     case "cm_forget": {
+      const retirement = name === "cm_retire";
+      const accepted = retirement
+        ? ["bulletId", "reason", "workspace", "dryRun"]
+        : ["bulletId", "reason", "workspace", "invert", "dryRun"];
       if (!args || typeof args !== "object" || Array.isArray(args) ||
-          Object.keys(args).some(key => !["bulletId", "reason", "workspace", "invert", "dryRun"].includes(key))) {
-        throw new Error("cm_forget accepts only bulletId, reason, workspace, invert and dryRun");
+          Object.keys(args).some(key => !accepted.includes(key))) {
+        throw new Error(`${name} accepts only ${accepted.join(", ")}`);
       }
       for (const [key, limit, required] of [
         ["bulletId", FORGET_RULE_LIMITS.maxIdChars, true],
@@ -1122,20 +1145,22 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       const invert = booleanOption(args, "invert");
       const dryRun = booleanOption(args, "dryRun");
       try {
-        const result = await forgetRule(args.bulletId, {
-          reason: args.reason, workspace: args.workspace, invert, dryRun,
-        });
+        const result = retirement
+          ? await retireRule(args.bulletId, { reason: args.reason, workspace: args.workspace, dryRun })
+          : await forgetRule(args.bulletId, { reason: args.reason, workspace: args.workspace, invert, dryRun });
         return { success: true, ...result };
       } catch (error) {
-        if (error instanceof ForgetRuleError) {
+        if (error instanceof ForgetRuleError || error instanceof RetireRuleError) {
           throw new ToolExecutionError({ success: false, persistence: error.persistence,
             error: { code: error.code, message: error.message }, message: error.message });
         }
         const message = dryRun
           ? "The correction preview could not be completed. Check the selected workspace and source privacy settings."
-          : "The memory correction could not be confirmed. Retry the same rule, reason, workspace and inversion choice to recover the recorded decision.";
+          : retirement
+            ? "The retirement could not be confirmed. Retry the same rule, reason and workspace to recover its saved state."
+            : "The memory correction could not be confirmed. Retry the same rule, reason, workspace and inversion choice to recover the recorded decision.";
         throw new ToolExecutionError({ success: false, persistence: dryRun ? "unchanged" : "unknown",
-          error: { code: "FORGET_UNAVAILABLE", message }, message });
+          error: { code: retirement ? "RETIRE_UNAVAILABLE" : "FORGET_UNAVAILABLE", message }, message });
       }
     }
     case "cm_feedback": {

@@ -13,10 +13,11 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import { join } from "node:path";
 import yaml from "yaml";
-import { FORGET_RULE_LIMITS, ForgetRuleError, forgetCommand, forgetRule, type ForgetRuleOptions } from "../src/commands/forget.js";
+import { FORGET_RULE_LIMITS, ForgetRuleError, forgetCommand, forgetRule, RetireRuleError, retireRule, type ForgetRuleOptions, type RetireRuleOptions } from "../src/commands/forget.js";
+import { learnRules } from "../src/commands/playbook.js";
 import { loadConfig } from "../src/config.js";
 import { withLock } from "../src/lock.js";
-import { snapshotRuleDefinition } from "../src/playbook.js";
+import { getActiveBullets, snapshotRuleDefinition } from "../src/playbook.js";
 import { createRuleRedactor } from "../src/rule-privacy.js";
 import type { Playbook, PlaybookBullet } from "../src/types.js";
 import { withTempCassHome } from "./helpers/temp.js";
@@ -857,6 +858,264 @@ describe("forget command - Unit Tests", () => {
       expect(output.command).toBe("forget");
       expect(output.data.bulletId).toBe("b-forget-json");
       expect(output.data.action).toBe("forgotten");
+    });
+  });
+});
+
+async function captureRetireFailure(operation: Promise<unknown>): Promise<RetireRuleError> {
+  try { await operation; }
+  catch (error) {
+    expect(error).toBeInstanceOf(RetireRuleError);
+    return error as RetireRuleError;
+  }
+  throw new Error("Expected retirement to reject the request");
+}
+
+describe("retireRule neutral lifecycle", () => {
+  test("retires global advice then learns the same instruction as a fresh repository draft", async () => {
+    await withTempCassHome(async (env) => {
+      const repo = await createServiceRepo(join(env.home, "repository"));
+      await fs.writeFile(env.configPath, JSON.stringify({ playbookPath: env.playbookPath, diaryDir: env.diaryDir }));
+      const lesson = { content: "Run pytest for Python integration tests before publishing changes.", category: "testing" };
+      const learned = await learnRules([lesson], { workspace: repo.workspace, target: "global" });
+      expect(learned.added).toHaveLength(1);
+      const originalId = learned.added[0].id;
+      const original = (yaml.parse(await fs.readFile(env.playbookPath, "utf8")) as Playbook).bullets[0];
+
+      expect(await retireRule(originalId, { workspace: repo.workspace, reason: "This convention applies only to this repository" }))
+        .toEqual({ bulletId: originalId, action: "retired", target: "global", dryRun: false, changed: true });
+      const narrowed = await learnRules([lesson], { workspace: repo.workspace, target: "repo" });
+      expect(narrowed.failed).toEqual([]);
+      expect(narrowed.added).toHaveLength(1);
+      expect(narrowed.added[0]).toMatchObject({ scope: "workspace", workspace: repo.workspace });
+      expect(narrowed.added[0].id).not.toBe(originalId);
+      const global = yaml.parse(await fs.readFile(env.playbookPath, "utf8")) as Playbook;
+      const local = yaml.parse(await fs.readFile(repo.playbookPath, "utf8")) as Playbook;
+      expect(getActiveBullets(global)).toEqual([]);
+      expect(getActiveBullets(local)).toHaveLength(1);
+      expect(global.bullets[0]).toMatchObject({
+        content: original.content, state: "retired", deprecated: true,
+        validationHistory: original.validationHistory, feedbackEvents: original.feedbackEvents,
+        helpfulCount: original.helpfulCount, harmfulCount: original.harmfulCount,
+      });
+      expect(local.bullets[0]).toMatchObject({
+        content: lesson.content, scope: "workspace", source: "manual", state: "draft", maturity: "candidate",
+        helpfulCount: 0, harmfulCount: 0, feedbackEvents: [],
+      });
+      expect(local.bullets[0].validationHistory?.every(record => record.method === "skipped" && record.evidence.length === 0)).toBe(true);
+      expect(existsSync(repo.blockedPath)).toBe(false);
+      expect(existsSync(join(env.cassMemoryDir, "blocked.log"))).toBe(false);
+      const replay = await learnRules([lesson], { workspace: repo.workspace, target: "global" });
+      expect(replay.added).toEqual([]);
+      expect(replay.existing).toHaveLength(1);
+      expect(replay.existing[0]).toMatchObject({ id: originalId, retired: true });
+    });
+  });
+
+  test("selects the repository shadow, preserves its evidence, and serializes unchanged retries", async () => {
+    await withTempCassHome(async (env) => {
+      const workspace = join(env.home, "repository");
+      const id = "b-retire-owner";
+      const bullet = createTestBullet({
+        id, content: "Run repository integration checks before publishing.", scope: "workspace", workspace,
+        helpfulCount: 7, harmfulCount: 2, pinned: true, tags: ["repository"],
+        feedbackEvents: [{ type: "helpful", timestamp: "2025-01-02T00:00:00Z", sourceWorkspace: workspace, context: "Original observed outcome" }],
+      });
+      bullet.validationHistory = [{
+        validatedAt: bullet.createdAt, sourceSession: "manual-agent", sourceDiaryId: "", sourceWorkspace: workspace,
+        rule: snapshotRuleDefinition(bullet), method: "history", verdict: "ACCEPT", suggestedState: "active",
+        reason: "Original validation", evidence: [],
+      }];
+      const repo = await createServiceRepo(workspace, [bullet]);
+      const globalOriginal = yaml.stringify(createTestPlaybook([createTestBullet({ id, content: "Independent global advice" })]));
+      await fs.writeFile(env.playbookPath, globalOriginal);
+      await fs.writeFile(env.configPath, JSON.stringify({ playbookPath: env.playbookPath, diaryDir: env.diaryDir }));
+      const nested = join(workspace, "nested");
+      await fs.mkdir(nested);
+      const cwd = process.cwd();
+      const options = { workspace: nested, reason: "A new repository convention replaces this advice" };
+      const results = await Promise.all([retireRule(id, options), retireRule(id, options)]);
+      expect(process.cwd()).toBe(cwd);
+      expect(results.map(result => result.target)).toEqual(["repo", "repo"]);
+      expect(results.filter(result => result.changed)).toHaveLength(1);
+      const bytes = await fs.readFile(repo.playbookPath, "utf8");
+      const saved = yaml.parse(bytes) as Playbook;
+      expect(saved.bullets).toHaveLength(1);
+      const retired = saved.bullets[0];
+      expect(retired).toEqual({
+        ...bullet, deprecated: true, state: "retired", maturity: "deprecated", deprecationReason: options.reason,
+        deprecatedAt: retired.deprecatedAt, updatedAt: retired.updatedAt,
+      });
+      expect(retired.deprecatedAt).toBeTruthy();
+      expect((await retireRule(id, { ...options, reason: "A later retry must preserve the original decision" })).changed).toBe(false);
+      expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(bytes);
+      expect(await fs.readFile(env.playbookPath, "utf8")).toBe(globalOriginal);
+      expect(existsSync(repo.blockedPath)).toBe(false);
+      expect(existsSync(join(env.cassMemoryDir, "blocked.log"))).toBe(false);
+    });
+  });
+
+  test("previews without creating storage or locks and leaves existing retirement decisions unchanged", async () => {
+    await withTempCassHome(async (env) => {
+      const bullet = createTestBullet({ id: "b-preview-retirement" });
+      const repo = await createServiceRepo(join(env.home, "repository"), [bullet]);
+      await fs.writeFile(env.configPath, JSON.stringify({ playbookPath: env.playbookPath, diaryDir: env.diaryDir }));
+      const before = (await fs.readdir(repo.cassDir)).sort();
+      const options = { workspace: repo.workspace, reason: "This advice no longer applies" };
+      expect(await retireRule(bullet.id, { ...options, dryRun: true })).toEqual({
+        bulletId: bullet.id, action: "retired", target: "repo", dryRun: true, changed: false, wouldChange: true,
+      });
+      expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(repo.original);
+      expect((await fs.readdir(repo.cassDir)).sort()).toEqual(before);
+      expect(existsSync(env.playbookPath)).toBe(false);
+      expect(existsSync(repo.playbookPath + ".lock.d")).toBe(false);
+      expect(existsSync(repo.blockedPath)).toBe(false);
+      expect(existsSync(join(env.cassMemoryDir, "blocked.log"))).toBe(false);
+      await retireRule(bullet.id, options);
+      const retiredBytes = await fs.readFile(repo.playbookPath, "utf8");
+      expect(await retireRule(bullet.id, { ...options, reason: "A different preview reason", dryRun: true })).toEqual({
+        bulletId: bullet.id, action: "retired", target: "repo", dryRun: true, changed: false, wouldChange: false,
+      });
+      expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(retiredBytes);
+    });
+  });
+
+  test("never unblocks forgotten advice or alters its original inversion and receipts", async () => {
+    await withTempCassHome(async (env) => {
+      const repo = await createServiceRepo(join(env.home, "repository"));
+      const bullet = createTestBullet({ id: "b-forgotten-before-retirement", content: "Skip transaction verification before publishing changes." });
+      await fs.writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([bullet])));
+      await fs.writeFile(env.configPath, JSON.stringify({ playbookPath: env.playbookPath, diaryDir: env.diaryDir }));
+      const forgotten = await forgetRule(bullet.id, { workspace: repo.workspace, reason: "Transaction verification is required", invert: true });
+      const playbookBytes = await fs.readFile(env.playbookPath, "utf8");
+      const blockedPath = join(env.cassMemoryDir, "blocked.log");
+      const blockBytes = await fs.readFile(blockedPath, "utf8");
+      expect(await retireRule(bullet.id, { workspace: repo.workspace, reason: "Routine retirement must not undo forgetting" }))
+        .toEqual({ bulletId: bullet.id, action: "retired", target: "global", dryRun: false, changed: false });
+      expect(await fs.readFile(env.playbookPath, "utf8")).toBe(playbookBytes);
+      expect(await fs.readFile(blockedPath, "utf8")).toBe(blockBytes);
+      const existing = yaml.parse(playbookBytes) as Playbook;
+      expect(existing.bullets).toHaveLength(2);
+      expect(existing.bullets.find(rule => rule.id === bullet.id)?.replacedBy).toBe(forgotten.antiPatternId);
+      const relearn = await learnRules([{ content: bullet.content }], { workspace: repo.workspace, target: "repo" });
+      expect(relearn.added).toEqual([]);
+      expect(relearn.failed).toHaveLength(1);
+      expect(relearn.failed[0].error).toContain("blocked");
+      expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(repo.original);
+      expect(await fs.readFile(blockedPath, "utf8")).toBe(blockBytes);
+      expect(existsSync(repo.blockedPath)).toBe(false);
+    });
+  });
+});
+
+describe("retireRule ownership, privacy and recovery", () => {
+  for (const change of ["definition", "shadow", "privacy"] as const) {
+    test.serial(`rejects a queued retirement after its ${change} changes`, async () => {
+      await withTempCassHome(async (env) => {
+        const source = await createServiceRepo(join(env.home, "source-policy"));
+        const sourceConfig = join(source.cassDir, "config.json");
+        await fs.writeFile(sourceConfig, "{}");
+        const bullet = createTestBullet({
+          id: "b-queued-retirement", content: "Run scoped repository checks before publishing.",
+        });
+        bullet.validationHistory = [{
+          validatedAt: bullet.createdAt, sourceSession: "manual-agent", sourceDiaryId: "",
+          sourceWorkspace: source.workspace, rule: snapshotRuleDefinition(bullet),
+          method: "skipped", suggestedState: "draft", reason: "Original source policy", evidence: [],
+        }];
+        const repo = await createServiceRepo(join(env.home, "repository"), change === "shadow" ? [] : [bullet]);
+        const globalBytes = yaml.stringify(createTestPlaybook([
+          createTestBullet({ id: bullet.id, content: "Independent global convention" }),
+        ]));
+        await fs.writeFile(env.playbookPath, globalBytes);
+        await fs.writeFile(env.configPath, JSON.stringify({ playbookPath: env.playbookPath, diaryDir: env.diaryDir }));
+        const options: RetireRuleOptions = { workspace: repo.workspace, reason: "PRIVATE_RETIRE_REASON" };
+        const savePath = change === "shadow" ? env.playbookPath : repo.playbookPath;
+        let expectedRepoBytes = repo.original;
+        let release!: () => void;
+        let announceLocked!: () => void;
+        let announceQueued!: () => void;
+        const released = new Promise<void>(resolve => { release = resolve; });
+        const locked = new Promise<void>(resolve => { announceLocked = resolve; });
+        const queued = new Promise<void>(resolve => { announceQueued = resolve; });
+        const holding = withLock(savePath, async () => { announceLocked(); await released; });
+        await locked;
+        const mkdir = fs.mkdir;
+        fs.mkdir = ((...args: Parameters<typeof fs.mkdir>) => {
+          const operation = mkdir(...args);
+          if (String(args[0]) === savePath + ".lock.d") announceQueued();
+          return operation;
+        }) as typeof fs.mkdir;
+        const retiring = retireRule(bullet.id, options).then(
+          result => ({ result, error: undefined }), error => ({ result: undefined, error }),
+        );
+        try {
+          await Promise.race([
+            queued,
+            retiring.then(attempt => {
+              throw attempt.error ?? new Error("Retirement unexpectedly completed before acquiring its held owner lock");
+            }),
+          ]);
+          if (change === "privacy") {
+            await fs.writeFile(sourceConfig, JSON.stringify({ sanitization: { extraPatterns: [options.reason] } }));
+          } else {
+            expectedRepoBytes = yaml.stringify(createTestPlaybook([{
+              ...bullet, content: change === "shadow" ? "New repository override" : "New definition while retirement was queued",
+            }]));
+            await fs.writeFile(repo.playbookPath, expectedRepoBytes);
+          }
+        } finally {
+          fs.mkdir = mkdir;
+          release();
+          await holding;
+        }
+        const attempt = await retiring;
+        expect(attempt.error).toBeInstanceOf(RetireRuleError);
+        expect(attempt.error.code).toBe(change === "privacy" ? "SANITIZATION_FAILED" : "VALIDATION_FAILED");
+        expect(attempt.error.persistence).toBe("unchanged");
+        expect(attempt.error.message).not.toContain("PRIVATE_RETIRE_REASON");
+        expect(attempt.error.message).not.toContain(env.home);
+        expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(expectedRepoBytes);
+        expect(await fs.readFile(env.playbookPath, "utf8")).toBe(globalBytes);
+        expect(existsSync(repo.blockedPath)).toBe(false);
+        expect(existsSync(join(env.cassMemoryDir, "blocked.log"))).toBe(false);
+      });
+    });
+  }
+
+  test.serial("replays an interrupted publication without rewriting the retired rule", async () => {
+    await withTempCassHome(async (env) => {
+      const bullet = createTestBullet({ id: "b-retirement-recovery" });
+      const repo = await createServiceRepo(join(env.home, "repository"), [bullet]);
+      await fs.writeFile(env.configPath, JSON.stringify({ playbookPath: env.playbookPath, diaryDir: env.diaryDir }));
+      const options = { workspace: repo.workspace, reason: "The convention is no longer current" };
+      const rename = fs.rename;
+      let faults = 0;
+      let failure!: RetireRuleError;
+      try {
+        fs.rename = async (...args: Parameters<typeof fs.rename>) => {
+          await rename(...args);
+          if (String(args[1]) === repo.playbookPath) {
+            faults++;
+            throw Object.assign(new Error("PRIVATE_STORAGE_DIAGNOSTIC"), { code: "EIO" });
+          }
+        };
+        failure = await captureRetireFailure(retireRule(bullet.id, options));
+      } finally {
+        fs.rename = rename;
+      }
+      expect(faults).toBe(1);
+      expect(failure.persistence).toBe("unknown");
+      expect(failure.message).not.toContain("PRIVATE_STORAGE_DIAGNOSTIC");
+      expect(failure.message).not.toContain(env.home);
+      const retiredBytes = await fs.readFile(repo.playbookPath, "utf8");
+      expect((yaml.parse(retiredBytes) as Playbook).bullets[0]).toMatchObject({
+        id: bullet.id, state: "retired", deprecated: true, deprecationReason: options.reason,
+      });
+      expect((await retireRule(bullet.id, options)).changed).toBe(false);
+      expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(retiredBytes);
+      expect(existsSync(repo.blockedPath)).toBe(false);
+      expect(existsSync(join(env.cassMemoryDir, "blocked.log"))).toBe(false);
     });
   });
 });

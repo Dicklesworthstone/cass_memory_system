@@ -71,6 +71,35 @@ export class ForgetRuleError extends Error {
   }
 }
 
+export const RETIRE_RULE_LIMITS = FORGET_RULE_LIMITS;
+
+export interface RetireRuleOptions {
+  reason: string;
+  workspace?: string;
+  dryRun?: boolean;
+}
+
+export interface RetireRuleResult {
+  bulletId: string;
+  action: "retired";
+  target: "repo" | "global";
+  dryRun: boolean;
+  changed: boolean;
+  /** A preview never writes; this describes the change it would make. */
+  wouldChange?: boolean;
+}
+
+export class RetireRuleError extends Error {
+  constructor(
+    message: string,
+    readonly code: ErrorCodeType = ErrorCode.INTERNAL_ERROR,
+    readonly persistence: "unchanged" | "unknown" = "unchanged",
+  ) {
+    super(message);
+    this.name = "RetireRuleError";
+  }
+}
+
 interface ForgetOwner {
   config: Config;
   savePath: string;
@@ -85,16 +114,17 @@ function boundedText(value: unknown, max: number): value is string {
   return typeof value === "string" && Boolean(value.trim()) && value.length <= max && !value.includes("\0");
 }
 
-function checkOptions(bulletId: string, options: ForgetRuleOptions): void {
+function checkOptions(bulletId: string, options: ForgetRuleOptions, operation: "forget" | "retire" = "forget"): void {
   if (!boundedText(bulletId, FORGET_RULE_LIMITS.maxIdChars)) {
     throw new ForgetRuleError("bulletId must be a non-empty string of at most 256 characters", ErrorCode.INVALID_INPUT);
   }
+  const allowedKeys = operation === "forget" ? ["reason", "workspace", "invert", "dryRun"] : ["reason", "workspace", "dryRun"];
   if (!options || typeof options !== "object" || Array.isArray(options)
-    || Object.keys(options).some(key => !["reason", "workspace", "invert", "dryRun"].includes(key))) {
-    throw new ForgetRuleError("Invalid forget options", ErrorCode.INVALID_INPUT);
+    || Object.keys(options).some(key => !allowedKeys.includes(key))) {
+    throw new ForgetRuleError("Invalid " + operation + " options", ErrorCode.INVALID_INPUT);
   }
   if (options.reason === undefined) {
-    throw new ForgetRuleError("Reason required for forget", ErrorCode.MISSING_REQUIRED);
+    throw new ForgetRuleError("Reason required for " + operation, ErrorCode.MISSING_REQUIRED);
   }
   if (!boundedText(options.reason, FORGET_RULE_LIMITS.maxReasonChars)) {
     throw new ForgetRuleError("reason must be a non-empty string of at most 4096 characters", ErrorCode.INVALID_INPUT);
@@ -106,19 +136,19 @@ function checkOptions(bulletId: string, options: ForgetRuleOptions): void {
   }
   if ((options.invert !== undefined && typeof options.invert !== "boolean")
     || (options.dryRun !== undefined && typeof options.dryRun !== "boolean")) {
-    throw new ForgetRuleError("invert and dryRun must be booleans", ErrorCode.INVALID_INPUT);
+    throw new ForgetRuleError(operation === "forget" ? "invert and dryRun must be booleans" : "dryRun must be a boolean", ErrorCode.INVALID_INPUT);
   }
 }
 
-function selectUnique(playbook: Playbook, bulletId: string): PlaybookBullet | undefined {
+function selectUnique(playbook: Playbook, bulletId: string, operation: "forget" | "retire" = "forget"): PlaybookBullet | undefined {
   const matches = playbook.bullets.filter(bullet => bullet.id === bulletId);
   if (matches.length > 1) {
-    throw new ForgetRuleError("Ambiguous bullet ID; resolve duplicate IDs in the selected playbook before forgetting a rule", ErrorCode.INVALID_INPUT);
+    throw new ForgetRuleError(operation === "forget" ? "Ambiguous bullet ID; resolve duplicate IDs in the selected playbook before forgetting a rule" : "Ambiguous bullet ID; resolve duplicate IDs in the selected playbook before retiring a rule", ErrorCode.INVALID_INPUT);
   }
   return matches[0];
 }
 
-async function readOwner(workspace: string, bulletId: string): Promise<ForgetOwner> {
+async function readOwner(workspace: string, bulletId: string, operation: "forget" | "retire" = "forget"): Promise<ForgetOwner> {
   return withFreshWorkspaceCache(async () => {
     const config = await loadConfig({}, { cwd: workspace });
     const globalPath = await resolvePlaybookStoragePath(config.playbookPath);
@@ -148,11 +178,11 @@ async function readOwner(workspace: string, bulletId: string): Promise<ForgetOwn
     }
     const read = async (filePath: string) => {
       try { return await loadPlaybook(filePath); }
-      catch { throw new ForgetRuleError("The selected playbook could not be read safely; restore it before forgetting a rule", ErrorCode.PLAYBOOK_CORRUPT); }
+      catch { throw new ForgetRuleError(operation === "forget" ? "The selected playbook could not be read safely; restore it before forgetting a rule" : "The selected playbook could not be read safely; restore it before retiring a rule", ErrorCode.PLAYBOOK_CORRUPT); }
     };
     if (repoPath && await fileExists(repoPath)) {
       const playbook = await read(repoPath);
-      const bullet = selectUnique(playbook, bulletId);
+      const bullet = selectUnique(playbook, bulletId, operation);
       if (bullet) return {
         config, playbook, bullet, savePath: repoPath, target: "repo",
         repoRoot, blockedLogPath: path.join(path.dirname(repoPath), "blocked.log"),
@@ -160,7 +190,7 @@ async function readOwner(workspace: string, bulletId: string): Promise<ForgetOwn
     }
     if (await fileExists(globalPath)) {
       const playbook = await read(globalPath);
-      const bullet = selectUnique(playbook, bulletId);
+      const bullet = selectUnique(playbook, bulletId, operation);
       if (bullet) return {
         config, playbook, bullet, savePath: globalPath, target: "global",
         repoRoot,
@@ -211,6 +241,96 @@ async function syncExistingFile(filePath: string): Promise<void> {
   const file = await fs.open(filePath, "r+");
   try { await file.sync(); } finally { await file.close(); }
   await ensureDurableDirectory(path.dirname(filePath));
+}
+
+/**
+ * Withdraw advice without judging it harmful or preventing a new scoped lesson.
+ * Existing retirements, their evidence, replacement links and forget receipts
+ * remain intact. Replays never replace the original retirement reason or date.
+ */
+export async function retireRule(bulletId: string, options: RetireRuleOptions): Promise<RetireRuleResult> {
+  let publicationAttempted = false;
+  return withoutRawDiagnostics(async () => {
+    try {
+      checkOptions(bulletId, options, "retire");
+      const rawWorkspace = options.workspace ?? process.cwd();
+      const workspace = normalizeWorkspacePath(rawWorkspace);
+      try {
+        if (!(await fs.stat(workspace)).isDirectory()) throw new Error("not a directory");
+      } catch {
+        throw new RetireRuleError("workspace must name an existing local directory", ErrorCode.INVALID_INPUT);
+      }
+      const selectors = [bulletId, rawWorkspace, path.resolve(expandPath(rawWorkspace.trim())), workspace, options.reason];
+      const initial = await readOwner(workspace, bulletId, "retire");
+      const originalDefinition = feedbackDefinitionHash(initial.bullet);
+      const sameSelection = (owner: ForgetOwner) => owner.savePath === initial.savePath
+        && owner.target === initial.target && owner.repoRoot === initial.repoRoot
+        && feedbackDefinitionHash(owner.bullet) === originalDefinition;
+      const checkWorkspaceIdentity = () => {
+        if (normalizeWorkspacePath(rawWorkspace) !== workspace) {
+          throw new RetireRuleError("The workspace selector changed its physical owner; retry after reviewing the current directory", ErrorCode.VALIDATION_FAILED);
+        }
+      };
+      const checkSourcePrivacy = async (owner: ForgetOwner) => {
+        const redact = await createRuleRedactor([owner.bullet], owner.config, { workspace, repoRoot: owner.repoRoot });
+        checkPrivacy(redact, selectors);
+      };
+      await checkSourcePrivacy(initial);
+
+      const execute = async (): Promise<RetireRuleResult> => {
+        checkWorkspaceIdentity();
+        const owner = options.dryRun ? initial : await readOwner(workspace, bulletId, "retire");
+        if (!sameSelection(owner)) {
+          throw new RetireRuleError("The selected rule or its owner changed; retry after reviewing the current workspace", ErrorCode.VALIDATION_FAILED);
+        }
+        await checkSourcePrivacy(owner);
+        const { bullet, playbook } = owner;
+        const originalState = JSON.stringify(playbook);
+        const changed = !(bullet.deprecated || bullet.state === "retired" || bullet.maturity === "deprecated");
+        if (options.dryRun) return {
+          bulletId, action: "retired", target: owner.target, dryRun: true, changed: false, wouldChange: changed,
+        };
+        if (changed) deprecateBullet(playbook, bulletId, options.reason, bullet.replacedBy);
+        await assertPlaybookWriteAllowed(owner.savePath, playbook);
+
+        // A queued operation must still select the same instruction and owner.
+        // Recheck source policy after lock acquisition and before publication.
+        checkWorkspaceIdentity();
+        const latest = await readOwner(workspace, bulletId, "retire");
+        if (!sameSelection(latest) || JSON.stringify(latest.playbook) !== originalState) {
+          throw new RetireRuleError("The selected rule or its owner changed before publication; retry after reviewing it", ErrorCode.VALIDATION_FAILED);
+        }
+        await checkSourcePrivacy(latest);
+        checkWorkspaceIdentity();
+        publicationAttempted = true;
+        if (changed) await savePlaybook(playbook, owner.savePath);
+        // A retry after a failed directory flush confirms durable completion
+        // without rewriting the rule, its evidence or its original timestamps.
+        else await syncExistingFile(owner.savePath);
+        return { bulletId, action: "retired", target: owner.target, dryRun: false, changed };
+      };
+      return options.dryRun ? await execute() : await withLock(initial.savePath, execute);
+    } catch (error) {
+      if (error instanceof RetireRuleError && !publicationAttempted) throw error;
+      if (error instanceof ForgetRuleError && !publicationAttempted) {
+        throw new RetireRuleError(error.message, error.code, error.persistence);
+      }
+      if (error instanceof PendingReflectionCommitError) {
+        throw new RetireRuleError(
+          "A pending reflection commit requires recovery. Run cm reflect with the original global playbook, then retry the same retirement request.",
+          ErrorCode.VALIDATION_FAILED,
+          publicationAttempted ? "unknown" : "unchanged",
+        );
+      }
+      throw new RetireRuleError(
+        publicationAttempted
+          ? "Retirement could not confirm durable completion; retry the same rule, reason, and workspace to finish safely"
+          : "Retirement could not verify storage or source privacy; no retirement was published",
+        error instanceof RetireRuleError || error instanceof ForgetRuleError ? error.code : ErrorCode.INTERNAL_ERROR,
+        publicationAttempted ? "unknown" : "unchanged",
+      );
+    }
+  });
 }
 
 /**

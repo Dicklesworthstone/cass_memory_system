@@ -845,6 +845,134 @@ describe("cm_learn agent-authored lessons", () => {
   });
 });
 
+describe("cm_retire neutral lifecycle", () => {
+  const invoke = (name: string, args: unknown) => routeRequest({
+    jsonrpc: "2.0", id: "retire-rule", method: "tools/call", params: { name, arguments: args },
+  });
+  function payload(response: Awaited<ReturnType<typeof invoke>>) {
+    if (!("result" in response)) throw new Error(JSON.stringify(response));
+    const data = unwrapToolResult(response.result);
+    expect(response.result.structuredContent).toEqual(data);
+    return { data, isError: response.result.isError === true };
+  }
+
+  it("advertises only bounded retirement selectors and rejects unsupported mutations", async () => {
+    const listed = await routeRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    if (!("result" in listed)) throw new Error(JSON.stringify(listed));
+    const schema = listed.result.tools.find((tool: any) => tool.name === "cm_retire").inputSchema;
+    expect(schema.required).toEqual(["bulletId", "reason"]);
+    expect(schema.additionalProperties).toBe(false);
+    expect(schema.properties.bulletId.maxLength).toBe(256);
+    expect(schema.properties.reason.maxLength).toBe(4096);
+    expect(Object.keys(schema.properties).sort()).toEqual(["bulletId", "dryRun", "reason", "workspace"]);
+    for (const args of [
+      null, [], {}, { bulletId: "b-example", reason: " " },
+      { bulletId: "b-example", reason: "Obsolete", invert: true },
+      { bulletId: "b-example", reason: "Obsolete", dryRun: "true" },
+      { bulletId: "b-example", reason: "Obsolete", playbook: "/another-owner" },
+      { bulletId: "b-example", reason: "Obsolete", workspace: "https://example.com" },
+    ]) {
+      expect("error" in await invoke("cm_retire", args)).toBe(true);
+    }
+  });
+
+  it("retires global advice and relearns it for one project offline without changing historical votes", async () => {
+    await withTempCassHome(async env => {
+      await writeFile(env.configPath, JSON.stringify(createTestConfig({
+        playbookPath: env.playbookPath, diaryDir: env.diaryDir, semanticSearchEnabled: false,
+        cassPath: "cm-retire-missing-cass", provider: "cli", cliCommand: "cm-retire-missing-provider",
+      })));
+      await withTempGitRepo(async workspace => {
+        const controller = new CassAdmissionController(1, 1, 10);
+        const release = await controller.acquire();
+        setAdmissionController(controller);
+        try {
+          const lesson = { content: "Start this project's disposable PostgreSQL database before running integration tests.", category: "testing" };
+          const learned = payload(await invoke("cm_learn", { lessons: [lesson], workspace, target: "global" }));
+          expect(learned.isError).toBe(false);
+          const bulletId = learned.data.added[0].id;
+          expect(payload(await invoke("cm_feedback", {
+            bulletId, workspace, helpful: true, reason: "The integration run passed", requestId: "retirement-observation",
+          })).isError).toBe(false);
+          const before = await readFile(env.playbookPath, "utf8");
+          const original = (await loadPlaybook(env.playbookPath)).bullets.find(rule => rule.id === bulletId)!;
+          const correction = { bulletId, workspace, reason: "This database convention belongs only to this repository" };
+          const preview = payload(await invoke("cm_retire", { ...correction, dryRun: true }));
+          expect(preview).toMatchObject({ isError: false, data: {
+            success: true, action: "retired", target: "global", dryRun: true, changed: false, wouldChange: true,
+          } });
+          expect(await readFile(env.playbookPath, "utf8")).toBe(before);
+          const retired = payload(await invoke("cm_retire", correction));
+          expect(retired).toMatchObject({ isError: false, data: {
+            success: true, bulletId, action: "retired", target: "global", dryRun: false, changed: true,
+          } });
+          const retiredBytes = await readFile(env.playbookPath, "utf8");
+          const saved = (await loadPlaybook(env.playbookPath)).bullets.find(rule => rule.id === bulletId)!;
+          expect(saved).toMatchObject({
+            deprecated: true, state: "retired", content: original.content,
+            feedbackEvents: original.feedbackEvents, validationHistory: original.validationHistory,
+            helpfulCount: original.helpfulCount, harmfulCount: original.harmfulCount,
+          });
+          expect(payload(await invoke("cm_retire", correction)).data.changed).toBe(false);
+          expect(await readFile(env.playbookPath, "utf8")).toBe(retiredBytes);
+          expect(payload(await invoke("memory_search", {
+            query: bulletId, scope: "playbook", workspace,
+          })).data.playbook).toEqual([]);
+
+          const narrowed = payload(await invoke("cm_learn", { lessons: [lesson], workspace }));
+          expect(narrowed.isError).toBe(false);
+          expect(narrowed.data.summary).toEqual({ total: 1, added: 1, existing: 0, failed: 0 });
+          const local = narrowed.data.added[0];
+          expect(local).toMatchObject({ content: lesson.content, scope: "workspace", workspace });
+          expect(local.id).not.toBe(bulletId);
+          const repoPath = path.join(workspace, ".cass", "playbook.yaml");
+          expect((await loadPlaybook(repoPath)).bullets[0]).toMatchObject({
+            state: "draft", maturity: "candidate", helpfulCount: 0, harmfulCount: 0, feedbackEvents: [],
+          });
+          expect(payload(await invoke("memory_search", {
+            query: local.id, scope: "playbook", workspace,
+          })).data.playbook.map((rule: any) => rule.id)).toContain(local.id);
+          expect(payload(await invoke("memory_search", {
+            query: local.id, scope: "playbook", workspace: env.home,
+          })).data.playbook).toEqual([]);
+          expect(await fileExists(path.join(env.cassMemoryDir, "blocked.log"))).toBe(false);
+          expect(await fileExists(path.join(workspace, ".cass", "blocked.log"))).toBe(false);
+          expect(controller.metrics()).toMatchObject({ inFlight: 1, queued: 0, totalAdmitted: 1,
+            totalRejectedQueueFull: 0, totalRejectedTimeout: 0 });
+        } finally {
+          release();
+          resetAdmissionController();
+        }
+      });
+    }, "serve-retire");
+  });
+
+  it("reports a corrupt selected owner as a completed tool failure without retiring its global shadow", async () => {
+    await withTempCassHome(async env => {
+      await writeFile(env.configPath, JSON.stringify(createTestConfig({ playbookPath: env.playbookPath })));
+      await withTempGitRepo(async workspace => {
+        const bulletId = "b-retire-corrupt-owner";
+        const original = yaml.stringify(createTestPlaybook([createTestBullet({ id: bulletId })]));
+        await writeFile(env.playbookPath, original);
+        await mkdir(path.join(workspace, ".cass"));
+        const repoPath = path.join(workspace, ".cass", "playbook.yaml");
+        const corrupt = "bullets: [ PRIVATE_RETIRE_PAYLOAD";
+        await writeFile(repoPath, corrupt);
+        const rejected = payload(await invoke("cm_retire", {
+          bulletId, workspace, reason: "A superseding convention applies",
+        }));
+        expect(rejected).toMatchObject({ isError: true, data: {
+          success: false, persistence: "unchanged", error: { code: "PLAYBOOK_CORRUPT" },
+        } });
+        expect(JSON.stringify(rejected)).not.toContain("PRIVATE_RETIRE_PAYLOAD");
+        expect(await readFile(env.playbookPath, "utf8")).toBe(original);
+        expect(await readFile(repoPath, "utf8")).toBe(corrupt);
+        expect(await fileExists(path.join(env.cassMemoryDir, "blocked.log"))).toBe(false);
+      });
+    });
+  });
+});
+
 describe("cm_forget workspace correction", () => {
   const invoke = (name: string, args: unknown) => routeRequest({
     jsonrpc: "2.0", id: "forget-rule", method: "tools/call", params: { name, arguments: args },
