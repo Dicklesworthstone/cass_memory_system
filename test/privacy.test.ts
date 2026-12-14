@@ -3,17 +3,21 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import yaml from "yaml";
 import type { CassRunner } from "../src/cass.js";
-import { playbookCommand } from "../src/commands/playbook.js";
+import { learnRules, playbookCommand } from "../src/commands/playbook.js";
 import { privacyCommand } from "../src/commands/privacy.js";
 import { __test as serveTest } from "../src/commands/serve.js";
 import { staleCommand } from "../src/commands/stale.js";
 import { statsCommand } from "../src/commands/stats.js";
 import { topCommand } from "../src/commands/top.js";
 import { getDefaultConfig, loadConfig } from "../src/config.js";
+import { recordDiary } from "../src/diary.js";
+import { loadPlaybook } from "../src/playbook.js";
+import { snapshotRuleSourceProvenance } from "../src/rule-privacy.js";
 import { type Config, DEFAULT_ANTHROPIC_MODEL } from "../src/types.js";
 import { DEFAULT_CROSS_AGENT_ALLOWLIST } from "../src/utils.js";
 import { createTestBullet, createTestPlaybook, createTestValidationRecord } from "./helpers/factories.js";
 import { type TestEnv, withTempCassHome } from "./helpers/temp.js";
+import { withTempGitRepo } from "./helpers/git.js";
 
 function createCassRunnerForTimeline(stdout: string): CassRunner {
   return {
@@ -87,6 +91,45 @@ async function captureConsoleOutput<T>(
     console.error = originalError;
   }
 }
+
+describe("agent-authored diary policy provenance", () => {
+  test("protects a learned lesson with the original author's current policy after an unsanitized handoff", async () => {
+    await withTempCassHome(async env => {
+      await seedGlobalConfig(env, { diaryDir: env.diaryDir, playbookPath: env.playbookPath,
+        semanticSearchEnabled: false, sanitization: { ...getDefaultConfig().sanitization, enabled: false, extraPatterns: [] } });
+      await withTempGitRepo(async workspace => {
+        await withTempGitRepo(async author => {
+          const content = "Before deployment, verify the PRIVATE_HANDOFF_SOURCE migration checkpoint.";
+          const cwd = process.cwd();
+          let diaryId: string;
+          try {
+            process.chdir(author);
+            diaryId = (await recordDiary({ keyLearnings: [content] }, { workspace, session: "missing.jsonl" })).diaryId;
+          } finally {
+            process.chdir(cwd);
+          }
+          await mkdir(path.join(author, ".cass"));
+          await writeFile(path.join(author, ".cass", "config.json"), JSON.stringify({
+            sanitization: { extraPatterns: ["PRIVATE_HANDOFF_SOURCE"] },
+          }));
+          await seedGlobalConfig(env, { diaryDir: env.diaryDir, playbookPath: env.playbookPath,
+            semanticSearchEnabled: false, sanitization: { ...getDefaultConfig().sanitization, enabled: true, extraPatterns: [] } });
+          const learned = await learnRules([{ content, category: "testing" }], {
+            workspace, session: path.join(env.diaryDir, `${diaryId!}.json`),
+          });
+          expect(learned.success).toBe(true);
+          expect(learned.added).toHaveLength(1);
+          expect(learned.added[0].content).not.toContain("PRIVATE_HANDOFF_SOURCE");
+          const saved = await loadPlaybook(path.join(workspace, ".cass", "playbook.yaml"));
+          expect(saved.bullets[0].content).not.toContain("PRIVATE_HANDOFF_SOURCE");
+          const config = await loadConfig({}, { cwd: workspace });
+          const provenance = await snapshotRuleSourceProvenance(saved.bullets, config);
+          expect(provenance.workspaces).toContain(author);
+        });
+      });
+    });
+  });
+});
 
 describe("stored rule inspection privacy", () => {
   async function withInspectionPlaybook(

@@ -5,7 +5,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { safeCassSearchWithDegraded } from "../cass.js";
 import { loadConfig } from "../config.js";
-import { createDiaryPolicyResolver, loadAllDiaries, readDiaryEntry, searchDiaries } from "../diary.js";
+import { createDiaryPolicyResolver, DIARY_RECORD_LIMITS, DiaryRecordError, loadAllDiaries, readDiaryEntry, recordDiary, searchDiaries } from "../diary.js";
 import { captureHistoryPolicyWorkspaces, parseHistoryHit, readHistoryEvidence, resolveHistoryPolicyWorkspaces } from "../history-evidence.js";
 import { assertInputLimits, assertTextSize } from "../input-limits.js";
 import { VALIDATOR_SCOPE_KEY_CHARS } from "../llm.js";
@@ -415,6 +415,34 @@ const TOOL_DEFS = [
         dryRun: { type: "boolean", default: false, description: "Preview stable IDs and validation without creating or changing storage" },
       },
       required: ["lessons"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cm_diary",
+    description: "Save an agent-authored structured session handoff without cass or a model. Preserve accomplishments, decisions, blockers and observations for offline search and exact reading. An unchanged retry returns the original diary and timestamp without rewriting it. These observations do not add rule confidence or feedback.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        session: { type: "string", minLength: 1, maxLength: 4096, pattern: "\\S",
+          description: "Explicit local session path, relative to workspace; the transcript may be absent. Existing recorded workspace metadata must agree with this project." },
+        workspace: { type: "string", minLength: 1, maxLength: 4096, pattern: "\\S",
+          description: "Existing local project directory that owns this handoff; defaults to the server directory" },
+        agent: { type: "string", minLength: 1, maxLength: DIARY_RECORD_LIMITS.maxAgentChars, pattern: "\\S", default: "unknown" },
+        status: { type: "string", enum: ["success", "failure", "mixed", "unknown"], default: "unknown",
+          description: "The working agent's reported outcome; stored with statusSource agent" },
+        ...Object.fromEntries(["accomplishments", "decisions", "challenges", "preferences", "keyLearnings"].map(section => [section, {
+          type: "array", maxItems: DIARY_RECORD_LIMITS.maxItemsPerSection,
+          items: { type: "string", minLength: 1, maxLength: DIARY_RECORD_LIMITS.maxItemChars, pattern: "\\S" },
+        }])),
+        tags: { type: "array", maxItems: DIARY_RECORD_LIMITS.maxTags,
+          items: { type: "string", minLength: 1, maxLength: DIARY_RECORD_LIMITS.maxTagChars, pattern: "\\S" } },
+        dryRun: { type: "boolean", default: false, description: "Preview the sanitized diary and stable ID without creating storage" },
+      },
+      required: ["session"],
+      anyOf: ["accomplishments", "decisions", "challenges", "preferences", "keyLearnings"].map(section => ({
+        required: [section], properties: { [section]: { minItems: 1 } },
+      })),
       additionalProperties: false,
     },
   },
@@ -1085,6 +1113,35 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       });
       const conflicts = pairs.map(pair => redactConflictForDisplay(pair, redact));
       return { bulletsChecked: bullets.length, count: conflicts.length, conflicts };
+    }
+    case "cm_diary": {
+      const accepted = ["session", "workspace", "agent", "status", "accomplishments", "decisions", "challenges", "preferences", "keyLearnings", "tags", "dryRun"];
+      if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).some(key => !accepted.includes(key))) {
+        throw new Error("cm_diary accepts only session, workspace, agent, status, accomplishments, decisions, challenges, preferences, keyLearnings, tags and dryRun");
+      }
+      for (const key of ["session", "workspace"] as const) {
+        const value = args[key];
+        if (value === undefined && key === "workspace") continue;
+        if (typeof value !== "string" || !value.trim() || value.length > 4096 || value.includes("\0")) {
+          throw new Error(`${key} must be a non-empty local path of at most 4096 characters`);
+        }
+      }
+      const dryRun = booleanOption(args, "dryRun");
+      const { session, workspace, dryRun: _dryRun, ...input } = args;
+      try {
+        return await recordDiary(input, { session, workspace, dryRun });
+      } catch (error) {
+        if (error instanceof DiaryRecordError) {
+          if (error.code === "INVALID_INPUT") throw new Error(error.message);
+          throw new ToolExecutionError({ success: false, persistence: error.persistence,
+            error: { code: error.code, message: error.message }, message: error.message });
+        }
+        const message = dryRun
+          ? "The diary preview could not be completed. Check the selected workspace and source privacy settings."
+          : "The diary recording could not be confirmed. Retry the same handoff, session and workspace to recover its saved identity.";
+        throw new ToolExecutionError({ success: false, persistence: dryRun ? "unchanged" : "unknown",
+          error: { code: "DIARY_RECORD_UNAVAILABLE", message }, message });
+      }
     }
     case "cm_learn": {
       if (!args || typeof args !== "object" || Array.isArray(args)) {
@@ -1815,7 +1872,8 @@ async function readDiaryResource(config: Config): Promise<unknown[]> {
   const { policyFor } = createDiaryPolicyResolver(config);
   const exported: unknown[] = [];
   for (const diary of diaries) {
-    exported.push(sanitizeResourceStrings(diary, await policyFor(diary)));
+    const { sourcePolicyWorkspaces: _policies, recording: _recording, ...display } = diary;
+    exported.push(sanitizeResourceStrings(display, await policyFor(diary)));
   }
   return exported;
 }

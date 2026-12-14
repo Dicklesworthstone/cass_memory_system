@@ -113,6 +113,7 @@ export async function snapshotRuleSourceProvenance(
   const sessions = new Set(direct.sessions);
   for (const diary of diaries ?? (await loadRuleSourceDiaries(bullets, config)).values()) {
     if (!/^cass-remote:/i.test(diary.sessionPath.trim()) && diary.workspace) workspaces.add(diary.workspace);
+    for (const sourceWorkspace of diary.sourcePolicyWorkspaces ?? []) workspaces.add(sourceWorkspace);
     sessions.add(diary.sessionPath);
     for (const related of diary.relatedSessions) {
       if (related.origin?.kind !== "remote") sessions.add(related.sessionPath);
@@ -194,6 +195,7 @@ export async function resolveRuleSanitization(
       // Old remote diaries can carry bare remote workspaces: never inspect
       // those as local directories merely because their spelling is absolute.
       if (!/^cass-remote:/i.test(diary.sessionPath.trim())) addWorkspace(diary.workspace);
+      for (const sourceWorkspace of diary.sourcePolicyWorkspaces ?? []) addWorkspace(sourceWorkspace);
       addSession(diary.sessionPath);
       for (const related of diary.relatedSessions) {
         if (related.origin?.kind !== "remote") addSession(related.sessionPath);

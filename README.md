@@ -1940,7 +1940,7 @@ interface DiaryEntry {
 
   // Session status
   status: "success" | "failure" | "mixed" | "unknown";
-  statusSource?: "heuristic" | "model"; // Present on newly generated diaries
+  statusSource?: "heuristic" | "model" | "agent"; // How the status was supplied
 
   // Core content
   accomplishments: string[];     // What was completed
@@ -2742,6 +2742,7 @@ server does not enable cross-origin browser access with CORS headers.
 | Tool | Purpose | Parameters |
 |------|---------|------------|
 | `cm_context` | Get relevant rules + history for a task | `task: string, limit?: number, top?: number (deprecated), minScore?: number (0–10 relevance), history?: number, historySource?: "auto" \| "cass" \| "diary", days?: number, workspace?: string, language?: string, framework?: string, taskType?: string, maxTokens?: number, sessionId?: string, logContext?: boolean` |
+| `cm_diary` | Save a structured handoff for offline search and exact reading; stable identity on retry | `session: string, workspace?: string, agent?: string, status?: "success" \| "failure" \| "mixed" \| "unknown", accomplishments?: string[], decisions?: string[], challenges?: string[], preferences?: string[], keyLearnings?: string[], tags?: string[], dryRun?: boolean` |
 | `cm_learn` | Save agent-authored lessons without another model call; return existing IDs on retry | `lessons: {content: string, category?: string, tags?: string[], antiPattern?: boolean, scope?: string, scopeKey?: string}[], workspace?: string, target?: "repo" \| "global", session?: string, strict?: boolean, dryRun?: boolean` |
 | `cm_feedback` | Record helpful/harmful feedback; reuse a request ID for safe retries | `bulletId: string, helpful?: boolean, harmful?: boolean, reason?: string, session?: string, workspace?: string, requestId?: string` |
 | `cm_feedback_retract` | Correct one mistaken observation using its original submission identity | `bulletId: string, requestId?: string, outcomeId?: string` (exactly one), `workspace?: string, dryRun?: boolean` |
@@ -2757,13 +2758,68 @@ server does not enable cross-origin browser access with CORS headers.
 | `cm_conflicts` | List directly opposing instructions with clause evidence for scope review | `category?: string, workspace?: string` |
 
 For a server serving several projects, pass the same `workspace` to `cm_context`,
-`memory_search`, `cm_why`, `cm_learn`, `cm_feedback`, `cm_feedback_retract`, `cm_forget`, `cm_revise`, `cm_retire`, `cm_outcome`, and `cm_outcome_apply`. These tools resolve that project's playbook
+`memory_search`, `cm_why`, `cm_diary`, `cm_learn`, `cm_feedback`, `cm_feedback_retract`, `cm_forget`, `cm_revise`, `cm_retire`, `cm_outcome`, and `cm_outcome_apply`. These tools resolve that project's playbook
 and configuration without changing the server's working directory. Feedback
 prefers the selected repository rule, then a global rule with the requested ID;
 it does not fall back to another project's rule. An unreadable repository
 playbook is an error, since silently updating a global rule could credit the
 wrong instruction. Named scope filters on `cm_context` and `memory_search`
 have the same exact-match behavior as the CLI flags.
+
+### Save a Structured Session Handoff
+
+An agent can preserve its own decisions, accomplishments, blockers and observations
+through `cm_diary`, without exporting a transcript or asking another model to
+summarize it. This writes the working-memory layer that offline diary search,
+context and exact reading already consume:
+
+```json
+{
+  "name": "cm_diary",
+  "arguments": {
+    "workspace": "/projects/api",
+    "session": "sessions/migration.jsonl",
+    "agent": "codex",
+    "status": "mixed",
+    "accomplishments": ["Added compatibility reads"],
+    "decisions": ["Deploy compatible readers before schema writers"],
+    "challenges": ["One older worker still rejects the new format"],
+    "keyLearnings": ["The rollout needs a compatibility window"],
+    "tags": ["migration", "handoff"]
+  }
+}
+```
+
+The session is an explicit local path, resolved relative to the selected workspace.
+Its transcript may be absent. If a local transcript records its project, that
+identity must agree with the selected project. Stored summaries retain
+`statusSource: "agent"`: they are self-reported observations, with no fabricated
+historical validation or feedback votes.
+
+The result returns `diaryId`, the sanitized `diary`, and `action: "created"`,
+`"existing"` or `"preview"`. Repeating the same handoff and session returns the
+original timestamp and leaves stored bytes unchanged. Changed observations get
+a new ID, preserving the earlier handoff. `dryRun: true` previews the same stable
+identity without creating storage.
+
+Use `memory_search({query: "migration", scope: "diary", workspace})` to find it,
+`memory_read({diaryId, workspace})` to reopen it, or request
+`cm_context({task: "continue migration", historySource: "diary", workspace})`.
+Each read checks project ownership and current source privacy. Internal retry
+hashes and policy addresses are omitted from returned summaries and resources.
+
+The CLI accepts the same structured fields as a JSON file or stdin:
+
+```bash
+cm diary record --file handoff.json --session sessions/migration.jsonl --workspace /projects/api --json
+cat handoff.json | cm diary record --file - --session sessions/migration.jsonl --workspace /projects/api --dry-run --json
+cm diary show diary-example --workspace /projects/api --json
+```
+
+Supply at least one narrative entry. Input is bounded to 128 KiB and 40,000
+characters of structured text, with up to 100 entries per section, 4,000
+characters per entry, and 32 tags of up to 128 characters. Use `cm_learn` for
+reusable procedural advice extracted from these observations.
 
 ### Save Lessons From the Working Agent
 

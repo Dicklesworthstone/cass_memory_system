@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdir, symlink, utimes, writeFile } from "node:fs/promises";
+import fs from "node:fs/promises";
+import { mkdir, readFile, readdir, realpath, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DEFAULT_CONFIG } from "../src/config.js";
-import { findDiariesBySessions, findDiaryBySession, loadAllDiaries, loadDiary, readDiaryEntry, searchDiaries } from "../src/diary.js";
+import { DIARY_RECORD_LIMITS, findDiariesBySessions, findDiaryBySession, loadAllDiaries, loadDiary, readDiaryEntry, recordDiary, searchDiaries } from "../src/diary.js";
 import { getProcessedLogPath } from "../src/tracking.js";
 import type { DiaryEntry } from "../src/types.js";
 import { formatRemoteSessionReference } from "../src/utils.js";
@@ -25,6 +26,231 @@ const makeDiary = (overrides: Partial<DiaryEntry>): DiaryEntry => ({
   relatedSessions: overrides.relatedSessions ?? [],
   tags: overrides.tags ?? [],
   searchAnchors: overrides.searchAnchors ?? [],
+});
+
+describe("agent-authored diary recording", () => {
+  async function project(directory: string, patterns: string[] = []) {
+    await mkdir(path.join(directory, ".git"), { recursive: true });
+    await mkdir(path.join(directory, ".cass"), { recursive: true });
+    await writeFile(path.join(directory, ".cass", "config.json"), JSON.stringify({ sanitization: { extraPatterns: patterns } }));
+    return realpath(directory);
+  }
+  const observation = {
+    agent: "claude_code", status: "mixed",
+    accomplishments: ["Added compatibility reads"], decisions: ["Deploy readers before writers"],
+    challenges: ["Older workers still reject the new format"], preferences: ["Keep deployments reversible"],
+    keyLearnings: ["Quorum migration needs a compatibility window"], tags: ["migration"],
+  };
+
+  test("saves all fields with default sanitization, then searches and reopens without a transcript", async () => {
+    await withTempCassHome(async env => {
+      const workspace = await project(path.join(env.home, "project"));
+      const other = await project(path.join(env.home, "other"));
+      await writeFile(env.configPath, JSON.stringify({ diaryDir: env.diaryDir, cassPath: "/cass-must-not-run" }));
+      const recorded = await recordDiary(observation, { workspace, session: "sessions/missing.jsonl" });
+      expect(recorded).toMatchObject({ success: true, action: "created", dryRun: false, diary: {
+        ...observation, agent: "claude", statusSource: "agent", workspace,
+        sessionPath: path.join(workspace, "sessions/missing.jsonl"),
+      } });
+      expect(recorded.diary).not.toHaveProperty("sourcePolicyWorkspaces");
+      expect(recorded.diary).not.toHaveProperty("recording");
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir };
+      const found = await searchDiaries("quorum migration", config, { workspace, limit: 10 });
+      expect(found.hits.map(hit => hit.diaryId)).toEqual([recorded.diaryId]);
+      const hit = found.hits[0];
+      const opened = await readDiaryEntry(hit.diaryId, config, { workspace, timestamp: hit.timestamp,
+        storageKey: hit.storageKey, policyBindings: hit.diaryPolicyWorkspaces });
+      expect(opened).toMatchObject({ success: true, truncated: false, diary: recorded.diary });
+      expect(await readDiaryEntry(recorded.diaryId, config, { workspace: other }))
+        .toMatchObject({ success: false, degraded: { reason: "WORKSPACE_MISMATCH" } });
+      expect(await stat(env.playbookPath).catch(() => null)).toBeNull();
+    });
+  });
+
+  test("serializes concurrent retries, preserves bytes and timestamp, and keeps changed observations", async () => {
+    await withTempCassHome(async env => {
+      const workspace = await project(path.join(env.home, "project"));
+      const options = { workspace, session: "handoff.jsonl" };
+      const results = await Promise.all(Array.from({ length: 3 }, () => recordDiary(observation, options)));
+      expect(results.filter(result => result.action === "created")).toHaveLength(1);
+      expect(new Set(results.map(result => result.diaryId)).size).toBe(1);
+      expect(new Set(results.map(result => result.diary.timestamp)).size).toBe(1);
+      const filename = path.join(env.diaryDir, results[0].diaryId + ".json");
+      const original = await readFile(filename, "utf8");
+      const before = await stat(filename);
+      const replay = await recordDiary({ ...observation, agent: "claude" }, { ...options, workspace: workspace + "/.", session: "./handoff.jsonl" });
+      expect(replay).toMatchObject({ action: "existing", diaryId: results[0].diaryId, diary: { timestamp: results[0].diary.timestamp } });
+      expect(await readFile(filename, "utf8")).toBe(original);
+      expect((await stat(filename)).mtimeMs).toBe(before.mtimeMs);
+      const changed = await recordDiary({ ...observation, challenges: ["Workers now accept the new schema"] }, options);
+      expect(changed.action).toBe("created");
+      expect(changed.diaryId).not.toBe(replay.diaryId);
+      expect((await readdir(env.diaryDir)).filter(name => name.endsWith(".json"))).toHaveLength(2);
+      expect(await readFile(filename, "utf8")).toBe(original);
+    });
+  });
+
+  test("previews stable identities without creating storage or rewriting saved observations", async () => {
+    await withTempCassHome(async env => {
+      const workspace = await project(path.join(env.home, "project"));
+      const directory = path.join(env.home, "not-created", "diary");
+      await writeFile(env.configPath, JSON.stringify({ diaryDir: directory }));
+      const options = { workspace, session: "future.jsonl" };
+      const preview = await recordDiary(observation, { ...options, dryRun: true });
+      expect(preview).toMatchObject({ action: "preview", dryRun: true });
+      expect(await stat(path.dirname(directory)).catch(() => null)).toBeNull();
+      const created = await recordDiary(observation, options);
+      expect(created.diaryId).toBe(preview.diaryId);
+      const filename = path.join(directory, created.diaryId + ".json");
+      const bytes = await readFile(filename, "utf8");
+      const repeated = await recordDiary(observation, { ...options, dryRun: true });
+      expect(repeated).toMatchObject({ action: "existing", dryRun: true, diary: { timestamp: created.diary.timestamp } });
+      expect(await readFile(filename, "utf8")).toBe(bytes);
+    });
+  });
+
+  test("confirms durability after an interrupted publication without rewriting the saved observation", async () => {
+    await withTempCassHome(async env => {
+      const workspace = await project(path.join(env.home, "project"));
+      const options = { workspace, session: "interrupted.jsonl" };
+      const preview = await recordDiary(observation, { ...options, dryRun: true });
+      const filename = path.join(await realpath(env.diaryDir), preview.diaryId + ".json");
+      const rename = fs.rename;
+      let faults = 0;
+      let failure: unknown;
+      try {
+        fs.rename = async (...args: Parameters<typeof fs.rename>) => {
+          await rename(...args);
+          if (String(args[1]) === filename) {
+            faults++;
+            throw Object.assign(new Error("PRIVATE_STORAGE_DIAGNOSTIC"), { code: "EIO" });
+          }
+        };
+        try { await recordDiary(observation, options); } catch (error) { failure = error; }
+      } finally { fs.rename = rename; }
+      expect(faults).toBe(1);
+      expect(failure).toMatchObject({ code: "WRITE_FAILED", persistence: "unknown" });
+      expect(String(failure)).not.toContain("PRIVATE_STORAGE_DIAGNOSTIC");
+      const bytes = await readFile(filename, "utf8");
+      const saved = JSON.parse(bytes);
+      const before = await stat(filename);
+      const open = fs.open;
+      const flushed = new Set<string>();
+      let retry: Awaited<ReturnType<typeof recordDiary>>;
+      try {
+        fs.open = async (...args: Parameters<typeof fs.open>) => {
+          const handle = await open(...args);
+          const sync = handle.sync.bind(handle);
+          handle.sync = async () => { await sync(); flushed.add(String(args[0])); };
+          return handle;
+        };
+        retry = await recordDiary(observation, options);
+      } finally { fs.open = open; }
+      expect(retry!).toMatchObject({ action: "existing", diaryId: preview.diaryId, diary: { timestamp: saved.timestamp } });
+      expect(flushed.has(filename)).toBe(true);
+      if (process.platform !== "win32") expect(flushed.has(path.dirname(filename))).toBe(true);
+      expect(await readFile(filename, "utf8")).toBe(bytes);
+      expect((await stat(filename)).mtimeMs).toBe(before.mtimeMs);
+    });
+  });
+
+  test("rejects malformed and oversized input before creating observations", async () => {
+    await withTempCassHome(async env => {
+      const workspace = await project(path.join(env.home, "project"));
+      const options = { workspace, session: "missing.jsonl" };
+      for (const input of [null, [], {}, { tags: ["tag-only"] }, { decisions: [" "] },
+        { decisions: [3] }, { decisions: ["x"], id: "unsafe" },
+        { decisions: ["x".repeat(DIARY_RECORD_LIMITS.maxItemChars + 1)] },
+        { decisions: Array.from({ length: 101 }, () => "observation") },
+        { decisions: Array.from({ length: 11 }, () => "x".repeat(4000)) }]) {
+        await expect(recordDiary(input, options)).rejects.toMatchObject({ code: "INVALID_INPUT", persistence: "unchanged" });
+      }
+      for (const changed of [{ session: "" }, { session: "cass-remote://host/%2Fsession" },
+        { session: "https://example.com/session" }, { dryRun: "true" }, { workspace: path.join(env.home, "missing") }]) {
+        await expect(recordDiary(observation, { ...options, ...changed } as any))
+          .rejects.toMatchObject({ code: "INVALID_INPUT", persistence: "unchanged" });
+      }
+      expect(await readdir(env.diaryDir)).toEqual([]);
+    });
+  });
+
+  test("checks ownership beyond the metadata prefix and rejects incomplete structured sources", async () => {
+    await withTempCassHome(async env => {
+      const workspace = await project(path.join(env.home, "project"));
+      const other = await project(path.join(env.home, "other"));
+      const session = path.join(workspace, "recorded.jsonl");
+      await writeFile(session, JSON.stringify({ role: "user", content: "x".repeat(70_000) }) + "\n" +
+        JSON.stringify({ type: "session_meta", payload: { cwd: other } }) + "\n");
+      await expect(recordDiary(observation, { workspace, session }))
+        .rejects.toMatchObject({ code: "WORKSPACE_MISMATCH", persistence: "unchanged" });
+      await writeFile(session, JSON.stringify({ cwd: workspace }) + "\n{PRIVATE_INCOMPLETE");
+      await expect(recordDiary(observation, { workspace, session }))
+        .rejects.toMatchObject({ code: "READ_FAILED", persistence: "unchanged" });
+      expect(await readdir(env.diaryDir)).toEqual([]);
+    });
+  });
+});
+
+describe("recorded diary provenance", () => {
+  test("retains caller policies across reads and retries without rewriting saved evidence", async () => {
+    await withTempCassHome(async env => {
+      const cwd = process.cwd();
+      const workspace = path.join(env.home, "project");
+      const caller = path.join(env.home, "original-caller");
+      const policy = async (directory: string, patterns: string[]) => {
+        await mkdir(path.join(directory, ".git"), { recursive: true });
+        await mkdir(path.join(directory, ".cass"), { recursive: true });
+        await writeFile(path.join(directory, ".cass", "config.json"), JSON.stringify({ sanitization: { extraPatterns: patterns } }));
+      };
+      await policy(workspace, ["PROJECT_PRIVATE"]);
+      await policy(caller, ["CALLER_PRIVATE"]);
+      const input = { keyLearnings: ["Quorum PROJECT_PRIVATE CALLER_PRIVATE FUTURE_PRIVATE"] };
+      const options = { workspace, session: "absent.jsonl" };
+      let recorded: Awaited<ReturnType<typeof recordDiary>>;
+      try { process.chdir(caller); recorded = await recordDiary(input, options); }
+      finally { process.chdir(cwd); }
+      const filename = path.join(env.diaryDir, recorded!.diaryId + ".json");
+      const original = await readFile(filename, "utf8");
+      expect(original).not.toContain("PROJECT_PRIVATE");
+      expect(original).not.toContain("CALLER_PRIVATE");
+      await policy(caller, ["CALLER_PRIVATE", "FUTURE_PRIVATE"]);
+      const replay = await recordDiary(input, options);
+      expect(replay).toMatchObject({ action: "existing", diaryId: recorded!.diaryId,
+        diary: { timestamp: recorded!.diary.timestamp, statusSource: "agent" } });
+      expect(JSON.stringify(replay)).not.toContain("FUTURE_PRIVATE");
+      expect(JSON.stringify(replay)).not.toContain(caller);
+      expect(await readFile(filename, "utf8")).toBe(original);
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir };
+      const found = await searchDiaries("quorum", config, { workspace, limit: 10 });
+      const hit = found.hits[0];
+      expect(hit.diaryId).toBe(recorded!.diaryId);
+      const opened = await readDiaryEntry(hit.diaryId, config, { workspace,
+        storageKey: hit.storageKey, timestamp: hit.timestamp, policyBindings: hit.diaryPolicyWorkspaces });
+      expect(opened.success).toBe(true);
+      expect(JSON.stringify(opened)).not.toContain("FUTURE_PRIVATE");
+      expect(JSON.stringify(opened)).not.toContain(caller);
+      expect((await searchDiaries("FUTURE_PRIVATE", config, { workspace, limit: 10 })).hits).toEqual([]);
+    });
+  });
+
+  test("refuses changed or invalid stored observations instead of replacing them", async () => {
+    await withTempCassHome(async env => {
+      const workspace = env.home;
+      const input = { decisions: ["Keep the old reader during migration"] };
+      const options = { workspace, session: "one.jsonl" };
+      const recorded = await recordDiary(input, options);
+      const filename = path.join(env.diaryDir, recorded.diaryId + ".json");
+      const changed = { ...JSON.parse(await readFile(filename, "utf8")), decisions: ["An external edit"] };
+      const bytes = JSON.stringify(changed);
+      await writeFile(filename, bytes);
+      await expect(recordDiary(input, options)).rejects.toMatchObject({ code: "IDENTITY_MISMATCH", persistence: "unchanged" });
+      expect(await readFile(filename, "utf8")).toBe(bytes);
+      const preview = await recordDiary(input, { workspace, session: "two.jsonl", dryRun: true });
+      await writeFile(path.join(env.diaryDir, preview.diaryId + ".json"), "{PRIVATE_INVALID");
+      await expect(recordDiary(input, { workspace, session: "two.jsonl" }))
+        .rejects.toMatchObject({ code: "READ_FAILED", persistence: "unchanged" });
+    });
+  });
 });
 
 describe("saved diary reads", () => {

@@ -2,7 +2,7 @@
 import { Command, Option } from "commander";
 import { auditCommand } from "./commands/audit.js";
 import { contextCommand } from "./commands/context.js";
-import { diaryCommand, diaryShowCommand } from "./commands/diary.js";
+import { diaryCommand, diaryRecordCommand, diaryShowCommand } from "./commands/diary.js";
 import { doctorCommand } from "./commands/doctor.js";
 import { evidenceCommand } from "./commands/evidence.js";
 import { forgetCommand, reviseCommand } from "./commands/forget.js";
@@ -742,7 +742,7 @@ export function createProgram(argv: string[] = process.argv): Command {
   // --- Diary ---
   const diary = program
     .command("diary")
-    .description("Generate a session diary or reopen a saved working-memory summary")
+    .description("Generate, record or reopen a structured session diary")
     .argument("<session>", "Path to the session file (.jsonl, .json, .md)")
     .option("--save", "Save to the diary directory instead of only printing")
     .option("--raw", "Read the file directly instead of exporting it through cass")
@@ -754,9 +754,24 @@ export function createProgram(argv: string[] = process.argv): Command {
         "diary ./session.jsonl --save",
         "diary ./transcript.md --raw --json",
         "diary ./session.jsonl --workspace /path/to/project --json",
+        "diary record --file handoff.json --session ./session.jsonl --workspace /path/to/project --json",
       ]),
     )
     .action(async (session: string, opts: any) => await diaryCommand(session, opts));
+
+  diary
+    .command("record")
+    .description("Save an agent-authored structured handoff without cass or a model")
+    .requiredOption("--file <path>", "Structured diary JSON file, or - to read stdin")
+    .requiredOption("--session <path>", "Local session path, relative to workspace; the transcript may be absent")
+    .option("--workspace <path>", "Local project that owns this handoff (default: cwd)")
+    .option("--dry-run", "Preview the diary and stable ID without creating storage")
+    .option("-j, --json", "Output JSON")
+    .addHelpText("after", () => formatCommandExamples([
+      "diary record --file handoff.json --session ./session.jsonl --json",
+      "diary record --file - --session ./session.jsonl --workspace /path/to/project --dry-run --json",
+    ]))
+    .action(async (_opts: any, command: Command) => await diaryRecordCommand(command.optsWithGlobals()));
 
   diary
     .command("show")

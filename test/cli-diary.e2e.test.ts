@@ -13,7 +13,7 @@ import path from "node:path";
 import { readSessionMetadata } from "../src/cass.js";
 import { diaryCommand } from "../src/commands/diary.js";
 import { PROMPT_CONTEXT_END, PROMPT_CONTEXT_START } from "../src/sanitize.js";
-import { formatRemoteSessionReference } from "../src/utils.js";
+import { fileExists, formatRemoteSessionReference } from "../src/utils.js";
 import { createE2ELogger } from "./helpers/e2e-logger.js";
 import { createTestDiary } from "./helpers/factories.js";
 import { makeCassStub, withTempCassHome, type TestEnv } from "./helpers/temp.js";
@@ -40,6 +40,134 @@ function captureConsole() {
     },
   };
 }
+
+describe("CLI structured diary recording", () => {
+  const cli = path.resolve(import.meta.dirname, "../src/cm.ts");
+  const handoff = {
+    agent: "codex", status: "mixed",
+    accomplishments: ["Added compatibility reads for the migration."],
+    decisions: ["Deploy bluegreen readers before switching schema writers."],
+    challenges: ["An older worker still rejects the new schema version."],
+    preferences: ["Run migration checks before deployment."],
+    keyLearnings: ["Keep a verified rollback checkpoint during the compatibility window."],
+    tags: ["migration", "handoff"],
+  };
+
+  async function run(env: TestEnv, args: string[], input?: string) {
+    const child = Bun.spawn([process.execPath, cli, ...args], {
+      cwd: env.home,
+      env: { ...process.env, HOME: env.home, CASS_MEMORY_HOME: env.cassMemoryDir,
+        CASS_MEMORY_LLM: "none", CASS_PATH: path.join(env.home, "missing-cass"), NO_COLOR: "1" },
+      stdin: input === undefined ? "ignore" : new TextEncoder().encode(input),
+      stdout: "pipe", stderr: "pipe",
+    });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+    ]);
+    return { code, stdout, stderr, payload: JSON.parse(stdout) };
+  }
+
+  async function withProject(runTest: (fixture: { env: TestEnv; workspace: string }) => Promise<void>) {
+    await withTempCassHome(async env => {
+      const workspace = path.join(env.home, "project");
+      await mkdir(workspace);
+      const initialized = Bun.spawnSync(["git", "init", "--quiet", workspace], {
+        stdout: "pipe", stderr: "pipe",
+      });
+      expect(initialized.exitCode).toBe(0);
+      await writeFile(env.configPath, JSON.stringify({
+        diaryDir: env.diaryDir, playbookPath: env.playbookPath,
+        cassPath: path.join(env.home, "missing-cass"), semanticSearchEnabled: false,
+        embeddingModel: "none", crossAgent: { enabled: false },
+        provider: "cli", cliCommand: path.join(env.home, "missing-provider"),
+      }));
+      await runTest({ env, workspace });
+    }, "cli-diary-record");
+  }
+
+  it("records a JSON handoff, retries from stdin and reopens it through offline context and exact read", async () => {
+    await withProject(async ({ env, workspace }) => {
+      const inputPath = path.join(env.home, "handoff.json");
+      const session = "sessions/migration.jsonl";
+      await writeFile(inputPath, JSON.stringify(handoff));
+      const options = ["--session", session, "--workspace", workspace, "--json"];
+      const created = await run(env, ["diary", "record", "--file", inputPath, ...options]);
+      expect(created.code).toBe(0);
+      expect(created.payload).toMatchObject({ success: true, command: "diary record", data: {
+        action: "created", dryRun: false,
+        diary: { ...handoff, statusSource: "agent", workspace, sessionPath: path.join(workspace, session) },
+      } });
+      const { diaryId, diary } = created.payload.data;
+      expect(diaryId).toBe(diary.id);
+      expect(diary).not.toHaveProperty("recording");
+      expect(diary).not.toHaveProperty("sourcePolicyWorkspaces");
+      expect(await fileExists(path.join(workspace, session))).toBe(false);
+      const storedPath = path.join(env.diaryDir, `${diaryId}.json`);
+      const stored = await readFile(storedPath, "utf8");
+
+      const retried = await run(env, ["diary", "record", "--file", "-", ...options], JSON.stringify(handoff));
+      expect(retried.code).toBe(0);
+      expect(retried.payload.data).toMatchObject({ action: "existing", diaryId, diary: { timestamp: diary.timestamp } });
+      expect(await readFile(storedPath, "utf8")).toBe(stored);
+      expect((await readdir(env.diaryDir)).filter(name => name.endsWith(".json"))).toEqual([`${diaryId}.json`]);
+
+      const reopened = await run(env, ["diary", "show", diaryId, "--workspace", workspace, "--json"]);
+      expect(reopened.code).toBe(0);
+      expect(reopened.payload).toMatchObject({ success: true, command: "diary show", data: {
+        kind: "diary_summary", truncated: false, diary: { ...handoff, id: diaryId, statusSource: "agent" },
+      } });
+      const context = await run(env, ["context", "bluegreen migration", "--workspace", workspace,
+        "--history-source", "diary", "--history", "3", "--limit", "0", "--json"]);
+      expect(context.code).toBe(0);
+      expect(context.payload.data.diary.hits.map((hit: { diaryId: string }) => hit.diaryId)).toContain(diaryId);
+      expect(context.payload.data.historySnippets).toEqual([]);
+      expect(await readFile(storedPath, "utf8")).toBe(stored);
+      expect(await fileExists(env.playbookPath)).toBe(false);
+    });
+  });
+
+  it("previews a stable diary ID without creating storage and then records it", async () => {
+    await withProject(async ({ env, workspace }) => {
+      const diaryDir = path.join(env.home, "uncreated", "handoffs");
+      const config = JSON.parse(await readFile(env.configPath, "utf8"));
+      await writeFile(env.configPath, JSON.stringify({ ...config, diaryDir }));
+      const args = ["diary", "record", "--file", "-", "--session", "missing.jsonl", "--workspace", workspace, "--json"];
+      const preview = await run(env, [...args, "--dry-run"], JSON.stringify(handoff));
+      expect(preview.code).toBe(0);
+      expect(preview.payload.data).toMatchObject({ action: "preview", dryRun: true });
+      expect(await fileExists(diaryDir)).toBe(false);
+      expect(await fileExists(path.join(workspace, ".cass"))).toBe(false);
+      const recorded = await run(env, args, JSON.stringify(handoff));
+      expect(recorded.code).toBe(0);
+      expect(recorded.payload.data).toMatchObject({ action: "created", dryRun: false, diaryId: preview.payload.data.diaryId });
+      expect(await fileExists(path.join(diaryDir, `${recorded.payload.data.diaryId}.json`))).toBe(true);
+      expect(await fileExists(env.playbookPath)).toBe(false);
+    });
+  });
+
+  it("rejects malformed, oversized and unsupported input without leaking private text or paths", async () => {
+    await withProject(async ({ env, workspace }) => {
+      const marker = "PRIVATE_HANDOFF_CLI";
+      const malformed = path.join(env.home, `${marker}.json`);
+      await writeFile(malformed, `{"decisions":["${marker}`);
+      const fixtures = [
+        { file: malformed, input: undefined },
+        { file: "-", input: JSON.stringify({ decisions: [marker + "x".repeat(128 * 1024)] }) },
+        { file: path.join(env.home, `${marker}-missing.json`), input: undefined },
+        { file: "-", input: JSON.stringify({ id: marker, decisions: ["Retain the migration checkpoint."] }) },
+      ];
+      for (const fixture of fixtures) {
+        const rejected = await run(env, ["diary", "record", "--file", fixture.file,
+          "--session", "missing.jsonl", "--workspace", workspace, "--json"], fixture.input);
+        expect(rejected.code).not.toBe(0);
+        expect(rejected.payload).toMatchObject({ success: false, command: "diary record", error: { code: "INVALID_INPUT" } });
+        expect(rejected.stdout + rejected.stderr).not.toContain(marker);
+      }
+      expect(await readdir(env.diaryDir)).toEqual([]);
+      expect(await fileExists(env.playbookPath)).toBe(false);
+    });
+  });
+});
 
 describe("CLI saved diary retrieval", () => {
   const cli = path.resolve(import.meta.dirname, "../src/cm.ts");

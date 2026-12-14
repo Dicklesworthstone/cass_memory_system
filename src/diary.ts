@@ -6,14 +6,14 @@ import {
   type CassRecordSnapshot, cassExportRecordSnapshot, cassSessionKey, extractSessionAgent,
   formatSessionRecords, parseLocalSessionSnapshot, readSessionWorkspace, safeCassSearch, sessionExportWorkspaces,
 } from "./cass.js";
-import { getSanitizeConfig, loadSourceRedactions } from "./config.js";
+import { getSanitizeConfig, loadConfig, loadSourceRedactions } from "./config.js";
 import { captureHistoryPolicyWorkspaces, resolveHistoryPolicyWorkspaces } from "./history-evidence.js";
-import { readBoundedFile } from "./input-limits.js";
+import { assertInputLimits, assertTextSize, readBoundedFile } from "./input-limits.js";
 import { extractDiary, generateSearchQueries } from "./llm.js";
 import { withLock } from "./lock.js";
 import { compileExtraPatterns, sanitize, verifySanitization, type SanitizationConfig as DisplayPolicy } from "./sanitize.js";
 import { containsCmSubprocessPayload, isCmSubprocessTranscriptPath } from "./subprocess-tag.js";
-import { normalizeWorkspacePath, resolveCheckoutRoot } from "./workspace.js";
+import { normalizeWorkspacePath, resolveCheckoutRoot, withFreshWorkspaceCache } from "./workspace.js";
 import {
   CassHit,
   type Config,
@@ -30,7 +30,9 @@ import {
 import {
   atomicWrite,
   canonicalAgentName,
+  canonicalStoragePath,
   ensureDir,
+  ensureDurableDirectory,
   expandPath,
   extractAgentFromPath,
   extractKeywords,
@@ -46,6 +48,7 @@ import {
   scoreLexicalRelevance,
   truncate,
   warn,
+  withoutRawDiagnostics,
 } from "./utils.js";
 
 // --- Helpers ---
@@ -702,6 +705,8 @@ const LenientDiaryExtractionSchema = DiaryEntrySchema.omit({
   statusSource: true,
   relatedSessions: true,
   searchAnchors: true,
+  sourcePolicyWorkspaces: true,
+  recording: true,
 });
 
 /**
@@ -845,6 +850,10 @@ function sanitizeDiaryContent(diary: DiaryEntry, config: Config): DiaryEntry {
   const sanitization = getSanitizeConfig(config);
   const compiled = compileExtraPatterns(sanitization.extraPatterns);
   const redact = (text: string) => sanitize(text, { ...sanitization, extraPatterns: compiled }, "learning");
+  return redactDiaryContent(diary, redact);
+}
+
+function redactDiaryContent(diary: DiaryEntry, redact: (text: string) => string): DiaryEntry {
   return {
     ...diary,
     accomplishments: diary.accomplishments.map(redact),
@@ -864,6 +873,230 @@ export async function saveDiary(diary: DiaryEntry, config: Config): Promise<Diar
   await atomicWrite(diaryPath, JSON.stringify(safeDiary, null, 2));
   log(`Saved diary to ${diaryPath}`);
   return safeDiary;
+}
+
+export const DIARY_RECORD_LIMITS = Object.freeze({
+  maxBytes: 128 * 1024,
+  maxTotalChars: 40_000,
+  maxItemsPerSection: 100,
+  maxItemChars: 4000,
+  maxAgentChars: 128,
+  maxTags: 32,
+  maxTagChars: 128,
+});
+
+type DiaryRecordErrorCode = "INVALID_INPUT" | "WORKSPACE_MISMATCH" | "SOURCE_POLICY_UNAVAILABLE"
+  | "IDENTITY_MISMATCH" | "READ_FAILED" | "WRITE_FAILED";
+
+export class DiaryRecordError extends Error {
+  constructor(
+    readonly code: DiaryRecordErrorCode,
+    message: string,
+    readonly persistence: "unchanged" | "unknown" = "unchanged",
+  ) {
+    super(message);
+    this.name = "DiaryRecordError";
+  }
+}
+
+const diaryRecordText = (max: number) => z.string().min(1).max(max)
+  .refine(value => value.trim().length > 0 && !value.includes("\0"));
+const diaryRecordSection = z.array(diaryRecordText(DIARY_RECORD_LIMITS.maxItemChars))
+  .max(DIARY_RECORD_LIMITS.maxItemsPerSection).default([]);
+const DiaryRecordInputSchema = z.object({
+  agent: diaryRecordText(DIARY_RECORD_LIMITS.maxAgentChars).default("unknown"),
+  status: SessionStatusEnum.default("unknown"),
+  accomplishments: diaryRecordSection,
+  decisions: diaryRecordSection,
+  challenges: diaryRecordSection,
+  preferences: diaryRecordSection,
+  keyLearnings: diaryRecordSection,
+  tags: z.array(diaryRecordText(DIARY_RECORD_LIMITS.maxTagChars)).max(DIARY_RECORD_LIMITS.maxTags).default([]),
+}).strict().superRefine((value, context) => {
+  if (!DIARY_SECTIONS.some(section => value[section].length > 0)) {
+    context.addIssue({ code: "custom", message: "A diary needs at least one narrative observation" });
+  }
+  if (Object.values(value).flat().reduce((sum, text) => sum + text.length, 0) > DIARY_RECORD_LIMITS.maxTotalChars) {
+    context.addIssue({ code: "custom", message: "Diary text exceeds the total character budget" });
+  }
+});
+const DiaryRecordOptionsSchema = z.object({
+  session: diaryRecordText(4096),
+  workspace: diaryRecordText(4096).optional(),
+  dryRun: z.boolean().default(false),
+}).strict();
+
+export interface RecordDiaryOptions {
+  session: string;
+  workspace?: string;
+  dryRun?: boolean;
+}
+
+export interface RecordDiaryResult {
+  success: true;
+  action: "created" | "existing" | "preview";
+  dryRun: boolean;
+  diaryId: string;
+  diary: DiaryDisplayEntry;
+}
+
+/** Resolve only local provenance and policy; recording never exports or extracts a transcript. */
+async function prepareDiaryRecording(flags: z.infer<typeof DiaryRecordOptionsSchema>, retained: readonly string[] = []) {
+  let workspace: string;
+  let sessionPath: string;
+  try {
+    for (const value of [flags.workspace, flags.session]) {
+      if (value && (/^[a-z][a-z\d+.-]*:\/\//i.test(value.trim()) || parseRemoteSessionReference(value.trim()) ||
+          (path.win32.isAbsolute(value) && !path.isAbsolute(value)))) throw new Error();
+    }
+    workspace = normalizeWorkspacePath(flags.workspace ?? process.cwd());
+    if (!(await fs.stat(workspace)).isDirectory()) throw new Error();
+    sessionPath = normalizeWorkspacePath(canonicalStoragePath(path.resolve(workspace, expandPath(flags.session.trim()))));
+  } catch {
+    throw new DiaryRecordError("INVALID_INPUT", "Use an existing local workspace and an explicit local session path.");
+  }
+  const root = resolveCheckoutRoot(workspace);
+  let recorded: string[] = [];
+  try {
+    const raw = await readBoundedFile(sessionPath, DIARY_SOURCE_MAX_BYTES, { privateFile: true });
+    recorded = sessionExportWorkspaces(rawDiarySnapshot(raw, sessionPath));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw new DiaryRecordError("READ_FAILED", "The local session metadata could not be read completely and safely.");
+    }
+  }
+  if (recorded.some(source => !path.isAbsolute(source) || resolveCheckoutRoot(source) !== root)) {
+    throw new DiaryRecordError("WORKSPACE_MISMATCH", "Recorded session metadata belongs to a different local checkout.");
+  }
+  const sources = [...new Set([process.cwd(), workspace, root, ...recorded, ...retained].map(normalizeWorkspacePath))];
+  if (sources.length > MAX_HISTORY_POLICY_WORKSPACES || sources.some(source => source.length > 4096)) {
+    throw new DiaryRecordError("SOURCE_POLICY_UNAVAILABLE", "The diary has too many source policy addresses to retain safely.");
+  }
+  try {
+    const config = await loadConfig({}, { cwd: workspace });
+    const probe = DiaryEntrySchema.parse({ id: "recording", sessionPath, workspace: root,
+      timestamp: now(), agent: "unknown", status: "unknown", sourcePolicyWorkspaces: sources });
+    const addresses = new Map(sources.map(source => [source, source]));
+    const policy = await createDiaryPolicyResolver(config, workspace).policyFor(probe, addresses);
+    const sourcePolicyWorkspaces = [...new Set([...sources, ...addresses.values()])].sort();
+    if (sourcePolicyWorkspaces.length > MAX_HISTORY_POLICY_WORKSPACES) throw new Error();
+    return { workspace, root, sessionPath, config, policy, sourcePolicyWorkspaces };
+  } catch {
+    throw new DiaryRecordError("SOURCE_POLICY_UNAVAILABLE", "The complete current source privacy policy could not be verified.");
+  }
+}
+
+function recordedDiaryHash(diary: DiaryEntry): string {
+  return createHash("sha256").update(JSON.stringify([
+    diary.id, diary.sessionPath, diary.timestamp, diary.agent, diary.workspace ?? null, diary.duration ?? null,
+    diary.status, diary.statusSource ?? null, ...DIARY_SECTIONS.map(section => diary[section]),
+    diary.tags, diary.searchAnchors, diary.relatedSessions, diary.sourcePolicyWorkspaces ?? [],
+  ])).digest("hex");
+}
+
+/** Save an agent's complete observations without promoting them to rules or evidence. */
+export async function recordDiary(input: unknown, options: RecordDiaryOptions): Promise<RecordDiaryResult> {
+  let fields: z.infer<typeof DiaryRecordInputSchema>;
+  let flags: z.infer<typeof DiaryRecordOptionsSchema>;
+  let suppliedAgent: string;
+  try {
+    assertInputLimits(input, { maxBytes: DIARY_RECORD_LIMITS.maxBytes, maxArrayLength: 100,
+      maxObjectKeys: 8, maxDepth: 2, maxNodes: 1024 }, "diary input");
+    fields = DiaryRecordInputSchema.parse(input);
+    assertTextSize(JSON.stringify(input), DIARY_RECORD_LIMITS.maxBytes, "diary input");
+    flags = DiaryRecordOptionsSchema.parse(options);
+    suppliedAgent = fields.agent;
+    fields.agent = canonicalAgentName(fields.agent);
+  } catch {
+    throw new DiaryRecordError("INVALID_INPUT", "Use bounded agent/status fields and narrative string arrays; include at least one observation and an explicit session path.");
+  }
+
+  return withoutRawDiagnostics(() => withFreshWorkspaceCache(async () => {
+    const initial = await prepareDiaryRecording(flags);
+    const inputHash = createHash("sha256").update(JSON.stringify([1, initial.root, initial.sessionPath, fields])).digest("hex");
+    const id = `diary-agent-${inputHash.slice(0, 32)}-${inputHash.slice(32)}`;
+    const storagePath = (config: Config) => canonicalStoragePath(path.join(expandPath(config.diaryDir), `${id}.json`));
+    let target: string;
+    try { target = storagePath(initial.config); }
+    catch { throw new DiaryRecordError("WRITE_FAILED", "The diary storage directory could not be resolved safely."); }
+
+    const perform = async (): Promise<RecordDiaryResult> => {
+      let previous: DiaryEntry | undefined;
+      try {
+        previous = DiaryEntrySchema.parse(JSON.parse(await readBoundedFile(target, DIARY_READ_MAX_BYTES, { privateFile: true })));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          throw new DiaryRecordError("READ_FAILED", "The existing saved diary cannot be read safely; it was not replaced.");
+        }
+      }
+      if (previous && (previous.id !== id || previous.sessionPath !== initial.sessionPath ||
+          previous.workspace !== initial.root || previous.statusSource !== "agent" ||
+          !previous.recording || previous.recording.inputHash !== inputHash ||
+          previous.recording.contentHash !== recordedDiaryHash(previous) || previous.relatedSessions.length > 0)) {
+        throw new DiaryRecordError("IDENTITY_MISMATCH", "The saved observation does not match this recording; it was not replaced.");
+      }
+      // Recheck provenance and privacy after acquiring the write lock, and
+      // retain original caller policies when a retry comes from elsewhere.
+      const current = await prepareDiaryRecording(flags, previous?.sourcePolicyWorkspaces);
+      if (current.root !== initial.root || current.sessionPath !== initial.sessionPath || storagePath(current.config) !== target) {
+        throw new DiaryRecordError("IDENTITY_MISMATCH", "The selected source or diary storage changed; repeat the recording request.");
+      }
+      const clean = (text: string) => sanitize(text, current.policy);
+      const cleanLearning = (text: string) => sanitize(text, current.policy, "learning");
+      if ([id, flags.workspace, current.workspace, current.root, flags.session, current.sessionPath, suppliedAgent, fields.agent]
+        .some(value => value !== undefined && cleanLearning(value) !== value)) {
+        throw new DiaryRecordError("SOURCE_POLICY_UNAVAILABLE", "The recording's source or agent identifiers are protected by source privacy.");
+      }
+
+      let diary = previous;
+      if (!diary) {
+        diary = redactDiaryContent({ ...fields, id, sessionPath: current.sessionPath, workspace: current.root,
+          timestamp: now(), statusSource: "agent", relatedSessions: [], searchAnchors: [],
+          sourcePolicyWorkspaces: current.sourcePolicyWorkspaces }, cleanLearning);
+        diary.searchAnchors = extractKeywords(DIARY_SECTIONS.flatMap(section => diary![section]).join(" "), 32)
+          .map(term => cleanLearning(truncate(term, DIARY_RECORD_LIMITS.maxTagChars)));
+        diary.recording = { version: 1, inputHash, contentHash: recordedDiaryHash(diary) };
+      }
+      const { sourcePolicyWorkspaces: _addresses, recording: _recording, ...visible } = redactDiaryContent(diary, clean);
+      const display: DiaryDisplayEntry = {
+        ...visible, id: clean(diary.id), sessionPath: clean(diary.sessionPath), workspace: clean(diary.workspace!),
+        agent: clean(diary.agent), timestamp: clean(diary.timestamp), status: clean(diary.status),
+        statusSource: clean(diary.statusSource!),
+      };
+      const characters = [...DIARY_SECTIONS, "tags", "searchAnchors"]
+        .reduce((sum, section) => sum + display[section as typeof DIARY_SECTIONS[number] | "tags" | "searchAnchors"]
+          .reduce((count, text) => count + text.length, 0), 0);
+      const serialized = JSON.stringify(diary, null, 2);
+      if (characters > DIARY_READ_MAX_CHARS || Buffer.byteLength(serialized) > DIARY_READ_MAX_BYTES) {
+        throw new DiaryRecordError("INVALID_INPUT", "The recorded diary exceeds its bounded storage or display budget after sanitization.");
+      }
+      // Construct the complete safe response before publication. Any failure
+      // after publication begins is explicitly uncertain and safe to retry.
+      const result: RecordDiaryResult = { success: true, action: previous ? "existing" : flags.dryRun ? "preview" : "created",
+        dryRun: flags.dryRun, diaryId: id, diary: display };
+      if (!previous && !flags.dryRun) {
+        try { await atomicWrite(target, serialized); }
+        catch { throw new DiaryRecordError("WRITE_FAILED", "The diary write could not be confirmed; retry the same recording to recover its exact ID.", "unknown"); }
+      } else if (previous && !flags.dryRun) {
+        try {
+          // A prior rename may have succeeded before its directory flush.
+          // Confirm durability without replacing bytes or changing timestamp.
+          const file = await fs.open(target, "r");
+          try { await file.sync(); } finally { await file.close(); }
+          await ensureDurableDirectory(path.dirname(target));
+        } catch {
+          throw new DiaryRecordError("WRITE_FAILED", "The saved diary's durability could not be confirmed; retry the same recording.", "unknown");
+        }
+      }
+      return result;
+    };
+    if (flags.dryRun) return perform();
+    try { return await withLock(target, perform); }
+    catch (error) {
+      if (error instanceof DiaryRecordError) throw error;
+      throw new DiaryRecordError("WRITE_FAILED", "The diary recording could not be confirmed; retry the same request.", "unknown");
+    }
+  }));
 }
 
 /**
@@ -1014,7 +1247,8 @@ export function createDiaryPolicyResolver(config: Config, workspace?: string) {
     contextPolicyWorkspaces: readonly string[] = [],
   ): Promise<DisplayPolicy> => {
     if (!sanitization.enabled) return sanitization;
-    const sources = new Set([process.cwd(), workspace, diary.workspace, recordedWorkspace(diary.sessionPath), ...contextPolicyWorkspaces]);
+    const sources = new Set([process.cwd(), workspace, diary.workspace, recordedWorkspace(diary.sessionPath),
+      ...(diary.sourcePolicyWorkspaces ?? []), ...contextPolicyWorkspaces]);
     for (const related of diary.relatedSessions) {
       if (related.origin?.kind !== "remote") sources.add(recordedWorkspace(related.sessionPath));
     }
@@ -1073,7 +1307,7 @@ const DIARY_READ_MAX_BYTES = 512 * 1024;
 const DIARY_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$/;
 const diaryStorageKey = (name: string) => createHash("sha256").update(name).digest("hex");
 
-type DiaryDisplayEntry = Omit<DiaryEntry, "status" | "statusSource"> & {
+export type DiaryDisplayEntry = Omit<DiaryEntry, "status" | "statusSource" | "sourcePolicyWorkspaces" | "recording"> & {
   status: string;
   statusSource?: string;
 };
@@ -1244,7 +1478,7 @@ export async function readDiaryEntry(
       // The bounded saved diary supplies its own source directories without
       // publishing them in search hits. Other original callers and rule sources
       // still require explicit directories when their opaque bindings cannot resolve.
-      const knownSources = new Set([...(options.policyWorkspaces ?? []), ...owners]);
+      const knownSources = new Set([...(options.policyWorkspaces ?? []), ...owners, ...(diary.sourcePolicyWorkspaces ?? [])]);
       for (const related of diary.relatedSessions) {
         if (related.origin?.kind === "remote") continue;
         const source = recordedWorkspace(related.sessionPath);
@@ -1329,10 +1563,11 @@ export async function readDiaryEntry(
     remaining -= snippet.length;
     relatedSessions.push({ ...entry, snippet });
   }
+  const { sourcePolicyWorkspaces: _policyAddresses, recording: _recording, ...displayDiary } = diary;
   return {
     success: true, kind: "diary_summary",
     diary: {
-      ...diary, id: clean(diary.id), sessionPath: clean(diary.sessionPath), timestamp: clean(diary.timestamp),
+      ...displayDiary, id: clean(diary.id), sessionPath: clean(diary.sessionPath), timestamp: clean(diary.timestamp),
       agent: clean(diary.agent), status: clean(diary.status),
       ...(diary.workspace !== undefined ? { workspace: clean(diary.workspace) } : {}),
       ...(diary.statusSource !== undefined ? { statusSource: clean(diary.statusSource) } : {}),

@@ -365,6 +365,8 @@ export type RelatedSession = z.infer<typeof RelatedSessionSchema>;
 // DIARY ENTRY
 // ============================================================================
 
+export const MAX_HISTORY_POLICY_WORKSPACES = 128;
+
 export const DiaryEntrySchema = z.object({
   id: z.string(),
   sessionPath: z.string(),
@@ -373,7 +375,7 @@ export const DiaryEntrySchema = z.object({
   workspace: z.string().optional(),
   duration: z.number().nullish(), // number | null | undefined — some OpenAI-compatible providers emit `duration: null`
   status: SessionStatusEnum,
-  statusSource: z.enum(["heuristic", "model"]).optional(),
+  statusSource: z.enum(["heuristic", "model", "agent"]).optional(),
   accomplishments: z.array(z.string()).default([]),
   decisions: z.array(z.string()).default([]),
   challenges: z.array(z.string()).default([]),
@@ -382,6 +384,16 @@ export const DiaryEntrySchema = z.object({
   relatedSessions: z.array(RelatedSessionSchema).default([]),
   tags: z.array(z.string()).default([]),
   searchAnchors: z.array(z.string()).default([]),
+  /** Private source addresses retained after transcripts move or disappear. */
+  sourcePolicyWorkspaces: z.array(z.string().min(1).max(4096)
+    .refine(value => path.isAbsolute(value) && !value.includes("\0")))
+    .max(MAX_HISTORY_POLICY_WORKSPACES).optional(),
+  /** Identity and integrity of an immutable agent-authored observation. */
+  recording: z.object({
+    version: z.literal(1),
+    inputHash: z.string().regex(/^[a-f0-9]{64}$/),
+    contentHash: z.string().regex(/^[a-f0-9]{64}$/),
+  }).strict().optional(),
 });
 export type DiaryEntry = z.infer<typeof DiaryEntrySchema>;
 
@@ -865,7 +877,6 @@ export const DegradedSummarySchema = z
   .partial();
 export type DegradedSummary = z.infer<typeof DegradedSummarySchema>;
 
-export const MAX_HISTORY_POLICY_WORKSPACES = 128;
 export const HistoryPolicyWorkspacesSchema = z.array(z.union([
   z.string().min(1).max(4096).refine(value => !value.includes("\0")),
   z.object({ sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),

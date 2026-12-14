@@ -5,10 +5,11 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import chalk from "chalk";
 import { loadConfig } from "../config.js";
-import { generateDiaryFromContent, prepareDiarySource, readDiaryEntry } from "../diary.js";
+import { DIARY_RECORD_LIMITS, DiaryRecordError, generateDiaryFromContent, prepareDiarySource, readDiaryEntry, recordDiary } from "../diary.js";
+import { parseJsonInput, readBoundedFile } from "../input-limits.js";
 import { iconPrefix } from "../output.js";
 import { ErrorCode } from "../types.js";
-import { expandPath, formatRemoteSessionReference, parseRemoteSessionReference, printJsonResult, reportError } from "../utils.js";
+import { expandPath, formatRemoteSessionReference, parseRemoteSessionReference, printJsonResult, readStdinText, reportError } from "../utils.js";
 import { normalizeWorkspacePath } from "../workspace.js";
 
 export interface DiaryCommandOptions {
@@ -20,6 +21,74 @@ export interface DiaryCommandOptions {
   raw?: boolean;
   /** Select project extraction settings without replacing recorded source identity */
   workspace?: string;
+}
+
+/** Save an agent's structured handoff without exporting or summarizing its transcript. */
+export async function diaryRecordCommand(
+  options: { file?: string; session?: string; workspace?: string; dryRun?: boolean; json?: boolean } = {},
+): Promise<void> {
+  const startedAtMs = Date.now();
+  const output = { command: "diary record", json: options.json, startedAtMs };
+  if (typeof options.file !== "string" || !options.file.trim()
+      || typeof options.session !== "string" || !options.session.trim()) {
+    reportError("Provide --file <json-or-> and --session <local-path> to record a structured handoff.", {
+      ...output, code: ErrorCode.MISSING_REQUIRED,
+    });
+    return;
+  }
+
+  let raw: string;
+  try {
+    raw = options.file === "-"
+      ? await readStdinText({ maxBytes: DIARY_RECORD_LIMITS.maxBytes })
+      : await readBoundedFile(expandPath(options.file), DIARY_RECORD_LIMITS.maxBytes);
+  } catch {
+    reportError(`Could not read the diary input. Use a regular JSON file or --file - with at most ${DIARY_RECORD_LIMITS.maxBytes} UTF-8 bytes.`, {
+      ...output, code: ErrorCode.INVALID_INPUT,
+    });
+    return;
+  }
+
+  let input: unknown;
+  try {
+    input = parseJsonInput(raw, {
+      maxBytes: DIARY_RECORD_LIMITS.maxBytes,
+      maxArrayLength: DIARY_RECORD_LIMITS.maxItemsPerSection,
+      maxObjectKeys: 8,
+      maxDepth: 2,
+      maxNodes: 1024,
+    }, "diary record input");
+  } catch {
+    // Parser and filesystem exceptions can contain private handoff text or paths.
+    reportError("Diary input must be a bounded JSON object containing agent, status, accomplishments, decisions, challenges, preferences, keyLearnings or tags.", {
+      ...output, code: ErrorCode.INVALID_INPUT,
+    });
+    return;
+  }
+
+  try {
+    const result = await recordDiary(input, {
+      session: options.session, workspace: options.workspace, dryRun: options.dryRun,
+    });
+    if (options.json) {
+      printJsonResult(output.command, result, { startedAtMs });
+      return;
+    }
+    const label = result.action === "preview" ? "Diary preview" : result.action === "existing" ? "Existing diary" : "Recorded diary";
+    console.log(chalk.bold(`${label}: ${result.diaryId}`));
+    console.log(`${result.diary.agent} · ${result.diary.timestamp} · ${result.diary.status}`);
+    console.log(result.dryRun
+      ? "Preview only; no memory was written."
+      : `Run 'cm diary show ${result.diaryId}' from the selected workspace to reopen this handoff.`);
+  } catch (error) {
+    if (error instanceof DiaryRecordError) {
+      reportError(error.message, { ...output, code: error.code });
+      return;
+    }
+    reportError("The diary recording could not be confirmed. Check the selected workspace and source privacy settings, then retry the same handoff and session.", {
+      ...output, code: ErrorCode.FILE_WRITE_FAILED,
+    });
+  }
 }
 
 /** Reopen saved observations without re-exporting or regenerating a session. */

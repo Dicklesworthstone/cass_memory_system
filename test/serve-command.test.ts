@@ -614,6 +614,130 @@ describe("routeRequest JSON-RPC routing", () => {
   });
 });
 
+describe("cm_diary structured handoffs", () => {
+  const invoke = (name: string, args: unknown) => routeRequest({
+    jsonrpc: "2.0", id: "record-diary", method: "tools/call", params: { name, arguments: args },
+  });
+  function payload(response: Awaited<ReturnType<typeof invoke>>) {
+    if (!("result" in response)) throw new Error(JSON.stringify(response));
+    const data = unwrapToolResult(response.result);
+    expect(response.result.structuredContent).toEqual(data);
+    return { data, isError: response.result.isError === true };
+  }
+  const handoff = {
+    agent: "codex", status: "mixed",
+    accomplishments: ["Added quorum migration compatibility reads."],
+    decisions: ["Deploy compatible readers before the quorum schema writers."],
+    challenges: ["One old worker still rejects the new schema."],
+    preferences: ["Keep a verified rollback checkpoint."],
+    keyLearnings: ["The migration requires a compatibility window."],
+    tags: ["migration", "handoff"],
+  };
+
+  it("advertises bounded structured observations without accepting storage or confidence fields", async () => {
+    const listed = await routeRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    if (!("result" in listed)) throw new Error(JSON.stringify(listed));
+    const schema = listed.result.tools.find((tool: any) => tool.name === "cm_diary").inputSchema;
+    expect(schema.required).toEqual(["session"]);
+    expect(schema.additionalProperties).toBe(false);
+    expect(schema.anyOf).toHaveLength(5);
+    expect(schema.properties.decisions).toMatchObject({ type: "array", maxItems: 100, items: { maxLength: 4000 } });
+    expect(schema.properties.status.enum).toEqual(["success", "failure", "mixed", "unknown"]);
+    expect(schema.properties.tags.maxItems).toBe(32);
+    for (const key of ["id", "recording", "confidence", "diaryDir", "sourcePolicyWorkspaces", "statusSource"]) {
+      expect(schema.properties).not.toHaveProperty(key);
+    }
+  });
+
+  it("records, finds and reopens a complete handoff offline with immutable retries and project ownership", async () => {
+    await withTempCassHome(async env => {
+      await writeFile(env.configPath, JSON.stringify(createTestConfig({
+        playbookPath: env.playbookPath, diaryDir: env.diaryDir, semanticSearchEnabled: false,
+        cassPath: "cm-diary-missing-cass", provider: "cli", cliCommand: "cm-diary-missing-provider",
+      })));
+      await withTempGitRepo(async workspace => {
+        const controller = new CassAdmissionController(1, 1, 10);
+        const release = await controller.acquire();
+        setAdmissionController(controller);
+        try {
+          const originalCwd = process.cwd();
+          const args = { ...handoff, workspace, session: "sessions/quorum.jsonl" };
+          const preview = payload(await invoke("cm_diary", { ...args, dryRun: true }));
+          expect(preview).toMatchObject({ isError: false, data: { success: true, action: "preview", dryRun: true } });
+          expect(await fs.readdir(env.diaryDir)).toEqual([]);
+          expect(await fileExists(path.join(workspace, ".cass"))).toBe(false);
+          const recorded = payload(await invoke("cm_diary", args));
+          expect(recorded).toMatchObject({ isError: false, data: { success: true, action: "created", dryRun: false,
+            diaryId: preview.data.diaryId, diary: { ...handoff, statusSource: "agent", workspace,
+              sessionPath: path.join(workspace, args.session) } } });
+          const { diaryId } = recorded.data;
+          const savedPath = path.join(env.diaryDir, `${diaryId}.json`);
+          const bytes = await readFile(savedPath, "utf8");
+          expect(await fileExists(path.join(workspace, args.session))).toBe(false);
+          expect(recorded.data.diary).not.toHaveProperty("recording");
+          expect(recorded.data.diary).not.toHaveProperty("sourcePolicyWorkspaces");
+          const found = payload(await invoke("memory_search", { query: "quorum migration", scope: "diary", workspace }));
+          expect(found.isError).toBe(false);
+          const hit = found.data.diary.find((entry: any) => entry.diaryId === diaryId);
+          expect(hit).toBeDefined();
+          const opened = payload(await invoke("memory_read", { hit, workspace }));
+          expect(opened).toMatchObject({ isError: false, data: { success: true, kind: "diary_summary", truncated: false,
+            diary: { ...handoff, id: diaryId, statusSource: "agent" } } });
+          expect(opened.data.diary).not.toHaveProperty("recording");
+          expect(opened.data.diary).not.toHaveProperty("sourcePolicyWorkspaces");
+          const context = payload(await invoke("cm_context", { task: "quorum migration", workspace,
+            limit: 0, history: 3, historySource: "diary", logContext: false }));
+          expect(context.data.diary.hits.map((entry: any) => entry.diaryId)).toContain(diaryId);
+          expect(context.data.historySnippets).toEqual([]);
+          const foreign = payload(await invoke("memory_read", { diaryId, workspace: env.home }));
+          expect(foreign.isError).toBe(true);
+          expect(JSON.stringify(foreign)).not.toContain(handoff.challenges[0]);
+          const retried = payload(await invoke("cm_diary", args));
+          expect(retried.data).toMatchObject({ action: "existing", diaryId, diary: { timestamp: recorded.data.diary.timestamp } });
+          expect(await readFile(savedPath, "utf8")).toBe(bytes);
+          const changed = payload(await invoke("cm_diary", { ...args, challenges: ["All workers now accept the new schema."] }));
+          expect(changed.data.action).toBe("created");
+          expect(changed.data.diaryId).not.toBe(diaryId);
+          expect(await readFile(savedPath, "utf8")).toBe(bytes);
+          expect((await fs.readdir(env.diaryDir)).filter(name => name.endsWith(".json"))).toHaveLength(2);
+          const resource = await routeRequest({ jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri: "cm://diary" } });
+          expect("result" in resource).toBe(true);
+          expect(JSON.stringify(resource)).not.toContain("sourcePolicyWorkspaces");
+          expect(JSON.stringify(resource)).not.toContain("inputHash");
+          expect(await fileExists(env.playbookPath)).toBe(false);
+          expect(process.cwd()).toBe(originalCwd);
+          expect(controller.metrics()).toMatchObject({ inFlight: 1, queued: 0, totalAdmitted: 1,
+            totalRejectedQueueFull: 0, totalRejectedTimeout: 0 });
+        } finally {
+          release();
+          resetAdmissionController();
+        }
+      });
+    }, "serve-diary-record");
+  });
+
+  it("rejects invalid observations before storage without echoing private input", async () => {
+    await withTempCassHome(async env => {
+      await writeFile(env.configPath, JSON.stringify(createTestConfig({ diaryDir: env.diaryDir, playbookPath: env.playbookPath })));
+      const marker = "PRIVATE_DIARY_INPUT";
+      for (const args of [
+        null, [], { workspace: env.home, session: "missing.jsonl" },
+        { workspace: env.home, session: "missing.jsonl", decisions: [" "] },
+        { workspace: env.home, session: "missing.jsonl", decisions: [marker], id: marker },
+        { workspace: env.home, session: "missing.jsonl", decisions: [marker], status: marker },
+        { workspace: env.home, session: "missing.jsonl", decisions: [marker + "x".repeat(4000)] },
+        { workspace: env.home, session: "missing.jsonl", decisions: [marker], dryRun: "true" },
+      ]) {
+        const rejected = await invoke("cm_diary", args);
+        expect("error" in rejected).toBe(true);
+        expect(JSON.stringify(rejected)).not.toContain(marker);
+      }
+      expect(await fs.readdir(env.diaryDir)).toEqual([]);
+      expect(await fileExists(env.playbookPath)).toBe(false);
+    });
+  });
+});
+
 describe("cm_learn agent-authored lessons", () => {
   const invoke = (name: string, args: unknown) => routeRequest({
     jsonrpc: "2.0", id: "learn", method: "tools/call", params: { name, arguments: args },
