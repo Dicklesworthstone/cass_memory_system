@@ -398,6 +398,220 @@ describe("saved diary reads", () => {
   });
 });
 
+describe("resumable diary search", () => {
+  const orderedTime = (order: number) => new Date(1_700_000_000_000 + order * 1000);
+  async function workspaceAt(directory: string, patterns: string[] = []) {
+    await mkdir(path.join(directory, ".git"), { recursive: true });
+    await mkdir(path.join(directory, ".cass"), { recursive: true });
+    await writeFile(path.join(directory, ".cass", "config.json"), JSON.stringify({ sanitization: { extraPatterns: patterns } }));
+    return directory;
+  }
+  async function save(directory: string, workspace: string, id: string, order: number, fields: Partial<DiaryEntry> = {}) {
+    const entry = makeDiary({ id, workspace, sessionPath: path.join(workspace, id + ".jsonl"),
+      keyLearnings: ["Quorum migration requires staggered readers"], ...fields });
+    const filename = path.join(directory, `${id}.json`);
+    await writeFile(filename, JSON.stringify(entry));
+    await utimes(filename, orderedTime(order), orderedTime(order));
+    return entry;
+  }
+  function cursorBody(cursor: string | undefined) {
+    expect(typeof cursor).toBe("string");
+    return JSON.parse(Buffer.from(cursor!, "base64url").toString("utf8"));
+  }
+
+  test("reaches an older owned summary behind 512 foreign files without leaking their names", async () => {
+    await withTempCassHome(async env => {
+      const workspace = await workspaceAt(path.join(env.home, "selected-project"));
+      const other = await workspaceAt(path.join(env.home, "foreign-private-project"));
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir };
+      const saved = await save(env.diaryDir, workspace, "older-owned", 0);
+      for (let start = 0; start < 512; start += 32) {
+        await Promise.all(Array.from({ length: 32 }, (_, offset) => {
+          const index = start + offset;
+          return save(env.diaryDir, other, `foreign-private-${index}`, index + 1);
+        }));
+      }
+      const options = { workspace, limit: 1 };
+      const first = await searchDiaries("quorum migration", config, options);
+      expect(first).toMatchObject({ hits: [], partial: true });
+      const opaque = JSON.stringify(cursorBody(first.nextCursor));
+      expect(opaque).not.toContain("foreign-private");
+      expect(opaque).not.toContain(env.home);
+      // Inserting a newer file must not turn an absolute offset into a repeat
+      // or cause the already reached boundary to move backwards.
+      await save(env.diaryDir, other, "newer-private", 1000);
+      const last = await searchDiaries("quorum migration", config, { ...options, cursor: first.nextCursor });
+      expect(last).toMatchObject({ partial: false, hits: [{ diaryId: saved.id }] });
+      expect(last.hits).toHaveLength(1);
+      expect(last.nextCursor).toBeUndefined();
+      const hit = last.hits[0];
+      expect(await readDiaryEntry(hit.diaryId, config, {
+        workspace, timestamp: hit.timestamp, storageKey: hit.storageKey, policyBindings: hit.diaryPolicyWorkspaces,
+      })).toMatchObject({ success: true, diary: saved });
+    });
+  });
+
+  test("returns every ranked session in one window before finishing, despite newer insertions", async () => {
+    await withTempCassHome(async env => {
+      const workspace = await workspaceAt(path.join(env.home, "project"));
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir };
+      const sameSession = path.join(workspace, "shared.jsonl");
+      await save(env.diaryDir, workspace, "best", 5, { sessionPath: sameSession,
+        timestamp: "2026-01-05T00:00:00Z", keyLearnings: ["Quorum migration"] });
+      await save(env.diaryDir, workspace, "same-session", 6, { sessionPath: sameSession,
+        keyLearnings: ["Quorum readers need additional preparation for the migration and deployment"] });
+      await save(env.diaryDir, workspace, "second", 4, { timestamp: "2026-01-04T00:00:00Z", keyLearnings: ["Quorum migration"] });
+      await save(env.diaryDir, workspace, "third", 3, { keyLearnings: ["Quorum safety"] });
+      await save(env.diaryDir, workspace, "fourth", 2, { keyLearnings: ["Migration readiness"] });
+      await save(env.diaryDir, workspace, "fifth", 1, { keyLearnings: ["Quorum operation"] });
+      const unpaged = await searchDiaries("quorum migration", config, { workspace, limit: 100 });
+      expect(unpaged.hits).toHaveLength(5);
+      expect(unpaged.hits[0].diaryId).toBe("best");
+      const first = await searchDiaries("quorum migration", config, { workspace, limit: 2 });
+      expect(first.hits).toEqual(unpaged.hits.slice(0, 2));
+      expect(first.partial).toBe(true);
+      expect(cursorBody(first.nextCursor).mode).toBe("window");
+      await save(env.diaryDir, workspace, "newer-match", 1000);
+      const second = await searchDiaries("quorum migration", config, { workspace, limit: 2, cursor: first.nextCursor });
+      expect(second.hits).toEqual(unpaged.hits.slice(2, 4));
+      const last = await searchDiaries("quorum migration", config, { workspace, limit: 2, cursor: second.nextCursor });
+      expect(last.hits).toEqual(unpaged.hits.slice(4));
+      expect(last.partial).toBe(false);
+      expect(last.nextCursor).toBeUndefined();
+      expect([...first.hits, ...second.hits, ...last.hits].map(hit => hit.diaryId)).not.toContain("same-session");
+      expect((await searchDiaries("quorum migration", config, { workspace, limit: 2, cursor: first.nextCursor })).hits)
+        .toEqual(second.hits);
+    });
+  });
+
+  test("continues after the candidate cap without discarding the next summary", async () => {
+    await withTempCassHome(async env => {
+      const workspace = await workspaceAt(path.join(env.home, "project"));
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir };
+      await save(env.diaryDir, workspace, "older-match", 0);
+      const lines = Array.from({ length: 100 }, () => "An unrelated working observation");
+      for (let i = 1; i <= 20; i++) {
+        await save(env.diaryDir, workspace, `full-${i}`, i, {
+          keyLearnings: lines, decisions: lines, challenges: lines, accomplishments: lines, preferences: lines,
+        });
+      }
+      const first = await searchDiaries("quorum", config, { workspace, limit: 10 });
+      expect(first).toMatchObject({ hits: [], partial: true });
+      expect(cursorBody(first.nextCursor).mode).toBe("after");
+      const last = await searchDiaries("quorum", config, { workspace, limit: 10, cursor: first.nextCursor });
+      expect(last.hits.map(hit => hit.diaryId)).toEqual(["older-match"]);
+      expect(last.partial).toBe(false);
+      expect(last.nextCursor).toBeUndefined();
+    });
+  });
+
+  test("continues after the byte budget instead of permanently skipping a bounded summary", async () => {
+    await withTempCassHome(async env => {
+      const workspace = await workspaceAt(path.join(env.home, "project"));
+      const other = await workspaceAt(path.join(env.home, "other"));
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir };
+      const tags = ["x".repeat(500 * 1024)];
+      await save(env.diaryDir, workspace, "older-match", 0, { tags });
+      for (let i = 1; i <= 16; i++) await save(env.diaryDir, other, `large-${i}`, i, { tags });
+      const first = await searchDiaries("quorum", config, { workspace, limit: 10 });
+      expect(first).toMatchObject({ hits: [], partial: true });
+      expect(cursorBody(first.nextCursor).mode).toBe("after");
+      const last = await searchDiaries("quorum", config, { workspace, limit: 10, cursor: first.nextCursor });
+      expect(last.hits.map(hit => hit.diaryId)).toEqual(["older-match"]);
+      expect(last.partial).toBe(false);
+      expect(last.nextCursor).toBeUndefined();
+    });
+  });
+
+  test("binds continuation to all search inputs and preserves its original lookback cutoff", async () => {
+    await withTempCassHome(async env => {
+      const workspace = await workspaceAt(path.join(env.home, "project"));
+      const other = await workspaceAt(path.join(env.home, "other"));
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir };
+      for (let i = 1; i <= 3; i++) await save(env.diaryDir, workspace, `entry-${i}`, i);
+      const options = { workspace, limit: 1, days: 7, agent: "cursor" };
+      const first = await searchDiaries("quorum", config, options);
+      const body = cursorBody(first.nextCursor);
+      const resumed = await searchDiaries(" quorum ", config, { ...options, workspace: workspace + "/.", cursor: first.nextCursor });
+      expect(cursorBody(resumed.nextCursor).cutoff).toBe(body.cutoff);
+      for (const changed of [{ workspace: other }, { limit: 2 }, { days: 8 }, { agent: "claude" },
+        { policyWorkspaces: new Map([[other, other]]) }]) {
+        await expect(searchDiaries("quorum", config, { ...options, ...changed, cursor: first.nextCursor }))
+          .rejects.toThrow("does not match");
+      }
+      await expect(searchDiaries("migration", config, { ...options, cursor: first.nextCursor })).rejects.toThrow("does not match");
+      await expect(searchDiaries("quorum", { ...config, diaryDir: path.join(env.home, "another-store") }, {
+        ...options, cursor: first.nextCursor,
+      })).rejects.toThrow("does not match");
+      await expect(searchDiaries("quorum", config, { ...options,
+        cursor: Buffer.from(JSON.stringify({ ...body, cutoff: body.cutoff - 1 })).toString("base64url"),
+      })).rejects.toThrow("does not match");
+    });
+  });
+
+  test("rejects malformed cursors without publishing storage or query details", async () => {
+    await withTempCassHome(async env => {
+      const workspace = await workspaceAt(path.join(env.home, "private-project"));
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir };
+      for (const cursor of [null, 5, "", "?", "a".repeat(2049), Buffer.from("{}").toString("base64url")]) {
+        await expect(searchDiaries("PRIVATE_QUERY", config, { workspace, limit: 1, cursor: cursor as string }))
+          .rejects.toThrow("Invalid diary search cursor. Restart the search without a cursor.");
+      }
+    });
+  });
+
+  test("requires a fresh search after a saved window's content or boundary changes", async () => {
+    await withTempCassHome(async env => {
+      const workspace = await workspaceAt(path.join(env.home, "project"));
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir };
+      const older = await save(env.diaryDir, workspace, "older", 0);
+      await save(env.diaryDir, workspace, "newer", 1);
+      const first = await searchDiaries("quorum", config, { workspace, limit: 1 });
+      // Preserving the filesystem timestamp must not hide changed contents.
+      await save(env.diaryDir, workspace, "older", 0, { ...older, keyLearnings: ["Quorum needs revised readers"] });
+      await expect(searchDiaries("quorum", config, { workspace, limit: 1, cursor: first.nextCursor }))
+        .rejects.toThrow("cursor is stale");
+      const restarted = await searchDiaries("quorum", config, { workspace, limit: 1 });
+      await utimes(path.join(env.diaryDir, "older.json"), orderedTime(3), orderedTime(3));
+      await expect(searchDiaries("quorum", config, { workspace, limit: 1, cursor: restarted.nextCursor }))
+        .rejects.toThrow("cursor is stale");
+    });
+  });
+
+  test("refreshes privacy and ownership before resuming a ranked window", async () => {
+    await withTempCassHome(async env => {
+      const workspace = await workspaceAt(path.join(env.home, "project"));
+      const other = await workspaceAt(path.join(env.home, "other"));
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir };
+      const firstEntry = await save(env.diaryDir, workspace, "first", 1, { keyLearnings: ["Quorum PRIVATE_DETAIL"] });
+      await save(env.diaryDir, workspace, "second", 2, { keyLearnings: ["Quorum PRIVATE_DETAIL"] });
+      const first = await searchDiaries("quorum", config, { workspace, limit: 1 });
+      await workspaceAt(workspace, ["PRIVATE_DETAIL"]);
+      await expect(searchDiaries("quorum", config, { workspace, limit: 1, cursor: first.nextCursor }))
+        .rejects.toThrow("cursor is stale");
+      const refreshed = await searchDiaries("quorum", config, { workspace, limit: 1 });
+      expect(JSON.stringify(refreshed)).not.toContain("PRIVATE_DETAIL");
+      await writeFile(firstEntry.sessionPath, JSON.stringify({ cwd: other }));
+      await expect(searchDiaries("quorum", config, { workspace, limit: 1, cursor: refreshed.nextCursor }))
+        .rejects.toThrow("cursor is stale");
+      const owned = await searchDiaries("quorum", config, { workspace, limit: 10 });
+      expect(owned.hits.map(hit => hit.diaryId)).toEqual(["second"]);
+    });
+  });
+
+  test("reports an incomplete terminal page without promising an endless retry", async () => {
+    await withTempCassHome(async env => {
+      const workspace = await workspaceAt(path.join(env.home, "project"));
+      const config = { ...DEFAULT_CONFIG, diaryDir: env.diaryDir };
+      await writeFile(path.join(env.diaryDir, "bad.json"), "{PRIVATE_INVALID");
+      const result = await searchDiaries("quorum", config, { workspace, limit: 10 });
+      expect(result).toEqual({ hits: [], partial: true });
+      expect(result.nextCursor).toBeUndefined();
+      expect(JSON.stringify(result)).not.toContain("PRIVATE_INVALID");
+    });
+  });
+});
+
 describe("diary loading", () => {
   test("loadAllDiaries returns [] when directory missing", async () => {
     const result = await loadAllDiaries("/tmp/non-existent-diaries-xyz");

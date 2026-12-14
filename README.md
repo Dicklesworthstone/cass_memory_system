@@ -2738,7 +2738,7 @@ server does not enable cross-origin browser access with CORS headers.
 | `cm_feedback_retract` | Correct one mistaken observation using its original submission identity | `bulletId: string, requestId?: string, outcomeId?: string` (exactly one), `workspace?: string, dryRun?: boolean` |
 | `cm_outcome` | Record a session outcome and apply implicit feedback | `sessionId: string, outcome: "success" \| "failure" \| "mixed" \| "partial", rulesUsed?: string[], workspace?: string, apply?: boolean (default true)` |
 | `cm_outcome_apply` | Replay stored outcomes without counting feedback twice | `workspace?: string, sessionId?: string, outcomeId?: string, limit?: number (1–1000, default 50), playbook?: string` |
-| `memory_search` | Search rules and/or cass history, or query local session summaries | `query: string, scope?: "playbook" \| "cass" \| "both" \| "diary", limit?: number, days?: number, agent?: string, workspace?: string, language?: string, framework?: string, taskType?: string` |
+| `memory_search` | Search rules and/or cass history, or query local session summaries | `query: string, scope?: "playbook" \| "cass" \| "both" \| "diary", cursor?: string (diary only), limit?: number, days?: number, agent?: string, workspace?: string, language?: string, framework?: string, taskType?: string` |
 | `memory_read` | Open an exact archived message or a saved local diary summary | `hit?: object, diaryId?: string, policyWorkspaces?: string[], path?: string, lineNumber?: number, sourceId?: string, conversationId?: number, origin?: object, workspace?: string, sourceWorkspace?: string, contextLines?: number (0–100, archive only), maxChars?: number (1–50000)` |
 | `memory_reflect` | Reflect on recent sessions or an explicit mapped remote source | `days?: number, maxSessions?: number, dryRun?: boolean, workspace?: string, agent?: string, session?: string, destinationWorkspace?: string` |
 | `cm_why` | Explain a rule using its recorded sources, feedback and matching cass history | `bulletId: string, workspace?: string, history?: boolean, verbose?: boolean` |
@@ -2820,6 +2820,19 @@ a write is queued stops that write so the caller can retry under current policy.
 For local observations alone, call `memory_search` with `scope: "diary"`.
 The result contains a `diary` array and a `partial` flag. This mode never
 calls cass or a model. The default `both` still searches rules and cass.
+When `nextCursor` is present, pass it as `cursor` with the same query, workspace,
+filters and limit to continue. Follow the cursor even after an empty page:
+newer summaries from other checkouts may fill an entire scan window.
+Results are ranked and deduplicated by session within bounded windows of up to
+512 files, 8 MiB and 10,000 candidate sections. Every ranked result in a window
+can be read before moving to the next, so `limit` does not discard the remaining
+matches. Newer files do not shift a continuation's position. Changed window
+content or source policies can make a cursor stale; restart without it when
+the tool requests a fresh search. A `partial` result without `nextCursor`
+indicates skipped or truncated data, such as a malformed summary, rather than
+another page. For a longer search after a context briefing, start a dedicated
+`memory_search` request with `scope: "diary"`.
+
 Pass a complete diary hit to `memory_read({ hit: result.diary[0], workspace })`
 to inspect all its sections. Context's `diary.hits` entries work the same way.
 The saved hit's timestamp must still match; if the summary was regenerated,

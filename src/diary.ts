@@ -1344,8 +1344,51 @@ export async function readDiaryEntry(
   };
 }
 
+const DiarySearchBoundarySchema = z.object({
+  key: z.string().regex(/^[a-f0-9]{64}$/),
+  mtime: z.number().finite(),
+}).strict();
+const diarySearchCursorFields = {
+  version: z.literal(1),
+  request: z.string().regex(/^[a-f0-9]{64}$/),
+  cutoff: z.number().finite().nullable(),
+  last: DiarySearchBoundarySchema,
+};
+const DiarySearchCursorSchema = z.discriminatedUnion("mode", [
+  z.object({ ...diarySearchCursorFields, mode: z.literal("after") }).strict(),
+  z.object({
+    ...diarySearchCursorFields, mode: z.literal("window"),
+    first: DiarySearchBoundarySchema,
+    fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+    offset: z.number().int().min(1).max(512),
+  }).strict(),
+]);
+type DiarySearchCursor = z.infer<typeof DiarySearchCursorSchema>;
+
+function parseDiarySearchCursor(value: unknown): DiarySearchCursor {
+  try {
+    if (typeof value !== "string" || value.length > 2048 || !/^[A-Za-z0-9_-]+$/.test(value)) throw new Error();
+    const decoded = Buffer.from(value, "base64url");
+    if (decoded.toString("base64url") !== value) throw new Error();
+    return DiarySearchCursorSchema.parse(JSON.parse(decoded.toString("utf8")));
+  } catch {
+    throw new Error("Invalid diary search cursor. Restart the search without a cursor.");
+  }
+}
+
+export interface DiarySearchResult {
+  hits: DiaryHit[];
+  partial: boolean;
+  /** Opaque continuation for the same query, checkout, storage, and options. */
+  nextCursor?: string;
+}
+
 /** Rank saved observations, never treating them as playbook rules or original
- * archive messages. Only the requested physical checkout can supply results. */
+ * archive messages. Only the requested physical checkout can supply results.
+ * Ranking and session deduplication apply within each bounded scan window.
+ * Continue every returned cursor, including a page without hits. Changed
+ * windows require a fresh search; current source privacy is reapplied on every
+ * request before a saved window's result offset can be used. */
 export async function searchDiaries(
   query: string,
   config: Config,
@@ -1354,45 +1397,90 @@ export async function searchDiaries(
     limit: number;
     days?: number;
     agent?: string;
+    cursor?: string;
     /** Source addresses already consulted when the caller assembled config.sanitization. */
     policyWorkspaces?: ReadonlyMap<string, string>;
   },
-): Promise<{ hits: DiaryHit[]; partial: boolean }> {
+): Promise<DiarySearchResult> {
+  const cursor = options.cursor === undefined ? undefined : parseDiarySearchCursor(options.cursor);
   const keywords = extractKeywords(query, Infinity);
   const empty = { hits: [], partial: false };
-  if (!keywords.length || options.limit <= 0 || !options.workspace) return empty;
-  const directory = expandPath(config.diaryDir);
+  if (!keywords.length || options.limit <= 0 || !options.workspace) {
+    if (cursor) throw new Error("Diary search cursor does not match this query, workspace, or options. Restart the search without a cursor.");
+    return empty;
+  }
+  const directory = path.resolve(expandPath(config.diaryDir));
+  const root = resolveCheckoutRoot(options.workspace);
+  const agent = options.agent && canonicalAgentName(options.agent);
+  const cutoff = cursor ? cursor.cutoff : options.days === undefined ? null : Date.now() - options.days * 86400000;
+  const request = createHash("sha256").update(JSON.stringify({
+    query: query.trim(), workspace: path.resolve(expandPath(options.workspace)), root,
+    directory, caller: process.cwd(), limit: options.limit, days: options.days ?? null, agent: agent || null, cutoff,
+    policyWorkspaces: [...(options.policyWorkspaces ?? [])].sort(([a], [b]) => a.localeCompare(b)),
+  })).digest("hex");
+  if (cursor && (cursor.request !== request || (options.days === undefined) !== (cutoff === null))) {
+    throw new Error("Diary search cursor does not match this query, workspace, or options. Restart the search without a cursor.");
+  }
+  const staleCursor = () => new Error("Diary search cursor is stale because saved summaries or source policies changed. Restart the search without a cursor.");
   const files = await recentDiaryFiles(directory).catch(error => {
     if (error.code === "ENOENT") return [];
     throw new Error("Local diary storage is unavailable");
   });
-  if (!files.length) return empty;
-  const root = resolveCheckoutRoot(options.workspace);
+  if (!files.length) {
+    if (cursor) throw staleCursor();
+    return empty;
+  }
+  const boundary = (file: typeof files[number]) => ({ key: diaryStorageKey(file.name), mtime: file.mtime });
+  const locate = (target: z.infer<typeof DiarySearchBoundarySchema>) => {
+    const index = files.findIndex(file => file.mtime === target.mtime && diaryStorageKey(file.name) === target.key);
+    if (index < 0) throw staleCursor();
+    return index;
+  };
+  let start = 0;
+  let stop = Math.min(files.length, 512);
+  if (cursor) {
+    const last = locate(cursor.last);
+    start = cursor.mode === "window" ? locate(cursor.first) : last + 1;
+    stop = cursor.mode === "window" ? last + 1 : Math.min(files.length, start + 512);
+    if ((start > last && cursor.mode === "window") || stop - start > 512) throw staleCursor();
+  }
   const { recordedWorkspace, policyFor } = createDiaryPolicyResolver(config, options.workspace);
-  const cutoff = options.days === undefined ? -Infinity : Date.now() - options.days * 86400000;
-  const agent = options.agent && canonicalAgentName(options.agent);
   const candidates: Array<{
     id: string; content: string; session: string; time: number; hit: Omit<DiaryHit, "snippet" | "score">;
   }> = [];
   // Bound the working set independently of the number of results requested.
   let remaining = 8 * 1024 * 1024;
-  let partial = files.length > 512;
-  scan: for (const file of files.slice(0, 512)) {
+  let partial = false;
+  let scannedThrough = start;
+  const scanned = createHash("sha256");
+  for (let index = start; index < stop; index++) {
+    const file = files[index];
+    // A file can contribute at most 500 candidates. Stop before beginning a
+    // summary that cannot fit; its remaining sections must not be lost.
+    if (candidates.length > 9500) break;
+    if (file.size <= 512 * 1024 && file.size > remaining) break;
+    scannedThrough = index + 1;
+    scanned.update(JSON.stringify([file.name, file.mtime, file.size]));
     const maxBytes = Math.min(remaining, 512 * 1024);
     if (file.size > maxBytes) { partial = true; continue; }
     let diary: DiaryEntry;
+    let readCompleted = false;
     try {
       const raw = await readBoundedFile(path.join(directory, file.name), maxBytes, { privateFile: true });
+      readCompleted = true;
       remaining -= Buffer.byteLength(raw);
+      scanned.update(createHash("sha256").update(raw).digest("hex"));
       diary = DiaryEntrySchema.parse(JSON.parse(raw));
     } catch {
       // A bad file must not expose paths, parse diagnostics, or private values.
+      // A failed read may already have spent its entire bounded allowance.
+      if (!readCompleted) remaining -= maxBytes;
       partial = true;
       continue;
     }
     if (!DIARY_ID.test(diary.id)) { partial = true; continue; }
     const time = Date.parse(diary.timestamp);
-    if (!Number.isFinite(time) || time < cutoff || (agent && canonicalAgentName(diary.agent) !== agent)) continue;
+    if (!Number.isFinite(time) || (cutoff !== null && time < cutoff) || (agent && canonicalAgentName(diary.agent) !== agent)) continue;
     if (!diary.sessionPath.trim() || parseRemoteSessionReference(diary.sessionPath)) continue;
     const recorded = recordedWorkspace(diary.sessionPath);
     const owners = [diary.workspace, recorded].filter((value): value is string => !!value);
@@ -1410,12 +1498,17 @@ export async function searchDiaries(
       diaryPolicyWorkspaces: captureHistoryPolicyWorkspaces([...(options.policyWorkspaces ?? []), ...addresses], () => "[REDACTED]"),
       agent: clean(diary.agent), status: diary.status };
     const session = path.resolve(root, expandPath(diary.sessionPath));
+    // Hash shared identity once per summary, rather than expanding every
+    // policy binding into the fingerprint for each of its candidate lines.
+    scanned.update(JSON.stringify([session, identity]));
     for (const section of DIARY_SECTIONS) {
       if (diary[section].length > 100) partial = true;
       for (const line of diary[section].slice(0, 100)) {
-        if (candidates.length >= 10000) { partial = true; break scan; }
         const content = clean(line).trim();
-        if (content) candidates.push({ id: String(candidates.length), content, time, session, hit: { ...identity, section } });
+        if (content) {
+          scanned.update(JSON.stringify([section, content]));
+          candidates.push({ id: String(candidates.length), content, time, session, hit: { ...identity, section } });
+        }
       }
     }
   }
@@ -1423,7 +1516,11 @@ export async function searchDiaries(
   const ranked = candidates.map(row => ({ ...row, score: scores.get(row.id) ?? 0 }))
     .filter(row => row.score > 0)
     .sort((a, b) => b.score - a.score || b.time - a.time);
-  const hits: DiaryHit[] = [];
+  // Recompute the complete bounded window before honoring an offset. Changes
+  // to content, ownership, policy bindings, or redacted ranking invalidate it.
+  const fingerprint = scanned.digest("hex");
+  if (cursor?.mode === "window" && (scannedThrough !== stop || cursor.fingerprint !== fingerprint)) throw staleCursor();
+  const windowHits: DiaryHit[] = [];
   const seen = new Set<string>();
   for (const { hit, score, session, content } of ranked) {
     if (seen.has(session)) continue;
@@ -1432,10 +1529,21 @@ export async function searchDiaries(
     const match = keywords.slice(0, 10).map(word => lower.indexOf(word)).find(index => index >= 0) ?? 0;
     const start = Math.max(0, match - 120);
     const snippet = truncate(start ? "…" + content.slice(start) : content, 480);
-    hits.push({ ...hit, score, snippet });
-    if (hits.length >= options.limit) break;
+    windowHits.push({ ...hit, score, snippet });
   }
-  return { hits, partial };
+  const offset = cursor?.mode === "window" ? cursor.offset : 0;
+  if (offset >= windowHits.length && cursor?.mode === "window") throw staleCursor();
+  const hits = windowHits.slice(offset, offset + options.limit);
+  let next: DiarySearchCursor | undefined;
+  const last = files[scannedThrough - 1];
+  if (offset + hits.length < windowHits.length) {
+    next = { version: 1, mode: "window", request, cutoff, first: boundary(files[start]), last: boundary(last),
+      fingerprint, offset: offset + hits.length };
+  } else if (scannedThrough < files.length) {
+    next = { version: 1, mode: "after", request, cutoff, last: boundary(last) };
+  }
+  const nextCursor = next ? Buffer.from(JSON.stringify(next)).toString("base64url") : undefined;
+  return { hits, partial: partial || nextCursor !== undefined, ...(nextCursor ? { nextCursor } : {}) };
 }
 
 /**

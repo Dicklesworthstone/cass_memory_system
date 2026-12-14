@@ -483,12 +483,13 @@ const TOOL_DEFS = [
   },
   {
     name: "memory_search",
-    description: "Search playbook rules and/or cass history. Pass a complete cass hit to memory_read to preserve archive identity and source policies. Use scope diary for local session summaries in this checkout, without cass or a model; pass a complete diary hit to memory_read to reopen it. Summaries are observations, not original messages. semanticMode reports the playbook mode. Partial or unavailable history is reported in degraded.cass and degraded.remoteCass.",
+    description: "Search playbook rules and/or cass history. Pass a complete cass hit to memory_read to preserve archive identity and source policies. Use scope diary for local session summaries in this checkout, without cass or a model; pass a complete diary hit to memory_read to reopen it. Continue diary nextCursor with the same query and options, even after an empty page. Summaries are observations, not original messages. semanticMode reports the playbook mode. Partial or unavailable history is reported in degraded.cass and degraded.remoteCass.",
     inputSchema: {
       type: "object",
       properties: {
         query: { type: "string", description: "Search query text" },
         scope: { type: "string", enum: ["playbook", "cass", "both", "diary"], default: "both" },
+        cursor: { type: "string", minLength: 1, maxLength: 2048, description: "Diary scope only: opaque nextCursor from the previous page. Keep query, workspace, filters and limit unchanged. Restart without a cursor if the saved window changed." },
         limit: { type: "integer", minimum: 1, maximum: 100, default: 10 },
         days: { type: "integer", minimum: 1, description: "Limit archive or diary search to lookback days" },
         agent: { type: "string", description: "Filter archive or diary search by agent" },
@@ -1258,6 +1259,9 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       });
       if (!scopeCheck.ok) throw new Error(scopeCheck.message);
       const scope = scopeCheck.value ?? "both";
+      if (args.cursor !== undefined && scope !== "diary") {
+        throw new Error("cursor is supported only for scope diary");
+      }
 
       const limitCheck = validatePositiveInt(args?.limit, "limit", {
         min: 1,
@@ -1285,10 +1289,10 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       const config = await loadConfig({}, { cwd: effectiveWorkspace });
       if (scope === "diary") {
         if (!effectiveWorkspace) throw new Error("Diary search requires a local workspace");
-        const { hits, partial } = await searchDiaries(queryCheck.value, config, {
-          workspace: effectiveWorkspace, limit, days, agent,
+        const { hits, partial, nextCursor } = await searchDiaries(queryCheck.value, config, {
+          workspace: effectiveWorkspace, limit, days, agent, cursor: args.cursor,
         });
-        return { diary: hits, partial };
+        return { diary: hits, partial, ...(nextCursor ? { nextCursor } : {}) };
       }
 
       const result: { playbook?: any[]; cass?: any[]; degraded?: ContextResult["degraded"]; warnings?: string[] } & Partial<ScoreBulletsMeta> = {};

@@ -880,10 +880,14 @@ export async function generateContextResult(
   if (!historySkipped && (flags.historySource === "diary" || (flags.historySource !== "cass" && offline))) {
     try {
       if (!effectiveWorkspace) throw new Error("Missing local workspace");
-      diary = await searchDiaries(privacyTask, { ...config, sanitization: policy }, {
+      const { hits, partial } = await searchDiaries(privacyTask, { ...config, sanitization: policy }, {
         workspace: effectiveWorkspace, limit: historyLimit, days: flags.days ?? config.historyLookbackDays,
         policyWorkspaces,
       });
+      // Search cursors are bound to the complete retrieval request. A context
+      // briefing uses its own combined rule-source policies, so callers start
+      // a dedicated memory_search request when they need paginated discovery.
+      diary = { hits, partial };
       if (diary.partial) warnings.push("Diary search covered only part of the local session summaries.");
     } catch {
       diary = { hits: [], partial: true, unavailable: true };

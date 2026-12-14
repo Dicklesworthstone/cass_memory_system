@@ -3317,6 +3317,57 @@ describe("resource read operations", () => {
     }));
   }
 
+  it("pages diary search results through MCP and reopens every returned summary", async () => {
+    await withTempCassHome(async env => {
+      await writeFile(env.configPath, JSON.stringify(createTestConfig({
+        playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        cassPath: "cm-diary-paging-missing-cass", semanticSearchEnabled: false,
+      })));
+      const workspace = path.join(env.home, "project");
+      await mkdir(workspace);
+      for (const id of ["migration-a", "migration-b", "migration-c"]) {
+        await writeFile(path.join(env.diaryDir, id + ".json"), JSON.stringify(createTestDiary({
+          id, workspace, sessionPath: path.join(workspace, id + ".jsonl"),
+          keyLearnings: ["Verify quorum before each database migration."],
+        })));
+      }
+      const invoke = (name: string, args: Record<string, unknown>) => routeRequest({
+        jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
+      });
+      const args = { query: "quorum migration", scope: "diary", workspace, limit: 1 };
+      const ids: string[] = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < 3; page++) {
+        const response = await invoke("memory_search", { ...args, ...(cursor ? { cursor } : {}) });
+        if (!("result" in response)) throw new Error(JSON.stringify(response));
+        const data = unwrapToolResult(response.result);
+        expect(response.result.structuredContent).toEqual(data);
+        expect(data.diary).toHaveLength(1);
+        ids.push(data.diary[0].diaryId);
+        expect(data.partial).toBe(page < 2);
+        expect(JSON.stringify(data)).not.toContain(env.home);
+        const reopened = await invoke("memory_read", { workspace, hit: data.diary[0] });
+        if (!("result" in reopened)) throw new Error(JSON.stringify(reopened));
+        expect(unwrapToolResult(reopened.result)).toMatchObject({
+          kind: "diary_summary", diary: { id: data.diary[0].diaryId },
+        });
+        cursor = data.nextCursor;
+        if (page < 2) expect(typeof cursor).toBe("string");
+      }
+      expect(cursor).toBeUndefined();
+      expect(ids.sort()).toEqual(["migration-a", "migration-b", "migration-c"]);
+
+      for (const invalid of [null, 3, "", "x".repeat(2049)]) {
+        const response = await invoke("memory_search", { ...args, cursor: invalid });
+        if (!("error" in response)) throw new Error(JSON.stringify(response));
+        expect(response.error.message).toContain("Invalid diary search cursor");
+      }
+      const wrongScope = await invoke("memory_search", { ...args, scope: "cass", cursor: "opaque" });
+      if (!("error" in wrongScope)) throw new Error(JSON.stringify(wrongScope));
+      expect(wrongScope.error.message).toContain("only for scope diary");
+    });
+  });
+
   it("searches local diary observations without cass, mixed ownership, or duplicate sessions", async () => {
     await withTempCassHome(async env => {
       const project = path.join(env.home, "project");
