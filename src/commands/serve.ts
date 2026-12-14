@@ -6,7 +6,7 @@ import { performance } from "node:perf_hooks";
 import { safeCassSearchWithDegraded } from "../cass.js";
 import { loadConfig } from "../config.js";
 import { createDiaryPolicyResolver, loadAllDiaries, searchDiaries } from "../diary.js";
-import { captureHistoryPolicyWorkspaces, readHistoryEvidence, resolveHistoryPolicyWorkspaces } from "../history-evidence.js";
+import { captureHistoryPolicyWorkspaces, parseHistoryHit, readHistoryEvidence, resolveHistoryPolicyWorkspaces } from "../history-evidence.js";
 import { applyOutcomeFeedback, loadOutcomes, recordOutcome, replayOutcomeLog, scoreImplicitFeedback } from "../outcome.js";
 import { findBulletConflicts } from "../curate.js";
 import {
@@ -20,7 +20,7 @@ import { createRuleRedactor, redactConflictForDisplay, redactPlaybookForDisplay,
 import { analyzeScoreDistribution, getEffectiveScore, isStale } from "../scoring.js";
 import { createEmbeddingDeadline } from "../semantic.js";
 import { sanitize, type SanitizationConfig } from "../sanitize.js";
-import { CassSearchHitSchema, type CassSearchHit, type Config, type ContextResult, type CurationResult, ErrorCode, MAX_HISTORY_POLICY_WORKSPACES, type PlaybookBullet } from "../types.js";
+import { type CassSearchHit, type Config, type ContextResult, type CurationResult, ErrorCode, MAX_HISTORY_POLICY_WORKSPACES, type PlaybookBullet } from "../types.js";
 import {
   extractKeywords,
   getVersion,
@@ -1267,25 +1267,8 @@ async function handleToolCall(name: string, args: any): Promise<any> {
                 .some(field => args[field] !== undefined)) {
             throw new Error("Pass a complete history hit with its original archive identity and separate read limits.");
           }
-          const contextCoordinates = ["source_path", "line_number", "source_id", "conversation_id"];
-          if (contextCoordinates.some(field => Object.hasOwn(selected, field))) {
-            if (["path", "lineNumber", "sourceId", "conversationId"].some(field => Object.hasOwn(selected, field))) {
-              throw new Error("A history hit must use one complete coordinate format.");
-            }
-            const parsed = CassSearchHitSchema.safeParse(selected);
-            if (!parsed.success) throw new Error("The context history hit has invalid archive coordinates.");
-            selected = {
-              ...selected,
-              path: parsed.data.source_path,
-              lineNumber: parsed.data.line_number,
-              sourceId: parsed.data.source_id,
-              conversationId: parsed.data.conversation_id,
-            };
-          }
-          if (!selected.origin || typeof selected.sourceId !== "string" || !selected.sourceId ||
-              !Number.isSafeInteger(selected.conversationId) || selected.conversationId < 1) {
-            throw new Error("The history hit lacks its original archive identity. Repeat context or search.");
-          }
+          selected = parseHistoryHit(selected);
+          if (!selected) throw new Error("Expected a complete history hit with consistent archive coordinates.");
           reason = "SOURCE_POLICY_UNAVAILABLE";
           contextPolicyWorkspaces = resolveHistoryPolicyWorkspaces(selected.historyPolicyWorkspaces, {
             workspace: args.workspace, policyWorkspaces: args.policyWorkspaces,
@@ -1294,7 +1277,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
           throw new ToolExecutionError({ success: false, degraded: {
             reason, retryable: false,
             message: error instanceof Error ? error.message : "Invalid history hit.",
-            suggestedFix: ["Repeat cm_context or memory_search and pass the complete history hit as hit.",
+            suggestedFix: ["Repeat cm_context, cm_why or memory_search and pass the complete history hit as hit.",
               "Supply protected local policy directories through policyWorkspaces."],
           } });
         }

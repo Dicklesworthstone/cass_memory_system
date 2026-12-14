@@ -978,6 +978,26 @@ describe("why read-time privacy", () => {
           messages: [{ messageId: 405, isTarget: true }] });
         expect(read.messages[0].content).toContain("confirmed");
         for (const secret of secrets) expect(JSON.stringify(read)).not.toContain(secret);
+        // The exact CLI envelope can be piped to evidence from another
+        // checkout without translating fields or dropping hidden policies.
+        const open = (json: string) => Bun.spawnSync([
+          process.execPath, join(import.meta.dir, "../src/cm.ts"), "evidence", "--hit", "1",
+          "--json", "--context-lines", "0", "--policy-workspace", indexed,
+        ], { cwd: reader, stdin: Buffer.from(json), env: { ...process.env, HOME: env.home, CASS_PATH: cassPath } });
+        const cli = open(capture.logs.join(""));
+        expect(cli.exitCode).toBe(0);
+        const opened = parseJsonSuccessData(cli.stdout.toString());
+        expect(opened).toMatchObject({ conversationId: 62, lineNumber: 9, messages: read.messages });
+        for (const secret of secrets) expect(cli.stdout.toString()).not.toContain(secret);
+        const changed = JSON.parse(capture.logs.join(""));
+        changed.data.history.hits[0].line = 10;
+        const rejected = open(JSON.stringify(changed));
+        expect(rejected.exitCode).not.toBe(0);
+        expect(JSON.parse(rejected.stdout.toString()).error.code).toBe("INVALID_INPUT");
+        for (const mismatch of [{ sessionPath: "/other" }, { line: 10 }, { line_number: 9 }]) {
+          expect(await call("memory_read", { hit: { ...cliHit, ...mismatch }, policyWorkspaces: [indexed] }))
+            .toMatchObject({ success: false, degraded: { reason: "INVALID_INPUT" } });
+        }
       } finally {
         process.chdir(cwd);
         if (previous === undefined) delete process.env.CASS_PATH;

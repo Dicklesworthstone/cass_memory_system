@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import path from "node:path";
+import { z } from "zod";
 import {
   CASS_MESSAGE_CONTEXT_MAX,
   CassMessageReadError,
@@ -15,6 +16,8 @@ import { getSanitizeConfig, loadConfig, loadSourceRedactions } from "./config.js
 import { compileExtraPatterns, sanitize, type SanitizationConfig } from "./sanitize.js";
 import {
   type CassHitOrigin,
+  CassHitOriginSchema,
+  CassSearchHitSchema,
   type Config,
   DEFAULT_CASS_EXPORT_TIMEOUT_SECONDS,
   HistoryPolicyWorkspacesSchema,
@@ -23,6 +26,43 @@ import {
 import { expandPath, formatRemoteSessionReference, parseRemoteSessionReference } from "./utils.js";
 
 export const HISTORY_EVIDENCE_MAX_CHARS = 50_000;
+
+const archiveHit = z.object({
+  path: z.string().min(1),
+  lineNumber: z.number().int().positive(),
+  sourceId: z.string().min(1),
+  conversationId: z.number().int().positive(),
+  origin: CassHitOriginSchema,
+  workspace: z.string().optional(),
+});
+
+/** Normalize saved CLI and MCP hits without combining coordinates from
+ * different formats. A displayed explanation must identify exactly the
+ * message that will be opened, including when read in another checkout. */
+export function parseHistoryHit(value: unknown, command?: "context" | "why") {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const hit = value as Record<string, unknown>;
+  const legacy = ["source_path", "line_number", "source_id", "conversation_id"].some(key => Object.hasOwn(hit, key));
+  if ((command === "context" && !legacy) || (command === "why" && legacy)) return undefined;
+  let coordinates: unknown = hit;
+  if (legacy) {
+    if (["path", "lineNumber", "sourceId", "conversationId"].some(key => Object.hasOwn(hit, key))) return undefined;
+    const parsed = CassSearchHitSchema.safeParse(hit);
+    if (!parsed.success) return undefined;
+    const source = parsed.data;
+    coordinates = {
+      path: source.source_path, lineNumber: source.line_number,
+      sourceId: source.source_id, conversationId: source.conversation_id,
+      origin: source.origin, workspace: source.workspace,
+    };
+  }
+  const parsed = archiveHit.safeParse(coordinates);
+  if (!parsed.success) return undefined;
+  const { path, lineNumber } = parsed.data;
+  if ((command === "why" || Object.hasOwn(hit, "sessionPath")) && hit.sessionPath !== path) return undefined;
+  if ((command === "why" || Object.hasOwn(hit, "line")) && hit.line !== lineNumber) return undefined;
+  return { ...parsed.data, historyPolicyWorkspaces: hit.historyPolicyWorkspaces };
+}
 
 /** Retain every consulted local policy without exposing protected directory names. */
 export function captureHistoryPolicyWorkspaces(

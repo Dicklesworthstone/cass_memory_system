@@ -1,5 +1,5 @@
-import { readHistoryEvidence, resolveHistoryPolicyWorkspaces } from "../history-evidence.js";
-import { CassSearchHitSchema, ErrorCode } from "../types.js";
+import { parseHistoryHit, readHistoryEvidence, resolveHistoryPolicyWorkspaces } from "../history-evidence.js";
+import { ErrorCode } from "../types.js";
 import { getCliName, printJsonResult, readStdinText, reportError } from "../utils.js";
 
 interface EvidenceFlags {
@@ -15,7 +15,7 @@ export async function evidenceCommand(flags: EvidenceFlags): Promise<void> {
   const startedAtMs = Date.now();
   const output = { command: "evidence", json: flags.json, startedAtMs };
   const cli = getCliName();
-  const hint = `Pipe a successful '${cli} context "<task>" --json' result to '${cli} evidence'.`;
+  const hint = `Pipe '${cli} context "<task>" --json' or '${cli} why <rule-id> --json' to '${cli} evidence'.`;
   const ordinal = flags.hit ?? 1;
   if (!Number.isSafeInteger(ordinal) || ordinal < 1) {
     reportError("--hit must be a positive integer.", { ...output, code: ErrorCode.INVALID_INPUT });
@@ -27,12 +27,13 @@ export async function evidenceCommand(flags: EvidenceFlags): Promise<void> {
     // A cold upstream history search may take several seconds before writing.
     input = JSON.parse(await readStdinText({ maxBytes: 16 * 1024 * 1024 }));
   } catch {
-    reportError("Expected a JSON context result on stdin (up to 16 MiB).", { ...output, code: ErrorCode.INVALID_INPUT, hint });
+    reportError("Expected a JSON context or why result on stdin (up to 16 MiB).", { ...output, code: ErrorCode.INVALID_INPUT, hint });
     return;
   }
-  const hits = input?.data?.historySnippets;
-  if (input?.success !== true || input.command !== "context" || !Array.isArray(hits)) {
-    reportError("Expected a successful context result containing historySnippets.", { ...output, code: ErrorCode.INVALID_INPUT, hint });
+  const hits = input?.command === "why" ? input.data?.history?.hits
+    : input?.command === "context" ? input.data?.historySnippets : undefined;
+  if (input?.success !== true || !Array.isArray(hits)) {
+    reportError("Expected a successful context or why result containing archive history.", { ...output, code: ErrorCode.INVALID_INPUT, hint });
     return;
   }
   if (ordinal > hits.length) {
@@ -41,33 +42,26 @@ export async function evidenceCommand(flags: EvidenceFlags): Promise<void> {
     });
     return;
   }
-  const hit = CassSearchHitSchema.safeParse(hits[ordinal - 1]);
-  if (!hit.success) {
-    reportError("The selected history hit has invalid archive coordinates.", { ...output, code: ErrorCode.INVALID_INPUT, hint });
-    return;
-  }
-  const { source_path, line_number, source_id, conversation_id, origin, workspace } = hit.data;
-  if (!origin || !source_id || !Number.isSafeInteger(conversation_id) || !conversation_id || conversation_id < 1) {
-    reportError("The hit lacks its original archive identity. Update cass and rerun the context search.", {
-      ...output, code: ErrorCode.INVALID_INPUT,
-    });
+  const hit = parseHistoryHit(hits[ordinal - 1], input.command);
+  if (!hit) {
+    reportError("The selected hit has incomplete or inconsistent archive coordinates.", { ...output, code: ErrorCode.INVALID_INPUT, hint });
     return;
   }
   let contextPolicyWorkspaces: string[];
   try {
-    contextPolicyWorkspaces = resolveHistoryPolicyWorkspaces(hits[ordinal - 1].historyPolicyWorkspaces, {
+    contextPolicyWorkspaces = resolveHistoryPolicyWorkspaces(hit.historyPolicyWorkspaces, {
       workspace: flags.workspace, policyWorkspaces: flags.policyWorkspace,
     });
   } catch (error) {
     reportError(error instanceof Error ? error.message : "Invalid history policy provenance.", {
       ...output, code: ErrorCode.INVALID_INPUT,
-      hint: "Repeat context, or supply protected source directories with --policy-workspace.",
+      hint: "Repeat the search or supply protected source directories with --policy-workspace.",
     });
     return;
   }
   const result = await readHistoryEvidence({
-    sessionPath: source_path, lineNumber: line_number, sourceId: source_id ?? undefined,
-    conversationId: conversation_id ?? undefined, origin, sourceWorkspace: workspace,
+    sessionPath: hit.path, lineNumber: hit.lineNumber, sourceId: hit.sourceId,
+    conversationId: hit.conversationId, origin: hit.origin, sourceWorkspace: hit.workspace,
     workspace: flags.workspace, contextPolicyWorkspaces,
     contextLines: flags.contextLines, maxChars: flags.maxChars,
   });

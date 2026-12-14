@@ -559,13 +559,16 @@ function printWhyResult(result: WhyResult, verbose?: boolean): void {
     } else if (h.hits.length === 0) {
       console.log(chalk.dim("  No matching sessions in cass history."));
     }
-    for (const hit of h.hits) {
-      console.log(chalk.cyan(`  ${hit.sessionPath}:${hit.line}`) + chalk.dim(` (${hit.agent})`));
+    for (const [index, hit] of h.hits.entries()) {
+      console.log(chalk.cyan(`  ${index + 1}. ${hit.sessionPath}:${hit.line}`) + chalk.dim(` (${hit.agent})`));
       for (const line of wrapText(truncate(hit.snippet, 200), wrapWidth - 2)) {
         console.log(chalk.dim(`    ${line}`));
       }
     }
     console.log(chalk.gray(`  ${h.command}`));
+    if (h.hits.some(hit => hit.sourceId && hit.conversationId && hit.historyPolicyWorkspaces)) {
+      console.log(chalk.dim(`  Pipe JSON from '${cli} why' to '${cli} evidence --hit N' to read a numbered message.`));
+    }
     console.log("");
   }
 

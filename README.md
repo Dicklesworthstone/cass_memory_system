@@ -1348,7 +1348,7 @@ across projects; an explicit missing path remains a filter and never broadens
 the search. Privacy checks retain the complete original selector, including
 whitespace, before deciding whether a query can reach an SSH archive.
 
-To read the archived message behind a history snippet, pipe the JSON context result
+To read the archived message behind a history snippet, pipe JSON from `cm context` or `cm why`
 to `cm evidence`. Hits are numbered from 1 in the order returned. The command
 uses the hit's archive, conversation and message coordinates for local and
 configured SSH sources. Before limiting message text it reapplies the current
@@ -1360,6 +1360,7 @@ must include its original source, conversation ID and origin for an exact read.
 
 ```bash
 cm context "migration" --workspace . --json | cm evidence --hit 2 --context-lines 1 --json
+cm why b-8f3a2c --json | cm evidence --hit 1 --json
 ```
 
 Use `--language`, `--framework`, and `--task-type` to filter rules with the
