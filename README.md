@@ -2746,6 +2746,7 @@ server does not enable cross-origin browser access with CORS headers.
 | `cm_feedback` | Record helpful/harmful feedback; reuse a request ID for safe retries | `bulletId: string, helpful?: boolean, harmful?: boolean, reason?: string, session?: string, workspace?: string, requestId?: string` |
 | `cm_feedback_retract` | Correct one mistaken observation using its original submission identity | `bulletId: string, requestId?: string, outcomeId?: string` (exactly one), `workspace?: string, dryRun?: boolean` |
 | `cm_forget` | Retire a bad instruction and block relearning; optionally preserve a scoped warning | `bulletId: string, reason: string, workspace?: string, invert?: boolean, dryRun?: boolean` |
+| `cm_revise` | Replace outdated advice with a scoped draft successor while preserving the original evidence | `bulletId: string, expectedContent: string, content: string, reason: string, workspace?: string, dryRun?: boolean` |
 | `cm_retire` | Withdraw obsolete or wrongly scoped advice while preserving its evidence and allowing a new scoped lesson | `bulletId: string, reason: string, workspace?: string, dryRun?: boolean` |
 | `cm_outcome` | Record a session outcome and apply implicit feedback | `sessionId: string, outcome: "success" \| "failure" \| "mixed" \| "partial", rulesUsed?: string[], workspace?: string, apply?: boolean (default true)` |
 | `cm_outcome_apply` | Replay stored outcomes without counting feedback twice | `workspace?: string, sessionId?: string, outcomeId?: string, limit?: number (1–1000, default 50), playbook?: string` |
@@ -2756,7 +2757,7 @@ server does not enable cross-origin browser access with CORS headers.
 | `cm_conflicts` | List directly opposing instructions with clause evidence for scope review | `category?: string, workspace?: string` |
 
 For a server serving several projects, pass the same `workspace` to `cm_context`,
-`memory_search`, `cm_why`, `cm_learn`, `cm_feedback`, `cm_feedback_retract`, `cm_forget`, `cm_retire`, `cm_outcome`, and `cm_outcome_apply`. These tools resolve that project's playbook
+`memory_search`, `cm_why`, `cm_learn`, `cm_feedback`, `cm_feedback_retract`, `cm_forget`, `cm_revise`, `cm_retire`, `cm_outcome`, and `cm_outcome_apply`. These tools resolve that project's playbook
 and configuration without changing the server's working directory. Feedback
 prefers the selected repository rule, then a global rule with the requested ID;
 it does not fall back to another project's rule. An unreadable repository
@@ -2805,8 +2806,8 @@ New instructions are manual draft candidates. They can be retrieved by
 remains unchanged until separate feedback supplies evidence. Repeating the same
 instruction in the same scope and polarity returns its ID in `existing`, even
 when the response to an earlier save was lost. Repeats do not add votes, change
-tags, or revive retired rules. Use a distinct instruction when its meaning or
-applicability has changed.
+tags, or revive retired rules. Use `cm_revise` when an instruction in the same
+scope needs to change. Save a distinct lesson when its applicability changes.
 
 `dryRun: true` previews IDs and validation without changing storage.
 `strict: true` rejects quality warnings; category suggestions alone are advisory.
@@ -2901,6 +2902,62 @@ use an unprotected reason rather than embedding private evidence. Rule IDs are
 limited to 256 characters; reasons and workspace paths to 4,096 characters.
 For a mistaken feedback observation on an otherwise useful rule, use
 `cm_feedback_retract` with the original request or outcome ID.
+
+### Revise Outdated Instructions
+
+Call `cm_revise` when a useful instruction needs a successor, such as after a
+project changes its migration command. Pass the exact old content and the same
+workspace used to retrieve the rule:
+
+```json
+{
+  "name": "cm_revise",
+  "arguments": {
+    "bulletId": "b-example",
+    "workspace": "/projects/api",
+    "expectedContent": "Run database migrations with scripts/migrate.sh before starting the application.",
+    "content": "Run database migrations with make migrate before starting the application.",
+    "reason": "The supported migration command moved into the Makefile",
+    "dryRun": true
+  }
+}
+```
+
+The preview returns a stable `successorId`, the owning `target`, `changed: false`,
+and `wouldChange`, without writing memory. Omit `dryRun` to atomically retire the
+old rule and save its successor in that same playbook. The original content,
+sources, feedback, and validation evidence remain available for inspection, with
+`replacedBy` linking to the successor. Ordinary retrieval returns the successor
+in the original scope; a repository rule continues to belong to that repository.
+Revision leaves forget blocklists unchanged and respects existing forget decisions.
+
+The successor retains the original category, tags, scope, and rule/pitfall
+classification. It starts as a manual draft candidate with zero feedback votes
+and no claimed historical validation. Its recorded revision links the exact old
+and new definitions and retains source privacy. No cass or model call is required.
+
+`expectedContent` prevents a stale caller from replacing different advice. Exact
+retries with the same rule, workspace, old content, new content, and reason return
+the existing successor with `changed: false`. A restored predecessor or an edited
+or retired successor requires a fresh decision; replay cannot overwrite those
+changes. If publication loses its acknowledgement, `persistence: "unknown"`
+means the update may already be saved. Retry the same arguments to recover the
+durable result without creating another successor or adding votes.
+
+Both versions of the instruction are limited to 20,000 characters; rule IDs to
+256 characters; reasons and workspace paths to 4,096 characters. Protected
+selectors or reasons are rejected, and replacement content passes current privacy
+and rule-quality checks before publication.
+
+The CLI exposes the same operation:
+
+```bash
+cm revise b-example \
+  "Run database migrations with make migrate before starting the application." \
+  --expected-content "Run database migrations with scripts/migrate.sh before starting the application." \
+  --reason "The supported migration command moved into the Makefile" \
+  --workspace /projects/api --dry-run --json
+```
 
 ### Search and Inspect Memory
 

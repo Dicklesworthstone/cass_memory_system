@@ -39,6 +39,142 @@ function captureConsole() {
   };
 }
 
+describe("E2E: CLI revise command", () => {
+  it("previews, applies, and retries a scoped revision while preserving the original evidence", async () => {
+    await withTempCassHome(async env => {
+      const repo = path.join(env.home, "selected-project");
+      const repoDir = path.join(repo, ".cass");
+      const repoPlaybookPath = path.join(repoDir, "playbook.yaml");
+      await fs.mkdir(repoDir, { recursive: true });
+      expect(Bun.spawnSync(["git", "init", "--quiet", repo]).exitCode).toBe(0);
+      const content = "Run database migrations with scripts/migrate.sh before starting the service.";
+      const replacement = "Run database migrations with make migrate before starting the service.";
+      const reason = "The project moved migrations to the Makefile.";
+      const sourceSession = path.join(env.home, "migration-session.jsonl");
+      await fs.writeFile(sourceSession, JSON.stringify({
+        role: "user", cwd: repo, content: "The migration completed using scripts/migrate.sh.",
+      }) + "\n");
+      const record = createTestValidationRecord({
+        sourceSession, sourceDiaryId: "", sourceWorkspace: repo,
+        rule: { content, scope: "workspace", workspace: repo, kind: "workflow_rule", type: "rule", isNegative: false },
+        evidence: [{ sessionPath: sourceSession, lineNumber: 1,
+          snippet: "The migration completed using scripts/migrate.sh.", supports: true, confidence: 0.9 }],
+      });
+      const original = createTestBullet({
+        id: "b-cli-revision", content, category: "database", scope: "workspace", workspace: repo,
+        state: "active", maturity: "established", pinned: true, helpfulCount: 1,
+        sourceSessions: [sourceSession], sourceAgents: ["codex"],
+        feedbackEvents: [{ type: "helpful", timestamp: record.validatedAt, sessionPath: sourceSession,
+          context: "The original migration command completed successfully." }],
+        validationHistory: [record], lastValidatedAt: record.validatedAt,
+        creationEvidenceKeys: ["te1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"],
+      });
+      const config = createTestConfig({
+        playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        semanticSearchEnabled: false, embeddingModel: "none", cassPath: "cm-revise-test-missing-cass",
+      });
+      await fs.writeFile(env.configPath, JSON.stringify(config));
+      await savePlaybook(createTestPlaybook([original]), repoPlaybookPath);
+      await savePlaybook(createTestPlaybook([createTestBullet({
+        id: original.id, content: "Keep the global project setup guidance unchanged.",
+      })]), env.playbookPath);
+      const originalBytes = await fs.readFile(repoPlaybookPath, "utf8");
+      const globalBytes = await fs.readFile(env.playbookPath, "utf8");
+      const originalFiles = (await fs.readdir(repoDir)).sort();
+      const globalFiles = (await fs.readdir(env.cassMemoryDir)).sort();
+      const run = (extra: string[] = []) => Bun.spawnSync([
+        process.execPath, path.join(import.meta.dir, "../src/cm.ts"), "revise", original.id, replacement,
+        "--expected-content", content, "--reason", reason, "--workspace", repo, "--json", ...extra,
+      ], { cwd: env.home });
+
+      const preview = run(["--dry-run"]);
+      expect(preview.exitCode).toBe(0);
+      const previewOutput = JSON.parse(preview.stdout.toString());
+      expect(previewOutput).toMatchObject({ success: true, command: "revise", data: {
+        bulletId: original.id, action: "revised", target: "repo", dryRun: true, changed: false, wouldChange: true,
+      } });
+      expect(previewOutput.data.successorId).toBeTypeOf("string");
+      expect(await fs.readFile(repoPlaybookPath, "utf8")).toBe(originalBytes);
+      expect(await fs.readFile(env.playbookPath, "utf8")).toBe(globalBytes);
+      expect((await fs.readdir(repoDir)).sort()).toEqual(originalFiles);
+      expect((await fs.readdir(env.cassMemoryDir)).sort()).toEqual(globalFiles);
+
+      const applied = run();
+      expect(applied.exitCode).toBe(0);
+      const appliedOutput = JSON.parse(applied.stdout.toString());
+      expect(appliedOutput).toMatchObject({ success: true, command: "revise", data: {
+        bulletId: original.id, action: "revised", target: "repo", dryRun: false, changed: true,
+        successorId: previewOutput.data.successorId,
+      } });
+      const successorId = appliedOutput.data.successorId;
+      expect(successorId).not.toBe(original.id);
+      const revisedBytes = await fs.readFile(repoPlaybookPath, "utf8");
+      const stored = await loadPlaybook(repoPlaybookPath);
+      expect(stored.bullets).toHaveLength(2);
+      expect(findBullet(stored, original.id)).toMatchObject({
+        content, scope: original.scope, workspace: repo, category: original.category,
+        deprecated: true, state: "retired", maturity: "deprecated", pinned: true,
+        deprecationReason: reason, replacedBy: successorId,
+        helpfulCount: original.helpfulCount, harmfulCount: original.harmfulCount,
+        feedbackEvents: original.feedbackEvents, validationHistory: original.validationHistory,
+        sourceSessions: original.sourceSessions, sourceAgents: original.sourceAgents,
+        lastValidatedAt: original.lastValidatedAt, creationEvidenceKeys: original.creationEvidenceKeys,
+      });
+      const successor = findBullet(stored, successorId)!;
+      expect(successor).toMatchObject({
+        content: replacement, category: original.category, scope: original.scope, workspace: repo,
+        source: "manual", state: "draft", maturity: "candidate", pinned: false, deprecated: false,
+        helpfulCount: 0, harmfulCount: 0, feedbackEvents: [],
+      });
+      expect(successor.lastValidatedAt).toBeUndefined();
+      expect(successor.feedbackInversion).toBeUndefined();
+      expect(successor.creationEvidenceKeys).toBeUndefined();
+      expect(successor.validationHistory?.some(observation => observation.method === "history")).toBe(false);
+      expect(getActiveBullets(await loadMergedPlaybook(config, { cwd: repo })).map(bullet => bullet.id))
+        .toEqual([successorId]);
+
+      const retry = run();
+      expect(retry.exitCode).toBe(0);
+      expect(JSON.parse(retry.stdout.toString())).toMatchObject({ success: true, command: "revise", data: {
+        bulletId: original.id, action: "revised", successorId, target: "repo", dryRun: false, changed: false,
+      } });
+      expect(await fs.readFile(repoPlaybookPath, "utf8")).toBe(revisedBytes);
+      expect(await fs.readFile(env.playbookPath, "utf8")).toBe(globalBytes);
+      await expect(fs.stat(path.join(repoDir, "blocked.log"))).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(fs.stat(path.join(env.cassMemoryDir, "blocked.log"))).rejects.toMatchObject({ code: "ENOENT" });
+    });
+  }, 60000);
+
+  it("requires the observed instruction and revision reason before changing memory", async () => {
+    await withTempCassHome(async env => {
+      const original = createTestBullet({ id: "b-cli-revision-required", content: "Run migrations with scripts/migrate.sh." });
+      await fs.writeFile(env.configPath, JSON.stringify(createTestConfig({
+        playbookPath: env.playbookPath, diaryDir: env.diaryDir,
+        semanticSearchEnabled: false, embeddingModel: "none", cassPath: "cm-revise-test-missing-cass",
+      })));
+      await savePlaybook(createTestPlaybook([original]), env.playbookPath);
+      const before = await fs.readFile(env.playbookPath, "utf8");
+      const files = (await fs.readdir(env.cassMemoryDir)).sort();
+      const requests = [
+        { flags: ["--reason", "The entrypoint changed."], missing: "expected" },
+        { flags: ["--expected-content", original.content], missing: "reason" },
+      ];
+      for (const request of requests) {
+        const result = Bun.spawnSync([
+          process.execPath, path.join(import.meta.dir, "../src/cm.ts"), "revise", original.id,
+          "Run migrations with make migrate.", "--workspace", env.home, "--json", ...request.flags,
+        ], { cwd: env.home });
+        expect(result.exitCode).not.toBe(0);
+        const output = JSON.parse(result.stdout.toString());
+        expect(output).toMatchObject({ success: false, command: "revise", error: { details: { persistence: "unchanged" } } });
+        expect(output.error.message.toLowerCase()).toContain(request.missing);
+        expect(await fs.readFile(env.playbookPath, "utf8")).toBe(before);
+        expect((await fs.readdir(env.cassMemoryDir)).sort()).toEqual(files);
+      }
+    });
+  }, 60000);
+});
+
 describe("E2E: CLI forget command", () => {
   it("retains complete source addresses including an old validation diary without copying private evidence", async () => {
     await withTempCassHome(async env => {

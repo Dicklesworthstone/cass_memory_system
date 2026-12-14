@@ -13,7 +13,10 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import { join } from "node:path";
 import yaml from "yaml";
-import { FORGET_RULE_LIMITS, ForgetRuleError, forgetCommand, forgetRule, RetireRuleError, retireRule, type ForgetRuleOptions, type RetireRuleOptions } from "../src/commands/forget.js";
+import {
+  FORGET_RULE_LIMITS, ForgetRuleError, RetireRuleError, forgetCommand, forgetRule, reviseRule, retireRule,
+  type ForgetRuleOptions, type RetireRuleOptions,
+} from "../src/commands/forget.js";
 import { learnRules } from "../src/commands/playbook.js";
 import { loadConfig } from "../src/config.js";
 import { withLock } from "../src/lock.js";
@@ -84,6 +87,180 @@ async function captureForgetFailure(operation: Promise<unknown>): Promise<Forget
   }
   throw new Error("Expected forgetting to reject the request");
 }
+
+describe("reviseRule explicit supersession", () => {
+  test("revises one scoped instruction without transferring evidence and refuses conflicted replays", async () => {
+    await withTempCassHome(async (env) => {
+      const workspace = join(env.home, "revision-owner");
+      const bullet = createTestBullet({
+        id: "b-revision-source", content: "Pin transport clients to version one before deployment.",
+        scope: "workspace", workspace, scopeKey: "transport", tags: ["transport", "release"],
+        pinned: true, searchPointer: "version one transport logs", helpfulCount: 8, harmfulCount: 2,
+        lastValidatedAt: "2025-01-02T00:00:00Z", creationEvidenceKeys: [`te1:${"a".repeat(64)}`],
+        feedbackEvents: [{ type: "helpful", timestamp: "2025-01-02T00:00:00Z", sessionPath: "earlier-success" }],
+        confidenceDecayHalfLifeDays: 37,
+      });
+      const repo = await createServiceRepo(workspace, [bullet]);
+      const globalOriginal = yaml.stringify(createTestPlaybook([createTestBullet({ id: bullet.id, content: "Independent global advice" })]));
+      await fs.writeFile(env.playbookPath, globalOriginal);
+      await fs.writeFile(env.configPath, JSON.stringify({ playbookPath: env.playbookPath, diaryDir: env.diaryDir }));
+      const options = { workspace, expectedContent: bullet.content,
+        content: "Pin transport clients to version two before deployment.", reason: "  Transport compatibility changed.  " };
+      const files = await fs.readdir(repo.cassDir);
+      const preview = await reviseRule(bullet.id, { ...options, dryRun: true });
+      expect(preview).toMatchObject({ target: "repo", dryRun: true, changed: false, wouldChange: true });
+      expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(repo.original);
+      expect(await fs.readdir(repo.cassDir)).toEqual(files);
+
+      const collision = createTestPlaybook([bullet, createTestBullet({ id: preview.successorId, content: options.content, source: "manual" })]);
+      const collisionBytes = yaml.stringify(collision);
+      await fs.writeFile(repo.playbookPath, collisionBytes);
+      expect((await captureForgetFailure(reviseRule(bullet.id, options))).persistence).toBe("unchanged");
+      expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(collisionBytes);
+      await fs.writeFile(repo.playbookPath, repo.original);
+
+      const result = await reviseRule(bullet.id, options);
+      expect(result).toMatchObject({ successorId: preview.successorId, changed: true, target: "repo" });
+      const saved = yaml.parse(await fs.readFile(repo.playbookPath, "utf8")) as Playbook;
+      const original = saved.bullets.find(rule => rule.id === bullet.id)!;
+      const successor = saved.bullets.find(rule => rule.id === result.successorId)!;
+      expect(original).toMatchObject({ ...bullet, deprecated: true, state: "retired", maturity: "deprecated",
+        updatedAt: original.updatedAt, replacedBy: successor.id, deprecationReason: options.reason });
+      expect(successor).toMatchObject({ content: options.content, scope: bullet.scope, workspace, scopeKey: bullet.scopeKey,
+        category: bullet.category, tags: bullet.tags, kind: bullet.kind, type: bullet.type, isNegative: bullet.isNegative,
+        confidenceDecayHalfLifeDays: 37, source: "manual", state: "draft", maturity: "candidate", pinned: false,
+        helpfulCount: 0, harmfulCount: 0, feedbackEvents: [], sourceSessions: ["revise-command"] });
+      for (const key of ["lastValidatedAt", "creationEvidenceKeys", "retractedFeedbackKeys", "feedbackInversion", "searchPointer"]) {
+        expect(successor[key as keyof PlaybookBullet]).toBeUndefined();
+      }
+      const receipt = successor.validationHistory?.find(record => record.replacedRules?.some(source => source.id === bullet.id));
+      expect(receipt).toMatchObject({ method: "skipped", suggestedState: "draft", reason: options.reason,
+        evidence: [], rule: snapshotRuleDefinition(successor), replacedRules: [{ id: bullet.id, rule: snapshotRuleDefinition(bullet) }] });
+      expect(successor.validationHistory?.every(record => record.method === "skipped" && record.evidence.length === 0
+        && record.verdict === undefined && record.confidence === undefined)).toBe(true);
+      const redact = await createRuleRedactor([successor], await loadConfig({}, { cwd: workspace }), { workspace });
+      expect(redact(successor.id)).toBe(successor.id);
+
+      successor.helpfulCount = 1;
+      successor.feedbackEvents.push({ type: "helpful", timestamp: "2025-02-01T00:00:00Z" });
+      const withFeedback = yaml.stringify(saved);
+      await fs.writeFile(repo.playbookPath, withFeedback);
+      expect(await reviseRule(bullet.id, options)).toMatchObject({ successorId: successor.id, changed: false });
+      expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(withFeedback);
+      expect((await captureForgetFailure(reviseRule(bullet.id, { ...options, reason: "A different revision" }))).persistence).toBe("unchanged");
+      for (const change of [
+        (rules: PlaybookBullet[]) => { rules[1].content = "A later curator changed this instruction."; },
+        (rules: PlaybookBullet[]) => { rules[0].deprecated = false; rules[0].state = "active"; rules[0].maturity = "candidate"; },
+        (rules: PlaybookBullet[]) => { rules[1].state = "retired"; },
+      ]) {
+        const modified = structuredClone(saved);
+        change(modified.bullets);
+        const bytes = yaml.stringify(modified);
+        await fs.writeFile(repo.playbookPath, bytes);
+        expect((await captureForgetFailure(reviseRule(bullet.id, options))).persistence).toBe("unchanged");
+        expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(bytes);
+      }
+      expect(await fs.readFile(env.playbookPath, "utf8")).toBe(globalOriginal);
+      expect(existsSync(repo.blockedPath)).toBe(false);
+      expect(existsSync(join(env.cassMemoryDir, "blocked.log"))).toBe(false);
+    });
+  });
+
+  test("sanitizes replacement content with source policy and refuses protected selectors or blocked advice", async () => {
+    await withTempCassHome(async (env) => {
+      const source = await createServiceRepo(join(env.home, "source-policy"));
+      const sourceConfig = join(source.cassDir, "config.json");
+      const bullet = createTestBullet({ id: "b-source-private-revision", content: "Use a local transport configuration." });
+      bullet.validationHistory = [{ validatedAt: bullet.createdAt, sourceSession: "archived-source", sourceDiaryId: "",
+        sourceWorkspace: source.workspace, rule: snapshotRuleDefinition(bullet), method: "history", verdict: "ACCEPT",
+        suggestedState: "active", reason: "PRIVATE_PRIOR_EVIDENCE", evidence: [] }];
+      const repo = await createServiceRepo(join(env.home, "revision-owner"), [bullet]);
+      await fs.writeFile(env.configPath, JSON.stringify({ playbookPath: env.playbookPath, diaryDir: env.diaryDir }));
+      const options = { workspace: repo.workspace, expectedContent: bullet.content,
+        content: "  PRIVATE_REPLACEMENT  Use versioned transport settings before publishing.", reason: "  PRIVATE_OPERATOR_REASON  " };
+      await fs.writeFile(sourceConfig, JSON.stringify({ sanitization: { extraPatterns: ["^  PRIVATE_OPERATOR_REASON  $"] } }));
+      const failure = await captureForgetFailure(reviseRule(bullet.id, options));
+      expect(failure.code).toBe("SANITIZATION_FAILED");
+      expect(failure.message).not.toContain("PRIVATE_OPERATOR_REASON");
+      expect(failure.message).not.toContain(env.home);
+      expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(repo.original);
+
+      await fs.writeFile(sourceConfig, JSON.stringify({ sanitization: { extraPatterns: ["^  PRIVATE_REPLACEMENT  "] } }));
+      const blocked = JSON.stringify({ id: "b-explicitly-forgotten", content: options.content.trim(),
+        reason: "Withdraw obsolete transport settings", forgottenAt: "2025-01-01T00:00:00Z" }) + "\n";
+      await fs.writeFile(repo.blockedPath, blocked);
+      expect((await captureForgetFailure(reviseRule(bullet.id, options))).code).toBe("VALIDATION_FAILED");
+      expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(repo.original);
+      expect(await fs.readFile(repo.blockedPath, "utf8")).toBe(blocked);
+      await fs.writeFile(repo.blockedPath, "");
+
+      const result = await reviseRule(bullet.id, options);
+      const saved = yaml.parse(await fs.readFile(repo.playbookPath, "utf8")) as Playbook;
+      const successor = saved.bullets.find(rule => rule.id === result.successorId)!;
+      expect(successor.content).toContain("[REDACTED]");
+      expect(successor.content).not.toContain("PRIVATE_REPLACEMENT");
+      expect(JSON.stringify(successor)).not.toContain("PRIVATE_PRIOR_EVIDENCE");
+      expect(successor.validationHistory?.some(record => record.sourceWorkspace === source.workspace)).toBe(true);
+      expect(await fs.readFile(repo.blockedPath, "utf8")).toBe("");
+      await fs.writeFile(sourceConfig, JSON.stringify({ sanitization: { extraPatterns: ["transport settings"] } }));
+      const redact = await createRuleRedactor([successor], await loadConfig({}, { cwd: repo.workspace }), { workspace: repo.workspace });
+      expect(redact(successor.content)).not.toContain("transport settings");
+    });
+  });
+
+  test("rejects source policy changes while a revision waits for its owning lock", async () => {
+    await withTempCassHome(async (env) => {
+      const source = await createServiceRepo(join(env.home, "queued-source"));
+      const sourceConfig = join(source.cassDir, "config.json");
+      await fs.writeFile(sourceConfig, "{}");
+      const bullet = createTestBullet({ id: "b-queued-revision", content: "Use the previous transport policy." });
+      bullet.validationHistory = [{ validatedAt: bullet.createdAt, sourceSession: "archived-source", sourceDiaryId: "",
+        sourceWorkspace: source.workspace, rule: snapshotRuleDefinition(bullet), method: "skipped",
+        suggestedState: "draft", reason: "Prior manual instruction", evidence: [] }];
+      const repo = await createServiceRepo(join(env.home, "revision-owner"), [bullet]);
+      await fs.writeFile(env.configPath, JSON.stringify({ playbookPath: env.playbookPath, diaryDir: env.diaryDir }));
+      const options = { workspace: repo.workspace, expectedContent: bullet.content,
+        content: "  QUEUED_PRIVATE_TEXT  Use updated transport policy.", reason: "Update transport requirements" };
+      let release!: () => void;
+      let announceLocked!: () => void;
+      let announceQueued!: () => void;
+      const released = new Promise<void>(resolve => { release = resolve; });
+      const locked = new Promise<void>(resolve => { announceLocked = resolve; });
+      const queued = new Promise<void>(resolve => { announceQueued = resolve; });
+      const holding = withLock(repo.playbookPath, async () => { announceLocked(); await released; });
+      await locked;
+      const mkdir = fs.mkdir;
+      fs.mkdir = ((...args: Parameters<typeof fs.mkdir>) => {
+        const operation = mkdir(...args);
+        if (String(args[0]) === repo.playbookPath + ".lock.d") announceQueued();
+        return operation;
+      }) as typeof fs.mkdir;
+      const revising = reviseRule(bullet.id, options).then(
+        result => ({ result, error: undefined }), error => ({ result: undefined, error }),
+      );
+      try {
+        await Promise.race([queued, revising.then(attempt => {
+          throw attempt.error ?? new Error("Revision unexpectedly completed before acquiring its held owner lock");
+        })]);
+        await fs.writeFile(sourceConfig, JSON.stringify({ sanitization: { extraPatterns: ["^  QUEUED_PRIVATE_TEXT  "] } }));
+      } finally {
+        fs.mkdir = mkdir;
+        release();
+        await holding;
+      }
+      const attempt = await revising;
+      expect(attempt.error).toBeInstanceOf(ForgetRuleError);
+      expect(attempt.error.code).toBe("SANITIZATION_FAILED");
+      expect(attempt.error.persistence).toBe("unchanged");
+      expect(attempt.error.message).not.toContain("QUEUED_PRIVATE_TEXT");
+      expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(repo.original);
+      expect(existsSync(repo.blockedPath)).toBe(false);
+      const retried = await reviseRule(bullet.id, options);
+      const saved = yaml.parse(await fs.readFile(repo.playbookPath, "utf8")) as Playbook;
+      expect(saved.bullets.find(rule => rule.id === retried.successorId)?.content).not.toContain("QUEUED_PRIVATE_TEXT");
+    });
+  });
+});
 
 describe("forgetRule workspace service", () => {
   (process.platform === "win32" ? test.skip : test.serial)("refuses failed Git ownership lookups without retiring a global shadow, while preserving non-Git global use", async () => {

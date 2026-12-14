@@ -5,7 +5,7 @@ import { contextCommand } from "./commands/context.js";
 import { diaryCommand, diaryShowCommand } from "./commands/diary.js";
 import { doctorCommand } from "./commands/doctor.js";
 import { evidenceCommand } from "./commands/evidence.js";
-import { forgetCommand } from "./commands/forget.js";
+import { forgetCommand, reviseCommand } from "./commands/forget.js";
 import { guardCommand } from "./commands/guard.js";
 import { hookCommand } from "./commands/hook.js";
 import { initCommand } from "./commands/init.js";
@@ -821,6 +821,24 @@ export function createProgram(argv: string[] = process.argv): Command {
     )
     .action(async (id: string, opts: any) => await forgetCommand(id, opts));
 
+  // --- Revise ---
+  program
+    .command("revise")
+    .description("Replace outdated advice with a scoped successor, preserving the original evidence")
+    .argument("<bulletId>", "ID of the instruction to revise")
+    .argument("<content>", "Replacement instruction")
+    .option("--expected-content <text>", "Exact current instruction from retrieval (required)")
+    .option("--reason <text>", "Why the instruction changed (required)")
+    .option("--workspace <path>", "Local workspace used to retrieve the instruction")
+    .option("--dry-run", "Preview the revision without changing memory")
+    .option("-j, --json", "Output JSON")
+    .addHelpText("after", () =>
+      formatCommandExamples([
+        'revise b-abc123 "Run the database migrations with make migrate" --expected-content "Run the database migrations with scripts/migrate.sh" --reason "The migration entrypoint changed" --workspace . --dry-run --json',
+      ]),
+    )
+    .action(async (id: string, content: string, opts: any) => await reviseCommand(id, content, opts));
+
   // --- Audit ---
   program
     .command("audit")
@@ -1314,6 +1332,7 @@ export function hasJsonFlag(argv: string[] = process.argv): boolean {
     "diary",
     "hook",
     "forget",
+    "revise",
     "audit",
     "project",
     "starters",
@@ -1451,7 +1470,7 @@ Global options:
   --verbose        Enable verbose diagnostics
 
 Command groups:
-  Agent workflow: context, quickstart, similar, robot-docs
+  Agent workflow: context, quickstart, similar, revise, robot-docs
   Operator/maintenance: init, doctor, reflect, playbook, stats, project, privacy, starters
   Advanced/rare: serve, outcome, outcome-apply, audit, validate
 

@@ -1188,6 +1188,223 @@ describe("cm_forget workspace correction", () => {
   });
 });
 
+describe("cm_revise scoped instruction updates", () => {
+  const invoke = (name: string, args: unknown) => routeRequest({
+    jsonrpc: "2.0", id: "revise-rule", method: "tools/call", params: { name, arguments: args },
+  });
+  function payload(response: Awaited<ReturnType<typeof invoke>>) {
+    if (!("result" in response)) throw new Error(JSON.stringify(response));
+    const data = unwrapToolResult(response.result);
+    expect(response.result.structuredContent).toEqual(data);
+    return { data, isError: response.result.isError === true };
+  }
+  async function withWorkspace(run: (args: { env: TestEnv; workspace: string; repoPath: string }) => Promise<void>) {
+    await withTempCassHome(async env => {
+      await writeFile(env.configPath, JSON.stringify(createTestConfig({
+        playbookPath: env.playbookPath, semanticSearchEnabled: false, embeddingModel: "none",
+        cassPath: "cm-revise-test-missing-cass", provider: "cli", cliCommand: "cm-revise-test-missing-provider",
+      })));
+      await withTempGitRepo(async workspace => {
+        await run({ env, workspace, repoPath: path.join(workspace, ".cass/playbook.yaml") });
+      });
+    }, "serve-revise");
+  }
+
+  it("advertises bounded replacement text and an exact old-content guard", async () => {
+    const response = await routeRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    if (!("result" in response)) throw new Error(JSON.stringify(response));
+    const schema = response.result.tools.find((tool: any) => tool.name === "cm_revise").inputSchema;
+    expect(schema.required).toEqual(["bulletId", "expectedContent", "content", "reason"]);
+    expect(schema.additionalProperties).toBe(false);
+    expect(schema.properties.bulletId).toMatchObject({ type: "string", minLength: 1, maxLength: 256 });
+    expect(schema.properties.expectedContent).toMatchObject({ type: "string", minLength: 1, maxLength: 20_000 });
+    expect(schema.properties.content).toMatchObject({ type: "string", minLength: 1, maxLength: 20_000 });
+    expect(schema.properties.reason).toMatchObject({ type: "string", minLength: 1, maxLength: 4096 });
+    expect(schema.properties.workspace).toMatchObject({ type: "string", minLength: 1, maxLength: 4096 });
+    expect(schema.properties.dryRun).toMatchObject({ type: "boolean", default: false });
+    expect(Object.keys(schema.properties).sort())
+      .toEqual(["bulletId", "content", "dryRun", "expectedContent", "reason", "workspace"]);
+  });
+
+  it("revises and retrieves scoped advice offline while retaining the predecessor's earned evidence", async () => {
+    await withWorkspace(async ({ env, workspace, repoPath }) => {
+      const originalCwd = process.cwd();
+      const controller = new CassAdmissionController(1, 1, 10);
+      const release = await controller.acquire();
+      setAdmissionController(controller);
+      try {
+        const lesson = {
+          content: "Run database schema migrations with scripts/migrate.sh before starting the application.",
+          category: "database", tags: ["migration", "release"], scope: "language", scopeKey: "typescript",
+        };
+        const session = path.join(env.home, "migration-session.jsonl");
+        await writeFile(session, JSON.stringify({ type: "session_meta", payload: { cwd: workspace } }) + "\n");
+        const learned = payload(await invoke("cm_learn", { lessons: [lesson], workspace, session }));
+        expect(learned.isError).toBe(false);
+        const bulletId = learned.data.added[0].id;
+        const playbook = await loadPlaybook(repoPath);
+        const old = playbook.bullets.find(rule => rule.id === bulletId)!;
+        old.state = "active";
+        old.maturity = "established";
+        old.helpfulCount = 3;
+        old.feedbackEvents = [createTestFeedbackEvent("helpful", { sessionPath: session,
+          context: "The deployment used the verified migration entrypoint", timestamp: "2026-01-15T12:00:00.000Z" })];
+        old.lastValidatedAt = "2026-01-15T12:00:00.000Z";
+        old.validationHistory = [...(old.validationHistory ?? []), createTestValidationRecord({ sourceSession: session, sourceWorkspace: workspace,
+          rule: snapshotRuleDefinition(old), evidence: [{ sessionPath: session, lineNumber: 1,
+            snippet: "The schema migration completed before application startup.", supports: true, confidence: 1 }] })];
+        await savePlaybook(playbook, repoPath);
+        const original = (await loadPlaybook(repoPath)).bullets.find(rule => rule.id === bulletId)!;
+        await savePlaybook(createTestPlaybook([createTestBullet({ id: bulletId,
+          content: "Verify the global deployment configuration before running migrations." })]), env.playbookPath);
+        const globalBytes = await readFile(env.playbookPath, "utf8");
+        const search = (query: string, language = "typescript") => invoke("memory_search", {
+          query, language, scope: "playbook", workspace,
+        });
+        expect(payload(await search(bulletId)).data.playbook.map((rule: any) => rule.id)).toContain(bulletId);
+        const correction = { bulletId, workspace, expectedContent: lesson.content,
+          content: "Run database schema migrations with make migrate before starting the application.",
+          reason: "The repository now owns the migration entrypoint in its Makefile" };
+        const before = await readFile(repoPath, "utf8");
+        const preview = payload(await invoke("cm_revise", { ...correction, dryRun: true }));
+        expect(preview.isError).toBe(false);
+        expect(preview.data).toMatchObject({ success: true, bulletId, action: "revised", target: "repo",
+          dryRun: true, changed: false, wouldChange: true });
+        expect(typeof preview.data.successorId).toBe("string");
+        expect(await readFile(repoPath, "utf8")).toBe(before);
+
+        const revised = payload(await invoke("cm_revise", correction));
+        expect(revised.isError).toBe(false);
+        expect(revised.data).toMatchObject({ success: true, bulletId, action: "revised", target: "repo",
+          dryRun: false, changed: true, successorId: preview.data.successorId });
+        const successorId = revised.data.successorId;
+        const stored = await loadPlaybook(repoPath);
+        expect(stored.bullets).toHaveLength(2);
+        const predecessor = stored.bullets.find(rule => rule.id === bulletId)!;
+        const successor = stored.bullets.find(rule => rule.id === successorId)!;
+        expect(predecessor).toMatchObject({ content: original.content, deprecated: true, state: "retired",
+          maturity: "deprecated", replacedBy: successorId, helpfulCount: 3,
+          lastValidatedAt: original.lastValidatedAt, createdAt: original.createdAt,
+          validationHistory: original.validationHistory, feedbackEvents: original.feedbackEvents,
+          sourceSessions: original.sourceSessions });
+        expect(successor).toMatchObject({ content: correction.content, source: "manual", state: "draft",
+          maturity: "candidate", deprecated: false, scope: "language", scopeKey: "typescript",
+          category: "database", tags: lesson.tags, kind: original.kind, type: original.type,
+          isNegative: original.isNegative, helpfulCount: 0, harmfulCount: 0, feedbackEvents: [] });
+        expect(successor.lastValidatedAt).toBeUndefined();
+        expect(successor.feedbackInversion).toBeUndefined();
+        expect(successor.validationHistory?.every(record => record.method === "skipped" && !record.verdict
+          && record.evidence.length === 0)).toBe(true);
+        expect(payload(await search(bulletId)).data.playbook.some((rule: any) => rule.id === bulletId)).toBe(false);
+        expect(payload(await search(successorId)).data.playbook.map((rule: any) => rule.id)).toContain(successorId);
+        expect(payload(await search(successorId, "python")).data.playbook).toEqual([]);
+        expect(payload(await invoke("memory_search", { query: successorId, language: "typescript",
+          scope: "playbook", workspace: env.home })).data.playbook).toEqual([]);
+
+        const saved = await readFile(repoPath, "utf8");
+        const retry = payload(await invoke("cm_revise", correction));
+        expect(retry.isError).toBe(false);
+        expect(retry.data).toMatchObject({ changed: false, successorId });
+        expect(payload(await invoke("cm_revise", { ...correction, dryRun: true })).data)
+          .toMatchObject({ changed: false, wouldChange: false, successorId });
+        const relearn = payload(await invoke("cm_learn", { lessons: [lesson], workspace, session }));
+        expect(relearn.isError).toBe(false);
+        expect(relearn.data.summary).toEqual({ total: 1, added: 0, existing: 1, failed: 0 });
+        expect(relearn.data.existing[0]).toMatchObject({ id: bulletId, retired: true });
+        expect(await readFile(repoPath, "utf8")).toBe(saved);
+        expect(await readFile(env.playbookPath, "utf8")).toBe(globalBytes);
+        expect(await fileExists(path.join(workspace, ".cass/blocked.log"))).toBe(false);
+        expect(await fileExists(path.join(env.cassMemoryDir, "blocked.log"))).toBe(false);
+        expect(process.cwd()).toBe(originalCwd);
+        expect(controller.metrics()).toMatchObject({ inFlight: 1, queued: 0, totalAdmitted: 1,
+          totalRejectedQueueFull: 0, totalRejectedTimeout: 0 });
+      } finally {
+        release();
+        resetAdmissionController();
+      }
+    });
+  });
+
+  it("recovers the same successor after publication succeeds but its acknowledgement is lost", async () => {
+    await withWorkspace(async ({ workspace, repoPath }) => {
+      const bulletId = "b-revise-recover";
+      const expectedContent = "Run the migration with scripts/migrate.sh before deploying the application.";
+      await savePlaybook(createTestPlaybook([createTestBullet({ id: bulletId,
+        content: expectedContent, scope: "workspace", workspace })]), repoPath);
+      const correction = { bulletId, expectedContent, workspace,
+        content: "Run the migration with make migrate before deploying the application.",
+        reason: "The supported migration command moved into the Makefile" };
+      const renameFile = fs.rename;
+      let injected = false;
+      let response: Awaited<ReturnType<typeof invoke>>;
+      try {
+        fs.rename = async (...values: Parameters<typeof fs.rename>) => {
+          await renameFile(...values);
+          if (String(values[1]) === repoPath && !injected) {
+            injected = true;
+            throw Object.assign(new Error(`PRIVATE_REVISE_STORAGE acknowledgement failed for ${repoPath}`), { code: "EIO" });
+          }
+        };
+        response = await invoke("cm_revise", correction);
+      } finally {
+        fs.rename = renameFile;
+      }
+      expect(injected).toBe(true);
+      const failed = payload(response!);
+      expect(failed.isError).toBe(true);
+      expect(failed.data).toMatchObject({ success: false, persistence: "unknown" });
+      expect(JSON.stringify(response!)).not.toContain("PRIVATE_REVISE_STORAGE");
+      expect(JSON.stringify(response!)).not.toContain(workspace);
+      const stored = await loadPlaybook(repoPath);
+      expect(stored.bullets).toHaveLength(2);
+      const predecessor = stored.bullets.find(rule => rule.id === bulletId)!;
+      expect(predecessor).toMatchObject({ deprecated: true, state: "retired" });
+      const bytes = await readFile(repoPath, "utf8");
+      const retry = payload(await invoke("cm_revise", correction));
+      expect(retry.isError).toBe(false);
+      expect(retry.data).toMatchObject({ success: true, changed: false, successorId: predecessor.replacedBy });
+      expect(await readFile(repoPath, "utf8")).toBe(bytes);
+      expect(await fileExists(path.join(workspace, ".cass/blocked.log"))).toBe(false);
+    });
+  });
+
+  it("rejects malformed revision requests and stale old content without changing either owner", async () => {
+    await withWorkspace(async ({ env, workspace, repoPath }) => {
+      const valid = { bulletId: "b-revise-contract", workspace,
+        expectedContent: "Run the database migration with scripts/migrate.sh before application startup.",
+        content: "Run the database migration with make migrate before application startup.",
+        reason: "The migration entrypoint changed" };
+      for (const args of [
+        [], {}, { ...valid, bulletId: null }, { ...valid, bulletId: "x".repeat(257) },
+        { ...valid, expectedContent: " " }, { ...valid, expectedContent: "x".repeat(20_001) },
+        { ...valid, content: null }, { ...valid, content: " " }, { ...valid, content: "bad\0content" },
+        { ...valid, content: "x".repeat(20_001) }, { ...valid, reason: "x".repeat(4097) },
+        { ...valid, workspace: "file:///tmp/project" }, { ...valid, workspace: "https://example.test/project" },
+        { ...valid, workspace: formatRemoteSessionReference("remote-host", "/project") },
+        { ...valid, dryRun: "true" }, { ...valid, dryRun: null },
+        { ...valid, playbook: "PRIVATE_WRITE_DESTINATION" }, { ...valid, scope: "global" },
+      ]) {
+        const response = await invoke("cm_revise", args);
+        expect("error" in response).toBe(true);
+        expect(JSON.stringify(response)).not.toContain("PRIVATE_WRITE_DESTINATION");
+      }
+      expect(await fileExists(path.dirname(repoPath))).toBe(false);
+      await savePlaybook(createTestPlaybook([createTestBullet({ id: valid.bulletId,
+        content: valid.expectedContent, scope: "workspace", workspace })]), repoPath);
+      const bytes = await readFile(repoPath, "utf8");
+      const stale = payload(await invoke("cm_revise", { ...valid,
+        expectedContent: "PRIVATE_STALE_INSTRUCTION that no longer matches the retrieved rule" }));
+      expect(stale.isError).toBe(true);
+      expect(stale.data.persistence).toBe("unchanged");
+      expect(JSON.stringify(stale)).not.toContain("PRIVATE_STALE_INSTRUCTION");
+      expect(JSON.stringify(stale)).not.toContain(workspace);
+      expect(await readFile(repoPath, "utf8")).toBe(bytes);
+      expect(await fileExists(env.playbookPath)).toBe(false);
+      expect(await fileExists(path.join(workspace, ".cass/blocked.log"))).toBe(false);
+    });
+  });
+});
+
 describe("computePlaybookStats", () => {
   const mockConfig = {
     confidenceDecayHalfLifeDays: 90,

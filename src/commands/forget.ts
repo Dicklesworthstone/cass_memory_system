@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import chalk from "chalk";
@@ -9,17 +10,22 @@ import { createRuleRedactor, snapshotRuleSourceProvenance, type RuleSourceProven
 import {
   addBullet,
   appendValidationHistory,
+  createRuleBlockFilter,
   reserveForgetBlock,
   deprecateBullet,
   feedbackDefinitionHash,
   forgottenAntiPatternContent,
   loadBlockedLog,
   loadPlaybook,
+  loadRuleBlockDecisions,
   resolveRepoPlaybookPath,
+  ruleBlockDecisionKey,
   savePlaybook,
   snapshotRuleDefinition,
   type BlockedEntry,
+  type RuleBlockDecision,
 } from "../playbook.js";
+import { validateRule } from "../rule-validation.js";
 import { ErrorCode, type Config, type ErrorCodeType, type Playbook, type PlaybookBullet, type RuleValidationRecord } from "../types.js";
 import {
   ensureDurableDirectory,
@@ -32,7 +38,7 @@ import {
   resolveGlobalDir,
   withoutRawDiagnostics,
 } from "../utils.js";
-import { normalizeWorkspacePath, withFreshWorkspaceCache } from "../workspace.js";
+import { normalizeWorkspacePath, sameRuleInterpretation, sameRuleScope, withFreshWorkspaceCache } from "../workspace.js";
 
 export const FORGET_RULE_LIMITS = Object.freeze({
   maxIdChars: 256,
@@ -57,6 +63,26 @@ export interface ForgetRuleResult {
   /** True only when this invocation published a new block or playbook change. */
   changed: boolean;
   /** A preview never writes; this describes the changes it would make. */
+  wouldChange?: boolean;
+}
+
+export const REVISE_RULE_LIMITS = Object.freeze({ ...FORGET_RULE_LIMITS, maxContentChars: 20_000 });
+
+export interface ReviseRuleOptions {
+  expectedContent: string;
+  content: string;
+  reason: string;
+  workspace?: string;
+  dryRun?: boolean;
+}
+
+export interface ReviseRuleResult {
+  bulletId: string;
+  action: "revised";
+  successorId: string;
+  target: "repo" | "global";
+  dryRun: boolean;
+  changed: boolean;
   wouldChange?: boolean;
 }
 
@@ -108,6 +134,7 @@ interface ForgetOwner {
   target: "repo" | "global";
   playbook: Playbook;
   bullet: PlaybookBullet;
+  repoBulletIds: Set<string>;
 }
 
 function boundedText(value: unknown, max: number): value is string {
@@ -180,11 +207,13 @@ async function readOwner(workspace: string, bulletId: string, operation: "forget
       try { return await loadPlaybook(filePath); }
       catch { throw new ForgetRuleError(operation === "forget" ? "The selected playbook could not be read safely; restore it before forgetting a rule" : "The selected playbook could not be read safely; restore it before retiring a rule", ErrorCode.PLAYBOOK_CORRUPT); }
     };
+    const repoBulletIds = new Set<string>();
     if (repoPath && await fileExists(repoPath)) {
       const playbook = await read(repoPath);
+      for (const bullet of playbook.bullets) repoBulletIds.add(bullet.id);
       const bullet = selectUnique(playbook, bulletId, operation);
       if (bullet) return {
-        config, playbook, bullet, savePath: repoPath, target: "repo",
+        config, playbook, bullet, repoBulletIds, savePath: repoPath, target: "repo",
         repoRoot, blockedLogPath: path.join(path.dirname(repoPath), "blocked.log"),
       };
     }
@@ -192,7 +221,7 @@ async function readOwner(workspace: string, bulletId: string, operation: "forget
       const playbook = await read(globalPath);
       const bullet = selectUnique(playbook, bulletId, operation);
       if (bullet) return {
-        config, playbook, bullet, savePath: globalPath, target: "global",
+        config, playbook, bullet, repoBulletIds, savePath: globalPath, target: "global",
         repoRoot,
         blockedLogPath: path.join(resolveGlobalDir(), "blocked.log"),
       };
@@ -202,14 +231,17 @@ async function readOwner(workspace: string, bulletId: string, operation: "forget
 }
 
 /** Provenance without copied excerpts, feedback, or claims of historical validation. */
-function policyRecords(bullet: PlaybookBullet, provenance: RuleSourceProvenance): RuleValidationRecord[] {
+function policyRecords(
+  bullet: PlaybookBullet, provenance: RuleSourceProvenance, purpose: "forget" | "revise" = "forget",
+): RuleValidationRecord[] {
   const base = {
     validatedAt: bullet.createdAt, sourceDiaryId: "", rule: snapshotRuleDefinition(bullet),
     method: "skipped" as const, suggestedState: "draft" as const,
-    reason: "Explicit forget inversion; historical validation was not requested", evidence: [],
+    reason: purpose === "forget" ? "Explicit forget inversion; historical validation was not requested"
+      : "Explicit manual revision; historical validation was not requested", evidence: [],
   };
   return [
-    ...provenance.workspaces.map(sourceWorkspace => ({ ...base, sourceSession: "forget-command", sourceWorkspace })),
+    ...provenance.workspaces.map(sourceWorkspace => ({ ...base, sourceSession: `${purpose}-command`, sourceWorkspace })),
     ...provenance.sessions.filter(source => !bullet.sourceSessions.includes(source))
       .map(sourceSession => ({ ...base, sourceSession })),
   ];
@@ -241,6 +273,235 @@ async function syncExistingFile(filePath: string): Promise<void> {
   const file = await fs.open(filePath, "r+");
   try { await file.sync(); } finally { await file.close(); }
   await ensureDurableDirectory(path.dirname(filePath));
+}
+
+function checkReviseOptions(bulletId: string, options: ReviseRuleOptions): void {
+  if (!boundedText(bulletId, REVISE_RULE_LIMITS.maxIdChars)) {
+    throw new ForgetRuleError("bulletId must be a non-empty string of at most 256 characters", ErrorCode.INVALID_INPUT);
+  }
+  if (!options || typeof options !== "object" || Array.isArray(options)
+    || Object.keys(options).some(key => !["expectedContent", "content", "reason", "workspace", "dryRun"].includes(key))) {
+    throw new ForgetRuleError("Invalid revision options", ErrorCode.INVALID_INPUT);
+  }
+  for (const key of ["expectedContent", "content", "reason"] as const) {
+    if (options[key] === undefined) {
+      throw new ForgetRuleError("expectedContent, content and reason are required for revision", ErrorCode.MISSING_REQUIRED);
+    }
+    const limit = key === "reason" ? REVISE_RULE_LIMITS.maxReasonChars : REVISE_RULE_LIMITS.maxContentChars;
+    if (!boundedText(options[key], limit)) {
+      throw new ForgetRuleError(`${key} must be a non-empty string of at most ${limit} characters`, ErrorCode.INVALID_INPUT);
+    }
+  }
+  if (options.workspace !== undefined && (!boundedText(options.workspace, REVISE_RULE_LIMITS.maxWorkspaceChars)
+    || (/^[a-z][a-z\d+.-]*:/i.test(options.workspace.trim())
+      && !(process.platform === "win32" && /^[a-z]:[\\/]/i.test(options.workspace.trim()))))) {
+    throw new ForgetRuleError("workspace must name a local directory using at most 4096 characters", ErrorCode.INVALID_INPUT);
+  }
+  if (options.dryRun !== undefined && typeof options.dryRun !== "boolean") {
+    throw new ForgetRuleError("dryRun must be a boolean", ErrorCode.INVALID_INPUT);
+  }
+}
+
+function revisionId(owner: ForgetOwner, options: ReviseRuleOptions): string {
+  const digest = createHash("sha256").update(JSON.stringify([
+    "manual-revision-v1", owner.savePath, owner.target === "repo" ? owner.repoRoot : null,
+    feedbackDefinitionHash(owner.bullet), owner.bullet.tags, owner.bullet.confidenceDecayHalfLifeDays ?? null,
+    options.content, options.reason,
+  ])).digest("hex");
+  // Keep every digest bit without presenting one contiguous credential-like token.
+  return `b-revise-${digest.slice(0, 32)}-${digest.slice(32)}`;
+}
+
+async function revisionBlocks(owner: ForgetOwner): Promise<RuleBlockDecision[]> {
+  const repoDir = owner.repoRoot ? path.join(owner.repoRoot, ".cass") : null;
+  const decisions = await loadRuleBlockDecisions(repoDir);
+  const physicalDir = path.dirname(owner.savePath);
+  if (owner.target === "repo" && physicalDir !== repoDir) {
+    // A final playbook-file alias can put an earlier forget receipt beside
+    // physical storage while the checkout still owns its own block decisions.
+    const entries = await Promise.all([
+      loadBlockedLog(path.join(physicalDir, "blocked.log")),
+      loadBlockedLog(path.join(physicalDir, "toxic.log")),
+    ]);
+    decisions.push(...entries.flat().map(entry => ({ entry, repo: true })));
+  }
+  return decisions;
+}
+
+async function revisionPrivacy(owner: ForgetOwner, workspace: string, successorId: string, proposed?: PlaybookBullet) {
+  const probe = structuredClone(owner.bullet);
+  probe.sourceSessions = [...new Set([...probe.sourceSessions, "revise-command"])];
+  const successors = owner.playbook.bullets.filter(bullet => bullet.id === successorId).map(bullet => structuredClone(bullet));
+  if (proposed && successors.length === 0) successors.push(structuredClone(proposed));
+  const rules = [probe, ...successors];
+  const policyWorkspaces = new Map<string, string>();
+  const redact = await createRuleRedactor(rules, owner.config, { workspace, repoRoot: owner.repoRoot, policyWorkspaces });
+  const sources = await snapshotRuleSourceProvenance(rules, owner.config);
+  sources.workspaces = [...new Set([
+    ...sources.workspaces, ...sources.workspaces.map(normalizeWorkspacePath), workspace,
+    ...(owner.repoRoot ? [owner.repoRoot] : []), ...policyWorkspaces.values(),
+  ])];
+  return { redact, sources };
+}
+
+function sourceIdentity(sources: RuleSourceProvenance): string {
+  return JSON.stringify([[...sources.workspaces].sort(), [...sources.sessions].sort()]);
+}
+
+/** Retain old evidence and publish one unproven manual successor in the same atomic write. */
+export async function reviseRule(bulletId: string, options: ReviseRuleOptions): Promise<ReviseRuleResult> {
+  checkReviseOptions(bulletId, options);
+  let publicationAttempted = false;
+  return withoutRawDiagnostics(async () => {
+    try {
+      const rawWorkspace = options.workspace ?? process.cwd();
+      const workspace = normalizeWorkspacePath(rawWorkspace);
+      if (!(await fs.stat(workspace)).isDirectory()) {
+        throw new ForgetRuleError("workspace must name an existing local directory", ErrorCode.INVALID_INPUT);
+      }
+      const initial = await readOwner(workspace, bulletId);
+      if (initial.bullet.content !== options.expectedContent) {
+        throw new ForgetRuleError("The stored instruction does not match expectedContent; retrieve it again before revising", ErrorCode.VALIDATION_FAILED);
+      }
+      const definition = feedbackDefinitionHash(initial.bullet);
+      const successorId = revisionId(initial, options);
+      const selectors = [bulletId, successorId, rawWorkspace, path.resolve(expandPath(rawWorkspace.trim())), workspace, options.reason];
+      const privacyInputs = [...selectors, options.expectedContent, options.content,
+        initial.bullet.category, ...initial.bullet.tags,
+        ...(initial.bullet.scopeKey !== undefined ? [initial.bullet.scopeKey] : []),
+        ...(initial.bullet.workspace !== undefined ? [initial.bullet.workspace] : []),
+      ];
+      const initialPrivacy = await revisionPrivacy(initial, workspace, successorId);
+      checkPrivacy(initialPrivacy.redact, selectors);
+      const sanitizeContent = (redact: (text: string) => string) => redact(redact(options.content).trim());
+      const checkOwner = (owner: ForgetOwner) => {
+        if (normalizeWorkspacePath(rawWorkspace) !== workspace || owner.savePath !== initial.savePath
+          || owner.target !== initial.target || owner.repoRoot !== initial.repoRoot
+          || owner.blockedLogPath !== initial.blockedLogPath || feedbackDefinitionHash(owner.bullet) !== definition
+          || revisionId(owner, options) !== successorId) {
+          throw new ForgetRuleError("The selected instruction or its owner changed; retrieve it again before revising", ErrorCode.VALIDATION_FAILED);
+        }
+        if (owner.target === "global" && owner.repoBulletIds.has(successorId)) {
+          throw new ForgetRuleError("The successor identifier is shadowed in the selected repository; resolve its ownership before revising", ErrorCode.VALIDATION_FAILED);
+        }
+      };
+      const checkPolicies = (privacy: Awaited<ReturnType<typeof revisionPrivacy>>) => {
+        checkPrivacy(privacy.redact, selectors);
+        if (sourceIdentity(privacy.sources) !== sourceIdentity(initialPrivacy.sources)
+          || privacyInputs.some(value => privacy.redact(value) !== initialPrivacy.redact(value)
+            || privacy.redact(initialPrivacy.redact(value).trim()) !== initialPrivacy.redact(initialPrivacy.redact(value).trim()))) {
+          throw new ForgetRuleError("Source privacy or its owners changed while preparing this revision; retry before saving", ErrorCode.SANITIZATION_FAILED);
+        }
+      };
+
+      const execute = async (): Promise<ReviseRuleResult> => {
+        const owner = options.dryRun ? initial : await readOwner(workspace, bulletId);
+        checkOwner(owner);
+        const { bullet, playbook } = owner;
+        const originalState = JSON.stringify(playbook);
+        const matches = playbook.bullets.filter(candidate => candidate.id === successorId);
+        const retired = (rule: PlaybookBullet) => rule.deprecated || rule.state === "retired" || rule.maturity === "deprecated";
+        let successor = matches.length === 1 ? matches[0] : undefined;
+        const completed = bullet.deprecated && bullet.state === "retired" && bullet.maturity === "deprecated"
+          && bullet.replacedBy === successorId && bullet.deprecationReason === options.reason;
+        if (matches.length > 1 || (matches.length && !completed) || (retired(bullet) && !completed)
+          || (!completed && bullet.replacedBy !== undefined)) {
+          throw new ForgetRuleError("This rule has an existing retirement, replacement or conflicting successor; review it before revising", ErrorCode.VALIDATION_FAILED);
+        }
+        if (completed) {
+          const receipts = successor?.validationHistory?.filter(record => record.sourceSession === "revise-command"
+            && record.replacedRules?.some(source => source.id === bulletId)) ?? [];
+          const receipt = receipts.length === 1 ? receipts[0] : undefined;
+          if (!successor || retired(successor) || successor.source !== "manual" || !successor.sourceSessions.includes("revise-command")
+            || successor.category !== bullet.category || JSON.stringify(successor.tags) !== JSON.stringify(bullet.tags)
+            || successor.scope !== bullet.scope || successor.scopeKey !== bullet.scopeKey || successor.workspace !== bullet.workspace
+            || !sameRuleInterpretation(successor, bullet)
+            || successor.confidenceDecayHalfLifeDays !== bullet.confidenceDecayHalfLifeDays
+            || !receipt || receipt.method !== "skipped" || receipt.suggestedState !== "draft"
+            || receipt.reason !== options.reason || receipt.evidence.length !== 0 || receipt.verdict !== undefined
+            || receipt.confidence !== undefined || receipt.validatedAt !== successor.createdAt
+            || JSON.stringify(receipt.rule) !== JSON.stringify(snapshotRuleDefinition(successor))
+            || JSON.stringify(receipt.replacedRules) !== JSON.stringify([{ id: bulletId, rule: snapshotRuleDefinition(bullet) }])) {
+            throw new ForgetRuleError("The recorded successor is missing, retired or changed; review the existing revision instead of replaying it", ErrorCode.VALIDATION_FAILED);
+          }
+        }
+
+        const privacy = await revisionPrivacy(owner, workspace, successorId);
+        checkPolicies(privacy);
+        const content = sanitizeContent(privacy.redact);
+        if (!boundedText(content, REVISE_RULE_LIMITS.maxContentChars) || content === bullet.content) {
+          throw new ForgetRuleError("Replacement content must remain non-empty, bounded and different from the original instruction after privacy filtering", ErrorCode.VALIDATION_FAILED);
+        }
+        if (completed && successor?.content !== content) {
+          throw new ForgetRuleError("The recorded successor no longer matches the privacy-filtered request; review it before replaying this revision", ErrorCode.VALIDATION_FAILED);
+        }
+        const decisions = await revisionBlocks(owner);
+        const blocked = createRuleBlockFilter(decisions);
+        const candidate = { ...snapshotRuleDefinition(bullet), id: successorId, content };
+        if (decisions.some(decision => decision.repo === (owner.target === "repo") && decision.entry.id === bulletId)
+          || blocked(bullet, owner.target === "repo")
+          || blocked({ ...candidate, content: options.content }, owner.target === "repo")
+          || blocked(candidate, owner.target === "repo") || (successor && blocked(successor, owner.target === "repo"))) {
+          throw new ForgetRuleError("The original or replacement instruction is blocked by an explicit forget decision", ErrorCode.VALIDATION_FAILED);
+        }
+        if (!completed) {
+          const scopeOf = (rule: PlaybookBullet | typeof candidate) => rule.scope === "workspace" && owner.target === "repo"
+            ? { ...rule, workspace: rule.workspace?.trim() || owner.repoRoot! } : rule;
+          if (playbook.bullets.some(existing => existing !== bullet && sameRuleInterpretation(existing, candidate)
+            && sameRuleScope(scopeOf(existing), scopeOf(candidate))
+            && (existing.content === content || existing.content === options.content.trim()))) {
+            throw new ForgetRuleError("A matching instruction already exists; review it instead of creating or reviving another successor", ErrorCode.VALIDATION_FAILED);
+          }
+          const validation = await validateRule(content, bullet.category, playbook, { skipSimilarity: true });
+          if (!validation.valid) throw new ForgetRuleError("Replacement content failed rule validation", ErrorCode.VALIDATION_FAILED);
+          successor = addBullet(playbook, { ...snapshotRuleDefinition(bullet), id: successorId, content,
+            category: bullet.category, tags: [...bullet.tags], source: "manual",
+          }, "revise-command", owner.config.scoring.decayHalfLifeDays, "manual");
+          successor.confidenceDecayHalfLifeDays = bullet.confidenceDecayHalfLifeDays;
+          successor.validationHistory = [{
+            validatedAt: successor.createdAt, sourceSession: "revise-command", sourceDiaryId: "", sourceWorkspace: workspace,
+            rule: snapshotRuleDefinition(successor), replacedRules: [{ id: bulletId, rule: snapshotRuleDefinition(bullet) }],
+            method: "skipped", suggestedState: "draft", reason: options.reason, evidence: [],
+          }, ...policyRecords(successor, privacy.sources, "revise")];
+          deprecateBullet(playbook, bulletId, options.reason, successorId);
+        }
+
+        if (!options.dryRun) await assertPlaybookWriteAllowed(owner.savePath, playbook);
+        const latest = await readOwner(workspace, bulletId);
+        checkOwner(latest);
+        if (JSON.stringify(latest.playbook) !== originalState) {
+          throw new ForgetRuleError("The owning playbook changed before publication; retrieve the current instruction and retry", ErrorCode.VALIDATION_FAILED);
+        }
+        checkPolicies(await revisionPrivacy(latest, workspace, successorId, successor));
+        if (ruleBlockDecisionKey(decisions) !== ruleBlockDecisionKey(await revisionBlocks(latest))) {
+          throw new ForgetRuleError("Forget decisions changed while preparing this revision; retry before saving", ErrorCode.VALIDATION_FAILED);
+        }
+        if (normalizeWorkspacePath(rawWorkspace) !== workspace) {
+          throw new ForgetRuleError("The workspace selector changed its physical owner; retry after reviewing the directory", ErrorCode.VALIDATION_FAILED);
+        }
+        if (options.dryRun) return {
+          bulletId, action: "revised", successorId, target: owner.target, dryRun: true, changed: false, wouldChange: !completed,
+        };
+        publicationAttempted = true;
+        if (completed) await syncExistingFile(owner.savePath);
+        else await savePlaybook(playbook, owner.savePath);
+        return { bulletId, action: "revised", successorId, target: owner.target, dryRun: false, changed: !completed };
+      };
+      return options.dryRun ? await execute() : await withLock(initial.savePath, execute);
+    } catch (error) {
+      if (error instanceof ForgetRuleError && !publicationAttempted) throw error;
+      if (error instanceof PendingReflectionCommitError) {
+        throw new ForgetRuleError(
+          "A pending reflection commit requires recovery. Run cm reflect with the original global playbook, then retry the same revision.",
+          ErrorCode.VALIDATION_FAILED, publicationAttempted ? "unknown" : "unchanged",
+        );
+      }
+      throw new ForgetRuleError(publicationAttempted
+        ? "Revision could not confirm durable completion; retry the same rule, expectedContent, content, reason and workspace to confirm its successor"
+        : "Revision could not verify storage or source privacy; no revision was published",
+      error instanceof ForgetRuleError ? error.code : ErrorCode.INTERNAL_ERROR, publicationAttempted ? "unknown" : "unchanged");
+    }
+  });
 }
 
 /**
@@ -540,6 +801,28 @@ export async function forgetCommand(
   } catch (error) {
     const failure = error instanceof ForgetRuleError ? error
       : new ForgetRuleError("Forgetting could not complete safely", ErrorCode.INTERNAL_ERROR, "unknown");
+    reportError(failure.message, {
+      code: failure.code, details: { persistence: failure.persistence }, json: flags.json, command, startedAtMs,
+    });
+  }
+}
+
+export async function reviseCommand(
+  bulletId: string,
+  content: string,
+  flags: { expectedContent?: string; reason?: string; workspace?: string; dryRun?: boolean; json?: boolean },
+): Promise<void> {
+  const startedAtMs = Date.now();
+  const command = "revise";
+  try {
+    const result = await reviseRule(bulletId, {
+      expectedContent: flags.expectedContent!, content, reason: flags.reason!, workspace: flags.workspace, dryRun: flags.dryRun,
+    });
+    if (flags.json) printJsonResult(command, result, { startedAtMs });
+    else console.log(chalk.green(`${icon("success")} ${result.dryRun ? "Would revise" : "Revised"} bullet ${result.bulletId}; successor: ${result.successorId}`));
+  } catch (error) {
+    const failure = error instanceof ForgetRuleError ? error
+      : new ForgetRuleError("Revision could not complete safely", ErrorCode.INTERNAL_ERROR, "unknown");
     reportError(failure.message, {
       code: failure.code, details: { persistence: failure.persistence }, json: flags.json, command, startedAtMs,
     });

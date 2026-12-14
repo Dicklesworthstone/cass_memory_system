@@ -47,7 +47,10 @@ import {
 } from "./context.js";
 import { recordFeedback } from "./mark.js";
 import { learnRules, LEARN_RULES_LIMITS } from "./playbook.js";
-import { forgetRule, ForgetRuleError, FORGET_RULE_LIMITS, retireRule, RetireRuleError, RETIRE_RULE_LIMITS } from "./forget.js";
+import {
+  forgetRule, reviseRule, retireRule, ForgetRuleError, RetireRuleError,
+  FORGET_RULE_LIMITS, REVISE_RULE_LIMITS, RETIRE_RULE_LIMITS,
+} from "./forget.js";
 import { retractFeedbackSubmission } from "./undo.js";
 import { buildWhyResult, lookupWhyBullet } from "./why.js";
 import { withFreshWorkspaceCache } from "../workspace.js";
@@ -465,6 +468,28 @@ const TOOL_DEFS = [
         dryRun: { type: "boolean", default: false, description: "Preview the owning store and proposed correction without changing memory" },
       },
       required: ["bulletId", "reason"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cm_revise",
+    description: "Replace an outdated instruction with a manual draft successor in the same owning playbook, retaining the original instruction and its evidence. Requires the exact expected old content. Preserves scope and polarity, adds no feedback votes, and leaves forget blocklists untouched. Exact retries reuse the successor; no cass or model call is needed.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bulletId: { type: "string", minLength: 1, maxLength: REVISE_RULE_LIMITS.maxIdChars,
+          description: "Exact rule ID returned by retrieval in this workspace" },
+        expectedContent: { type: "string", minLength: 1, maxLength: REVISE_RULE_LIMITS.maxContentChars, pattern: "\\S",
+          description: "Exact current instruction; a mismatch rejects a stale revision" },
+        content: { type: "string", minLength: 1, maxLength: REVISE_RULE_LIMITS.maxContentChars, pattern: "\\S",
+          description: "The corrected instruction, retaining the original scope and rule/pitfall classification" },
+        reason: { type: "string", minLength: 1, maxLength: REVISE_RULE_LIMITS.maxReasonChars, pattern: "\\S",
+          description: "Why this instruction changed; reuse the same reason for retries" },
+        workspace: { type: "string", minLength: 1, maxLength: REVISE_RULE_LIMITS.maxWorkspaceChars,
+          description: "Local workspace used to retrieve the rule; defaults to the server directory" },
+        dryRun: { type: "boolean", default: false, description: "Preview the owner and successor identity without changing memory" },
+      },
+      required: ["bulletId", "expectedContent", "content", "reason"],
       additionalProperties: false,
     },
   },
@@ -1161,6 +1186,47 @@ async function handleToolCall(name: string, args: any): Promise<any> {
             : "The memory correction could not be confirmed. Retry the same rule, reason, workspace and inversion choice to recover the recorded decision.";
         throw new ToolExecutionError({ success: false, persistence: dryRun ? "unchanged" : "unknown",
           error: { code: retirement ? "RETIRE_UNAVAILABLE" : "FORGET_UNAVAILABLE", message }, message });
+      }
+    }
+    case "cm_revise": {
+      if (!args || typeof args !== "object" || Array.isArray(args) ||
+          Object.keys(args).some(key => !["bulletId", "expectedContent", "content", "reason", "workspace", "dryRun"].includes(key))) {
+        throw new Error("cm_revise accepts only bulletId, expectedContent, content, reason, workspace and dryRun");
+      }
+      for (const [key, limit, required] of [
+        ["bulletId", REVISE_RULE_LIMITS.maxIdChars, true],
+        ["expectedContent", REVISE_RULE_LIMITS.maxContentChars, true],
+        ["content", REVISE_RULE_LIMITS.maxContentChars, true],
+        ["reason", REVISE_RULE_LIMITS.maxReasonChars, true],
+        ["workspace", REVISE_RULE_LIMITS.maxWorkspaceChars, false],
+      ] as const) {
+        const value = args[key];
+        if (value === undefined && !required) continue;
+        if (typeof value !== "string" || !value.trim() || value.length > limit || value.includes("\0")) {
+          throw new Error(`${key} must be a non-empty string of at most ${limit} characters`);
+        }
+      }
+      if (args.workspace !== undefined && (/^[a-z][a-z\d+.-]*:\/\//i.test(args.workspace.trim()) ||
+          parseRemoteSessionReference(args.workspace.trim()))) {
+        throw new Error("workspace must be an existing local directory");
+      }
+      const dryRun = booleanOption(args, "dryRun");
+      try {
+        const result = await reviseRule(args.bulletId, {
+          expectedContent: args.expectedContent, content: args.content, reason: args.reason,
+          workspace: args.workspace, dryRun,
+        });
+        return { success: true, ...result };
+      } catch (error) {
+        if (error instanceof ForgetRuleError) {
+          throw new ToolExecutionError({ success: false, persistence: error.persistence,
+            error: { code: error.code, message: error.message }, message: error.message });
+        }
+        const message = dryRun
+          ? "The revision preview could not be completed. Check the selected workspace and source privacy settings."
+          : "The revision could not be confirmed. Retry the same rule, expected content, replacement, reason and workspace.";
+        throw new ToolExecutionError({ success: false, persistence: dryRun ? "unchanged" : "unknown",
+          error: { code: "REVISE_UNAVAILABLE", message }, message });
       }
     }
     case "cm_feedback": {
