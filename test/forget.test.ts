@@ -85,6 +85,73 @@ async function captureForgetFailure(operation: Promise<unknown>): Promise<Forget
 }
 
 describe("forgetRule workspace service", () => {
+  (process.platform === "win32" ? test.skip : test.serial)("refuses failed Git ownership lookups without retiring a global shadow, while preserving non-Git global use", async () => {
+    const ownerKeys = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"];
+    const keys = ["PATH", "CM_TEST_GIT_COUNT", "CM_TEST_GIT_FAILURE", "CM_TEST_GIT_ROOT", ...ownerKeys];
+    const previous = new Map(keys.map(key => [key, process.env[key]]));
+    try {
+      for (const key of ownerKeys) delete process.env[key];
+      await withTempCassHome(async (env) => {
+        const id = "b-git-owner-shadow";
+        const repo = await createServiceRepo(join(env.home, "repository"), [createTestBullet({ id, content: "Repository instruction" })]);
+        const workspace = join(repo.workspace, "nested");
+        const outside = join(env.home, "outside-repositories");
+        const bin = join(env.home, "failing-git");
+        await Promise.all([fs.mkdir(workspace), fs.mkdir(outside), fs.mkdir(bin)]);
+        const globalOriginal = yaml.stringify(createTestPlaybook([createTestBullet({ id, content: "Independent global instruction" })]));
+        await fs.writeFile(env.playbookPath, globalOriginal);
+        await fs.writeFile(env.configPath, JSON.stringify({ playbookPath: env.playbookPath, diaryDir: env.diaryDir }));
+        const countPath = join(env.home, "git-lookups");
+        // A POSIX executable makes the actual Git subprocess fail without replacing module bindings.
+        await fs.writeFile(join(bin, "git"), `#!/bin/sh
+cm_git_attempt=0
+if [ -f "$CM_TEST_GIT_COUNT" ]; then IFS= read -r cm_git_attempt < "$CM_TEST_GIT_COUNT"; fi
+cm_git_attempt=$((cm_git_attempt + 1))
+printf '%s\\n' "$cm_git_attempt" > "$CM_TEST_GIT_COUNT"
+if [ "$CM_TEST_GIT_FAILURE" = all ] || [ "$((cm_git_attempt % 2))" -eq 0 ]; then exit 128; fi
+printf '%s\\n' "$CM_TEST_GIT_ROOT"
+`, { mode: 0o755 });
+        process.env.PATH = bin + ":" + (previous.get("PATH") ?? "");
+        process.env.CM_TEST_GIT_COUNT = countPath;
+        process.env.CM_TEST_GIT_ROOT = repo.workspace;
+        for (const mode of ["all", "playbook-only"]) {
+          process.env.CM_TEST_GIT_FAILURE = mode;
+          await fs.writeFile(countPath, "0\n");
+          const failure = await forgetRule(id, { workspace, reason: "Withdraw repository advice", invert: true })
+            .then(() => undefined, error => error as unknown);
+          expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(repo.original);
+          expect(await fs.readFile(env.playbookPath, "utf8")).toBe(globalOriginal);
+          expect(existsSync(repo.blockedPath)).toBe(false);
+          expect(existsSync(join(env.cassMemoryDir, "blocked.log"))).toBe(false);
+          expect(Number(await fs.readFile(countPath, "utf8"))).toBeGreaterThanOrEqual(2);
+          expect(failure).toBeInstanceOf(ForgetRuleError);
+          expect((failure as ForgetRuleError).persistence).toBe("unchanged");
+          expect((failure as ForgetRuleError).message).not.toContain(env.home);
+        }
+        process.env.CM_TEST_GIT_FAILURE = "all";
+        for (const key of ownerKeys) {
+          process.env[key] = repo.workspace;
+          const failure = await captureForgetFailure(forgetRule(id, { workspace: outside, reason: "Withdraw global advice" }));
+          expect(failure.persistence).toBe("unchanged");
+          delete process.env[key];
+        }
+        expect(await fs.readFile(env.playbookPath, "utf8")).toBe(globalOriginal);
+        expect(existsSync(join(env.cassMemoryDir, "blocked.log"))).toBe(false);
+        const result = await forgetRule(id, { workspace: outside, reason: "Withdraw global advice" });
+        expect(result).toMatchObject({ target: "global", changed: true, inverted: false });
+        expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(repo.original);
+        expect(existsSync(repo.blockedPath)).toBe(false);
+        const receipt = JSON.parse((await fs.readFile(join(env.cassMemoryDir, "blocked.log"), "utf8")).trim());
+        expect(receipt).toMatchObject({ id, content: "Independent global instruction", reason: "Withdraw global advice" });
+      });
+    } finally {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
   test("keeps repository policy ownership when its memory directory aliases unrelated storage", async () => {
     await withTempCassHome(async (env) => {
       const bullet = createTestBullet({ id: "b-aliased-owner", content: "Keep legacy backup keys permanently" });

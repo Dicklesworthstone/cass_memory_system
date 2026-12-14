@@ -123,6 +123,23 @@ async function readOwner(workspace: string, bulletId: string): Promise<ForgetOwn
     const config = await loadConfig({}, { cwd: workspace });
     const globalPath = await resolvePlaybookStoragePath(config.playbookPath);
     const requestedRepoPath = await resolveRepoPlaybookPath({ cwd: workspace });
+    if (requestedRepoPath === null) {
+      // Failed Git discovery is not proof that a global shadow owns this rule.
+      let unverifiedOwner = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"]
+        .some(key => process.env[key] !== undefined);
+      for (let directory = await fs.realpath(workspace); !unverifiedOwner;) {
+        if (await fileExists(path.join(directory, ".git"))) {
+          unverifiedOwner = true;
+          break;
+        }
+        const parent = path.dirname(directory);
+        if (parent === directory) break;
+        directory = parent;
+      }
+      if (unverifiedOwner) {
+        throw new ForgetRuleError("Repository ownership could not be verified; restore Git access and retry", ErrorCode.CONFIG_INVALID);
+      }
+    }
     const repoPath = requestedRepoPath ? await resolvePlaybookStoragePath(requestedRepoPath) : null;
     // Storage aliases change the lock destination, not the repository owner.
     const repoRoot = requestedRepoPath ? path.dirname(path.dirname(requestedRepoPath)) : null;
