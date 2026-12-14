@@ -4,7 +4,7 @@ import { readSessionWorkspace } from "./cass.js";
 import { getDefaultConfig, getSanitizeConfig, loadSourceRedactions } from "./config.js";
 import { findDiariesBySessions, loadDiary } from "./diary.js";
 import { compileExtraPatterns, sanitize } from "./sanitize.js";
-import type { Config, DiaryEntry, Playbook, PlaybookBullet, RuleValidationRecord } from "./types.js";
+import type { Config, DiaryEntry, FeedbackEvent, Playbook, PlaybookBullet, RuleValidationRecord } from "./types.js";
 import { DeprecatedPatternSchema, FeedbackEventSchema, PlaybookBulletSchema, PlaybookMetadataSchema, PlaybookSchema } from "./types.js";
 import { expandPath } from "./utils.js";
 
@@ -43,7 +43,10 @@ function directRuleSources(bullets: readonly PlaybookBullet[]): RuleSourceProven
   for (const bullet of bullets) {
     workspace(bullet.workspace);
     for (const source of bullet.sourceSessions) session(source);
-    for (const event of bullet.feedbackEvents) session(event.sessionPath);
+    for (const event of bullet.feedbackEvents) {
+      workspace(event.sourceWorkspace);
+      session(event.sessionPath);
+    }
     for (const record of bullet.validationHistory ?? []) {
       session(record.sourceSession);
       session(record.sourceDiaryId);
@@ -168,7 +171,10 @@ export async function resolveRuleSanitization(
     for (const bullet of bullets) {
       addWorkspace(bullet.workspace);
       for (const session of bullet.sourceSessions) addSession(session);
-      for (const event of bullet.feedbackEvents) addSession(event.sessionPath);
+      for (const event of bullet.feedbackEvents) {
+        addWorkspace(event.sourceWorkspace);
+        addSession(event.sessionPath);
+      }
       for (const record of bullet.validationHistory ?? []) {
         addSession(record.sourceSession);
         if (!/^cass-remote:/i.test(record.sourceSession.trim())) addWorkspace(record.sourceWorkspace);
@@ -243,6 +249,12 @@ export function redactConflictForDisplay(
       condition: conflict.evidence.condition === null ? null : evidenceText(conflict.evidence.condition),
     },
   };
+}
+
+/** The feedback workspace is local policy provenance, never part of a receipt's identity. */
+function withoutFeedbackWorkspace(event: FeedbackEvent): FeedbackEvent {
+  const { sourceWorkspace: _source, ...publicEvent } = event;
+  return publicEvent;
 }
 
 /**
@@ -339,6 +351,7 @@ export async function projectPlaybookForExport(
     // Vectors may have been computed before a source policy changed. They are
     // a derived cache, not portable memory or an instruction to publish.
     const { validationHistory: _history, embedding: _embedding, ...publicFields } = bullet;
+    if (options.portable) publicFields.feedbackEvents = bullet.feedbackEvents.map(withoutFeedbackWorkspace);
     if (structured) {
       // Only these descriptive fields may change. In particular retirement
       // reasons contain functional markers used to restore corrected memory.
@@ -362,7 +375,7 @@ export async function projectPlaybookForExport(
       tags: bullet.tags.map(redact),
       sourceAgents: bullet.sourceAgents.map(redact),
       sourceSessions: [...bullet.sourceSessions],
-      feedbackEvents: bullet.feedbackEvents.map(event => ({
+      feedbackEvents: publicFields.feedbackEvents.map(event => ({
         ...event,
         ...(event.context === undefined ? {} : { context: redact(event.context) }),
       })),
@@ -434,7 +447,7 @@ export function redactPlaybookForDisplay(
         sourceAgents: bullet.sourceAgents.map(redact),
         tags: bullet.tags.map(redact),
         feedbackEvents: bullet.feedbackEvents.map(event => ({
-          ...knownFields(event, FeedbackEventSchema),
+          ...withoutFeedbackWorkspace(knownFields(event, FeedbackEventSchema)),
           ...(event.context !== undefined ? { context: redact(event.context) } : {}),
           ...(event.sessionPath !== undefined ? { sessionPath: redact(event.sessionPath) } : {}),
         })),

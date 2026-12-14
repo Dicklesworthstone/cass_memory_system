@@ -66,6 +66,9 @@ export const FeedbackEventSchema = z.object({
   type: z.enum(["helpful", "harmful"]),
   timestamp: z.string(),
   sessionPath: z.string().optional(),
+  // Local source policy for a feedback note, independent of rule ownership
+  // and of whether the caller supplied a transcript.
+  sourceWorkspace: z.string().min(1).optional(),
   reason: HarmfulReasonEnum.optional(),
   context: z.string().optional(),
   decayedValue: z.number().optional(),

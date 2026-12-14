@@ -15,6 +15,7 @@ import { generateContextResult } from "../src/commands/context.js";
 import { markCommand, recordFeedback } from "../src/commands/mark.js";
 import { __test as serveTest } from "../src/commands/serve.js";
 import { createEmptyPlaybook, findBullet, loadPlaybook, mergeImportedBullet, savePlaybook, scrubFeedbackFromSessions } from "../src/playbook.js";
+import { projectPlaybookForExport, snapshotRuleSourceProvenance } from "../src/rule-privacy.js";
 import { Playbook } from "../src/types.js";
 import { createTestBullet, createTestConfig } from "./helpers/index.js";
 
@@ -969,6 +970,78 @@ describe("explicit feedback request identity", () => {
 });
 
 describe("feedback follows the workspace used for retrieval", () => {
+  it("protects CLI and MCP notes on a global rule even without a session or request ID", async () => {
+    await withFeedbackWorkspace(async ({ dir, repo, cassMemoryDir }) => {
+      const source = path.join(dir, "review-project");
+      runGit("init", "--quiet", source);
+      await mkdir(path.join(source, ".cass"));
+      const policy = path.join(source, ".cass", "config.json");
+      const setPolicy = (extraPatterns: string[]) =>
+        writeFile(policy, JSON.stringify({ sanitization: { extraPatterns } }));
+      await setPolicy(["REVIEW_PRIVATE"]);
+      const target = path.join(cassMemoryDir, "playbook.yaml");
+      const bulletId = "b-shared-note";
+      const memory = createEmptyPlaybook();
+      memory.bullets = [createTestBullet({ id: bulletId, content: "Verify release manifests" })];
+      await savePlaybook(memory, target);
+      const cli = Bun.spawnSync([
+        process.execPath, path.join(import.meta.dir, "..", "src", "cm.ts"),
+        "mark", bulletId, "--helpful", "--reason", "Caught REVIEW_PRIVATE before rollout",
+        "--workspace", source, "--json",
+      ], { cwd: repo, stdout: "pipe", stderr: "pipe" });
+      expect(cli.exitCode).toBe(0);
+      const harmful = await callMcpTool("cm_feedback", {
+        bulletId, workspace: source, harmful: true, reason: "Missed REVIEW_PRIVATE and LATER_PRIVATE",
+      });
+      expect(harmful.success).toBe(true);
+      const stored = await readFile(target, "utf8");
+      expect(stored).not.toContain("REVIEW_PRIVATE");
+      const saved = await loadPlaybook(target);
+      const sourceWorkspace = await fs.realpath(source);
+      expect(saved.bullets[0]).toMatchObject({ helpfulCount: 1, harmfulCount: 1, feedbackEvents: [
+        { type: "helpful", context: "Caught [REDACTED] before rollout", sourceWorkspace },
+        { type: "harmful", reason: "other", context: "Missed [REDACTED] and LATER_PRIVATE", sourceWorkspace },
+      ] });
+      const config = createTestConfig({ playbookPath: target, diaryDir: path.join(cassMemoryDir, "diary") });
+      const sources = await snapshotRuleSourceProvenance(saved.bullets, config);
+      expect(sources.workspaces).toContain(sourceWorkspace);
+      const portable = await projectPlaybookForExport(saved, config, { portable: true });
+      expect(JSON.stringify(portable)).not.toContain(sourceWorkspace);
+      expect(portable.bullets[0].feedbackEvents[1].context).toContain("LATER_PRIVATE");
+
+      // A different checkout sees the updated policy without a transcript
+      // to recover the note's source or a rewrite of the persisted event.
+      await setPolicy(["LATER_PRIVATE"]);
+      const why = await callMcpTool("cm_why", { bulletId, workspace: repo, history: false });
+      expect(JSON.stringify(why)).not.toContain("LATER_PRIVATE");
+      expect(why.feedbackHistory).toContainEqual(expect.objectContaining({ context: "Missed [REDACTED] and [REDACTED]" }));
+      await expect(projectPlaybookForExport(saved, config, { portable: true })).rejects.toThrow("feedback identity");
+      expect(await readFile(target, "utf8")).toBe(stored);
+    });
+  });
+
+  it("checks the feedback session's policy before writing and preserves completed request identity", async () => {
+    await withFeedbackWorkspace(async ({ dir, repo, repoCassDir }) => {
+      const target = path.join(repoCassDir, "playbook.yaml");
+      await writeRule(target, "Check the release manifest");
+      const source = path.join(dir, "session-project");
+      runGit("init", "--quiet", source);
+      await mkdir(path.join(source, ".cass"));
+      const policy = path.join(source, ".cass", "config.json");
+      const session = path.join(dir, "feedback.jsonl");
+      await writeFile(session, JSON.stringify({ cwd: source, role: "user", content: "Review the manifest" }) + "\n");
+      const flags = { workspace: repo, session, helpful: true, reason: "Checked PRIVATE_SESSION", requestId: "note" };
+      await writeFile(policy, JSON.stringify({ sanitization: { extraPatterns: ["PRIVATE_SESSION"] } }));
+      const response = await recordFeedback("shared-rule", flags);
+      expect((await loadPlaybook(target)).bullets[0].feedbackEvents[0].context).toBe("Checked [REDACTED]");
+      const stored = await readFile(target, "utf8");
+      await writeFile(policy, "{ invalid source policy");
+      expect(await recordFeedback("shared-rule", flags)).toEqual(response);
+      await expect(recordFeedback("shared-rule", { ...flags, requestId: undefined })).rejects.toThrow("source sanitization policy");
+      expect(await readFile(target, "utf8")).toBe(stored);
+    });
+  });
+
   it("MCP feedback updates the requested repository and its scoring config, even with colliding IDs", async () => {
     await withFeedbackWorkspace(async ({ dir, repo, repoCassDir, cassMemoryDir }) => {
       const requested = path.join(dir, "requested-project");

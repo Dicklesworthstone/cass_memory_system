@@ -2,12 +2,12 @@ import chalk from "chalk";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { getSanitizeConfig, loadConfig, resolvePlaybookStoragePath } from "../config.js";
+import { loadConfig, resolvePlaybookStoragePath } from "../config.js";
 import { assertFeedbackRequestOwner, feedbackRequestPath, FeedbackRequestSchema, loadFeedbackRequest, type FeedbackRequest, type FeedbackResult } from "../feedback-requests.js";
 import { withLock } from "../lock.js";
 import { icon } from "../output.js";
 import { applyFeedbackInversion, createFeedbackAppender, feedbackDefinitionHash, feedbackRequestKey, loadPlaybook, resolveRepoPlaybookPath, savePlaybook } from "../playbook.js";
-import { sanitize } from "../sanitize.js";
+import { createRuleRedactor } from "../rule-privacy.js";
 import { getEffectiveScore, updateFeedbackMaturity } from "../scoring.js";
 import { ErrorCode, type FeedbackEvent, type HarmfulReason, HarmfulReasonEnum } from "../types.js";
 import {
@@ -76,10 +76,6 @@ export async function recordFeedback(
   } else if (rawReason) {
     context = rawReason;
   }
-  // Only the playbook stores this text; request receipts retain its digest.
-  if (flags.requestId !== undefined && context) context = sanitize(context, getSanitizeConfig(config));
-  const fields = { type, sessionPath: flags.session, reason, ...(context ? { context } : {}) };
-
   const request = flags.requestId === undefined ? undefined : {
     key: feedbackRequestKey(workspace, flags.requestId),
     // Hash the request rather than storing its ID or potentially sensitive note.
@@ -115,7 +111,8 @@ export async function recordFeedback(
       }
 
       const event: FeedbackEvent = {
-        ...fields,
+        type, sessionPath: flags.session, reason,
+        ...(context ? { sourceWorkspace: workspace } : {}),
         timestamp: prior?.timestamp ?? now(),
         ...(request ? { feedbackRequestId: request.key } : {}),
       };
@@ -126,6 +123,15 @@ export async function recordFeedback(
         : (targetBullet.feedbackEvents.push(event), true);
 
       if (appended) {
+        if (context) {
+          // Resolve the new observation's project and session alongside the
+          // rule's original sources. No raw note enters the playbook, and
+          // retries of a completed mark need no fresh policy lookup.
+          const redact = await createRuleRedactor([targetBullet], config, {
+            workspace, repoRoot: saveTarget === globalPath ? null : path.dirname(path.dirname(saveTarget)),
+          });
+          event.context = redact(context);
+        }
         // Independent calls without requestId retain their existing semantics.
         if (type === "helpful") targetBullet.helpfulCount = (targetBullet.helpfulCount || 0) + 1;
         else targetBullet.harmfulCount = (targetBullet.harmfulCount || 0) + 1;
