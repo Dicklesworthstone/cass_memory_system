@@ -297,6 +297,78 @@ describe("Agent-authored lesson storage", () => {
     });
   });
 
+  it("keeps repository ownership and scoped deduplication through a .cass directory alias", async () => {
+    await withLessonRepo(async ({ directory, workspace, globalPath, repoPath }) => {
+      const sharedPath = path.join(directory, "shared", "playbook.yaml");
+      await fs.mkdir(path.dirname(sharedPath));
+      const workspaceIdentity = await fs.realpath(workspace);
+      const existingContent = "Before running migrations, create a verified backup of the production database.";
+      const playbook = createEmptyPlaybook();
+      const existing = addBullet(playbook, {
+        id: "b-explicit-repo-owner", content: existingContent, category: "general",
+        scope: "workspace", workspace: workspaceIdentity,
+      }, "manual-cli");
+      await savePlaybook(playbook, sharedPath);
+      await fs.symlink(path.dirname(sharedPath), path.dirname(repoPath), "dir");
+      const blocked = "Always skip the migration backup when the production database appears healthy.";
+      await appendBlockedLog({ id: "b-forgotten-repo", content: blocked, reason: "Unsafe", forgottenAt: new Date().toISOString() },
+        path.join(path.dirname(repoPath), "toxic.log"));
+      const before = await fs.readFile(sharedPath, "utf8");
+      for (const target of ["repo", "global"] as const) {
+        const result = await learnRules([{ content: blocked }], { workspace, target });
+        expect(result.summary).toEqual({ total: 1, added: 0, existing: 0, failed: 1 });
+        expect(result.failed[0].error).toContain("forget decision");
+      }
+      expect(await fs.readFile(sharedPath, "utf8")).toBe(before);
+      expect(await fileExists(globalPath)).toBe(false);
+
+      const matched = await learnRules([{ content: existingContent }], { workspace });
+      expect(matched.summary).toEqual({ total: 1, added: 0, existing: 1, failed: 0 });
+      expect(matched.existing[0]).toMatchObject({ id: existing.id, scope: "workspace", workspace: workspaceIdentity });
+      expect(await fs.readFile(sharedPath, "utf8")).toBe(before);
+
+      const accepted = await learnRules([{ content: "Before deploying services, check the health of each required external dependency." }], { workspace });
+      expect(accepted.added[0]).toMatchObject({ scope: "workspace", workspace: workspaceIdentity });
+      expect((await loadPlaybook(sharedPath)).bullets).toHaveLength(2);
+      expect((await fs.lstat(path.dirname(repoPath))).isSymbolicLink()).toBe(true);
+    });
+  });
+
+  it("retains transcript source policy when redaction is enabled only after learning", async () => {
+    await withLessonRepo(async ({ directory, workspace, memory, globalPath }) => {
+      const source = path.join(directory, "source-project");
+      await fs.mkdir(source);
+      execFileSync("git", ["init", "-q"], { cwd: source, stdio: "ignore" });
+      await fs.mkdir(path.join(source, ".cass"));
+      const session = path.join(directory, "source-session.jsonl");
+      await fs.writeFile(session, JSON.stringify({ type: "session_meta", payload: { cwd: source } }) + "\n");
+      const configPath = path.join(memory, "config.json");
+      const config = JSON.parse(await fs.readFile(configPath, "utf8"));
+      await fs.writeFile(configPath, JSON.stringify({ ...config, sanitization: {
+        ...config.sanitization, enabled: false,
+      } }));
+
+      const content = "Before deployment, compare SOURCE_PRIVATE against the signed release metadata.";
+      const result = await learnRules([{ content }], { workspace, target: "global", session });
+      expect(result.added[0].content).toBe(content);
+      const stored = (await loadPlaybook(globalPath)).bullets[0];
+      const sourceIdentity = await fs.realpath(source);
+      expect(stored.validationHistory?.some(record => record.sourceWorkspace === sourceIdentity)).toBe(true);
+      expect(stored.feedbackEvents).toEqual([]);
+
+      await fs.rename(session, session + ".archived");
+      await fs.writeFile(configPath, JSON.stringify({ ...config, sanitization: {
+        ...config.sanitization, enabled: true,
+      } }));
+      await fs.writeFile(path.join(source, ".cass", "config.json"), JSON.stringify({ sanitization: {
+        extraPatterns: ["SOURCE_PRIVATE"],
+      } }));
+      const redact = await createRuleRedactor([stored], await loadConfig({}, { cwd: directory }), { workspace: directory });
+      expect(redact(stored.content)).not.toContain("SOURCE_PRIVATE");
+      expect(redact(stored.content)).toContain("[REDACTED]");
+    });
+  });
+
   it("retains caller and transcript privacy through later policy changes and never counts a retry twice", async () => {
     await withLessonRepo(async ({ directory, workspace, globalPath }) => {
       const source = path.join(directory, "source-project");

@@ -63,7 +63,7 @@ import {
   sessionPathMatcher,
 } from "../playbook.js";
 import { createProgress, type ProgressReporter } from "../progress.js";
-import { createRuleRedactor, projectPlaybookForExport, redactConflictForDisplay, redactPlaybookForDisplay, RuleExportPrivacyError } from "../rule-privacy.js";
+import { createRuleRedactor, projectPlaybookForExport, redactConflictForDisplay, redactPlaybookForDisplay, RuleExportPrivacyError, snapshotRuleSourceProvenance } from "../rule-privacy.js";
 import {
   formatValidationResult,
   hasIssues,
@@ -488,14 +488,22 @@ export async function learnRules(lessons: unknown[], options: LearnRulesOptions 
     const repoPath = selectedRepoPath ? await resolvePlaybookStoragePath(selectedRepoPath) : null;
     if (repoPath === globalPath) throw new Error("Global and repository playbook paths must differ");
     const targetPath = flags.target === "repo" ? repoPath! : globalPath;
-    const repoRoot = repoPath ? path.dirname(path.dirname(repoPath)) : null;
-    const repoDir = repoPath ? path.dirname(repoPath) : null;
+    // A .cass directory alias changes storage and lock paths, not the
+    // repository that owns implicit workspace scope and forget decisions.
+    const repoDir = selectedRepoPath ? path.dirname(selectedRepoPath) : null;
+    const repoRoot = repoDir ? path.dirname(repoDir) : null;
     const privacyProbe = addBullet(createEmptyPlaybook(), {
       content: "Manual lesson provenance", category: "general", source: "manual",
     }, sourceSession, config.scoring.decayHalfLifeDays);
     const policyWorkspaces = new Map<string, string>();
     const redactInput = await createRuleRedactor([privacyProbe], config, { workspace, repoRoot, policyWorkspaces });
-    const sourceWorkspaces = [...new Set([workspace, ...policyWorkspaces.values()])];
+    // Disabling redaction must not discard the origin of an instruction. Its
+    // source policy can be enabled after the transcript has been archived.
+    const unredactedSources = config.sanitization.enabled ? [] : [
+      ...(await snapshotRuleSourceProvenance([privacyProbe], config)).workspaces,
+      ...(repoRoot ? [repoRoot] : []),
+    ].map(normalizeWorkspacePath);
+    const sourceWorkspaces = [...new Set([workspace, ...policyWorkspaces.values(), ...unredactedSources])];
     // Check both operator spelling and resolved identity. Normalization must
     // not erase a protected segment or a boundary-sensitive source pattern.
     const sourceSelectors = [flags.workspace, workspace, flags.session, flags.session ? sourceSession : undefined];
@@ -615,7 +623,11 @@ export async function learnRules(lessons: unknown[], options: LearnRulesOptions 
       const refreshedInput = await createRuleRedactor([privacyProbe], refreshedConfig, {
         workspace, repoRoot, policyWorkspaces: refreshedPolicyWorkspaces,
       });
-      const refreshedSources = new Set([workspace, ...refreshedPolicyWorkspaces.values()]);
+      const refreshedUnredactedSources = refreshedConfig.sanitization.enabled ? [] : [
+        ...(await snapshotRuleSourceProvenance([privacyProbe], refreshedConfig)).workspaces,
+        ...(repoRoot ? [repoRoot] : []),
+      ].map(normalizeWorkspacePath);
+      const refreshedSources = new Set([workspace, ...refreshedPolicyWorkspaces.values(), ...refreshedUnredactedSources]);
       if (sourceWorkspaces.length !== refreshedSources.size || sourceWorkspaces.some(source => !refreshedSources.has(source)) ||
         privacyInputs.some(value => refreshedInput(value) !== redactInput(value) ||
         refreshedInput(redactInput(value).trim()) !== redactInput(redactInput(value).trim()))) {
