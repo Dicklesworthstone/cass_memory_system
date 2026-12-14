@@ -718,7 +718,10 @@ export async function withOutcomeFeedbackTarget<T>(
     : run();
 }
 
-export async function loadOutcomes(config: Config, limit = 100, workspace?: string, sessionId?: string, outcomeId?: string): Promise<OutcomeRecord[]> {
+export async function loadOutcomes(
+  config: Config, limit = 100, workspace?: string, sessionId?: string, outcomeId?: string,
+  purpose: "history" | "replay" = "history",
+): Promise<OutcomeRecord[]> {
   const owner = outcomeWorkspace(workspace);
   const root = resolveCheckoutRoot(owner);
   const activeLogPath = await resolveOutcomeLogPath(owner);
@@ -746,6 +749,12 @@ export async function loadOutcomes(config: Config, limit = 100, workspace?: stri
       // even under the same session ID.
       if (logPath !== preferredLog &&
         (!parsed.data.workspace || resolveCheckoutRoot(parsed.data.workspace) !== root)) continue;
+      // The global history spans unrelated projects until each has a local
+      // ledger. Replay only this checkout's work, even for exact ID lookups.
+      // Filter before counting toward the limit or consulting source policies.
+      // Legacy rows without a workspace remain eligible in the active log.
+      if (purpose === "replay" && activeIsGlobal && logPath === preferredLog &&
+          parsed.data.workspace && resolveCheckoutRoot(parsed.data.workspace) !== root) continue;
       if (parsed.data.requestDigest && normalizeWorkspacePath(parsed.data.path) !== logPath) {
         throw new Error("Stored outcome request does not belong to this ledger");
       }
@@ -793,7 +802,7 @@ export async function replayOutcomeLog(
 }> {
   const workspace = outcomeWorkspace(options.workspace);
   const playbookPath = canonicalStoragePath(config.playbookPath);
-  const candidates = await loadOutcomes(config, options.limit ?? 50, workspace, options.sessionId, options.outcomeId);
+  const candidates = await loadOutcomes(config, options.limit ?? 50, workspace, options.sessionId, options.outcomeId, "replay");
   const groups = new Map<string, OutcomeRecord[]>();
   const skipped = new Map<string, {
     playbookPath: string; outcomes: number; outcomeIds: string[]; sessions: string[];

@@ -501,6 +501,47 @@ describe("E2E: outcome workspace ownership", () => {
     });
   });
 
+  it("isolates checkout replay before applying a limit to the shared global outcome log", async () => {
+    await withOutcomeWorkspaces(async ({ home, launch, globalPlaybook }) => {
+      const first = path.join(home, "first-checkout");
+      const second = path.join(home, "second-checkout");
+      runGit("init", "--quiet", first);
+      runGit("init", "--quiet", second);
+      const subdir = path.join(first, "src");
+      await mkdir(subdir);
+      const args = { sessionId: "build", outcome: "success", rulesUsed: [SHARED_OUTCOME_RULE], apply: false };
+      const local = await callOutcomeTool({ ...args, workspace: subdir });
+      const other = await callOutcomeTool({ ...args, workspace: second });
+      expect(local.path).toBe(path.join(path.dirname(globalPlaybook), "outcomes.jsonl"));
+      expect(other.path).toBe(local.path);
+      const credited = async () => (await loadPlaybook(globalPlaybook)).bullets[0].feedbackEvents.map(event => event.outcomeId);
+
+      // A newer event for an unrelated checkout must neither consume the
+      // limit nor take credit for the selected checkout's session.
+      const bounded = runOutcomeCli(launch, "outcome-apply", "--workspace", first, "--session", args.sessionId, "--limit", "1");
+      expect(bounded.result.exitCode).toBe(0);
+      expect(bounded.payload.data).toMatchObject({ applied: 1, outcomesSelected: 1 });
+      expect(await credited()).toEqual([local.id]);
+      const foreign = await replayOutcomeTool({ workspace: first, outcomeId: other.id }, true);
+      expect(foreign).toMatchObject({ success: false, totalOutcomes: 0, applied: 0 });
+      expect(await replayOutcomeTool({ workspace: first })).toMatchObject({ totalOutcomes: 1, applied: 0 });
+      expect(await credited()).toEqual([local.id]);
+
+      expect(await replayOutcomeTool({ workspace: second })).toMatchObject({ totalOutcomes: 1, applied: 1 });
+      expect((await replayOutcomeTool({ workspace: second, outcomeId: other.id })).applied).toBe(0);
+      expect(await credited()).toEqual([local.id, other.id]);
+
+      // A legacy event without a recorded checkout still belongs to the
+      // active log, unlike an unscoped row in a historical fallback log.
+      await appendFile(local.path, JSON.stringify({
+        id: "legacy-global", sessionId: "legacy", outcome: "success", rulesUsed: args.rulesUsed,
+        path: local.path, recordedAt: new Date().toISOString(),
+      }) + "\n");
+      expect((await replayOutcomeTool({ workspace: first, outcomeId: "legacy-global" })).applied).toBe(1);
+      expect(await credited()).toEqual([local.id, other.id, "legacy-global"]);
+    });
+  });
+
   it("replays a pre-initialization global event after a project adds a colliding rule", async () => {
     await withOutcomeWorkspaces(async ({ home, launch, globalPlaybook }) => {
       const project = path.join(home, "new-project");
