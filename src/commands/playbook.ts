@@ -461,10 +461,11 @@ export async function learnRules(lessons: unknown[], options: LearnRulesOptions 
   }]);
 
   return withFreshWorkspaceCache(async () => {
-    if (flags.workspace && parseRemoteSessionReference(flags.workspace.trim())) {
+    if (flags.workspace && (/^[a-z][a-z\d+.-]*:\/\//i.test(flags.workspace.trim()) || parseRemoteSessionReference(flags.workspace.trim()))) {
       throw new Error("workspace must be an existing local directory");
     }
-    const workspace = normalizeWorkspacePath(flags.workspace ?? process.cwd());
+    const workspaceSelector = flags.workspace ?? process.cwd();
+    const workspace = normalizeWorkspacePath(workspaceSelector);
     try {
       if (!(await stat(workspace)).isDirectory()) throw new Error("not a directory");
     } catch {
@@ -472,6 +473,9 @@ export async function learnRules(lessons: unknown[], options: LearnRulesOptions 
     }
     if (flags.session && parseRemoteSessionReference(flags.session.trim())) {
       throw new Error("Remote source sessions require memory_reflect with destinationWorkspace so their source policy can be verified");
+    }
+    if (flags.session && /^[a-z][a-z\d+.-]*:\/\//i.test(flags.session.trim())) {
+      throw new Error("session must be a local transcript path");
     }
     const sourceSession = flags.session
       ? normalizeSessionPath(path.resolve(workspace, expandPath(flags.session.trim()))) : "manual-agent";
@@ -549,10 +553,16 @@ export async function learnRules(lessons: unknown[], options: LearnRulesOptions 
           result.failed.push({ index, error: "This instruction is blocked by a prior forget decision" });
           continue;
         }
-        const plannedId = "b-manual-" + createHash("sha256").update(JSON.stringify([
+        const identityDigest = createHash("sha256").update(JSON.stringify([
           targetPath, ruleScopeKey(scopeOf(proposal)), proposal.isNegative, lesson.content.trim(),
         ])).digest("hex");
-        const identityMatches = playbook.bullets.filter(bullet => bullet.id === plannedId);
+        // Separate digest chunks so ordinary secret redaction does not mistake
+        // an opaque rule ID for a contiguous credential. Retain all 256 bits.
+        const plannedId = `b-manual-${identityDigest.slice(0, 32)}-${identityDigest.slice(32)}`;
+        // An older receipt still identifies this submission even if current
+        // privacy changes its text. Never recreate it under the new spelling.
+        const legacyId = `b-manual-${identityDigest}`;
+        const identityMatches = playbook.bullets.filter(bullet => bullet.id === plannedId || bullet.id === legacyId);
         if (identityMatches.length && !identityMatches.every(bullet =>
           bullet.source === "manual" && bullet.validationHistory?.some(record =>
             record.method === "skipped" && record.reason === MANUAL_LESSON_REASON &&
@@ -616,6 +626,11 @@ export async function learnRules(lessons: unknown[], options: LearnRulesOptions 
       // An unavailable original policy cannot turn a duplicate acknowledgement
       // into a disclosure or leave an unacknowledged partially saved batch.
       const redact = await createRuleRedactor(displayBullets, refreshedConfig, { workspace, repoRoot });
+      if ([...result.added, ...result.existing].some(row => redact(row.id) !== row.id)) {
+        // An acknowledgement must retain its exact addressable identity. A
+        // masked ID cannot be used safely, and the raw ID may be protected.
+        throw new Error("A lesson rule ID is protected by source privacy; review its identity before retrying");
+      }
       result.targetPath = redact(targetPath);
       const protectValidation = (validation: ValidationResult): ValidationResult => ({
         ...validation, warnings: validation.warnings.map(warning => ({ ...warning, message: redact(warning.message) })),
@@ -631,10 +646,28 @@ export async function learnRules(lessons: unknown[], options: LearnRulesOptions 
       result.failed = result.failed.map(failure => ({ ...failure, error: redact(failure.error),
         ...(failure.validation ? { validation: protectValidation(failure.validation) } : {}),
       }));
+      if (!flags.dryRun && result.added.length > 0 &&
+        ruleBlockDecisionKey(decisions) !== ruleBlockDecisionKey(await loadRuleBlockDecisions(repoDir))) {
+        throw new Error("Forget decisions changed while preparing these lessons; retry before saving");
+      }
+      if (result.added.length > 0 || result.existing.length > 0) {
+        // The original lock authorizes only the original physical owner.
+        // Re-resolve configuration, aliases and worktree selection after all
+        // preparation, without reusing this request's earlier checkout cache.
+        await withFreshWorkspaceCache(async () => {
+          if (normalizeWorkspacePath(workspaceSelector) !== workspace) {
+            throw new Error("Lesson destination changed while preparing these lessons; retry before saving");
+          }
+          const currentConfig = await loadConfig({}, { cwd: workspace });
+          const currentRepoSelection = await resolveRepoPlaybookPath({ cwd: workspace });
+          const currentGlobalPath = await resolvePlaybookStoragePath(currentConfig.playbookPath);
+          const currentRepoPath = currentRepoSelection ? await resolvePlaybookStoragePath(currentRepoSelection) : null;
+          if (currentGlobalPath !== globalPath || currentRepoPath !== repoPath) {
+            throw new Error("Lesson destination changed while preparing these lessons; retry before saving");
+          }
+        });
+      }
       if (!flags.dryRun && result.added.length > 0) {
-        if (ruleBlockDecisionKey(decisions) !== ruleBlockDecisionKey(await loadRuleBlockDecisions(repoDir))) {
-          throw new Error("Forget decisions changed while preparing these lessons; retry before saving");
-        }
         await savePlaybook(playbook, targetPath, { untrusted: flags.target === "repo" });
       } else if (!flags.dryRun && result.existing.length > 0) {
         // A previous atomic rename may have succeeded before its directory

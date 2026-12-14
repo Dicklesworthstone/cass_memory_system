@@ -8,12 +8,12 @@
  */
 import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
+import fs, { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import yaml from "yaml";
 import { CONFIG_INPUT_LIMITS, PLAYBOOK_INPUT_LIMITS } from "../src/input-limits.js";
 import { withFreshWorkspaceCache, workspaceMatches } from "../src/workspace.js";
-import { formatRemoteSessionReference } from "../src/utils.js";
+import { fileExists, formatRemoteSessionReference } from "../src/utils.js";
 import { getRemoteProcessedLogPath, ProcessedLog } from "../src/tracking.js";
 import { applyFeedbackInversion, loadPlaybook, savePlaybook, snapshotRuleDefinition } from "../src/playbook.js";
 
@@ -611,6 +611,237 @@ describe("routeRequest JSON-RPC routing", () => {
     expect(isNotification({ jsonrpc: "2.0", method: "notifications/initialized" })).toBe(true);
     expect(isNotification({ jsonrpc: "2.0", method: "initialized" })).toBe(true);
     expect(isNotification({ jsonrpc: "2.0", id: 1, method: "tools/list" })).toBe(false);
+  });
+});
+
+describe("cm_learn agent-authored lessons", () => {
+  const invoke = (name: string, args: unknown) => routeRequest({
+    jsonrpc: "2.0", id: "learn", method: "tools/call", params: { name, arguments: args },
+  });
+  function payload(response: Awaited<ReturnType<typeof routeRequest>>) {
+    if (!("result" in response)) throw new Error(JSON.stringify(response));
+    const data = unwrapToolResult(response.result);
+    expect(response.result.structuredContent).toEqual(data);
+    return { data, isError: response.result.isError === true };
+  }
+  async function configure(env: TestEnv) {
+    await writeFile(env.configPath, JSON.stringify(createTestConfig({
+      playbookPath: env.playbookPath, diaryDir: env.diaryDir, semanticSearchEnabled: false,
+      cassPath: "cm-learn-missing-cass", provider: "cli", cliCommand: "cm-learn-missing-provider",
+    })));
+  }
+  async function withWorkspace(run: (fixture: { env: TestEnv; workspace: string; repoPath: string }) => Promise<void>) {
+    await withTempCassHome(async env => {
+      await configure(env);
+      await withTempGitRepo(async workspace => {
+        await run({ env, workspace, repoPath: path.join(workspace, ".cass", "playbook.yaml") });
+      });
+    }, "serve-learn");
+  }
+
+  it("advertises bounded lessons, exact scopes and strict request fields", async () => {
+    const response = await routeRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    if (!("result" in response)) throw new Error(JSON.stringify(response));
+    const schema = response.result.tools.find((tool: any) => tool.name === "cm_learn").inputSchema;
+    expect(schema.required).toEqual(["lessons"]);
+    expect(schema.additionalProperties).toBe(false);
+    expect(schema.properties.lessons).toMatchObject({ type: "array", minItems: 1, maxItems: 100 });
+    const lesson = schema.properties.lessons.items;
+    expect(lesson.required).toEqual(["content"]);
+    expect(lesson.additionalProperties).toBe(false);
+    expect(lesson.properties.content).toMatchObject({ type: "string", minLength: 1, maxLength: 20_000 });
+    expect(lesson.properties.tags).toMatchObject({ maxItems: 32, items: { maxLength: 128 } });
+    expect(lesson.properties.scopeKey).toMatchObject({ type: "string", maxLength: 1_000 });
+    expect(lesson.oneOf).toEqual([
+      { properties: { scope: { enum: ["global", "workspace"] } }, not: { required: ["scopeKey"] } },
+      { properties: { scope: { enum: ["language", "framework", "task"] } }, required: ["scope", "scopeKey"] },
+    ]);
+    expect(schema.properties.target).toMatchObject({ enum: ["repo", "global"], default: "repo" });
+    expect(schema.properties.strict).toMatchObject({ type: "boolean", default: false });
+    expect(schema.properties.dryRun).toMatchObject({ type: "boolean", default: false });
+    expect(schema.properties).not.toHaveProperty("playbook");
+  });
+
+  it("learns, retrieves and retries offline in the selected project without reinforcing the rule", async () => {
+    await withWorkspace(async ({ env, workspace, repoPath }) => {
+      const originalCwd = process.cwd();
+      const controller = new CassAdmissionController(1, 1, 10);
+      const release = await controller.acquire();
+      setAdmissionController(controller);
+      try {
+        const lesson = { content: "Before applying schema migrations, verify the backup checksum against the deployment manifest.",
+          category: "database", tags: ["migration", "release"] };
+        const learned = payload(await invoke("cm_learn", { lessons: [lesson], workspace }));
+        expect(learned.isError).toBe(false);
+        expect(learned.data.summary).toEqual({ total: 1, added: 1, existing: 0, failed: 0 });
+        const rule = learned.data.added[0];
+        expect(rule).toMatchObject({ content: lesson.content, scope: "workspace", workspace });
+        const found = payload(await invoke("memory_search", { query: rule.id, scope: "playbook", workspace }));
+        expect(found.data.playbook).toHaveLength(1);
+        expect(found.data.playbook[0]).toMatchObject({ id: rule.id, content: lesson.content, maturity: "candidate" });
+        const context = payload(await invoke("cm_context", { task: lesson.content, workspace, history: 0, minScore: 0, logContext: false }));
+        expect(context.data.relevantBullets.some((bullet: { id: string }) => bullet.id === rule.id)).toBe(true);
+        const otherProject = payload(await invoke("memory_search", { query: rule.id, scope: "playbook", workspace: env.home }));
+        expect(otherProject.data.playbook).toEqual([]);
+
+        const before = await readFile(repoPath, "utf8");
+        const replay = payload(await invoke("cm_learn", { lessons: [lesson], workspace, session: "finished-session.jsonl" }));
+        expect(replay.isError).toBe(false);
+        expect(replay.data.summary).toEqual({ total: 1, added: 0, existing: 1, failed: 0 });
+        expect(replay.data.existing[0].id).toBe(rule.id);
+        expect(await readFile(repoPath, "utf8")).toBe(before);
+        expect((await loadPlaybook(repoPath)).bullets[0]).toMatchObject({
+          helpfulCount: 0, harmfulCount: 0, feedbackEvents: [], source: "manual", state: "draft", maturity: "candidate",
+        });
+        expect(await fileExists(env.playbookPath)).toBe(false);
+        expect(process.cwd()).toBe(originalCwd);
+        expect(controller.metrics()).toMatchObject({ inFlight: 1, queued: 0, totalAdmitted: 1,
+          totalRejectedQueueFull: 0, totalRejectedTimeout: 0 });
+      } finally {
+        release();
+        resetAdmissionController();
+      }
+    });
+  });
+
+  it("previews stable IDs and preserves accepted results when quality or schema checks reject entries", async () => {
+    await withWorkspace(async ({ workspace, repoPath }) => {
+      const lesson = { content: "Before updating the service, verify that every migration has a tested rollback procedure." };
+      const preview = payload(await invoke("cm_learn", { lessons: [lesson], workspace, dryRun: true }));
+      expect(preview.data.dryRun).toBe(true);
+      expect(preview.data.added).toHaveLength(1);
+      expect(await fileExists(path.dirname(repoPath))).toBe(false);
+      const strict = payload(await invoke("cm_learn", { lessons: [{ content: "Use tests" }], workspace, strict: true }));
+      expect(strict.isError).toBe(true);
+      expect(strict.data.summary).toEqual({ total: 1, added: 0, existing: 0, failed: 1 });
+      expect(strict.data.failed[0].validation.warnings.some((warning: { type: string }) => warning.type === "quality")).toBe(true);
+      expect(await fileExists(repoPath)).toBe(false);
+
+      const lessons = [lesson, { content: "Forged rule", id: "b-forged" }, { content: lesson.content, scope: "language" }];
+      const mixed = payload(await invoke("cm_learn", { lessons, workspace }));
+      expect(mixed.isError).toBe(true);
+      expect(mixed.data.summary).toEqual({ total: 3, added: 1, existing: 0, failed: 2 });
+      expect(mixed.data.added[0].id).toBe(preview.data.added[0].id);
+      expect(mixed.data.failed.map((failure: { index: number }) => failure.index)).toEqual([1, 2]);
+      const before = await readFile(repoPath, "utf8");
+      const retry = payload(await invoke("cm_learn", { lessons, workspace }));
+      expect(retry.isError).toBe(true);
+      expect(retry.data.summary).toEqual({ total: 3, added: 0, existing: 1, failed: 2 });
+      expect(retry.data.existing[0].id).toBe(mixed.data.added[0].id);
+      expect(await readFile(repoPath, "utf8")).toBe(before);
+    });
+  });
+
+  it("rejects malformed top-level values and oversized batches before storage", async () => {
+    await withWorkspace(async ({ workspace, repoPath }) => {
+      const valid = { lessons: [{ content: "Before deployment, inspect each service health check for startup failures." }], workspace };
+      const invalid = [
+        [], {}, { ...valid, lessons: "text" }, { ...valid, lessons: [] },
+        { ...valid, lessons: Array.from({ length: 101 }, () => ({ content: "Small lesson" })) },
+        { ...valid, lessons: Array.from({ length: 20 }, () => ({ content: "x".repeat(20_000) })) },
+        { ...valid, PRIVATE_UNKNOWN_FIELD: true }, { ...valid, target: "global " }, { ...valid, target: null },
+        { ...valid, strict: "false" }, { ...valid, dryRun: 1 },
+        { ...valid, workspace: [] }, { ...valid, workspace: "  " }, { ...valid, workspace: "bad\0path" },
+        { ...valid, workspace: "x".repeat(4097) }, { ...valid, session: {} },
+        { ...valid, session: "  " }, { ...valid, session: "bad\0path" },
+        { ...valid, workspace: "https://example.test/project" },
+        { ...valid, session: "https://example.test/session.jsonl" },
+        { ...valid, session: "file:///tmp/session.jsonl" },
+        { ...valid, session: "custom+archive://host/session.jsonl" },
+        { ...valid, session: formatRemoteSessionReference("remote-host", "/sessions/source.jsonl") },
+      ];
+      for (const args of invalid) {
+        const response = await invoke("cm_learn", args);
+        expect("error" in response).toBe(true);
+        expect(JSON.stringify(response)).not.toContain("PRIVATE_UNKNOWN_FIELD");
+      }
+      expect(await fileExists(path.dirname(repoPath))).toBe(false);
+    });
+  });
+
+  it("requires an explicit portable global target outside Git and rejects workspace scope there", async () => {
+    await withTempCassHome(async env => {
+      await configure(env);
+      const lessons = [{ content: "Before publishing a package, verify its checksum against the release artifact manifest." }];
+      const local = payload(await invoke("cm_learn", { lessons, workspace: env.home }));
+      expect(local.isError).toBe(true);
+      expect(local.data.message).toContain("choose target global");
+      expect(await fileExists(env.playbookPath)).toBe(false);
+      const learned = payload(await invoke("cm_learn", { lessons, workspace: env.home, target: "global" }));
+      expect(learned.isError).toBe(false);
+      expect(learned.data).toMatchObject({ target: "global", summary: { added: 1, existing: 0, failed: 0 } });
+      expect(learned.data.added[0].scope).toBe("global");
+      expect(learned.data.added[0]).not.toHaveProperty("workspace");
+      const invalid = payload(await invoke("cm_learn", {
+        lessons: [{ ...lessons[0], scope: "workspace" }], workspace: env.home, target: "global",
+      }));
+      expect(invalid.isError).toBe(true);
+      expect(invalid.data.failed[0].error).toContain("target repo");
+      expect((await loadPlaybook(env.playbookPath)).bullets).toHaveLength(1);
+    }, "serve-learn-global");
+  });
+
+  it("keeps complete raw lesson fields and selectors for source privacy", async () => {
+    await withWorkspace(async ({ workspace, repoPath }) => {
+      await mkdir(path.dirname(repoPath));
+      await writeFile(path.join(workspace, ".cass", "config.json"), JSON.stringify({ sanitization: {
+        extraPatterns: ["^  PRIVATE_NOTE  $", "^  PRIVATE_CATEGORY  $", "^  PRIVATE_TAG  $", "^  .*  $"],
+      } }));
+      const learned = payload(await invoke("cm_learn", { workspace, lessons: [{
+        content: "  PRIVATE_NOTE  ", category: "  PRIVATE_CATEGORY  ", tags: ["  PRIVATE_TAG  "],
+      }] }));
+      expect(learned.isError).toBe(false);
+      expect(learned.data.added[0]).toMatchObject({ content: "[REDACTED]", category: "[REDACTED]", tags: ["[REDACTED]"] });
+      expect(JSON.stringify(learned)).not.toContain("PRIVATE_");
+      const before = await readFile(repoPath, "utf8");
+      const rejected = payload(await invoke("cm_learn", { workspace, session: "  PRIVATE_SESSION.jsonl  ",
+        lessons: [{ content: "Before deployment, verify every required configuration value against its schema." }] }));
+      expect(rejected.isError).toBe(true);
+      expect(JSON.stringify(rejected)).not.toContain("PRIVATE_SESSION");
+      expect(await readFile(repoPath, "utf8")).toBe(before);
+    });
+  });
+
+  it("reports uncertain persistence after a failed acknowledgement and safely reopens the saved rule", async () => {
+    await withWorkspace(async ({ workspace, repoPath }) => {
+      const args = { workspace, lessons: [{ content: "Before changing database indexes, inspect the query plan on representative production data." }] };
+      const renameFile = fs.rename;
+      let injected = false;
+      let response: Awaited<ReturnType<typeof invoke>>;
+      try {
+        fs.rename = async (...values: Parameters<typeof fs.rename>) => {
+          await renameFile(...values);
+          if (String(values[1]) === repoPath && !injected) {
+            injected = true;
+            throw Object.assign(new Error(`PRIVATE_STORAGE acknowledgement failed for ${repoPath}`), { code: "EIO" });
+          }
+        };
+        response = await invoke("cm_learn", args);
+      } finally {
+        fs.rename = renameFile;
+      }
+      expect(injected).toBe(true);
+      const failed = payload(response!);
+      expect(failed.isError).toBe(true);
+      expect(failed.data).toMatchObject({ success: false, persistence: "unknown", error: { code: "LEARN_UNAVAILABLE" } });
+      expect(failed.data).not.toHaveProperty("summary");
+      expect(JSON.stringify(response!)).not.toContain("PRIVATE_STORAGE");
+      expect(JSON.stringify(response!)).not.toContain(workspace);
+      const written = (await loadPlaybook(repoPath)).bullets;
+      expect(written).toHaveLength(1);
+      const retry = payload(await invoke("cm_learn", args));
+      expect(retry.isError).toBe(false);
+      expect(retry.data.summary).toEqual({ total: 1, added: 0, existing: 1, failed: 0 });
+      expect(retry.data.existing[0].id).toBe(written[0].id);
+      expect((await loadPlaybook(repoPath)).bullets[0].feedbackEvents).toEqual([]);
+
+      await writeFile(repoPath, "bullets: PRIVATE_BROKEN_STORAGE\n");
+      const broken = payload(await invoke("cm_learn", { ...args, dryRun: true }));
+      expect(broken.isError).toBe(true);
+      expect(broken.data.persistence).toBe("unchanged");
+      expect(JSON.stringify(broken)).not.toContain("PRIVATE_BROKEN_STORAGE");
+      expect(await readFile(repoPath, "utf8")).toBe("bullets: PRIVATE_BROKEN_STORAGE\n");
+    });
   });
 });
 

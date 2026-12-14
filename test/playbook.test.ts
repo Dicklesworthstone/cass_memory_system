@@ -149,6 +149,8 @@ describe("Agent-authored lesson storage", () => {
       expect(result.added[2]).toMatchObject({ scope: "language", scopeKey: "TypeScript" });
       const stored = await loadPlaybook(repoPath);
       expect(stored.bullets).toHaveLength(4);
+      const redact = await createRuleRedactor(stored.bullets, await loadConfig({}, { cwd: workspace }), { workspace });
+      for (const rule of result.added) expect(redact(rule.id)).toBe(rule.id);
       for (const rule of stored.bullets) {
         expect(rule).toMatchObject({ source: "manual", state: "draft", maturity: "candidate", helpfulCount: 0, harmfulCount: 0, feedbackEvents: [] });
         expect(rule.validationHistory?.every(record => record.method === "skipped" && record.evidence.length === 0)).toBe(true);
@@ -255,6 +257,12 @@ describe("Agent-authored lesson storage", () => {
 
   it("enforces input bounds and the existing strict quality gate without any provider calls", async () => {
     await withLessonRepo(async ({ workspace, repoPath }) => {
+      for (const session of ["https://example.test/session.jsonl", "file:///tmp/session.jsonl", "custom+archive://host/session.jsonl"]) {
+        await expect(learnRules([{ content: "Before deployment, verify the migration plan against the database schema." }], {
+          workspace, session,
+        })).rejects.toThrow("local transcript path");
+      }
+      expect(await fileExists(path.dirname(repoPath))).toBe(false);
       await expect(learnRules([], { workspace })).rejects.toThrow("1 to 100");
       await expect(learnRules(Array.from({ length: LEARN_RULES_LIMITS.maxLessons + 1 }, () => ({ content: "x" })), { workspace }))
         .rejects.toThrow("1 to 100");
@@ -403,6 +411,148 @@ describe("Agent-authored lesson storage", () => {
         }
       });
     }
+  });
+
+  it("rejects a queued write after its global destination is repointed, then retries against the current owner", async () => {
+    for (const change of ["configuration", "directory-alias"] as const) {
+      await withLessonRepo(async ({ directory, workspace, memory, globalPath }) => {
+        const configPath = path.join(memory, "config.json");
+        const config = JSON.parse(await fs.readFile(configPath, "utf8"));
+        let initialTarget = path.join(await fs.realpath(memory), path.basename(globalPath));
+        let updatedTarget = path.join(await fs.realpath(memory), "updated-playbook.yaml");
+        const alias = path.join(directory, "selected-store");
+        if (change === "directory-alias") {
+          const initialStore = path.join(directory, "initial-store");
+          const updatedStore = path.join(directory, "updated-store");
+          await fs.mkdir(initialStore);
+          await fs.mkdir(updatedStore);
+          initialTarget = path.join(await fs.realpath(initialStore), "playbook.yaml");
+          updatedTarget = path.join(await fs.realpath(updatedStore), "playbook.yaml");
+          await fs.symlink(path.dirname(initialTarget), alias, process.platform === "win32" ? "junction" : "dir");
+          await fs.writeFile(configPath, JSON.stringify({ ...config, playbookPath: path.join(alias, "playbook.yaml") }));
+        }
+        const lesson = { content: "Before deploying a release, verify every artifact checksum against its signed manifest." };
+        const preview = await learnRules([lesson], { workspace, target: "global", dryRun: true });
+        let unlock!: () => void;
+        let announceLocked!: () => void;
+        let announceQueued!: () => void;
+        const released = new Promise<void>(resolve => { unlock = resolve; });
+        const locked = new Promise<void>(resolve => { announceLocked = resolve; });
+        const queued = new Promise<void>(resolve => { announceQueued = resolve; });
+        const holding = withLock(initialTarget, async () => { announceLocked(); await released; });
+        await locked;
+
+        const mkdir = fs.mkdir;
+        fs.mkdir = ((...args: Parameters<typeof fs.mkdir>) => {
+          const operation = mkdir(...args);
+          if (String(args[0]) === `${initialTarget}.lock.d`) announceQueued();
+          return operation;
+        }) as typeof fs.mkdir;
+        const learning = learnRules([lesson], { workspace, target: "global" }).then(
+          result => ({ result, error: undefined }),
+          error => ({ result: undefined, error }),
+        );
+        try {
+          await Promise.race([queued, learning.then(attempt => {
+            throw attempt.error ?? new Error("Lesson unexpectedly completed before acquiring the held lock");
+          })]);
+          if (change === "configuration") {
+            await fs.writeFile(configPath, JSON.stringify({ ...config, playbookPath: updatedTarget }));
+          } else {
+            await fs.rename(alias, alias + ".previous");
+            await fs.symlink(path.dirname(updatedTarget), alias, process.platform === "win32" ? "junction" : "dir");
+          }
+        } finally {
+          fs.mkdir = mkdir;
+          unlock();
+          await holding;
+        }
+        const attempt = await learning;
+        expect(attempt.result).toBeUndefined();
+        expect(attempt.error).toBeInstanceOf(Error);
+        expect(String(attempt.error)).toContain("Lesson destination changed");
+        expect(String(attempt.error)).not.toContain(directory);
+        expect(await fileExists(initialTarget)).toBe(false);
+        expect(await fileExists(updatedTarget)).toBe(false);
+
+        const retry = await learnRules([lesson], { workspace, target: "global" });
+        expect(retry.summary).toEqual({ total: 1, added: 1, existing: 0, failed: 0 });
+        expect(retry.targetPath).toBe(updatedTarget);
+        expect(retry.added[0].id).not.toBe(preview.added[0].id);
+        const repeated = await learnRules([lesson], { workspace, target: "global" });
+        expect(repeated.summary).toEqual({ total: 1, added: 0, existing: 1, failed: 0 });
+        expect(repeated.existing[0].id).toBe(retry.added[0].id);
+        expect((await loadPlaybook(updatedTarget)).bullets[0]).toMatchObject({ helpfulCount: 0, feedbackEvents: [] });
+        expect(await fileExists(initialTarget)).toBe(false);
+      });
+    }
+  });
+
+  it("rejects protected acknowledgement IDs without disclosing them or partially saving a mixed batch", async () => {
+    await withLessonRepo(async ({ directory, workspace, repoPath }) => {
+      const source = path.join(directory, "private-rule-source");
+      await fs.mkdir(source);
+      execFileSync("git", ["init", "-q"], { cwd: source, stdio: "ignore" });
+      await fs.mkdir(path.join(source, ".cass"));
+      await fs.writeFile(path.join(source, ".cass", "config.json"), JSON.stringify({ sanitization: {
+        extraPatterns: ["PRIVATE_RULE_ID"],
+      } }));
+      const session = path.join(source, "session.jsonl");
+      await fs.writeFile(session, JSON.stringify({ type: "session_meta", payload: { cwd: source } }) + "\n");
+      const existing = { content: "Before running database migrations, verify the latest backup can be restored." };
+      const playbook = createEmptyPlaybook();
+      addBullet(playbook, { ...existing, id: "b-PRIVATE_RULE_ID", category: "general", scope: "workspace", source: "manual" }, session);
+      await savePlaybook(playbook, repoPath);
+      const before = await fs.readFile(repoPath, "utf8");
+      const lessons = [
+        { content: "Before publishing a package, verify its dependency lockfile matches the tested installation." },
+        existing,
+      ];
+
+      for (const dryRun of [false, true]) {
+        const attempt = await learnRules(lessons, { workspace, dryRun }).then(
+          result => ({ result, error: undefined }),
+          error => ({ result: undefined, error }),
+        );
+        expect(attempt.result).toBeUndefined();
+        expect(attempt.error).toBeInstanceOf(Error);
+        expect(String(attempt.error)).toContain("rule ID is protected by source privacy");
+        expect(String(attempt.error)).not.toContain("PRIVATE_RULE_ID");
+        expect(await fs.readFile(repoPath, "utf8")).toBe(before);
+        expect((await loadPlaybook(repoPath)).bullets).toHaveLength(1);
+      }
+    });
+  });
+
+  it("recognizes legacy deterministic IDs after privacy changes without recreating their instructions", async () => {
+    await withLessonRepo(async ({ workspace, globalPath }) => {
+      await fs.mkdir(path.join(workspace, ".cass"));
+      const policyPath = path.join(workspace, ".cass", "config.json");
+      await fs.writeFile(policyPath, JSON.stringify({ sanitization: { extraPatterns: ["ORIGINAL_PRIVATE"] } }));
+      const lesson = { content: "Before deployment, compare ORIGINAL_PRIVATE and FUTURE_PRIVATE against the signed release manifest." };
+      const learned = await learnRules([lesson], { workspace, target: "global" });
+      const stored = await loadPlaybook(globalPath);
+      const legacyId = "b-manual-" + createHash("sha256").update(JSON.stringify([
+        learned.targetPath, JSON.stringify(["global"]), false, lesson.content.trim(),
+      ])).digest("hex");
+      stored.bullets[0].id = legacyId;
+      await savePlaybook(stored, globalPath);
+      const before = await fs.readFile(globalPath, "utf8");
+      await fs.writeFile(policyPath, JSON.stringify({ sanitization: { extraPatterns: ["ORIGINAL_PRIVATE", "FUTURE_PRIVATE"] } }));
+
+      // Neither the raw input nor today's sanitized input equals the older
+      // stored text. The old deterministic receipt must still prevent a copy.
+      const attempt = await learnRules([lesson], { workspace, target: "global" }).then(
+        result => ({ result, error: undefined }),
+        error => ({ result: undefined, error }),
+      );
+      expect(attempt.result).toBeUndefined();
+      expect(attempt.error).toBeInstanceOf(Error);
+      expect(String(attempt.error)).toContain("rule ID is protected by source privacy");
+      expect(String(attempt.error)).not.toContain(legacyId);
+      expect(await fs.readFile(globalPath, "utf8")).toBe(before);
+      expect((await loadPlaybook(globalPath)).bullets).toHaveLength(1);
+    });
   });
 
   it("applies anchored privacy to complete input before trimming and rejects protected selectors", async () => {

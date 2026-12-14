@@ -7,6 +7,8 @@ import { safeCassSearchWithDegraded } from "../cass.js";
 import { loadConfig } from "../config.js";
 import { createDiaryPolicyResolver, loadAllDiaries, readDiaryEntry, searchDiaries } from "../diary.js";
 import { captureHistoryPolicyWorkspaces, parseHistoryHit, readHistoryEvidence, resolveHistoryPolicyWorkspaces } from "../history-evidence.js";
+import { assertInputLimits, assertTextSize } from "../input-limits.js";
+import { VALIDATOR_SCOPE_KEY_CHARS } from "../llm.js";
 import { applyOutcomeFeedback, loadOutcomes, recordOutcome, replayOutcomeLog, scoreImplicitFeedback } from "../outcome.js";
 import { findBulletConflicts } from "../curate.js";
 import {
@@ -44,6 +46,7 @@ import {
   type ScoreBulletsMeta,
 } from "./context.js";
 import { recordFeedback } from "./mark.js";
+import { learnRules, LEARN_RULES_LIMITS } from "./playbook.js";
 import { retractFeedbackSubmission } from "./undo.js";
 import { buildWhyResult, lookupWhyBullet } from "./why.js";
 import { withFreshWorkspaceCache } from "../workspace.js";
@@ -367,6 +370,48 @@ const TOOL_DEFS = [
         },
       },
       required: ["task"],
+    },
+  },
+  {
+    name: "cm_learn",
+    description: "Save lessons already extracted by an agent, without cass or another model call. Defaults to the selected repository; choose global for portable advice. Exact repeats in the same scope and polarity return existing IDs without increasing confidence. New lessons are manual draft candidates.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        lessons: {
+          type: "array", minItems: 1, maxItems: LEARN_RULES_LIMITS.maxLessons,
+          description: `Lessons to store; the complete lessons array must fit within ${LEARN_RULES_LIMITS.maxBytes} UTF-8 bytes. Invalid entries are reported individually, preserving accepted IDs.`,
+          items: {
+            type: "object",
+            properties: {
+              content: { type: "string", minLength: 1, maxLength: LEARN_RULES_LIMITS.maxContentChars, pattern: "\\S", description: "One specific, reusable instruction" },
+              category: { type: "string", minLength: 1, maxLength: LEARN_RULES_LIMITS.maxCategoryChars, pattern: "\\S", default: "general" },
+              tags: { type: "array", maxItems: LEARN_RULES_LIMITS.maxTags,
+                items: { type: "string", minLength: 1, maxLength: LEARN_RULES_LIMITS.maxTagChars, pattern: "\\S" } },
+              antiPattern: { type: "boolean", default: false, description: "Store a pitfall to avoid" },
+              scope: { type: "string", enum: ["global", "workspace", "language", "framework", "task"],
+                description: "Defaults to workspace for target repo, or global for target global. Workspace scope requires target repo." },
+              scopeKey: { type: "string", minLength: 1, maxLength: VALIDATOR_SCOPE_KEY_CHARS, pattern: "\\S",
+                description: "Exact selector, required only for language, framework or task scope" },
+            },
+            required: ["content"],
+            oneOf: [
+              { properties: { scope: { enum: ["global", "workspace"] } }, not: { required: ["scopeKey"] } },
+              { properties: { scope: { enum: ["language", "framework", "task"] } }, required: ["scope", "scopeKey"] },
+            ],
+            additionalProperties: false,
+          },
+        },
+        workspace: { type: "string", minLength: 1, maxLength: 4096, pattern: "\\S", not: { pattern: "\\u0000" },
+          description: "Existing local project directory; selects configuration and repository ownership without changing the server directory" },
+        target: { type: "string", enum: ["repo", "global"], default: "repo", description: "Repository storage by default; explicitly choose global for portable lessons or a directory outside Git" },
+        session: { type: "string", minLength: 1, maxLength: 4096, pattern: "\\S", not: { pattern: "\\u0000" },
+          description: "Optional local source transcript, relative to workspace; retained as provenance without extracting or validating with a model" },
+        strict: { type: "boolean", default: false, description: "Reject lessons with quality warnings; category suggestions alone do not reject a lesson" },
+        dryRun: { type: "boolean", default: false, description: "Preview stable IDs and validation without creating or changing storage" },
+      },
+      required: ["lessons"],
+      additionalProperties: false,
     },
   },
   {
@@ -976,6 +1021,62 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       });
       const conflicts = pairs.map(pair => redactConflictForDisplay(pair, redact));
       return { bulletsChecked: bullets.length, count: conflicts.length, conflicts };
+    }
+    case "cm_learn": {
+      if (!args || typeof args !== "object" || Array.isArray(args)) {
+        throw new Error("cm_learn arguments must be an object");
+      }
+      assertArgs(args, { lessons: "array" });
+      const accepted = new Set(["lessons", "workspace", "target", "session", "strict", "dryRun"]);
+      if (Object.keys(args).some(key => !accepted.has(key))) {
+        throw new Error("cm_learn accepts only lessons, workspace, target, session, strict and dryRun");
+      }
+      if (args.lessons.length === 0 || args.lessons.length > LEARN_RULES_LIMITS.maxLessons) {
+        throw new Error(`lessons must contain 1 to ${LEARN_RULES_LIMITS.maxLessons} rules`);
+      }
+      const strict = booleanOption(args, "strict");
+      const dryRun = booleanOption(args, "dryRun");
+      const target = args.target === undefined ? "repo" : args.target;
+      if (target !== "repo" && target !== "global") throw new Error("target must be repo or global");
+      for (const key of ["workspace", "session"] as const) {
+        const value = args[key];
+        if (value !== undefined && (typeof value !== "string" || !value.trim() || value.length > 4096 || value.includes("\0"))) {
+          throw new Error(`${key} must be a non-empty local path of at most 4096 characters`);
+        }
+        if (value !== undefined && (/^[a-z][a-z\d+.-]*:\/\//i.test(value.trim()) || parseRemoteSessionReference(value.trim()))) {
+          throw new Error(`${key} must be local; use memory_reflect for mapped remote sessions`);
+        }
+      }
+      try {
+        assertInputLimits(args.lessons, { maxBytes: LEARN_RULES_LIMITS.maxBytes, maxArrayLength: LEARN_RULES_LIMITS.maxLessons,
+          maxObjectKeys: 32, maxDepth: 5, maxNodes: 5000 }, "lessons");
+        assertTextSize(JSON.stringify(args.lessons), LEARN_RULES_LIMITS.maxBytes, "lessons");
+      } catch {
+        throw new Error(`lessons exceed the supported input bounds; use at most ${LEARN_RULES_LIMITS.maxLessons} lessons and ${LEARN_RULES_LIMITS.maxBytes} UTF-8 bytes`);
+      }
+
+      let result: Awaited<ReturnType<typeof learnRules>>;
+      try {
+        // Preserve complete raw strings for source privacy. Manual lessons
+        // never need cass admission or another extraction/model request.
+        result = await learnRules(args.lessons, {
+          workspace: args.workspace, target, session: args.session, strict, dryRun,
+        });
+      } catch {
+        // Infrastructure errors can contain paths or protected source text.
+        // A failed acknowledgement after rename does not prove no write occurred.
+        const message = dryRun
+          ? "Lesson preview could not be completed. Check the local Git workspace (or choose target global), source privacy settings, and memory configuration."
+          : "Lesson storage could not be confirmed. Check the local Git workspace (or choose target global), source privacy settings, and memory configuration. The write may have completed; retry the same lessons with the same workspace and target to recover existing IDs without adding confidence.";
+        throw new ToolExecutionError({ success: false, persistence: dryRun ? "unchanged" : "unknown",
+          error: { code: "LEARN_UNAVAILABLE", message }, message });
+      }
+      if (!result.success) {
+        throw new ToolExecutionError({ ...result, message: dryRun
+          ? "Some lesson previews were rejected. Inspect failed entries; added and existing contain the successful previews."
+          : "Some lessons were rejected. Stored and existing instructions remain listed with their IDs; correct the failed entries." });
+      }
+      return result;
     }
     case "cm_feedback": {
       assertArgs(args, { bulletId: "string" });

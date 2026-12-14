@@ -1250,7 +1250,7 @@ model; environment payloads, reasoning blocks, and media are omitted. Automatic
 rule feedback uses conversational evidence separately, so a tool response listing
 playbook rules or feedback examples cannot award those rules confidence.
 
-**Should agents write their own lessons?** They don't need to. cm is built so that a separate reflection step pulls lessons out of the transcript, and the working agent can just finish its task. If your agents do end with a list such as `Lessons for memory: ...`, that is fine input: reflection reaches it as the pending source windows are processed. Treat such lists as hints for the diary, not as rules: cm still checks candidate rules against history and feedback before trusting them.
+**Should agents write their own lessons?** They can use MCP `cm_learn` to save advice they have already extracted, without another model call. These lessons enter the playbook as manual draft candidates, with no claimed historical validation or extra confidence. Reflection can still discover lessons directly from the transcript, including a closing list such as `Lessons for memory: ...`, as pending source windows are processed. Helpful/harmful feedback and outcomes provide separate evidence about a rule's effectiveness.
 
 **Generate a diary from an archived session.** `cm diary ./session.jsonl --json`
 uses the session's recorded project for extraction settings, even when you run
@@ -2733,6 +2733,7 @@ server does not enable cross-origin browser access with CORS headers.
 | Tool | Purpose | Parameters |
 |------|---------|------------|
 | `cm_context` | Get relevant rules + history for a task | `task: string, limit?: number, top?: number (deprecated), minScore?: number (0–10 relevance), history?: number, historySource?: "auto" \| "cass" \| "diary", days?: number, workspace?: string, language?: string, framework?: string, taskType?: string, maxTokens?: number, sessionId?: string, logContext?: boolean` |
+| `cm_learn` | Save agent-authored lessons without another model call; return existing IDs on retry | `lessons: {content: string, category?: string, tags?: string[], antiPattern?: boolean, scope?: string, scopeKey?: string}[], workspace?: string, target?: "repo" \| "global", session?: string, strict?: boolean, dryRun?: boolean` |
 | `cm_feedback` | Record helpful/harmful feedback; reuse a request ID for safe retries | `bulletId: string, helpful?: boolean, harmful?: boolean, reason?: string, session?: string, workspace?: string, requestId?: string` |
 | `cm_feedback_retract` | Correct one mistaken observation using its original submission identity | `bulletId: string, requestId?: string, outcomeId?: string` (exactly one), `workspace?: string, dryRun?: boolean` |
 | `cm_outcome` | Record a session outcome and apply implicit feedback | `sessionId: string, outcome: "success" \| "failure" \| "mixed" \| "partial", rulesUsed?: string[], workspace?: string, apply?: boolean (default true)` |
@@ -2744,13 +2745,77 @@ server does not enable cross-origin browser access with CORS headers.
 | `cm_conflicts` | List directly opposing instructions with clause evidence for scope review | `category?: string, workspace?: string` |
 
 For a server serving several projects, pass the same `workspace` to `cm_context`,
-`memory_search`, `cm_why`, `cm_feedback`, `cm_feedback_retract`, `cm_outcome`, and `cm_outcome_apply`. These tools resolve that project's playbook
+`memory_search`, `cm_why`, `cm_learn`, `cm_feedback`, `cm_feedback_retract`, `cm_outcome`, and `cm_outcome_apply`. These tools resolve that project's playbook
 and configuration without changing the server's working directory. Feedback
 prefers the selected repository rule, then a global rule with the requested ID;
 it does not fall back to another project's rule. An unreadable repository
 playbook is an error, since silently updating a global rule could credit the
 wrong instruction. Named scope filters on `cm_context` and `memory_search`
 have the same exact-match behavior as the CLI flags.
+
+### Save Lessons From the Working Agent
+
+Call `cm_learn` when an agent has already identified a reusable instruction or
+pitfall. It stores the supplied lessons directly, without cass, an embedding
+request, or a second model call:
+
+```json
+{
+  "name": "cm_learn",
+  "arguments": {
+    "workspace": "/projects/api",
+    "lessons": [
+      {
+        "content": "Before applying schema migrations, verify the backup checksum against the deployment manifest.",
+        "category": "database",
+        "tags": ["migration", "release"]
+      },
+      {
+        "content": "Avoid combining a destructive schema migration with the application rollout that first requires it.",
+        "category": "database",
+        "antiPattern": true
+      }
+    ]
+  }
+}
+```
+
+The default `target: "repo"` requires a Git workspace and saves to its repository
+playbook. Use `target: "global"` explicitly for portable advice, including when
+working outside Git. Lessons default to workspace scope in a repository and
+global scope in global storage. Named `language`, `framework`, and `task` scopes
+require an exact `scopeKey`; global and workspace scopes do not accept one.
+Repository storage continues to restrict named rules to that repository.
+An optional local `session` path records provenance and source privacy. Remote
+sessions use `memory_reflect` with an authorized destination workspace.
+
+New instructions are manual draft candidates. They can be retrieved by
+`memory_search` or `cm_context` in the appropriate workspace, while confidence
+remains unchanged until separate feedback supplies evidence. Repeating the same
+instruction in the same scope and polarity returns its ID in `existing`, even
+when the response to an earlier save was lost. Repeats do not add votes, change
+tags, or revive retired rules. Use a distinct instruction when its meaning or
+applicability has changed.
+
+`dryRun: true` previews IDs and validation without changing storage.
+`strict: true` rejects quality warnings; category suggestions alone are advisory.
+The result separates `added`, `existing`, and indexed `failed` entries, with
+counts in `summary`. A partially accepted batch has MCP `isError: true` while
+preserving accepted IDs in both the text content and `structuredContent`.
+Correct the failed entries; accepted entries remain saved. An unexpected write
+or acknowledgement failure reports `persistence: "unknown"` because the write
+may have completed. Retry the same lessons with the same workspace and target
+to recover their existing IDs safely.
+
+Each call accepts 1–100 lessons and at most 256 KiB of serialized lesson input.
+Content is limited to 20,000 characters; categories and tags to 128 characters,
+with up to 32 tags per lesson; scope selectors to 1,000 characters. Unknown
+fields are rejected, including caller-supplied rule IDs, confidence, and owner
+paths. Current caller and source privacy protect complete input before trimming
+and protect every returned instruction. A source policy or owner changing while
+a write is queued stops that write so the caller can retry under current policy.
+
+### Search and Inspect Memory
 
 For local observations alone, call `memory_search` with `scope: "diary"`.
 The result contains a `diary` array and a `partial` flag. This mode never
