@@ -845,6 +845,221 @@ describe("cm_learn agent-authored lessons", () => {
   });
 });
 
+describe("cm_forget workspace correction", () => {
+  const invoke = (name: string, args: unknown) => routeRequest({
+    jsonrpc: "2.0", id: "forget-rule", method: "tools/call", params: { name, arguments: args },
+  });
+  function payload(response: Awaited<ReturnType<typeof invoke>>) {
+    if (!("result" in response)) throw new Error(JSON.stringify(response));
+    const data = unwrapToolResult(response.result);
+    expect(response.result.structuredContent).toEqual(data);
+    return { data, isError: response.result.isError === true };
+  }
+  async function withWorkspace(run: (args: { env: TestEnv; workspace: string; repoPath: string }) => Promise<void>) {
+    await withTempCassHome(async env => {
+      await writeFile(env.configPath, JSON.stringify(createTestConfig({
+        playbookPath: env.playbookPath, semanticSearchEnabled: false,
+        cassPath: "cm-forget-test-missing-cass", embeddingModel: "none",
+      })));
+      await withTempGitRepo(async workspace => {
+        await run({ env, workspace, repoPath: path.join(workspace, ".cass/playbook.yaml") });
+      });
+    }, "serve-forget");
+  }
+
+  it("advertises an exact workspace-bound correction without arbitrary write paths", async () => {
+    const response = await routeRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    if (!("result" in response)) throw new Error(JSON.stringify(response));
+    const schema = response.result.tools.find((tool: any) => tool.name === "cm_forget").inputSchema;
+    expect(schema.required).toEqual(["bulletId", "reason"]);
+    expect(schema.additionalProperties).toBe(false);
+    expect(schema.properties.bulletId).toMatchObject({ type: "string", minLength: 1, maxLength: 256 });
+    expect(schema.properties.reason).toMatchObject({ type: "string", minLength: 1, maxLength: 4096 });
+    expect(schema.properties.workspace).toMatchObject({ type: "string", minLength: 1, maxLength: 4096 });
+    expect(schema.properties.invert).toMatchObject({ type: "boolean", default: false });
+    expect(schema.properties.dryRun).toMatchObject({ type: "boolean", default: false });
+    expect(Object.keys(schema.properties).sort()).toEqual(["bulletId", "dryRun", "invert", "reason", "workspace"]);
+  });
+
+  it("learns, previews, forgets and retrieves one scoped warning offline without reviving the bad advice", async () => {
+    await withWorkspace(async ({ env, workspace, repoPath }) => {
+      const originalCwd = process.cwd();
+      const controller = new CassAdmissionController(1, 1, 10);
+      const release = await controller.acquire();
+      setAdmissionController(controller);
+      try {
+        const lesson = { content: "After a payment timeout, retry the charge with a fresh idempotency key.",
+          category: "database", scope: "language", scopeKey: "python" };
+        const session = path.join(env.home, "payment-session.jsonl");
+        await writeFile(session, JSON.stringify({ type: "session_meta", payload: { cwd: workspace } }) + "\n");
+        const learned = payload(await invoke("cm_learn", { lessons: [lesson], workspace, session }));
+        expect(learned.isError).toBe(false);
+        const bulletId = learned.data.added[0].id;
+        const search = (query: string, language = "python") => invoke("memory_search", {
+          query, language, scope: "playbook", workspace,
+        });
+        expect(payload(await search(bulletId)).data.playbook.map((rule: any) => rule.id)).toContain(bulletId);
+        const before = await readFile(repoPath, "utf8");
+        const correction = { bulletId, workspace, reason: "A new idempotency key can cause a duplicate charge", invert: true };
+        const preview = payload(await invoke("cm_forget", { ...correction, dryRun: true }));
+        expect(preview.isError).toBe(false);
+        expect(preview.data).toMatchObject({ success: true, target: "repo", dryRun: true,
+          changed: false, wouldChange: true, inverted: true });
+        expect(preview.data).not.toHaveProperty("antiPatternId");
+        expect(await readFile(repoPath, "utf8")).toBe(before);
+        const blockedPath = path.join(workspace, ".cass/blocked.log");
+        expect(await fileExists(blockedPath)).toBe(false);
+
+        const forgotten = payload(await invoke("cm_forget", correction));
+        expect(forgotten.isError).toBe(false);
+        expect(forgotten.data).toMatchObject({ success: true, bulletId, action: "forgotten",
+          target: "repo", dryRun: false, changed: true, inverted: true });
+        const antiPatternId = forgotten.data.antiPatternId;
+        expect(typeof antiPatternId).toBe("string");
+        const stored = await loadPlaybook(repoPath);
+        const original = stored.bullets.find(rule => rule.id === bulletId)!;
+        const warning = stored.bullets.find(rule => rule.id === antiPatternId)!;
+        expect(original).toMatchObject({ deprecated: true, state: "retired", replacedBy: antiPatternId });
+        expect(warning).toMatchObject({ kind: "anti_pattern", type: "anti-pattern", isNegative: true,
+          scope: "language", scopeKey: "python", helpfulCount: 0, harmfulCount: 0, feedbackEvents: [] });
+        expect(warning.workspace).toBe(original.workspace);
+        expect(warning.sourceSessions).toEqual(original.sourceSessions);
+        expect(warning.content).toContain(correction.reason);
+        expect(payload(await search(bulletId)).data.playbook.some((rule: any) => rule.id === bulletId)).toBe(false);
+        expect(payload(await search(antiPatternId)).data.playbook.map((rule: any) => rule.id)).toContain(antiPatternId);
+        expect(payload(await search(antiPatternId, "typescript")).data.playbook).toEqual([]);
+        const elsewhere = payload(await invoke("memory_search", {
+          query: antiPatternId, language: "python", scope: "playbook", workspace: env.home,
+        }));
+        expect(elsewhere.data.playbook).toEqual([]);
+
+        const saved = await readFile(repoPath, "utf8");
+        const blocks = await readFile(blockedPath, "utf8");
+        const retry = payload(await invoke("cm_forget", correction));
+        expect(retry.isError).toBe(false);
+        expect(retry.data).toMatchObject({ changed: false, antiPatternId, inverted: true });
+        expect(payload(await invoke("cm_forget", { ...correction, dryRun: true })).data)
+          .toMatchObject({ changed: false, wouldChange: false, antiPatternId });
+        const relearn = payload(await invoke("cm_learn", { lessons: [lesson], workspace, session }));
+        expect(relearn.isError).toBe(true);
+        expect(relearn.data.summary).toEqual({ total: 1, added: 0, existing: 0, failed: 1 });
+        expect(relearn.data.failed[0].error).toContain("blocked by a prior forget decision");
+        expect(await readFile(repoPath, "utf8")).toBe(saved);
+        expect(await readFile(blockedPath, "utf8")).toBe(blocks);
+        expect(await fileExists(env.playbookPath)).toBe(false);
+        expect(process.cwd()).toBe(originalCwd);
+        expect(controller.metrics()).toMatchObject({ inFlight: 1, queued: 0, totalAdmitted: 1,
+          totalRejectedQueueFull: 0, totalRejectedTimeout: 0 });
+      } finally {
+        release();
+        resetAdmissionController();
+      }
+    });
+  });
+
+  it("selects the repository owner and never falls back through a corrupt or ambiguous repository", async () => {
+    await withWorkspace(async ({ env, workspace, repoPath }) => {
+      const bulletId = "b-owned-correction";
+      const global = createTestPlaybook([createTestBullet({ id: bulletId,
+        content: "Check every deployment health endpoint before routing traffic." })]);
+      await savePlaybook(global, env.playbookPath);
+      await savePlaybook(createTestPlaybook([createTestBullet({ id: bulletId,
+        content: "Retry a failed deployment without inspecting its startup logs.", scope: "workspace", workspace })]), repoPath);
+      const globalBytes = await readFile(env.playbookPath, "utf8");
+      const correction = { bulletId, workspace, reason: "The startup failure must be understood before retrying" };
+      const result = payload(await invoke("cm_forget", correction));
+      expect(result.isError).toBe(false);
+      expect(result.data).toMatchObject({ target: "repo", changed: true, inverted: false });
+      expect(await readFile(env.playbookPath, "utf8")).toBe(globalBytes);
+      expect(await fileExists(path.join(env.cassMemoryDir, "blocked.log"))).toBe(false);
+
+      const blockedBytes = await readFile(path.join(workspace, ".cass/blocked.log"), "utf8");
+      for (const invalid of [
+        "bullets: PRIVATE_CORRUPT_REPOSITORY\n",
+        yaml.stringify(createTestPlaybook([
+          createTestBullet({ id: bulletId, content: "Check startup logs before a retry." }),
+          createTestBullet({ id: bulletId, content: "Check migration status before a retry." }),
+        ])),
+      ]) {
+        await writeFile(repoPath, invalid);
+        const failed = payload(await invoke("cm_forget", correction));
+        expect(failed.isError).toBe(true);
+        expect(failed.data.persistence).toBe("unchanged");
+        expect(JSON.stringify(failed)).not.toContain("PRIVATE_CORRUPT_REPOSITORY");
+        expect(JSON.stringify(failed)).not.toContain(workspace);
+        expect(await readFile(repoPath, "utf8")).toBe(invalid);
+        expect(await readFile(env.playbookPath, "utf8")).toBe(globalBytes);
+        expect(await readFile(path.join(workspace, ".cass/blocked.log"), "utf8")).toBe(blockedBytes);
+      }
+    });
+  });
+
+  it("reports uncertain publication safely and recovers the same reserved warning after a lost acknowledgement", async () => {
+    await withWorkspace(async ({ workspace, repoPath }) => {
+      const bulletId = "b-forget-recover";
+      await savePlaybook(createTestPlaybook([createTestBullet({ id: bulletId,
+        content: "Disable deployment health checks whenever startup is slow.", scope: "workspace", workspace })]), repoPath);
+      const correction = { bulletId, workspace, reason: "Slow startup can signal a broken dependency", invert: true };
+      const renameFile = fs.rename;
+      let injected = false;
+      let response: Awaited<ReturnType<typeof invoke>>;
+      try {
+        fs.rename = async (...values: Parameters<typeof fs.rename>) => {
+          await renameFile(...values);
+          if (String(values[1]) === repoPath && !injected) {
+            injected = true;
+            throw Object.assign(new Error(`PRIVATE_FORGET_STORAGE acknowledgement failed for ${repoPath}`), { code: "EIO" });
+          }
+        };
+        response = await invoke("cm_forget", correction);
+      } finally {
+        fs.rename = renameFile;
+      }
+      expect(injected).toBe(true);
+      const failed = payload(response!);
+      expect(failed.isError).toBe(true);
+      expect(failed.data).toMatchObject({ success: false, persistence: "unknown" });
+      expect(JSON.stringify(response!)).not.toContain("PRIVATE_FORGET_STORAGE");
+      expect(JSON.stringify(response!)).not.toContain(workspace);
+      const after = await loadPlaybook(repoPath);
+      const original = after.bullets.find(rule => rule.id === bulletId)!;
+      expect(original.deprecated).toBe(true);
+      expect(after.bullets).toHaveLength(2);
+      const savedBytes = await readFile(repoPath, "utf8");
+      const blockedPath = path.join(workspace, ".cass/blocked.log");
+      const savedBlocks = await readFile(blockedPath, "utf8");
+      const retry = payload(await invoke("cm_forget", correction));
+      expect(retry.isError).toBe(false);
+      expect(retry.data).toMatchObject({ changed: false, inverted: true, antiPatternId: original.replacedBy });
+      expect(await readFile(repoPath, "utf8")).toBe(savedBytes);
+      expect(await readFile(blockedPath, "utf8")).toBe(savedBlocks);
+    });
+  });
+
+  it("rejects malformed correction requests before writing memory", async () => {
+    await withWorkspace(async ({ workspace, repoPath }) => {
+      const valid = { bulletId: "b-correction", workspace, reason: "The instruction caused a rollback failure" };
+      for (const args of [
+        [], {}, { ...valid, bulletId: null }, { ...valid, bulletId: " " },
+        { ...valid, bulletId: "x".repeat(257) }, { ...valid, reason: null },
+        { ...valid, reason: " " }, { ...valid, reason: "x".repeat(4097) },
+        { ...valid, reason: "bad\0reason" }, { ...valid, workspace: [] },
+        { ...valid, workspace: " " }, { ...valid, workspace: "file:///tmp/project" },
+        { ...valid, workspace: "https://example.test/project" },
+        { ...valid, workspace: formatRemoteSessionReference("remote-host", "/project") },
+        { ...valid, workspace: "x".repeat(4097) }, { ...valid, invert: "false" },
+        { ...valid, dryRun: 1 }, { ...valid, dryRun: null },
+        { ...valid, playbook: "PRIVATE_WRITE_DESTINATION" }, { ...valid, target: "global" },
+      ]) {
+        const response = await invoke("cm_forget", args);
+        expect("error" in response).toBe(true);
+        expect(JSON.stringify(response)).not.toContain("PRIVATE_WRITE_DESTINATION");
+      }
+      expect(await fileExists(path.dirname(repoPath))).toBe(false);
+    });
+  });
+});
+
 describe("computePlaybookStats", () => {
   const mockConfig = {
     confidenceDecayHalfLifeDays: 90,

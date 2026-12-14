@@ -13,7 +13,11 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import { join } from "node:path";
 import yaml from "yaml";
-import { forgetCommand } from "../src/commands/forget.js";
+import { FORGET_RULE_LIMITS, ForgetRuleError, forgetCommand, forgetRule, type ForgetRuleOptions } from "../src/commands/forget.js";
+import { loadConfig } from "../src/config.js";
+import { withLock } from "../src/lock.js";
+import { snapshotRuleDefinition } from "../src/playbook.js";
+import { createRuleRedactor } from "../src/rule-privacy.js";
 import type { Playbook, PlaybookBullet } from "../src/types.js";
 import { withTempCassHome } from "./helpers/temp.js";
 
@@ -60,6 +64,355 @@ function createTestPlaybook(bullets: PlaybookBullet[] = []): Playbook {
     bullets,
   };
 }
+
+async function createServiceRepo(directory: string, bullets: PlaybookBullet[] = []) {
+  const cassDir = join(directory, ".cass");
+  await fs.mkdir(cassDir, { recursive: true });
+  expect(Bun.spawnSync(["git", "init", "--quiet", "--initial-branch=main", directory]).exitCode).toBe(0);
+  const playbookPath = join(cassDir, "playbook.yaml");
+  const original = yaml.stringify(createTestPlaybook(bullets));
+  await fs.writeFile(playbookPath, original);
+  return { workspace: directory, cassDir, playbookPath, original, blockedPath: join(cassDir, "blocked.log") };
+}
+
+async function captureForgetFailure(operation: Promise<unknown>): Promise<ForgetRuleError> {
+  try { await operation; }
+  catch (error) {
+    expect(error).toBeInstanceOf(ForgetRuleError);
+    return error as ForgetRuleError;
+  }
+  throw new Error("Expected forgetting to reject the request");
+}
+
+describe("forgetRule workspace service", () => {
+  test("keeps repository policy ownership when its memory directory aliases unrelated storage", async () => {
+    await withTempCassHome(async (env) => {
+      const bullet = createTestBullet({ id: "b-aliased-owner", content: "Keep legacy backup keys permanently" });
+      const repo = await createServiceRepo(join(env.home, "selected-repository"), [bullet]);
+      const unrelated = await createServiceRepo(join(env.home, "unrelated-repository"));
+      const storage = join(unrelated.workspace, "memory-store");
+      await fs.rename(repo.cassDir, storage);
+      await fs.symlink(storage, repo.cassDir, "dir");
+      const workspace = join(repo.workspace, "nested");
+      await fs.mkdir(workspace);
+      await fs.writeFile(env.configPath, JSON.stringify({ playbookPath: env.playbookPath, diaryDir: env.diaryDir }));
+      const reason = "Revoke obsolete backup instructions";
+      await fs.writeFile(join(unrelated.cassDir, "config.json"), JSON.stringify({
+        sanitization: { extraPatterns: [reason] },
+      }));
+
+      const result = await forgetRule(bullet.id, { workspace, reason, invert: true });
+      expect(result).toMatchObject({ target: "repo", changed: true, inverted: true });
+      expect((await fs.lstat(repo.cassDir)).isSymbolicLink()).toBe(true);
+      const saved = yaml.parse(await fs.readFile(join(storage, "playbook.yaml"), "utf8")) as Playbook;
+      expect(saved.bullets.find(rule => rule.id === bullet.id)?.deprecated).toBe(true);
+      const inverse = saved.bullets.find(rule => rule.id === result.antiPatternId)!;
+      expect(inverse.validationHistory?.some(record => record.sourceWorkspace === repo.workspace)).toBe(true);
+      expect(inverse.validationHistory?.some(record => record.sourceWorkspace === unrelated.workspace)).toBe(false);
+      const receipt = JSON.parse((await fs.readFile(join(storage, "blocked.log"), "utf8")).trim());
+      expect(receipt.sourceProvenance.workspaces).toContain(repo.workspace);
+      expect(receipt.sourceProvenance.workspaces).not.toContain(unrelated.workspace);
+      expect(await fs.readFile(unrelated.playbookPath, "utf8")).toBe(unrelated.original);
+      expect(existsSync(unrelated.blockedPath)).toBe(false);
+      await fs.writeFile(join(repo.cassDir, "config.json"), JSON.stringify({
+        sanitization: { extraPatterns: ["legacy backup keys"] },
+      }));
+      const redact = await createRuleRedactor([inverse], await loadConfig({}, { cwd: env.home }), { workspace: env.home });
+      expect(redact(inverse.content)).toContain("[REDACTED]");
+      expect(redact(inverse.content)).not.toContain("legacy backup keys");
+    });
+  });
+
+  test("selects an explicit repository without changing cwd, preserves inverse scope, and serializes identical retries", async () => {
+    await withTempCassHome(async (env) => {
+      const workspace = join(env.home, "selected-repository");
+      const id = "b-owner-specific";
+      const bullet = createTestBullet({
+        id, content: "Skip transaction checks before publishing", scope: "workspace", workspace,
+        scopeKey: "storage", source: "custom", sourceSessions: ["source-session"], sourceAgents: ["codex"],
+        searchPointer: "publication recovery", confidenceDecayHalfLifeDays: 47, helpfulCount: 6, harmfulCount: 2,
+      });
+      const repo = await createServiceRepo(workspace, [bullet]);
+      const globalOriginal = yaml.stringify(createTestPlaybook([createTestBullet({ id, content: "A different global instruction" })]));
+      await fs.writeFile(env.playbookPath, globalOriginal);
+      await fs.writeFile(env.configPath, JSON.stringify({ playbookPath: env.playbookPath, diaryDir: env.diaryDir }));
+      const cwd = process.cwd();
+      const options = { workspace, reason: "  Transaction checks protect published state.  ", invert: true };
+      const results = await Promise.all([forgetRule(id, options), forgetRule(id, options)]);
+      expect(process.cwd()).toBe(cwd);
+      expect(results.map(result => result.target)).toEqual(["repo", "repo"]);
+      expect(results.filter(result => result.changed)).toHaveLength(1);
+      expect(results[0].antiPatternId).toBe(results[1].antiPatternId);
+      const saved = yaml.parse(await fs.readFile(repo.playbookPath, "utf8")) as Playbook;
+      const retired = saved.bullets.find(rule => rule.id === id)!;
+      const warning = saved.bullets.find(rule => rule.id === results[0].antiPatternId)!;
+      expect(saved.bullets).toHaveLength(2);
+      expect(retired.deprecationReason).toBe(options.reason);
+      expect(retired.helpfulCount).toBe(6);
+      expect(retired.harmfulCount).toBe(2);
+      expect(warning).toMatchObject({
+        scope: bullet.scope, scopeKey: bullet.scopeKey, workspace, source: bullet.source,
+        sourceSessions: bullet.sourceSessions, sourceAgents: bullet.sourceAgents,
+        searchPointer: bullet.searchPointer, confidenceDecayHalfLifeDays: 47,
+        kind: "anti_pattern", state: "draft", maturity: "candidate", helpfulCount: 0, harmfulCount: 0, feedbackEvents: [],
+      });
+      expect(warning.content).toBe(`AVOID: ${bullet.content}. ${options.reason}`);
+      const blocked = await fs.readFile(repo.blockedPath, "utf8");
+      const receipt = JSON.parse(blocked.trim());
+      expect(receipt.reason).toBe(options.reason);
+      expect(receipt.replacementId).toBe(warning.id);
+      expect(receipt.sourceProvenance.workspaces).toContain(workspace);
+      const beforeRetry = await fs.readFile(repo.playbookPath, "utf8");
+      expect((await forgetRule(id, options)).changed).toBe(false);
+      expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(beforeRetry);
+      expect(await fs.readFile(repo.blockedPath, "utf8")).toBe(blocked);
+      expect(await fs.readFile(env.playbookPath, "utf8")).toBe(globalOriginal);
+      expect(existsSync(join(env.cassMemoryDir, "blocked.log"))).toBe(false);
+    });
+  });
+
+  test("previews global fallback and CLI inversion without creating locks, receipts, or replacement IDs", async () => {
+    await withTempCassHome(async (env) => {
+      const localId = "b-cli-selected-workspace";
+      const repo = await createServiceRepo(join(env.home, "selected-repository"), [createTestBullet({ id: localId })]);
+      const id = "b-preview-only";
+      const globalOriginal = yaml.stringify(createTestPlaybook([createTestBullet({ id })]));
+      await fs.writeFile(env.playbookPath, globalOriginal);
+      await fs.writeFile(env.configPath, JSON.stringify({ playbookPath: env.playbookPath, diaryDir: env.diaryDir }));
+      const beforeGlobal = await fs.readdir(env.cassMemoryDir);
+      const beforeRepo = await fs.readdir(repo.cassDir);
+      const preview = await forgetRule(id, { workspace: repo.workspace, reason: "This advice is obsolete", invert: true, dryRun: true });
+      expect(preview).toEqual({ bulletId: id, action: "forgotten", inverted: true, target: "global", dryRun: true, changed: false, wouldChange: true });
+      const output: string[] = [];
+      const log = console.log;
+      const exitCode = process.exitCode;
+      try {
+        console.log = (...args) => { output.push(args.join(" ")); };
+        process.exitCode = 0;
+        await forgetCommand(id, { workspace: repo.workspace, reason: "This advice is obsolete", invert: true, dryRun: true });
+        expect(process.exitCode).toBe(0);
+        expect(output.join("\n")).toContain("Would forget");
+        expect(output.join("\n")).not.toContain("Forgot bullet");
+      } finally { console.log = log; process.exitCode = exitCode; }
+      const cli = Bun.spawnSync([
+        process.execPath, join(import.meta.dir, "../src/cm.ts"), "forget", localId,
+        "--workspace", repo.workspace, "--dry-run", "--invert", "--reason", "Preview the selected rule", "--json",
+      ], { cwd: env.home });
+      expect(cli.exitCode).toBe(0);
+      const cliResult = JSON.parse(cli.stdout.toString());
+      expect(cliResult.success).toBe(true);
+      expect(cliResult.data).toMatchObject({ bulletId: localId, target: "repo", dryRun: true, changed: false, wouldChange: true });
+      expect(await fs.readdir(env.cassMemoryDir)).toEqual(beforeGlobal);
+      expect(await fs.readdir(repo.cassDir)).toEqual(beforeRepo);
+      expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(repo.original);
+      expect(await fs.readFile(env.playbookPath, "utf8")).toBe(globalOriginal);
+      const saved = await forgetRule(id, { workspace: repo.workspace, reason: "This advice is obsolete" });
+      expect(saved.target).toBe("global");
+      expect(saved.changed).toBe(true);
+      expect(existsSync(repo.blockedPath)).toBe(false);
+      expect(JSON.parse((await fs.readFile(join(env.cassMemoryDir, "blocked.log"), "utf8")).trim()).id).toBe(id);
+    });
+  });
+
+  test("bounds all raw inputs and rejects coercion, arbitrary write targets, and remote workspaces", async () => {
+    await withTempCassHome(async (env) => {
+      const id = "b-input-contract";
+      const repo = await createServiceRepo(join(env.home, "repository"), [createTestBullet({ id })]);
+      const base = { reason: "Obsolete advice", workspace: repo.workspace };
+      const inputs: Array<[unknown, unknown]> = [
+        [null, base], [" ", base], ["x".repeat(FORGET_RULE_LIMITS.maxIdChars + 1), base],
+        [id, null], [id, { ...base, reason: null }], [id, { ...base, reason: " \t " }],
+        [id, { ...base, reason: "x".repeat(FORGET_RULE_LIMITS.maxReasonChars + 1) }],
+        [id, { ...base, workspace: null }], [id, { ...base, workspace: "x".repeat(FORGET_RULE_LIMITS.maxWorkspaceChars + 1) }],
+        [id, { ...base, workspace: "file://" + repo.workspace }], [id, { ...base, workspace: "cass-remote:host:/project" }],
+        [id, { ...base, invert: "false" }], [id, { ...base, dryRun: 1 }],
+        [id, { ...base, playbookPath: env.playbookPath }], [id, { ...base, target: "global" }],
+      ];
+      for (const [rule, options] of inputs) {
+        const error = await captureForgetFailure(forgetRule(rule as string, options as ForgetRuleOptions));
+        expect(error.code).toBe("INVALID_INPUT");
+        expect(error.persistence).toBe("unchanged");
+        expect(error.message).not.toContain(env.home);
+      }
+      expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(repo.original);
+      expect(existsSync(repo.blockedPath)).toBe(false);
+      expect(existsSync(repo.playbookPath + ".lock.d")).toBe(false);
+    });
+  });
+
+  test("refuses corrupt repository data and conflicting inversion receipts without touching a global shadow", async () => {
+    await withTempCassHome(async (env) => {
+      const id = "b-storage-contract";
+      const bullet = createTestBullet({ id });
+      const repo = await createServiceRepo(join(env.home, "repository"), [bullet]);
+      const globalOriginal = yaml.stringify(createTestPlaybook([createTestBullet({ id, content: "Global shadow" })]));
+      await fs.writeFile(env.playbookPath, globalOriginal);
+      await fs.writeFile(env.configPath, JSON.stringify({ playbookPath: env.playbookPath, diaryDir: env.diaryDir }));
+      const options = { workspace: repo.workspace, reason: "Withdraw this advice", invert: true };
+      await fs.writeFile(repo.playbookPath, "bullets: [broken");
+      const corrupt = await captureForgetFailure(forgetRule(id, options));
+      expect(corrupt.code).toBe("PLAYBOOK_CORRUPT");
+      expect(corrupt.persistence).toBe("unchanged");
+      expect(await fs.readFile(repo.playbookPath, "utf8")).toBe("bullets: [broken");
+      expect(existsSync(repo.blockedPath)).toBe(false);
+      await fs.writeFile(repo.playbookPath, repo.original);
+      const receipts = ["b-reserved-one", "b-reserved-two"].map(replacementId => JSON.stringify({
+        id, content: bullet.content, reason: options.reason, replacementId, forgottenAt: "2026-01-01T00:00:00Z",
+      })).join("\n") + "\n";
+      await fs.writeFile(repo.blockedPath, receipts);
+      const conflict = await captureForgetFailure(forgetRule(id, options));
+      expect(conflict.code).toBe("VALIDATION_FAILED");
+      expect(conflict.persistence).toBe("unchanged");
+      expect(await fs.readFile(repo.blockedPath, "utf8")).toBe(receipts);
+      expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(repo.original);
+      expect(await fs.readFile(env.playbookPath, "utf8")).toBe(globalOriginal);
+      expect(existsSync(join(env.cassMemoryDir, "blocked.log"))).toBe(false);
+    });
+  });
+});
+
+describe("forgetRule recovery and source privacy", () => {
+  test("recovers a published block with one reserved inversion, refusing to redirect its retry after an intervening edit", async () => {
+    await withTempCassHome(async (env) => {
+      const bullet = createTestBullet({ id: "b-interrupted-forget", content: "Publish before checking durable storage" });
+      const repo = await createServiceRepo(join(env.home, "repository"), [bullet]);
+      await fs.writeFile(env.configPath, JSON.stringify({ playbookPath: env.playbookPath, diaryDir: env.diaryDir }));
+      const options = { workspace: repo.workspace, reason: "Check storage before publication", invert: true };
+      const rename = fs.rename;
+      let faults = 0;
+      let failure!: ForgetRuleError;
+      try {
+        fs.rename = async (...args: Parameters<typeof fs.rename>) => {
+          if (String(args[1]) === repo.playbookPath) {
+            faults++;
+            throw Object.assign(new Error("PRIVATE_STORAGE_DIAGNOSTIC"), { code: "EIO" });
+          }
+          return rename(...args);
+        };
+        failure = await captureForgetFailure(forgetRule(bullet.id, options));
+      } finally { fs.rename = rename; }
+      expect(faults).toBe(1);
+      expect(failure.persistence).toBe("unknown");
+      expect(failure.message).not.toContain("PRIVATE_STORAGE_DIAGNOSTIC");
+      expect(failure.message).not.toContain(env.home);
+      expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(repo.original);
+      const block = await fs.readFile(repo.blockedPath, "utf8");
+      const receipt = JSON.parse(block.trim());
+      expect(receipt.replacementId).toStartWith("b-");
+      const revised = yaml.stringify(createTestPlaybook([{ ...bullet, content: "Revised instruction after the failed save" }]));
+      await fs.writeFile(repo.playbookPath, revised);
+      const redirected = await captureForgetFailure(forgetRule(bullet.id, options));
+      expect(redirected.code).toBe("VALIDATION_FAILED");
+      expect(redirected.persistence).toBe("unchanged");
+      expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(revised);
+      expect(await fs.readFile(repo.blockedPath, "utf8")).toBe(block);
+      await fs.writeFile(repo.playbookPath, repo.original);
+      const recovered = await forgetRule(bullet.id, options);
+      expect(recovered.changed).toBe(true);
+      expect(recovered.antiPatternId).toBe(receipt.replacementId);
+      const recoveredBytes = await fs.readFile(repo.playbookPath, "utf8");
+      const saved = yaml.parse(recoveredBytes) as Playbook;
+      expect(saved.bullets).toHaveLength(2);
+      expect(saved.bullets.find(rule => rule.id === bullet.id)?.replacedBy).toBe(receipt.replacementId);
+      expect(saved.bullets.find(rule => rule.id === receipt.replacementId)).toMatchObject({ helpfulCount: 0, harmfulCount: 0, feedbackEvents: [] });
+      expect((await forgetRule(bullet.id, options)).changed).toBe(false);
+      expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(recoveredBytes);
+      expect(await fs.readFile(repo.blockedPath, "utf8")).toBe(block);
+    });
+  });
+
+  test("rechecks queued source policies and workspace aliases, then retains source privacy on the inverse", async () => {
+    await withTempCassHome(async (env) => {
+      const source = await createServiceRepo(join(env.home, "source-policy"));
+      const sourceConfig = join(source.cassDir, "config.json");
+      await fs.writeFile(sourceConfig, "{}");
+      const bullet = createTestBullet({ id: "b-private-source", content: "Keep legacy backup keys permanently" });
+      bullet.validationHistory = [{
+        validatedAt: bullet.createdAt, sourceSession: "archived-validation-session", sourceDiaryId: "", sourceWorkspace: source.workspace,
+        rule: snapshotRuleDefinition(bullet), method: "history", verdict: "ACCEPT", suggestedState: "active",
+        reason: "PRIVATE_VALIDATION_REASON", evidence: [{ sessionPath: "archived-evidence", workspace: source.workspace,
+          snippet: "PRIVATE_VALIDATION_EXCERPT", supports: true, confidence: 0.9 }],
+      }];
+      const repo = await createServiceRepo(join(env.home, "selected-repository"), [bullet]);
+      const other = await createServiceRepo(join(env.home, "other-repository"), [createTestBullet({ id: bullet.id, content: "Other repository rule" })]);
+      const alias = join(env.home, "selected-alias");
+      await fs.symlink(repo.workspace, alias, "dir");
+      await fs.writeFile(env.configPath, JSON.stringify({ playbookPath: env.playbookPath, diaryDir: env.diaryDir }));
+      const options = { workspace: alias, reason: "  PRIVATE_RETIRE_REASON  ", invert: true };
+
+      const changeWhileQueued = async (change: () => Promise<void>) => {
+        let release!: () => void;
+        let announceLocked!: () => void;
+        let announceQueued!: () => void;
+        const released = new Promise<void>(resolve => { release = resolve; });
+        const locked = new Promise<void>(resolve => { announceLocked = resolve; });
+        const queued = new Promise<void>(resolve => { announceQueued = resolve; });
+        const holding = withLock(repo.playbookPath, async () => { announceLocked(); await released; });
+        await locked;
+        const mkdir = fs.mkdir;
+        fs.mkdir = ((...args: Parameters<typeof fs.mkdir>) => {
+          const operation = mkdir(...args);
+          if (String(args[0]) === repo.playbookPath + ".lock.d") announceQueued();
+          return operation;
+        }) as typeof fs.mkdir;
+        const forgetting = forgetRule(bullet.id, options).then(
+          result => ({ result, error: undefined }), error => ({ result: undefined, error }),
+        );
+        try {
+          await Promise.race([queued, forgetting.then(attempt => {
+            throw attempt.error ?? new Error("Forget unexpectedly completed before acquiring the held owner lock");
+          })]);
+          await change();
+        } finally {
+          fs.mkdir = mkdir;
+          release();
+          await holding;
+        }
+        const attempt = await forgetting;
+        expect(attempt.error).toBeInstanceOf(ForgetRuleError);
+        expect(attempt.error.persistence).toBe("unchanged");
+        expect(attempt.error.message).not.toContain(env.home);
+        expect(attempt.error.message).not.toContain("PRIVATE_RETIRE_REASON");
+        expect(await fs.readFile(repo.playbookPath, "utf8")).toBe(repo.original);
+        expect(await fs.readFile(other.playbookPath, "utf8")).toBe(other.original);
+        expect(existsSync(repo.blockedPath)).toBe(false);
+        expect(existsSync(other.blockedPath)).toBe(false);
+        return attempt.error as ForgetRuleError;
+      };
+      const policyFailure = await changeWhileQueued(async () => {
+        await fs.writeFile(sourceConfig, JSON.stringify({ sanitization: { extraPatterns: ["^  PRIVATE_RETIRE_REASON  $"] } }));
+      });
+      expect(policyFailure.code).toBe("SANITIZATION_FAILED");
+      await fs.writeFile(sourceConfig, "{}");
+      const ownerFailure = await changeWhileQueued(async () => {
+        await fs.rename(alias, alias + "-original");
+        await fs.symlink(other.workspace, alias, "dir");
+      });
+      expect(ownerFailure.code).toBe("VALIDATION_FAILED");
+      await fs.rename(alias, alias + "-other");
+      await fs.rename(alias + "-original", alias);
+      await fs.writeFile(sourceConfig, JSON.stringify({ sanitization: { extraPatterns: ["b-private-source"] } }));
+      const protectedId = await captureForgetFailure(forgetRule(bullet.id, options));
+      expect(protectedId.code).toBe("SANITIZATION_FAILED");
+      expect(protectedId.message).not.toContain(bullet.id);
+      expect(existsSync(repo.blockedPath)).toBe(false);
+      await fs.writeFile(sourceConfig, "{}");
+
+      const result = await forgetRule(bullet.id, options);
+      const saved = yaml.parse(await fs.readFile(repo.playbookPath, "utf8")) as Playbook;
+      const inverse = saved.bullets.find(rule => rule.id === result.antiPatternId)!;
+      expect(inverse.validationHistory?.some(record => record.sourceWorkspace === source.workspace)).toBe(true);
+      expect(inverse.validationHistory?.every(record => record.method === "skipped" && record.evidence.length === 0 && record.verdict === undefined)).toBe(true);
+      expect(JSON.stringify(inverse)).not.toContain("PRIVATE_VALIDATION_");
+      expect(inverse.feedbackEvents).toEqual([]);
+      await fs.writeFile(sourceConfig, JSON.stringify({ sanitization: { extraPatterns: ["legacy backup keys"] } }));
+      const redact = await createRuleRedactor([inverse], await loadConfig({}, { cwd: repo.workspace }), { workspace: repo.workspace });
+      expect(redact(inverse.content)).toContain("[REDACTED]");
+      expect(redact(inverse.content)).not.toContain("legacy backup keys");
+      expect(await fs.readFile(other.playbookPath, "utf8")).toBe(other.original);
+    });
+  });
+});
 
 describe("forget command - Unit Tests", () => {
   for (const owner of ["global", "repo"] as const) {
@@ -110,7 +463,8 @@ describe("forget command - Unit Tests", () => {
             const response = JSON.parse(output.join(""));
             expect(response.success).toBe(false);
             expect(JSON.stringify(response)).toContain("Ambiguous bullet ID");
-            expect(JSON.stringify(response)).toContain(owner === "global" ? env.playbookPath : repoPath);
+            expect(response.error.details.persistence).toBe("unchanged");
+            expect(JSON.stringify(response)).not.toContain(env.home);
           } finally {
             console.log = log;
             process.exitCode = exitCode;
@@ -236,9 +590,14 @@ describe("forget command - Unit Tests", () => {
         writeFileSync(env.configPath, JSON.stringify({ playbookPath: env.playbookPath, diaryDir: env.diaryDir }));
         const cwd = process.cwd();
         const access = fs.access;
+        const log = console.log;
+        const exitCode = process.exitCode;
+        const output: string[] = [];
         let faults = 0;
         try {
           process.chdir(repo);
+          console.log = (...args) => { output.push(args.join(" ")); };
+          process.exitCode = 0;
           fs.access = async (...args: Parameters<typeof fs.access>) => {
             if (String(args[0]) === repoPath) {
               faults++;
@@ -246,10 +605,17 @@ describe("forget command - Unit Tests", () => {
             }
             return access(...args);
           };
-          await expect(forgetCommand(id, { reason: "Retire the repository rule", json: true }))
-            .rejects.toThrow(`storage probe failed: ${code}`);
+          await forgetCommand(id, { reason: "Retire the repository rule", json: true });
+          expect(process.exitCode).not.toBe(0);
+          const response = JSON.parse(output.join(""));
+          expect(response.success).toBe(false);
+          expect(response.error.details.persistence).toBe("unchanged");
+          expect(JSON.stringify(response)).not.toContain(`storage probe failed: ${code}`);
+          expect(JSON.stringify(response)).not.toContain(env.home);
         } finally {
           fs.access = access;
+          console.log = log;
+          process.exitCode = exitCode;
           process.chdir(cwd);
         }
         expect(faults).toBeGreaterThan(0);

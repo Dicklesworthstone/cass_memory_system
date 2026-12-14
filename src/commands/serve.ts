@@ -47,6 +47,7 @@ import {
 } from "./context.js";
 import { recordFeedback } from "./mark.js";
 import { learnRules, LEARN_RULES_LIMITS } from "./playbook.js";
+import { forgetRule, ForgetRuleError, FORGET_RULE_LIMITS } from "./forget.js";
 import { retractFeedbackSubmission } from "./undo.js";
 import { buildWhyResult, lookupWhyBullet } from "./why.js";
 import { withFreshWorkspaceCache } from "../workspace.js";
@@ -445,6 +446,25 @@ const TOOL_DEFS = [
       },
       required: ["bulletId"],
       oneOf: [{ required: ["requestId"] }, { required: ["outcomeId"] }],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cm_forget",
+    description: "Retire a bad rule from the workspace where it was retrieved and block it from being learned again. Optionally preserve its lesson as a scoped warning. Repeating the same request reuses the original block and inversion; no cass or model call is needed.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bulletId: { type: "string", minLength: 1, maxLength: FORGET_RULE_LIMITS.maxIdChars,
+          description: "Exact rule ID returned by memory retrieval in this workspace" },
+        reason: { type: "string", minLength: 1, maxLength: FORGET_RULE_LIMITS.maxReasonChars, pattern: "\\S",
+          description: "Why this instruction should no longer be used; reuse the same reason when retrying" },
+        workspace: { type: "string", minLength: 1, maxLength: FORGET_RULE_LIMITS.maxWorkspaceChars,
+          description: "Local workspace used to retrieve the rule; defaults to the server directory" },
+        invert: { type: "boolean", default: false, description: "Create one warning that retains the original rule's scope and source provenance" },
+        dryRun: { type: "boolean", default: false, description: "Preview the owning store and proposed correction without changing memory" },
+      },
+      required: ["bulletId", "reason"],
       additionalProperties: false,
     },
   },
@@ -1078,6 +1098,45 @@ async function handleToolCall(name: string, args: any): Promise<any> {
           : "Some lessons were rejected. Stored and existing instructions remain listed with their IDs; correct the failed entries." });
       }
       return result;
+    }
+    case "cm_forget": {
+      if (!args || typeof args !== "object" || Array.isArray(args) ||
+          Object.keys(args).some(key => !["bulletId", "reason", "workspace", "invert", "dryRun"].includes(key))) {
+        throw new Error("cm_forget accepts only bulletId, reason, workspace, invert and dryRun");
+      }
+      for (const [key, limit, required] of [
+        ["bulletId", FORGET_RULE_LIMITS.maxIdChars, true],
+        ["reason", FORGET_RULE_LIMITS.maxReasonChars, true],
+        ["workspace", FORGET_RULE_LIMITS.maxWorkspaceChars, false],
+      ] as const) {
+        const value = args[key];
+        if (value === undefined && !required) continue;
+        if (typeof value !== "string" || !value.trim() || value.length > limit || value.includes("\0")) {
+          throw new Error(`${key} must be a non-empty string of at most ${limit} characters`);
+        }
+      }
+      if (args.workspace !== undefined && (/^[a-z][a-z\d+.-]*:\/\//i.test(args.workspace.trim()) ||
+          parseRemoteSessionReference(args.workspace.trim()))) {
+        throw new Error("workspace must be an existing local directory");
+      }
+      const invert = booleanOption(args, "invert");
+      const dryRun = booleanOption(args, "dryRun");
+      try {
+        const result = await forgetRule(args.bulletId, {
+          reason: args.reason, workspace: args.workspace, invert, dryRun,
+        });
+        return { success: true, ...result };
+      } catch (error) {
+        if (error instanceof ForgetRuleError) {
+          throw new ToolExecutionError({ success: false, persistence: error.persistence,
+            error: { code: error.code, message: error.message }, message: error.message });
+        }
+        const message = dryRun
+          ? "The correction preview could not be completed. Check the selected workspace and source privacy settings."
+          : "The memory correction could not be confirmed. Retry the same rule, reason, workspace and inversion choice to recover the recorded decision.";
+        throw new ToolExecutionError({ success: false, persistence: dryRun ? "unchanged" : "unknown",
+          error: { code: "FORGET_UNAVAILABLE", message }, message });
+      }
     }
     case "cm_feedback": {
       assertArgs(args, { bulletId: "string" });

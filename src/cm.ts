@@ -804,16 +804,19 @@ export function createProgram(argv: string[] = process.argv): Command {
   // --- Forget ---
   program
     .command("forget")
-    .description("Deprecate a rule and optionally add to blocked list")
+    .description("Retire a rule and prevent it from being learned again")
     .argument("<bulletId>", "ID of the rule to forget")
     .option("--reason <text>", "Reason for forgetting (required)")
     .option("--invert", "Create inverted anti-pattern from the rule")
+    .option("--workspace <path>", "Select the local workspace that owns the retrieved rule")
+    .option("--dry-run", "Preview the correction without changing memory")
     .option("-j, --json", "Output JSON")
     .addHelpText("after", () =>
       formatCommandExamples([
         'forget b-abc123 --reason "Superseded"',
         'forget b-abc123 --reason "Superseded" --json',
         'forget b-abc123 --reason "Bad advice" --invert --json',
+        'forget b-abc123 --workspace /path/to/project --reason "Bad advice" --dry-run --json',
       ]),
     )
     .action(async (id: string, opts: any) => await forgetCommand(id, opts));

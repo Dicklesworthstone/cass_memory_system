@@ -5,7 +5,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import yaml from "yaml";
 import { assertInputLimits, PLAYBOOK_INPUT_LIMITS } from "../src/input-limits.js";
-import { forgetCommand } from "../src/commands/forget.js";
+import { forgetCommand, forgetRule } from "../src/commands/forget.js";
 import { recordFeedback } from "../src/commands/mark.js";
 import { undoCommand } from "../src/commands/undo.js";
 import { getActiveLocks, withLock } from "../src/lock.js";
@@ -1158,6 +1158,32 @@ console.log(JSON.stringify(await recoverReflectionCommit(process.argv[1])));
           const result = JSON.parse(output.find(line => line.startsWith("{"))!);
           expect(result.success).toBe(false);
           expect(result.error.message).toContain("pending reflection commit");
+          if (command === "forget") {
+            expect(result.error.message).toContain("Run cm reflect");
+            expect(result.error).toMatchObject({ code: "VALIDATION_FAILED", details: { persistence: "unchanged" } });
+            expect(JSON.stringify(result)).not.toContain(f.env.home);
+            const recoveryBeforePreview = await snapshotRecoveryFiles(f.env);
+            const mkdir = spyOn(fs, "mkdir");
+            try {
+              const preview = await forgetRule("b-repo222", { workspace, reason: "New decision", dryRun: true });
+              expect(preview).toMatchObject({ target: "repo", dryRun: true, changed: false, wouldChange: true });
+              expect(mkdir).not.toHaveBeenCalled();
+            } finally { mkdir.mockRestore(); }
+            expect(await snapshotRecoveryFiles(f.env)).toEqual(recoveryBeforePreview);
+            const { __test } = await import("../src/commands/serve.js");
+            const response = await __test.routeRequest({
+              jsonrpc: "2.0", id: "recover-before-forget", method: "tools/call",
+              params: { name: "cm_forget", arguments: { bulletId: "b-repo222", workspace, reason: "New decision" } },
+            });
+            if (!("result" in response)) throw new Error(JSON.stringify(response));
+            expect(response.result.isError).toBe(true);
+            const payload = JSON.parse(response.result.content[0].text);
+            expect(response.result.structuredContent).toEqual(payload);
+            expect(payload).toMatchObject({ success: false, persistence: "unchanged", error: { code: "VALIDATION_FAILED" } });
+            expect(payload.error.message).toContain("pending reflection commit");
+            expect(payload.error.message).toContain("Run cm reflect");
+            expect(JSON.stringify(response)).not.toContain(f.env.home);
+          }
         } finally {
           capture.mockRestore();
           process.chdir(cwd);

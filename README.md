@@ -1500,6 +1500,9 @@ cm validate "Retry every payment request after a timeout" --workspace . --anti-p
 # Deprecate a rule permanently
 cm forget b-xyz789 --reason "Superseded by better pattern"
 
+# Preview retiring a rule in its original workspace and preserving a warning
+cm forget b-xyz789 --workspace ~/code/api --reason "Can cause duplicate charges" --invert --dry-run --json
+
 # Revert a curation decision
 cm undo b-xyz789
 
@@ -1518,6 +1521,12 @@ high-overlap copies remain blocked offline, while instruction guards preserve
 opposite advice, different numeric limits, code literals, and conditions.
 `--invert` retains one receipt-bound anti-pattern across retries; copying its ID
 or text into another owner does not grant the same exemption.
+Use `--workspace` to select the project where the rule was retrieved, including
+from a long-running server or another working directory. The selected repository
+is checked before global memory; unreadable or ambiguous repository rules stop
+the correction. `--dry-run` previews the correction without writing a block,
+changing the playbook, or creating a lock directory. An inverted warning retains
+the original rule's scope and source privacy, with no copied feedback votes.
 
 During `cm reflect`, an available embedding backend also rejects comparable
 paraphrases above 0.85 cosine similarity in additions, replacements, and merges.
@@ -2736,6 +2745,7 @@ server does not enable cross-origin browser access with CORS headers.
 | `cm_learn` | Save agent-authored lessons without another model call; return existing IDs on retry | `lessons: {content: string, category?: string, tags?: string[], antiPattern?: boolean, scope?: string, scopeKey?: string}[], workspace?: string, target?: "repo" \| "global", session?: string, strict?: boolean, dryRun?: boolean` |
 | `cm_feedback` | Record helpful/harmful feedback; reuse a request ID for safe retries | `bulletId: string, helpful?: boolean, harmful?: boolean, reason?: string, session?: string, workspace?: string, requestId?: string` |
 | `cm_feedback_retract` | Correct one mistaken observation using its original submission identity | `bulletId: string, requestId?: string, outcomeId?: string` (exactly one), `workspace?: string, dryRun?: boolean` |
+| `cm_forget` | Retire a bad instruction and block relearning; optionally preserve a scoped warning | `bulletId: string, reason: string, workspace?: string, invert?: boolean, dryRun?: boolean` |
 | `cm_outcome` | Record a session outcome and apply implicit feedback | `sessionId: string, outcome: "success" \| "failure" \| "mixed" \| "partial", rulesUsed?: string[], workspace?: string, apply?: boolean (default true)` |
 | `cm_outcome_apply` | Replay stored outcomes without counting feedback twice | `workspace?: string, sessionId?: string, outcomeId?: string, limit?: number (1–1000, default 50), playbook?: string` |
 | `memory_search` | Search rules and/or cass history, or query local session summaries | `query: string, scope?: "playbook" \| "cass" \| "both" \| "diary", cursor?: string (diary only), limit?: number, days?: number, agent?: string, workspace?: string, language?: string, framework?: string, taskType?: string` |
@@ -2745,7 +2755,7 @@ server does not enable cross-origin browser access with CORS headers.
 | `cm_conflicts` | List directly opposing instructions with clause evidence for scope review | `category?: string, workspace?: string` |
 
 For a server serving several projects, pass the same `workspace` to `cm_context`,
-`memory_search`, `cm_why`, `cm_learn`, `cm_feedback`, `cm_feedback_retract`, `cm_outcome`, and `cm_outcome_apply`. These tools resolve that project's playbook
+`memory_search`, `cm_why`, `cm_learn`, `cm_feedback`, `cm_feedback_retract`, `cm_forget`, `cm_outcome`, and `cm_outcome_apply`. These tools resolve that project's playbook
 and configuration without changing the server's working directory. Feedback
 prefers the selected repository rule, then a global rule with the requested ID;
 it does not fall back to another project's rule. An unreadable repository
@@ -2814,6 +2824,46 @@ fields are rejected, including caller-supplied rule IDs, confidence, and owner
 paths. Current caller and source privacy protect complete input before trimming
 and protect every returned instruction. A source policy or owner changing while
 a write is queued stops that write so the caller can retry under current policy.
+
+### Retire Bad Instructions
+
+Call `cm_forget` when an instruction itself should no longer guide future work.
+Pass its exact rule ID and the same workspace used to retrieve it:
+
+```json
+{
+  "name": "cm_forget",
+  "arguments": {
+    "bulletId": "b-example",
+    "workspace": "/projects/api",
+    "reason": "A new idempotency key can cause a duplicate charge",
+    "invert": true,
+    "dryRun": true
+  }
+}
+```
+
+The preview returns `target: "repo"` or `"global"`, `changed: false`, and
+`wouldChange`. Omit `dryRun` or set it to `false` to apply the correction.
+The tool resolves the selected repository first, then global memory, and refuses
+an unreadable or ambiguous owner. It requires no cass or model call and never
+accepts an arbitrary playbook filename.
+
+A durable forget decision blocks the original instruction from retrieval and
+relearning. With `invert: true`, one warning preserves its original named scope,
+workspace and source provenance, without transferring feedback votes. Its
+`antiPatternId` is returned after storage; a preview of a new warning omits that
+ID until a durable reservation exists. Retries with the same rule, workspace,
+reason and inversion choice reuse the existing decision and warning. If a write
+acknowledgement fails, `persistence: "unknown"` means the decision may already
+exist; retry those same arguments to complete it safely.
+
+Reasons are part of the durable decision identity. A reason, identifier or
+workspace selector protected by source privacy is rejected before publication;
+use an unprotected reason rather than embedding private evidence. Rule IDs are
+limited to 256 characters; reasons and workspace paths to 4,096 characters.
+For a mistaken feedback observation on an otherwise useful rule, use
+`cm_feedback_retract` with the original request or outcome ID.
 
 ### Search and Inspect Memory
 

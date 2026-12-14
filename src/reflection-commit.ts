@@ -61,6 +61,16 @@ export class PendingOutcomeTargetError extends Error {
   }
 }
 
+/** Lets privacy boundaries preserve recovery guidance without copying paths. */
+export class PendingReflectionCommitError extends Error {
+  constructor(targetPath: string, owner: string, pendingPath: string) {
+    super(`Cannot modify ${targetPath}: a pending reflection commit requires recovery. `
+      + `Run cm reflect with global playbook ${owner}, then retry this operation. `
+      + `Current data and the pending commit were preserved: ${pendingPath}`);
+    this.name = "PendingReflectionCommitError";
+  }
+}
+
 function canonicalSessionAddress(address: string): string {
   const trimmed = address.trim();
   if (!trimmed) throw new Error("Reflection commit paths must not be empty");
@@ -356,11 +366,7 @@ async function assertPlaybookWritesAllowed(writes: PlaybookWrite[], recovering?:
     for (const target of affected) {
       if (await targetState(manifest, target) === "applied"
         && receiptMatches(destinations.get(target.path), manifest)) continue;
-      throw new Error(
-        `Cannot modify ${target.path}: a pending reflection commit requires recovery. `
-        + `Run cm reflect with global playbook ${manifest.owner}, then retry this operation. `
-        + `Current data and the pending commit were preserved: ${pending}`,
-      );
+      throw new PendingReflectionCommitError(target.path, manifest.owner, pending);
     }
   }
 }
