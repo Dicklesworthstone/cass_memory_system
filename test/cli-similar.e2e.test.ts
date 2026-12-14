@@ -128,6 +128,37 @@ describe("generateSimilarResults input validation", () => {
 });
 
 describe("E2E: CLI similar command", () => {
+  it("withholds ambiguous IDs before scope filtering and explains empty results", async () => {
+    await withTempCassHome(async env => {
+      const query = "Review database migrations";
+      const rules = [
+        { ...createBullet({ id: "b-duplicate", content: query, scope: "language" }), scopeKey: "rust" },
+        { ...createBullet({ id: "b-duplicate", content: query, scope: "language" }), scopeKey: "python" },
+      ];
+      await writeFile(env.configPath, JSON.stringify({ semanticSearchEnabled: false }));
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook(rules)));
+      const flags = { language: "python", workspace: env.home };
+      const result = await generateSimilarResults(query, flags);
+      expect(result.results).toEqual([]);
+      expect(result.warnings?.join(" ")).toContain("1 ambiguous rule ID");
+      const capture = captureConsole();
+      try {
+        await similarCommand(query, flags);
+      } finally {
+        capture.restore();
+      }
+      expect(capture.logs.join("\n")).toContain("Assign distinct IDs");
+      expect(capture.logs.join("\n")).not.toContain("b-duplicate");
+      expect((await generateSimilarResults(query, { ...flags, language: "go" })).warnings).toBeUndefined();
+
+      // After correcting the stored identity, retrieval needs no cache reset.
+      await writeFile(env.playbookPath, yaml.stringify(createTestPlaybook([rules[0], { ...rules[1], id: "b-python" }])));
+      const repaired = await generateSimilarResults(query, flags);
+      expect(repaired.results.map(rule => rule.id)).toEqual(["b-python"]);
+      expect(repaired.warnings).toBeUndefined();
+    });
+  });
+
   it("retrieves concise reordered queries offline and honors lexical thresholds", async () => {
     await withTempCassHome(async (env) => {
       await writeFile(env.configPath, JSON.stringify({ semanticSearchEnabled: false }));

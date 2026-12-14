@@ -1343,10 +1343,10 @@ export interface MergedPlaybookOptions {
   cwd?: string;
   globalOnly?: boolean;
   /**
-   * Agent-facing hydration can additionally suppress existing paraphrases of
-   * forgotten instructions. Select only rules applicable to this request,
-   * before their source policies or embeddings are consulted. Persistence,
-   * explicit editing and structured transfers keep the stored definitions.
+   * Agent-facing hydration excludes ambiguous feedback targets even in
+   * keyword mode, and can additionally suppress existing paraphrases of
+   * forgotten instructions. Persistence, explicit editing and structured
+   * transfers keep the stored definitions.
    */
   semanticBlocks?: {
     applies: (bullet: PlaybookBullet, sources: MergedPlaybookWithSources) => boolean;
@@ -1359,6 +1359,35 @@ export interface MergedPlaybookOptions {
     /** Shared with subsequent ranking so filtering cannot restart its budget. */
     signal?: AbortSignal;
   };
+}
+
+/**
+ * Count occurrences before scope and lifecycle filtering, just as mark and
+ * outcome do. A repository owns every ID it defines, even when its own
+ * definition is ambiguous. Never fall back to the shadowed global rule.
+ */
+function ambiguousRetrievalRules(
+  global: Playbook,
+  repo: Playbook | null,
+  repoBulletIds: ReadonlySet<string>,
+): Map<string, PlaybookBullet[]> {
+  const first = new Map<string, PlaybookBullet>();
+  const duplicates = new Map<string, PlaybookBullet[]>();
+  for (const owner of [global, repo]) {
+    if (!owner) continue;
+    for (const bullet of owner.bullets) {
+      if (owner === global && repoBulletIds.has(bullet.id)) continue;
+      const prior = first.get(bullet.id);
+      if (!prior) {
+        first.set(bullet.id, bullet);
+        continue;
+      }
+      const group = duplicates.get(bullet.id) ?? [prior];
+      group.push(bullet);
+      duplicates.set(bullet.id, group);
+    }
+  }
+  return duplicates;
 }
 
 /**
@@ -1414,10 +1443,28 @@ export async function loadMergedPlaybookWithSources(
   let isBlocked = deterministicBlock;
   const blockWarnings: string[] = [];
   const semanticBlocks = options.semanticBlocks;
-  const candidates = semanticBlocks ? getActiveBullets(merged).filter(bullet =>
-    !deterministicBlock(bullet, repoBulletIds.has(bullet.id)) && semanticBlocks.applies(bullet, sources)) : [];
+  const eligible = (bullet: PlaybookBullet) => semanticBlocks !== undefined
+    && !deterministicBlock(bullet, repoBulletIds.has(bullet.id)) && semanticBlocks.applies(bullet, sources);
+  let withheld: PlaybookBullet[] = [];
+  if (semanticBlocks) {
+    const duplicates = ambiguousRetrievalRules(globalPlaybook, repoPlaybook, repoBulletIds);
+    if (duplicates.size) {
+      // Only change this retrieval view. Keep the original inventories for
+      // forget receipt provenance, diagnostics, and subsequent correction.
+      sources.playbook = { ...merged, bullets: merged.bullets.filter(bullet => !duplicates.has(bullet.id)) };
+      withheld = getActiveBullets({ bullets: [...duplicates.values()].flat() }).filter(eligible);
+      const ids = new Set(withheld.map(bullet => bullet.id));
+      if (ids.size) {
+        blockWarnings.push(`Skipped ${ids.size} ambiguous rule ID${ids.size === 1 ? "" : "s"}. `
+          + "Assign distinct IDs to duplicate entries within each playbook, including retired entries.");
+      }
+    }
+  }
+  const candidates = semanticBlocks ? getActiveBullets(sources.playbook).filter(eligible) : [];
+  // Onboarding protects the entire session using every applicable source,
+  // even when the corresponding instruction cannot be shown or embedded.
   const semanticConfig = semanticBlocks?.prepareSourcePolicy
-    ? { ...config, sanitization: await semanticBlocks.prepareSourcePolicy(candidates, sources) }
+    ? { ...config, sanitization: await semanticBlocks.prepareSourcePolicy(candidates.concat(withheld), sources) }
     : config;
   if (semanticBlocks && decisions.length > 0 && semanticConfig.semanticSearchEnabled !== false
     && semanticConfig.embeddingModel?.trim() !== "none") {
@@ -1449,7 +1496,7 @@ export async function loadMergedPlaybookWithSources(
     }
   }
   const blockedBulletIds = new Set<string>();
-  for (const bullet of merged.bullets) {
+  for (const bullet of sources.playbook.bullets) {
     if (!isBlocked(bullet, repoBulletIds.has(bullet.id))) continue;
     blockedBulletIds.add(bullet.id);
     // A legacy file may contain two occurrences with the same ID.

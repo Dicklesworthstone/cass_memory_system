@@ -24,6 +24,7 @@ import { createTestBullet, createTestConfig, createTestDiary, createTestPlaybook
 import { withTempGitRepo } from "./helpers/git.js";
 import { withTempCassHome, type TestEnv } from "./helpers/temp.js";
 import { loadConfig } from "../src/config.js";
+import { loadMergedPlaybookWithSources } from "../src/playbook.js";
 import { __test as serveTest } from "../src/commands/serve.js";
 import { formatRemoteSessionReference } from "../src/utils.js";
 import { CONFIG_INPUT_LIMITS } from "../src/input-limits.js";
@@ -1945,6 +1946,78 @@ describe("getContext wrapper", () => {
 });
 
 describe("context applicability", () => {
+  test("same-owner duplicates cannot borrow relevance, consume the limit or enter a briefing log", async () => {
+    await withTempCassHome(async env => {
+      writeFileSync(env.configPath, JSON.stringify({ semanticSearchEnabled: false }));
+      const config = await loadConfig({}, { cwd: env.home });
+      const pair = [
+        createTestBullet({ id: "b-conflicted", content: "Use the snapshot formatter" }),
+        createTestBullet({ id: "b-conflicted", content: "Inspect CockroachDB migrations" }),
+      ];
+      const neighbor = createTestBullet({ id: "b-healthy", content: "Check CockroachDB transaction retry boundaries" });
+      const flags = { workspace: env.home, history: 0, limit: 1 };
+      for (const order of [pair, [...pair].reverse()]) {
+        const stored = yaml.stringify(createTestPlaybook([...order, neighbor]));
+        writeFileSync(env.playbookPath, stored);
+        const normal = await generateContextResult("CockroachDB", { ...flags, logContext: true, session: "db" });
+        const offline = await contextWithoutCass("CockroachDB", config, { workspace: env.home, maxBullets: 1 });
+        const hook = await generateContextResult("CockroachDB", flags, { promptHook: true });
+        for (const result of [normal.result, offline, hook.result]) {
+          expect(result.relevantBullets.map(b => b.id)).toEqual([neighbor.id]);
+          expect(result.retrieval?.candidates).toBe(1);
+          expect(result.deprecatedWarnings.join(" ")).toContain("1 ambiguous rule ID");
+          expect(JSON.stringify(result)).not.toContain("b-conflicted");
+        }
+        const inspection = await loadMergedPlaybookWithSources(config, { cwd: env.home });
+        expect(inspection.playbook.bullets.map(b => b.content)).toEqual([...order, neighbor].map(b => b.content));
+        expect(readFileSync(env.playbookPath, "utf8")).toBe(stored);
+      }
+      const log = readFileSync(path.join(env.cassMemoryDir, "context-log.jsonl"), "utf8").trim().split("\n");
+      expect(log).toHaveLength(2);
+      for (const line of log) {
+        const entry = JSON.parse(line);
+        expect(entry.ruleIds).toEqual([neighbor.id]);
+        expect(entry.ruleTargets.map((target: { ruleId: string }) => target.ruleId)).toEqual([neighbor.id]);
+      }
+    });
+  });
+
+  test("MCP skips ambiguous repository IDs without exposing shadowed globals or hiding valid overrides", async () => {
+    await withTempCassHome(async env => {
+      await withTempGitRepo(async workspace => {
+        const content = "Review migrations";
+        const global = yaml.stringify(createTestPlaybook([
+          createTestBullet({ id: "b-override", content: "Review migrations in global layer" }),
+          createTestBullet({ id: "b-override", content: "Review migrations in second global entry" }),
+          createTestBullet({ id: "b-conflicted", content: "Review migrations with old fallback" }),
+        ]));
+        const repo = yaml.stringify(createTestPlaybook([
+          createTestBullet({ id: "b-override", content, scope: "workspace" }),
+          createTestBullet({ id: "b-conflicted", content, state: "retired" }),
+          createTestBullet({ id: "b-conflicted", content, pinned: true }),
+        ]));
+        const repoPath = path.join(workspace, ".cass", "playbook.yaml");
+        mkdirSync(path.dirname(repoPath), { recursive: true });
+        writeFileSync(env.configPath, JSON.stringify({ semanticSearchEnabled: false }));
+        writeFileSync(env.playbookPath, global);
+        writeFileSync(repoPath, repo);
+        for (const name of ["cm_context", "memory_search"]) {
+          const args = name === "cm_context" ? { task: content, history: 0 } : { query: content, scope: "playbook" };
+          const response = await serveTest.routeRequest({ jsonrpc: "2.0", id: 1, method: "tools/call",
+            params: { name, arguments: { workspace, ...args } } });
+          if (!("result" in response)) throw new Error(JSON.stringify(response));
+          const result = JSON.parse(response.result.content[0].text);
+          const rules = result.relevantBullets ?? result.playbook;
+          expect(rules).toHaveLength(1);
+          expect(rules[0]).toMatchObject({ id: "b-override", content, scope: "workspace" });
+          expect((result.deprecatedWarnings ?? result.warnings).join(" ")).toContain("1 ambiguous rule ID");
+        }
+        expect(readFileSync(env.playbookPath, "utf8")).toBe(global);
+        expect(readFileSync(repoPath, "utf8")).toBe(repo);
+      });
+    });
+  });
+
   test("filters named scopes before ranking and preserves selectors in normal and degraded output", async () => {
     await withTempCassHome(async (env) => {
       const config = createTestConfig({

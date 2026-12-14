@@ -129,8 +129,7 @@ export async function generateSimilarResults(
   const embeddingSignal = createEmbeddingDeadline(config);
   const sources = await loadMergedPlaybookWithSources(config, { cwd: workspace,
     semanticBlocks: { applies, signal: embeddingSignal } });
-  const applicable = getActiveBullets(sources.playbook).filter(bullet => applies(bullet, sources));
-  const bullets = Array.from(new Map(applicable.map((bullet) => [bullet.id, bullet])).values());
+  const bullets = getActiveBullets(sources.playbook).filter(bullet => applies(bullet, sources));
 
   let keywordCandidates = bullets;
   let mode: SimilarResult["mode"] = "keyword";
@@ -263,6 +262,7 @@ export async function similarCommand(query: string, flags: SimilarFlags): Promis
     console.log(divider);
     console.log(chalk.dim(`Query: ${result.query}`));
     console.log((result.mode === "semantic" ? chalk.green : chalk.yellow)(modeMessage));
+    for (const warning of result.warnings ?? []) console.log(chalk.yellow(`Warning: ${warning}`));
     console.log("");
 
     if (result.results.length === 0) {
