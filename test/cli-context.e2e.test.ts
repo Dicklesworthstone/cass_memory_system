@@ -126,9 +126,30 @@ describe("E2E: CLI context command", () => {
       expect(data.diary.hits[0].diaryId).toBe(diary.id);
       expect(data.degraded?.cass).toBeUndefined();
       const markdown = run("markdown").stdout.toString();
+      expect(markdown).toContain("## History (0)");
+      expect(markdown).toContain("Archive search skipped");
       expect(markdown).toContain("Local diary summaries (1)");
+      expect(markdown).toContain(diary.id);
       expect(markdown).toContain(diary.keyLearnings[0]);
       expect(markdown).not.toContain("evidence --hit");
+      const evidence = Bun.spawnSync([
+        process.execPath, fileURLToPath(new URL("../src/cm.ts", import.meta.url)), "evidence", "--json",
+      ], { cwd: env.home, stdin: local.stdout, env: { ...process.env, HOME: env.home, CASS_PATH: cassPath } });
+      expect(evidence.exitCode).not.toBe(0);
+      const error = JSON.parse(evidence.stdout.toString()).error;
+      expect(error.code).toBe("INVALID_INPUT");
+      expect(error.message).toContain("local diary summaries");
+      expect(evidence.stdout.toString()).not.toContain(diary.keyLearnings[0]);
+      const capture = captureConsole();
+      try {
+        await contextCommand("unrelated", { ...options, format: "markdown" });
+        const text = capture.logs.join("\n");
+        expect(text).toContain("## History (0)");
+        expect(text).toContain("Archive unavailable (INDEX_MISSING)");
+        expect(text).toContain("No matching local summaries found.");
+      } finally {
+        capture.restore();
+      }
     });
   });
 

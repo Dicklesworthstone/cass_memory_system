@@ -1428,20 +1428,23 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
         console.log("");
       }
 
-      if (result.diary) {
-        console.log(`## Local diary summaries (${result.diary.hits.length})\n`);
-        for (const hit of result.diary.hits) {
-          console.log(`- **${hit.agent}** (${hit.timestamp}, ${hit.status}, ${hit.section}) — ${hit.snippet.replace(/\s+/g, " ")}`);
-        }
-        console.log("");
-      } else {
-        console.log(`## History (${cassHits.length})\n`);
-      }
+      console.log(`## History (${cassHits.length})\n`);
       if (historySkipped) {
         console.log(`(History search skipped: history limit is 0)\n`);
-      } else if (cassHits.length === 0 && !result.diary) {
+      } else if (result.diary) {
+        console.log(result.degraded?.cass
+          ? `Archive unavailable (${result.degraded.cass.reason}).\n`
+          : "Archive search skipped. Only local summaries were requested.\n");
+        console.log(`## Local diary summaries (${result.diary.hits.length})\n`);
+        if (result.diary.unavailable) console.log("Local summaries unavailable.");
+        else if (!result.diary.hits.length) console.log("No matching local summaries found.");
+        for (const hit of result.diary.hits) {
+          console.log(`- **${hit.agent}** (${hit.diaryId}, ${hit.timestamp}, ${hit.status}, ${hit.section}) — ${hit.snippet.replace(/\s+/g, " ")}`);
+        }
+        console.log("");
+      } else if (cassHits.length === 0) {
         console.log(`(No relevant history found)\n`);
-      } else if (cassHits.length > 0) {
+      } else {
         const shown = Math.min(cassHits.length, 3);
         for (const h of cassHits.slice(0, shown)) {
           const agent = h.agent || "unknown";
@@ -1568,8 +1571,10 @@ export async function contextCommand(task: string | undefined, flags: ContextFla
     if (result.diary) {
       console.log(chalk.bold(`LOCAL DIARY SUMMARIES (${result.diary.hits.length})`));
       console.log(divider);
+      if (result.diary.unavailable) console.log(chalk.yellow("Local summaries unavailable."));
+      else if (!result.diary.hits.length) console.log(chalk.gray("No matching local summaries found."));
       for (const hit of result.diary.hits) {
-        console.log(chalk.bold(hit.agent) + chalk.dim(` • ${hit.timestamp} • ${hit.status} • ${hit.section}`));
+        console.log(chalk.bold(hit.agent) + chalk.dim(` • ${hit.diaryId} • ${hit.timestamp} • ${hit.status} • ${hit.section}`));
         for (const line of wrapText(hit.snippet.replace(/\s+/g, " "), Math.max(24, maxWidth - 4))) {
           console.log(`  ${line}`);
         }

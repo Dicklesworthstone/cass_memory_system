@@ -37,6 +37,13 @@ export async function evidenceCommand(flags: EvidenceFlags): Promise<void> {
     return;
   }
   if (ordinal > hits.length) {
+    if (!hits.length && input.command === "context" && input.data.diary?.hits?.length) {
+      reportError("The result contains local diary summaries without original message coordinates.", {
+        ...output, code: ErrorCode.INVALID_INPUT,
+        hint: `Run '${cli} context "<task>" --history-source cass --json' with an available archive and select a history hit.`,
+      });
+      return;
+    }
     reportError(`History hit ${ordinal} is unavailable. The result contains ${hits.length} history hit(s).`, {
       ...output, code: ErrorCode.INVALID_INPUT,
     });
