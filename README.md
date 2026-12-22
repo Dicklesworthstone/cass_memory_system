@@ -54,6 +54,12 @@ cm onboard read /path/to/session.jsonl --template --json
 cm onboard mark-done /path/to/session.jsonl
 ```
 
+### Companion skill
+
+The [cass-memory skill](https://jeffreys-skills.md/skills/cass-memory?utm_source=github&utm_campaign=cass_memory_system) on Jeffrey's Skills.md teaches Claude Code, Codex and other coding
+agents to learn from past sessions, build playbooks and avoid repeating mistakes with cm.
+It needs a paid subscription; cm works without it.
+
 ## Table of Contents
 
 - [Why This Exists](#-why-this-exists)
